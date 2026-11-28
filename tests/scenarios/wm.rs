@@ -329,6 +329,36 @@ fn layer_surface_reserves_space_and_draws_above_windows() {
     assert_pixel(&frame, 640, 39, GREEN, 1);
     assert_pixel(&frame, 640, 40, RED, 1);
     assert_pixel(&frame, 640, 400, RED, 1);
+
+    // Hidden by the window manager: not drawn, the zone still reserved.
+    c.wm(wm).state.policy = Some(Box::new(|wm, _| wm.layers[0].object.hide()));
+    c.wm(wm).request_update();
+    c.run_until("the bar to hide", |c| {
+        c.state.scene.layers().all(|l| l.hidden)
+    });
+    c.settle();
+    assert_pixel(&c.frame(), 640, 20, RED, 1);
+    assert_eq!(c.state.scene.usable_area().loc, (0, 40).into());
+
+    // Shown again, at a position of the window manager's choosing; the
+    // geometry event reports it.
+    c.wm(wm).state.policy = Some(Box::new(|wm, _| {
+        wm.layers[0].object.show();
+        wm.layers[0].object.set_position(0, 680);
+    }));
+    c.wm(wm).request_update();
+    c.run_until("the new layer geometry", |c| {
+        c.wm(wm).state.layers[0].geometry == Some((0, 680, 1280, 40))
+    });
+    c.settle();
+    let frame = c.frame();
+    c.save(&frame, "moved");
+    assert_pixel(&frame, 640, 700, GREEN, 1);
+    assert_pixel(&frame, 640, 20, RED, 1);
+    assert_eq!(
+        c.wm(wm).state.outputs[0].usable_area,
+        Some((0, 40, 1280, 680))
+    );
 }
 
 /// (e) A key binding of the window manager fires `pressed` and `released`
@@ -848,4 +878,44 @@ fn unresponsive_window_manager_is_disconnected() {
     assert!(!c.state.wm.is_bound());
     c.settle();
     assert_pixel(&c.frame(), 250, 200, RED, 1);
+}
+
+/// A held buffer is shown after the hold timeout even if the window manager
+/// never finishes the update that reported it.
+#[test]
+fn a_held_buffer_shows_after_the_timeout() {
+    let mut c = Compositor::start_with("wm-resize-timeout", |o| {
+        o.hold_timeouts.buffer = Duration::from_millis(200);
+    });
+    let wm = c.connect_wm();
+    let width = Rc::new(Cell::new(300));
+    let policy_width = width.clone();
+    c.wm(wm).state.policy = Some(Box::new(move |wm, qh| {
+        wm.place("red", qh, (0, 0, policy_width.get(), 200));
+        let reported = wm
+            .window_index("red")
+            .and_then(|i| wm.windows[i].dimensions);
+        if reported == Some((600, 200)) {
+            // Never finish this one.
+            wm.auto_finish = false;
+        }
+    }));
+    let client = c.spawn_client(&["--window", "red=ff0000"]);
+    c.wait_for_windows(&["red"]);
+    width.set(600);
+    c.wm(wm).request_update();
+    wait_for_line(&mut c, client, "configure red 600 200");
+    c.run_until("the update that stays open", |c| {
+        c.wm(wm).state.window("red").dimensions == Some((600, 200))
+    });
+    assert!(c.wm(wm).state.in_update);
+    c.run_until("the new size", |c| {
+        c.window_geometry("red").size == (600, 200).into()
+    });
+    assert!(
+        c.wm(wm).state.in_update,
+        "the update was finished after all"
+    );
+    c.settle();
+    assert_pixel(&c.frame(), 450, 100, RED, 1);
 }

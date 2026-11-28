@@ -163,6 +163,12 @@ impl Compositor {
             software_gpu: software_gpu(),
             ..Options::default()
         };
+        // Holds end with the window manager's update; generous timeouts keep
+        // a busy test host from ending them first. Tests of the timeouts set
+        // their own.
+        options.hold_timeouts.configure = Duration::from_secs(2);
+        options.hold_timeouts.buffer = Duration::from_secs(2);
+        options.hold_timeouts.input = Duration::from_secs(2);
         configure(&mut options);
         let event_loop = EventLoop::try_new().expect("creating the event loop");
         let state = Limen::new(&event_loop, options).expect("starting limen");
