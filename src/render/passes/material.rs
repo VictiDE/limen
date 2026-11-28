@@ -29,6 +29,15 @@
 //! Regions of one surface share one capture and do not see each other, as
 //! the protocol says.
 //!
+//! # Glass follows its surface
+//!
+//! The surfaces come from the scene in drawing order (layers below the
+//! nodes, the nodes with their decorations and popups, layers above), each
+//! with where the compose pass draws it, its node's opacity and clip
+//! ([`SurfaceMapping`]). A surface's regions take the same mapping: they
+//! move, fit and scale with it, fade with the node and are cut by the
+//! node's clip; a node that is not drawn has no glass.
+//!
 //! # High contrast
 //!
 //! Every region is an opaque fill in its tint colour (a neutral dark grey

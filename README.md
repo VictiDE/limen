@@ -8,7 +8,7 @@ The VictiDE compositor: a Wayland compositor in Rust with its own wgpu renderer.
 
 ## Status
 
-Milestone 1, step 2: the window-manager protocol, motion and layer-shell, headless.
+Milestone 1: the window-manager protocol, motion, layer-shell and materials, headless.
 
 - Headless backend: one output (default 1280x720, scale 1) rendered into an offscreen texture, frames on demand, the last frame readable as RGBA and as PNG; a manual clock and injected keyboard and pointer events for tests.
 - wgpu (Vulkan) renderer: shm import (`Argb8888`, `Xrgb8888`), compose in linear light into `Rgba16Float` with per-node position, box fitting, scale, opacity and rounded clip, present to 8-bit sRGB, no frame when nothing changed.
@@ -50,4 +50,4 @@ LIMEN_UPDATE_REFERENCES=1 cargo test  # rewrite tests/references/
 LIMEN_TEST_GPU=hardware cargo test --release --test materials -- --ignored --nocapture bench
 ```
 
-Pictures from the scenario tests are written to `target/scenarios/`; glass showcase pictures (1920x1080) to `target/showcase/`.
+Pictures from the scenario and materials tests are written to `target/scenarios/`; glass showcase pictures (1920x1080) to `target/showcase/`: `glass.png` (every material), `desktop.png` (a glass bar over two windows placed by a window manager, one with a glass frame).
