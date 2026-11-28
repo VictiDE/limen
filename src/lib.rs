@@ -6,6 +6,7 @@
 
 pub mod backend;
 pub mod input;
+pub mod motion;
 pub mod protocol;
 pub mod render;
 pub mod scene;
