@@ -1,11 +1,16 @@
-//! Wayland protocol handlers, on smithay's protocol implementations.
+//! Wayland protocol handlers, on smithay's protocol implementations and the
+//! generated `limen-protocols` bindings.
 //!
 //! - `compositor`: wl_compositor, wl_subcompositor, wl_shm, wl_buffer
 //! - `xdg`: xdg_wm_base (toplevels, popups), xdg-decoration
 //! - `output`: wl_output with xdg-output, wp_presentation
+//! - `layer`: wlr-layer-shell
+//! - [`wm`]: `limen_window_management_v1`, the window manager
 //!
 //! The seat lives in `input::seat`.
 
 mod compositor;
+mod layer;
 mod output;
+pub mod wm;
 mod xdg;

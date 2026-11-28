@@ -1,18 +1,17 @@
-//! TEMPORARY built-in window placement.
+//! The fallback window placement, behind `--fallback-placement`.
 //!
 //! limen decides no window policy; the window manager does, through
-//! `limen_window_management_v1`. Until that protocol exists (milestone 1,
-//! step 2) this module stands in for it: every toplevel gets an equal column
-//! of the output, inside a margin.
+//! `limen_window_management_v1`. Without a window manager, windows are not
+//! shown. With `--fallback-placement`, windows that no window manager has
+//! placed get an equal column of the output each, inside a margin; tests and
+//! quick experiments use it.
 //!
 //! It is called from one place, `Limen::windows_changed`, and its result goes
-//! through `Limen::set_window_geometry`, the same entry point the window
-//! manager's transactions will use. Replacing it means deleting this file and
-//! the call.
+//! through `Limen::set_window_geometry`.
 
 use smithay::utils::{Logical, Rectangle};
 
-use super::{NodeId, Scene};
+use super::{NodeId, Placement, Scene};
 
 /// Space around and between windows, in logical pixels.
 pub const MARGIN: i32 = 32;
@@ -40,10 +39,15 @@ pub fn columns(area: Rectangle<i32, Logical>, count: usize) -> Vec<Rectangle<i32
         .collect()
 }
 
-/// The geometry of every toplevel in the scene, in stacking order.
+/// The geometry of every toplevel no window manager has placed, in creation
+/// order, in the output's usable area.
 pub fn arrange(scene: &Scene) -> Vec<(NodeId, Rectangle<i32, Logical>)> {
-    let ids: Vec<NodeId> = scene.toplevels().map(|n| n.id).collect();
-    let rects = columns(scene.output_area, ids.len());
+    let ids: Vec<NodeId> = scene
+        .toplevels()
+        .filter(|n| n.placement != Placement::Wm)
+        .map(|n| n.id)
+        .collect();
+    let rects = columns(scene.usable_area(), ids.len());
     ids.into_iter().zip(rects).collect()
 }
 

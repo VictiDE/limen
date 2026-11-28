@@ -1,4 +1,5 @@
-//! wl_seat: keyboard and pointer objects, without devices behind them yet.
+//! wl_seat: keyboard and pointer objects. Their events come from the
+//! backend through [`Limen::inject`](crate::Limen::inject).
 
 use smithay::{
     delegate_seat,

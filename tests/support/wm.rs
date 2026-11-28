@@ -1,0 +1,703 @@
+//! A minimal window manager for the scenario tests.
+//!
+//! It speaks `limen_window_management_v1` from the test thread: the harness
+//! pumps its connection after every turn of the compositor's event loop, so
+//! a test decides exactly when the window manager reads events and answers.
+//! What it does in an update is up to the test: a [`Policy`] closure runs on
+//! every `update_start`, and the update is finished after it unless
+//! `auto_finish` is off.
+//!
+//! Nothing here blocks: the compositor runs on the same thread, so even the
+//! registry is read through [`TestWm::pump`] (a `sync` callback says when
+//! the list of globals is complete, then the globals are bound).
+
+use std::{
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::net::UnixStream,
+    },
+    path::Path,
+};
+
+use limen_protocols::window_management::client::{
+    limen_decoration_v1::{self, LimenDecorationV1},
+    limen_key_binding_v1::{self, LimenKeyBindingV1},
+    limen_layer_v1::{self, LimenLayerV1},
+    limen_node_v1::{self, LimenNodeV1},
+    limen_output_v1::{self, LimenOutputV1},
+    limen_pointer_binding_v1::{self, LimenPointerBindingV1},
+    limen_seat_v1::{self, LimenSeatV1},
+    limen_window_manager_v1::{self, LimenWindowManagerV1},
+    limen_window_v1::{self, LimenWindowV1},
+};
+use wayland_client::{
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle,
+    backend::WaylandError,
+    protocol::{
+        wl_buffer::{self, WlBuffer},
+        wl_callback::{self, WlCallback},
+        wl_compositor::WlCompositor,
+        wl_registry::{self, WlRegistry},
+        wl_shm::{self, WlShm},
+        wl_shm_pool::WlShmPool,
+        wl_surface::WlSurface,
+    },
+};
+
+pub use limen_node_v1::Property;
+
+/// What the window manager does on `update_start`.
+pub type Policy = Box<dyn FnMut(&mut WmState, &QueueHandle<WmState>)>;
+
+#[derive(Debug)]
+pub struct WmWindow {
+    pub object: LimenWindowV1,
+    pub identifier: Option<String>,
+    pub app_id: Option<String>,
+    pub title: Option<String>,
+    pub dimensions: Option<(i32, i32)>,
+    pub closed: bool,
+    pub node: Option<LimenNodeV1>,
+}
+
+#[derive(Debug)]
+pub struct WmOutput {
+    pub object: LimenOutputV1,
+    pub wl_output: Option<u32>,
+    pub geometry: Option<(i32, i32, i32, i32)>,
+    pub usable_area: Option<(i32, i32, i32, i32)>,
+    pub scale: Option<f64>,
+}
+
+#[derive(Debug)]
+pub struct WmLayer {
+    pub object: LimenLayerV1,
+    pub namespace: Option<String>,
+    pub layer: Option<u32>,
+    pub geometry: Option<(i32, i32, i32, i32)>,
+    pub closed: bool,
+}
+
+#[derive(Debug)]
+pub struct WmSeat {
+    pub object: LimenSeatV1,
+    pub wl_seat: Option<u32>,
+}
+
+#[derive(Debug)]
+pub struct WmKeyBinding {
+    pub object: LimenKeyBindingV1,
+    pub pressed: u32,
+    pub released: u32,
+}
+
+#[derive(Debug)]
+pub struct WmPointerBinding {
+    pub object: LimenPointerBindingV1,
+    pub pressed: u32,
+    pub released: u32,
+}
+
+/// The window manager's view of the world.
+pub struct WmState {
+    pub registry: WlRegistry,
+    /// Globals as (name, interface, version).
+    pub globals: Vec<(u32, String, u32)>,
+    pub registry_done: bool,
+    /// Bind the window-management globals once the registry is read.
+    bind: bool,
+    pub manager: Option<LimenWindowManagerV1>,
+    pub compositor: Option<WlCompositor>,
+    pub shm: Option<WlShm>,
+    pub windows: Vec<WmWindow>,
+    pub outputs: Vec<WmOutput>,
+    pub seats: Vec<WmSeat>,
+    pub layers: Vec<WmLayer>,
+    pub key_bindings: Vec<WmKeyBinding>,
+    pub pointer_bindings: Vec<WmPointerBinding>,
+    /// Nodes that got `direct_started`, with the position.
+    pub direct_started: Vec<(f64, f64)>,
+    /// The last `pointer_op_motion` and `pointer_op_release` of a seat.
+    pub pointer_op_motion: Option<(f64, f64)>,
+    pub pointer_op_release: Option<(f64, f64)>,
+    pub pointer_position: Option<(f64, f64)>,
+    pub in_update: bool,
+    pub updates: u32,
+    /// Every event, as text, in order.
+    pub log: Vec<String>,
+    pub policy: Option<Policy>,
+    pub auto_finish: bool,
+}
+
+/// User data of objects the window manager creates.
+#[derive(Debug, Clone, Copy)]
+pub struct Tag;
+
+pub struct TestWm {
+    pub conn: Connection,
+    pub queue: EventQueue<WmState>,
+    pub state: WmState,
+}
+
+impl TestWm {
+    /// Connects to limen's window-manager socket; the manager is bound once
+    /// [`Self::pump`] has read the registry (see [`Self::is_bound`]).
+    pub fn connect(socket: &Path) -> Result<Self, String> {
+        Self::connect_with(socket, true)
+    }
+
+    /// Connects and only reads the registry (to look at the globals).
+    pub fn connect_registry_only(socket: &Path) -> Result<Self, String> {
+        Self::connect_with(socket, false)
+    }
+
+    fn connect_with(socket: &Path, bind: bool) -> Result<Self, String> {
+        let stream = UnixStream::connect(socket).map_err(|e| format!("connect: {e}"))?;
+        let conn = Connection::from_socket(stream).map_err(|e| format!("connection: {e}"))?;
+        let queue = conn.new_event_queue::<WmState>();
+        let qh = queue.handle();
+        let display = conn.display();
+        let registry = display.get_registry(&qh, ());
+        display.sync(&qh, ());
+        conn.flush().map_err(|e| format!("flush: {e}"))?;
+        Ok(Self {
+            conn,
+            queue,
+            state: WmState {
+                registry,
+                globals: Vec::new(),
+                registry_done: false,
+                bind,
+                manager: None,
+                compositor: None,
+                shm: None,
+                windows: Vec::new(),
+                outputs: Vec::new(),
+                seats: Vec::new(),
+                layers: Vec::new(),
+                key_bindings: Vec::new(),
+                pointer_bindings: Vec::new(),
+                direct_started: Vec::new(),
+                pointer_op_motion: None,
+                pointer_op_release: None,
+                pointer_position: None,
+                in_update: false,
+                updates: 0,
+                log: Vec::new(),
+                policy: None,
+                auto_finish: true,
+            },
+        })
+    }
+
+    pub fn qh(&self) -> QueueHandle<WmState> {
+        self.queue.handle()
+    }
+
+    /// The manager is bound.
+    pub fn is_bound(&self) -> bool {
+        self.state.manager.is_some()
+    }
+
+    pub fn has_global(&self, interface: &str) -> bool {
+        self.state.globals.iter().any(|(_, i, _)| i == interface)
+    }
+
+    fn bind_globals(&mut self) {
+        let qh = self.queue.handle();
+        let state = &mut self.state;
+        let find = |interface: &str| {
+            state
+                .globals
+                .iter()
+                .find(|(_, i, _)| i == interface)
+                .map(|(name, _, version)| (*name, *version))
+        };
+        let manager = find("limen_window_manager_v1");
+        let compositor = find("wl_compositor");
+        let shm = find("wl_shm");
+        if let Some((name, _)) = manager {
+            state.manager = Some(state.registry.bind(name, 1, &qh, ()));
+        }
+        if let Some((name, version)) = compositor {
+            state.compositor = Some(state.registry.bind(name, version.min(6), &qh, ()));
+        }
+        if let Some((name, _)) = shm {
+            state.shm = Some(state.registry.bind(name, 1, &qh, ()));
+        }
+    }
+
+    /// Reads and handles whatever arrived, without blocking, and sends what
+    /// the handlers asked for. Errors (a protocol error, limen gone) are
+    /// returned; `conn.protocol_error()` tells which.
+    pub fn pump(&mut self) -> Result<(), String> {
+        self.queue.flush().map_err(|e| format!("flush: {e}"))?;
+        if let Some(guard) = self.queue.prepare_read() {
+            let readable = {
+                let fd = guard.connection_fd();
+                let mut fds = [rustix::event::PollFd::new(
+                    &fd,
+                    rustix::event::PollFlags::IN,
+                )];
+                let zero = rustix::event::Timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                };
+                rustix::event::poll(&mut fds, Some(&zero)).is_ok_and(|n| n > 0)
+            };
+            if readable {
+                match guard.read() {
+                    Ok(_) => {}
+                    Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(format!("read: {e}")),
+                }
+            }
+        }
+        self.queue
+            .dispatch_pending(&mut self.state)
+            .map_err(|e| format!("dispatch: {e}"))?;
+        if self.state.registry_done && self.state.bind && self.state.manager.is_none() {
+            self.state.bind = false;
+            self.bind_globals();
+        }
+        self.queue.flush().map_err(|e| format!("flush: {e}"))?;
+        Ok(())
+    }
+
+    /// Asks for an update (`update_dirty`).
+    pub fn request_update(&mut self) {
+        self.state.manager().update_dirty();
+        let _ = self.queue.flush();
+    }
+
+    /// Finishes the update in progress (for tests with `auto_finish` off).
+    pub fn finish_update(&mut self) {
+        assert!(self.state.in_update, "no update in progress");
+        self.state.manager().update_finish();
+        self.state.in_update = false;
+        let _ = self.queue.flush();
+    }
+}
+
+impl WmState {
+    pub fn manager(&self) -> &LimenWindowManagerV1 {
+        self.manager.as_ref().expect("the manager is not bound yet")
+    }
+
+    pub fn window_index(&self, app_id: &str) -> Option<usize> {
+        self.windows
+            .iter()
+            .position(|w| !w.closed && w.app_id.as_deref() == Some(app_id))
+    }
+
+    pub fn window(&self, app_id: &str) -> &WmWindow {
+        let index = self
+            .window_index(app_id)
+            .unwrap_or_else(|| panic!("the window manager knows no window {app_id}"));
+        &self.windows[index]
+    }
+
+    /// The node of a window, made on first use with instant motion.
+    pub fn node(&mut self, index: usize, qh: &QueueHandle<WmState>) -> LimenNodeV1 {
+        let window = &mut self.windows[index];
+        window
+            .node
+            .get_or_insert_with(|| {
+                let node = window.object.get_node(qh, Tag);
+                node.set_motion_instant(Property::all());
+                node
+            })
+            .clone()
+    }
+
+    /// Places a window: position and proposed size.
+    pub fn place(&mut self, app_id: &str, qh: &QueueHandle<WmState>, rect: (i32, i32, i32, i32)) {
+        let Some(index) = self.window_index(app_id) else {
+            return;
+        };
+        let node = self.node(index, qh);
+        node.set_position(rect.0, rect.1);
+        self.windows[index].object.propose_size(rect.2, rect.3);
+    }
+
+    /// Makes a surface with a solid buffer of `size` (sRGB `rgb`, opaque).
+    pub fn solid_surface(
+        &self,
+        qh: &QueueHandle<WmState>,
+        size: (i32, i32),
+        rgb: [u8; 3],
+    ) -> (WlSurface, WlBuffer) {
+        let surface = self.compositor.as_ref().unwrap().create_surface(qh, Tag);
+        let buffer = self.solid_buffer(qh, size, rgb);
+        (surface, buffer)
+    }
+
+    pub fn solid_buffer(
+        &self,
+        qh: &QueueHandle<WmState>,
+        size: (i32, i32),
+        rgb: [u8; 3],
+    ) -> WlBuffer {
+        let (w, h) = size;
+        let stride = w * 4;
+        let len = (stride * h) as usize;
+        let fd: OwnedFd = rustix::fs::memfd_create("test-wm", rustix::fs::MemfdFlags::CLOEXEC)
+            .expect("memfd_create");
+        let mut file = std::fs::File::from(fd);
+        let pixel = [rgb[2], rgb[1], rgb[0], 255];
+        let data: Vec<u8> = pixel.iter().copied().cycle().take(len).collect();
+        std::io::Write::write_all(&mut file, &data).expect("writing the buffer");
+        let pool = self
+            .shm
+            .as_ref()
+            .unwrap()
+            .create_pool(file.as_fd(), len as i32, qh, Tag);
+        let buffer = pool.create_buffer(0, w, h, stride, wl_shm::Format::Xrgb8888, qh, Tag);
+        pool.destroy();
+        buffer
+    }
+}
+
+impl Dispatch<WlRegistry, ()> for WmState {
+    fn event(
+        state: &mut Self,
+        _: &WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } => state.globals.push((name, interface, version)),
+            wl_registry::Event::GlobalRemove { name } => {
+                state.globals.retain(|(n, _, _)| *n != name)
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlCallback, ()> for WmState {
+    fn event(
+        state: &mut Self,
+        _: &WlCallback,
+        event: wl_callback::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { .. } = event {
+            state.registry_done = true;
+        }
+    }
+}
+
+impl Dispatch<LimenWindowManagerV1, ()> for WmState {
+    fn event(
+        state: &mut Self,
+        manager: &LimenWindowManagerV1,
+        event: limen_window_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        use limen_window_manager_v1::Event;
+        match event {
+            Event::Window { id } => {
+                state.log.push("window".into());
+                state.windows.push(WmWindow {
+                    object: id,
+                    identifier: None,
+                    app_id: None,
+                    title: None,
+                    dimensions: None,
+                    closed: false,
+                    node: None,
+                });
+            }
+            Event::Output { id } => {
+                state.log.push("output".into());
+                state.outputs.push(WmOutput {
+                    object: id,
+                    wl_output: None,
+                    geometry: None,
+                    usable_area: None,
+                    scale: None,
+                });
+            }
+            Event::Seat { id } => {
+                state.log.push("seat".into());
+                state.seats.push(WmSeat {
+                    object: id,
+                    wl_seat: None,
+                });
+            }
+            Event::Layer { id } => {
+                state.log.push("layer".into());
+                state.layers.push(WmLayer {
+                    object: id,
+                    namespace: None,
+                    layer: None,
+                    geometry: None,
+                    closed: false,
+                });
+            }
+            Event::UpdateStart => {
+                state.log.push("update_start".into());
+                assert!(!state.in_update, "update_start inside an update");
+                state.in_update = true;
+                state.updates += 1;
+                if let Some(mut policy) = state.policy.take() {
+                    policy(state, qh);
+                    state.policy = Some(policy);
+                }
+                if state.auto_finish {
+                    manager.update_finish();
+                    state.in_update = false;
+                }
+            }
+            Event::Finished => state.log.push("finished".into()),
+            other => state.log.push(format!("{other:?}")),
+        }
+    }
+
+    wayland_client::event_created_child!(WmState, LimenWindowManagerV1, [
+        limen_window_manager_v1::EVT_WINDOW_OPCODE => (LimenWindowV1, ()),
+        limen_window_manager_v1::EVT_OUTPUT_OPCODE => (LimenOutputV1, ()),
+        limen_window_manager_v1::EVT_SEAT_OPCODE => (LimenSeatV1, ()),
+        limen_window_manager_v1::EVT_LAYER_OPCODE => (LimenLayerV1, ()),
+    ]);
+}
+
+impl Dispatch<LimenWindowV1, ()> for WmState {
+    fn event(
+        state: &mut Self,
+        object: &LimenWindowV1,
+        event: limen_window_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use limen_window_v1::Event;
+        state.log.push(format!("window {event:?}"));
+        let Some(window) = state.windows.iter_mut().find(|w| &w.object == object) else {
+            return;
+        };
+        match event {
+            Event::Identifier { identifier } => window.identifier = Some(identifier),
+            Event::AppId { app_id } => window.app_id = app_id,
+            Event::Title { title } => window.title = title,
+            Event::Dimensions { width, height } => window.dimensions = Some((width, height)),
+            Event::Closed => window.closed = true,
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<LimenOutputV1, ()> for WmState {
+    fn event(
+        state: &mut Self,
+        object: &LimenOutputV1,
+        event: limen_output_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use limen_output_v1::Event;
+        state.log.push(format!("output {event:?}"));
+        let Some(output) = state.outputs.iter_mut().find(|o| &o.object == object) else {
+            return;
+        };
+        match event {
+            Event::WlOutput { name } => output.wl_output = Some(name),
+            Event::Geometry {
+                x,
+                y,
+                width,
+                height,
+            } => output.geometry = Some((x, y, width, height)),
+            Event::UsableArea {
+                x,
+                y,
+                width,
+                height,
+            } => output.usable_area = Some((x, y, width, height)),
+            Event::Scale { scale } => output.scale = Some(scale),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<LimenLayerV1, ()> for WmState {
+    fn event(
+        state: &mut Self,
+        object: &LimenLayerV1,
+        event: limen_layer_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use limen_layer_v1::Event;
+        state.log.push(format!("layer {event:?}"));
+        let Some(layer) = state.layers.iter_mut().find(|l| &l.object == object) else {
+            return;
+        };
+        match event {
+            Event::Namespace { namespace } => layer.namespace = Some(namespace),
+            Event::Layer { layer: l } => layer.layer = Some(u32::from(l)),
+            Event::Geometry {
+                x,
+                y,
+                width,
+                height,
+            } => layer.geometry = Some((x, y, width, height)),
+            Event::Closed => layer.closed = true,
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<LimenSeatV1, ()> for WmState {
+    fn event(
+        state: &mut Self,
+        object: &LimenSeatV1,
+        event: limen_seat_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use limen_seat_v1::Event;
+        state.log.push(format!("seat {event:?}"));
+        match event {
+            Event::WlSeat { name } => {
+                if let Some(seat) = state.seats.iter_mut().find(|s| &s.object == object) {
+                    seat.wl_seat = Some(name);
+                }
+            }
+            Event::PointerOpMotion { dx, dy } => state.pointer_op_motion = Some((dx, dy)),
+            Event::PointerOpRelease {
+                velocity_x,
+                velocity_y,
+            } => state.pointer_op_release = Some((velocity_x, velocity_y)),
+            Event::PointerPosition { x, y } => state.pointer_position = Some((x, y)),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<LimenKeyBindingV1, Tag> for WmState {
+    fn event(
+        state: &mut Self,
+        object: &LimenKeyBindingV1,
+        event: limen_key_binding_v1::Event,
+        _: &Tag,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        state.log.push(format!("key binding {event:?}"));
+        let Some(binding) = state.key_bindings.iter_mut().find(|b| &b.object == object) else {
+            return;
+        };
+        match event {
+            limen_key_binding_v1::Event::Pressed => binding.pressed += 1,
+            limen_key_binding_v1::Event::Released => binding.released += 1,
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<LimenPointerBindingV1, Tag> for WmState {
+    fn event(
+        state: &mut Self,
+        object: &LimenPointerBindingV1,
+        event: limen_pointer_binding_v1::Event,
+        _: &Tag,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        state.log.push(format!("pointer binding {event:?}"));
+        let Some(binding) = state
+            .pointer_bindings
+            .iter_mut()
+            .find(|b| &b.object == object)
+        else {
+            return;
+        };
+        match event {
+            limen_pointer_binding_v1::Event::Pressed => binding.pressed += 1,
+            limen_pointer_binding_v1::Event::Released => binding.released += 1,
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<LimenNodeV1, Tag> for WmState {
+    fn event(
+        state: &mut Self,
+        _: &LimenNodeV1,
+        event: limen_node_v1::Event,
+        _: &Tag,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        state.log.push(format!("node {event:?}"));
+        if let limen_node_v1::Event::DirectStarted { x, y } = event {
+            state.direct_started.push((x, y));
+        }
+    }
+}
+
+impl Dispatch<WlBuffer, Tag> for WmState {
+    fn event(
+        _: &mut Self,
+        _: &WlBuffer,
+        _: wl_buffer::Event,
+        _: &Tag,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+wayland_client::delegate_noop!(WmState: ignore WlCompositor);
+wayland_client::delegate_noop!(WmState: ignore WlShm);
+
+impl Dispatch<WlSurface, Tag> for WmState {
+    fn event(
+        _: &mut Self,
+        _: &WlSurface,
+        _: <WlSurface as Proxy>::Event,
+        _: &Tag,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WlShmPool, Tag> for WmState {
+    fn event(
+        _: &mut Self,
+        _: &WlShmPool,
+        _: <WlShmPool as Proxy>::Event,
+        _: &Tag,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<LimenDecorationV1, Tag> for WmState {
+    fn event(
+        _: &mut Self,
+        _: &LimenDecorationV1,
+        _: limen_decoration_v1::Event,
+        _: &Tag,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}

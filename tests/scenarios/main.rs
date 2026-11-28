@@ -5,7 +5,10 @@
 mod cli;
 mod harness;
 mod reference;
+#[path = "../support/mod.rs"]
+mod support;
 mod windows;
+mod wm;
 
 use std::time::Duration;
 
@@ -48,7 +51,7 @@ fn output_has_the_requested_size() {
 /// When nothing changed, no frame is rendered, even if one is asked for.
 #[test]
 fn unchanged_scene_renders_no_new_frame() {
-    let mut compositor = Compositor::start("unchanged");
+    let mut compositor = Compositor::start_fallback("unchanged");
     compositor.spawn_client(&["--window", "still=00ff00"]);
     compositor.wait_for_windows(&["still"]);
 

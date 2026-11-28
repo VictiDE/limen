@@ -4,6 +4,11 @@
 //! a frame; a timer then fires at the next refresh slot of the virtual output
 //! (never earlier than one refresh interval after the previous frame) and the
 //! compositor renders, if the damage tracker finds that anything changed.
+//!
+//! Motion time comes from [`HeadlessClock`]: real time, or a manual clock
+//! that only tests move ([`Limen::advance_clock`]), so that a scenario can
+//! step an animation frame by frame and get the same pictures every run.
+//! Input comes from tests through [`Limen::inject`]; see [`TestInput`].
 
 use std::time::{Duration, Instant};
 
@@ -20,6 +25,7 @@ use smithay::{
 use crate::{
     Limen,
     backend::Backend,
+    input::InputEvent,
     render::{
         GpuDevice, RenderTarget,
         capture::{RgbaImage, read_rgba_texture},
@@ -31,10 +37,55 @@ use crate::{
 /// a screenshot wants.
 pub const HEADLESS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
+/// Where motion time comes from.
+#[derive(Debug, Clone, Copy)]
+pub enum HeadlessClock {
+    /// Time since the backend started.
+    Real(Instant),
+    /// Time that only [`HeadlessBackend::advance_clock`] moves.
+    Manual(Duration),
+}
+
+impl HeadlessClock {
+    pub fn now(&self) -> Duration {
+        match self {
+            Self::Real(start) => start.elapsed(),
+            Self::Manual(now) => *now,
+        }
+    }
+}
+
+/// Input events a test feeds into the headless backend, by Linux code.
+pub trait TestInput {
+    fn key(&mut self, code: u32, pressed: bool);
+    /// Press and release.
+    fn tap(&mut self, code: u32) {
+        self.key(code, true);
+        self.key(code, false);
+    }
+    fn pointer_to(&mut self, x: f64, y: f64);
+    fn button(&mut self, button: u32, pressed: bool);
+}
+
+impl TestInput for Limen {
+    fn key(&mut self, code: u32, pressed: bool) {
+        self.inject(InputEvent::Key { code, pressed });
+    }
+
+    fn pointer_to(&mut self, x: f64, y: f64) {
+        self.inject(InputEvent::PointerMotion { x, y });
+    }
+
+    fn button(&mut self, button: u32, pressed: bool) {
+        self.inject(InputEvent::PointerButton { button, pressed });
+    }
+}
+
 #[derive(Debug)]
 pub struct HeadlessBackend {
     output: Output,
-    _output_global: GlobalId,
+    output_global: GlobalId,
+    clock: HeadlessClock,
     size: (u32, u32),
     refresh: Duration,
     target: wgpu::Texture,
@@ -54,6 +105,7 @@ impl HeadlessBackend {
         display: &DisplayHandle,
         size: (u32, u32),
         refresh_mhz: u32,
+        manual_clock: bool,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(size.0 > 0 && size.1 > 0, "the output size must not be zero");
         let max = gpu.device.limits().max_texture_dimension_2d;
@@ -104,7 +156,12 @@ impl HeadlessBackend {
 
         Ok(Self {
             output,
-            _output_global: output_global,
+            output_global,
+            clock: if manual_clock {
+                HeadlessClock::Manual(Duration::ZERO)
+            } else {
+                HeadlessClock::Real(Instant::now())
+            },
             size,
             refresh: Duration::from_secs_f64(1000.0 / f64::from(refresh_mhz.max(1))),
             target,
@@ -118,6 +175,26 @@ impl HeadlessBackend {
 
     pub fn output(&self) -> &Output {
         &self.output
+    }
+
+    pub fn output_global(&self) -> &GlobalId {
+        &self.output_global
+    }
+
+    /// Motion time.
+    pub fn now(&self) -> Duration {
+        self.clock.now()
+    }
+
+    pub fn clock_is_manual(&self) -> bool {
+        matches!(self.clock, HeadlessClock::Manual(_))
+    }
+
+    /// Moves the manual clock forward; no effect on a real clock.
+    pub fn advance_clock(&mut self, by: Duration) {
+        if let HeadlessClock::Manual(now) = &mut self.clock {
+            *now += by;
+        }
     }
 
     pub fn size(&self) -> (u32, u32) {

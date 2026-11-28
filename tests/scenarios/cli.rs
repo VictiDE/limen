@@ -69,6 +69,7 @@ fn headless_binary_serves_clients() {
         "limen-cli",
         "--size",
         "640x480",
+        "--fallback-placement",
     ]);
     command.arg("--screenshot-on-exit").arg(&screenshot);
     let mut limen = ChildProcess::spawn(command);

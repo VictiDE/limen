@@ -11,15 +11,17 @@ pub mod headless;
 
 use std::{fmt, str::FromStr};
 
+use std::time::Duration;
+
 use calloop::LoopHandle;
-use smithay::output::Output;
+use smithay::{output::Output, reexports::wayland_server::backend::GlobalId};
 
 use crate::{
     Limen,
     render::{RenderTarget, frame::OutputRenderState},
 };
 
-pub use headless::HeadlessBackend;
+pub use headless::{HeadlessBackend, HeadlessClock, TestInput};
 
 /// The backend chosen on the command line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -69,6 +71,34 @@ impl Backend {
     pub fn output(&self) -> &Output {
         match self {
             Self::Headless(b) => b.output(),
+        }
+    }
+
+    /// The wl_output global of the output.
+    pub fn output_global(&self) -> Option<&GlobalId> {
+        match self {
+            Self::Headless(b) => Some(b.output_global()),
+        }
+    }
+
+    /// Motion time: a duration since an arbitrary start.
+    pub fn now(&self) -> Duration {
+        match self {
+            Self::Headless(b) => b.now(),
+        }
+    }
+
+    /// Whether motion time only moves when told to (headless tests).
+    pub fn clock_is_manual(&self) -> bool {
+        match self {
+            Self::Headless(b) => b.clock_is_manual(),
+        }
+    }
+
+    /// Moves a manual clock forward.
+    pub fn advance_clock(&mut self, by: Duration) {
+        match self {
+            Self::Headless(b) => b.advance_clock(by),
         }
     }
 

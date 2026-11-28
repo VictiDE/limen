@@ -2,7 +2,8 @@
 //
 // Client pixels are sRGB-encoded with premultiplied alpha. They are
 // un-premultiplied, decoded to linear light and premultiplied again before
-// blending (blend state: One, OneMinusSrcAlpha).
+// blending (blend state: One, OneMinusSrcAlpha). Opacity and the clip
+// coverage scale the premultiplied result.
 
 struct Globals {
     // Output size in physical pixels.
@@ -19,14 +20,21 @@ struct Quad {
     @location(0) dst: vec4<f32>,
     // u, v, width, height in texture coordinates.
     @location(1) src: vec4<f32>,
-    // x: opacity; y: 1 when the buffer has no alpha channel.
+    // x: opacity; y: 1 when the buffer has no alpha channel; z: 1 when
+    // clipped.
     @location(2) params: vec4<f32>,
+    // The clip: x, y, width, height in output pixels...
+    @location(3) clip_rect: vec4<f32>,
+    // ...and the radii top-left, top-right, bottom-right, bottom-left.
+    @location(4) clip_radii: vec4<f32>,
 }
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
-    @location(1) params: vec4<f32>,
+    @location(1) @interpolate(flat) params: vec4<f32>,
+    @location(2) @interpolate(flat) clip_rect: vec4<f32>,
+    @location(3) @interpolate(flat) clip_radii: vec4<f32>,
 }
 
 @vertex
@@ -42,6 +50,8 @@ fn vs_main(@builtin(vertex_index) index: u32, quad: Quad) -> VertexOutput {
     out.position = vec4<f32>(ndc, 0.0, 1.0);
     out.uv = quad.src.xy + corner * quad.src.zw;
     out.params = quad.params;
+    out.clip_rect = quad.clip_rect;
+    out.clip_radii = quad.clip_radii;
     return out;
 }
 
@@ -49,6 +59,21 @@ fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
     let low = c / 12.92;
     let high = pow((c + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
     return select(high, low, c <= vec3<f32>(0.04045));
+}
+
+// How much of the pixel centred at `p` lies inside the rounded rectangle:
+// a signed distance with one pixel of anti-aliasing.
+fn rounded_rect_coverage(p: vec2<f32>, rect: vec4<f32>, radii: vec4<f32>) -> f32 {
+    let half = rect.zw * 0.5;
+    let d = p - (rect.xy + half);
+    // y grows downwards: top corners have d.y < 0.
+    var r = select(radii.x, radii.y, d.x > 0.0);
+    if d.y > 0.0 {
+        r = select(radii.w, radii.z, d.x > 0.0);
+    }
+    let q = abs(d) - half + vec2<f32>(r);
+    let distance = min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0))) - r;
+    return clamp(0.5 - distance, 0.0, 1.0);
 }
 
 @fragment
@@ -61,5 +86,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     if texel.a > 0.0 {
         rgb = srgb_to_linear(clamp(texel.rgb / texel.a, vec3<f32>(0.0), vec3<f32>(1.0))) * texel.a;
     }
-    return vec4<f32>(rgb, texel.a) * in.params.x;
+    var weight = in.params.x;
+    if in.params.z > 0.5 {
+        weight *= rounded_rect_coverage(in.position.xy, in.clip_rect, in.clip_radii);
+    }
+    return vec4<f32>(rgb, texel.a) * weight;
 }

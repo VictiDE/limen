@@ -1,9 +1,7 @@
 //! Builds and submits one frame for one output.
 
 use smithay::{
-    backend::renderer::utils::RendererSurfaceStateUserData,
-    reexports::wayland_server::Resource,
-    utils::{Physical, Rectangle},
+    backend::renderer::utils::RendererSurfaceStateUserData, reexports::wayland_server::Resource,
     wayland::compositor::with_states,
 };
 
@@ -12,7 +10,7 @@ use super::{
     color::LinearRgba,
     damage::{Damage, DamageTracker, DrawnSurface, FrameDescription},
     import::{ImportedFrom, Importer, SurfaceTextureSlot},
-    passes::compose::Quad,
+    passes::compose::{Quad, QuadClip},
 };
 use crate::scene::SceneSurface;
 
@@ -91,20 +89,13 @@ pub fn render_frame(
 
     let quads: Vec<Quad<'_>> = prepared
         .iter()
-        .map(|p| {
-            let dst = p.drawn.dst;
-            Quad {
-                bind_group: &p.bind_group,
-                dst: [
-                    dst.loc.x as f32,
-                    dst.loc.y as f32,
-                    dst.size.w as f32,
-                    dst.size.h as f32,
-                ],
-                src: p.uv,
-                opacity: 1.0,
-                opaque: p.opaque,
-            }
+        .map(|p| Quad {
+            bind_group: &p.bind_group,
+            dst: p.drawn.dst,
+            src: p.uv,
+            opacity: p.drawn.opacity,
+            opaque: p.opaque,
+            clip: p.drawn.clip,
         })
         .collect();
 
@@ -174,6 +165,9 @@ fn prepare_surface(
         if buffer_size.w <= 0 || buffer_size.h <= 0 || view.dst.w <= 0 || view.dst.h <= 0 {
             return None;
         }
+        if surface.opacity <= 0.0 || surface.dst[2] <= 0.0 || surface.dst[3] <= 0.0 {
+            return None;
+        }
         let commit = renderer_state.current_commit();
 
         states
@@ -195,10 +189,14 @@ fn prepare_surface(
         }
         let texture = slot.as_ref()?;
 
-        let dst: Rectangle<i32, Physical> = Rectangle::new(
-            surface.location.to_physical(scale),
-            view.dst.to_physical(scale),
-        );
+        // Logical to physical pixels of the output.
+        let scale = f64::from(scale);
+        let physical = |v: f64| (v * scale) as f32;
+        let dst = surface.dst.map(physical);
+        let clip = surface.clip.map(|c| QuadClip {
+            rect: c.rect.map(physical),
+            radii: c.radii.map(physical),
+        });
         let (bw, bh) = (f64::from(buffer_size.w), f64::from(buffer_size.h));
         let uv = [
             (view.src.loc.x / bw) as f32,
@@ -214,6 +212,8 @@ fn prepare_surface(
                 contents: texture.source.clone(),
                 dst,
                 src: view.src,
+                opacity: surface.opacity,
+                clip,
             },
         })
     })

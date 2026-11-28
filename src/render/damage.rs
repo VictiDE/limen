@@ -2,21 +2,25 @@
 //!
 //! For now the answer is all or nothing: a frame is described by what it
 //! would show (output size, background, and for every surface its buffer
-//! contents, where it lands and which part of the buffer it shows). If that
+//! contents, where it lands, which part of the buffer it shows, its opacity
+//! and clip). If that
 //! description equals the one of the last frame, nothing is painted. Per-region
 //! damage (client damage, moved rectangles) is the next refinement and keeps
 //! this interface: [`Damage::Full`] becomes a list of rectangles.
 
-use smithay::utils::{Logical, Physical, Rectangle};
+use smithay::utils::{Logical, Rectangle};
 
-use super::import::ImportedFrom;
+use super::{import::ImportedFrom, passes::compose::QuadClip};
 
 /// One drawn surface, as far as damage is concerned.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DrawnSurface {
     pub contents: ImportedFrom,
-    pub dst: Rectangle<i32, Physical>,
+    /// x, y, width, height in output pixels.
+    pub dst: [f32; 4],
     pub src: Rectangle<f64, Logical>,
+    pub opacity: f32,
+    pub clip: Option<QuadClip>,
 }
 
 /// Everything a frame depends on.

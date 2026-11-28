@@ -1,0 +1,767 @@
+//! Scenarios with a window manager: the test window manager in
+//! `tests/support/wm.rs` places windows through
+//! `limen_window_management_v1`.
+
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    time::Duration,
+};
+
+use limen::{
+    backend::TestInput,
+    render::color::{linear_to_srgb, srgb_to_linear},
+    scene::NodeId,
+    state::{DEFAULT_BACKGROUND, FrameRecord},
+};
+use limen_protocols::window_management::client::{
+    limen_decoration_v1, limen_seat_v1, limen_window_manager_v1,
+};
+
+use crate::{
+    harness::{Compositor, assert_pixel},
+    support::wm::{Property, Tag, WmKeyBinding, WmPointerBinding},
+};
+
+const RED: [u8; 3] = [255, 0, 0];
+const BLUE: [u8; 3] = [0, 0, 255];
+const GREEN: [u8; 3] = [0, 255, 0];
+const YELLOW: [u8; 3] = [255, 255, 0];
+const FRAME: Duration = Duration::from_micros(16_667);
+
+fn bg() -> [u8; 3] {
+    DEFAULT_BACKGROUND.to_array()
+}
+
+/// Lines a client prints arrive asynchronously; give them a moment.
+fn wait_for_line(c: &mut Compositor, client: usize, line: &str) {
+    c.run_until(&format!("the client to print {line:?}"), |c| {
+        c.client(client).has_line(line)
+    });
+}
+
+/// The x position of a node in every recorded frame.
+fn xs(log: &[FrameRecord], id: NodeId) -> Vec<f64> {
+    log.iter()
+        .filter_map(|f| f.nodes.iter().find(|n| n.id == id).map(|n| n.rect[0]))
+        .collect()
+}
+
+/// (a) Two windows go where the window manager puts them: by the size their
+/// client was configured with (first configure already the chosen size) and
+/// by the picture.
+#[test]
+fn windows_go_where_the_wm_puts_them() {
+    let mut c = Compositor::start("wm-place");
+    let wm = c.connect_wm();
+    c.wm(wm).state.policy = Some(Box::new(|wm, qh| {
+        wm.place("red", qh, (40, 60, 500, 400));
+        wm.place("blue", qh, (700, 100, 300, 200));
+    }));
+    let client = c.spawn_client(&["--window", "red=ff0000", "--window", "blue=0000ff"]);
+    c.wait_for_windows(&["red", "blue"]);
+
+    assert_eq!(
+        c.window_geometry("red"),
+        smithay::utils::Rectangle::new((40, 60).into(), (500, 400).into())
+    );
+    assert_eq!(
+        c.window_geometry("blue"),
+        smithay::utils::Rectangle::new((700, 100).into(), (300, 200).into())
+    );
+    // The initial configure waited for the window manager's choice.
+    let lines = c.client(client).lines();
+    let first = |app: &str| {
+        lines
+            .iter()
+            .find(|l| l.starts_with(&format!("configure {app} ")))
+            .cloned()
+    };
+    assert_eq!(first("red").as_deref(), Some("configure red 500 400"));
+    assert_eq!(first("blue").as_deref(), Some("configure blue 300 200"));
+
+    let frame = c.frame();
+    c.save(&frame, "frame");
+    assert_pixel(&frame, 40, 60, RED, 1);
+    assert_pixel(&frame, 539, 459, RED, 1);
+    assert_pixel(&frame, 39, 60, bg(), 1);
+    assert_pixel(&frame, 540, 459, bg(), 1);
+    assert_pixel(&frame, 850, 200, BLUE, 1);
+    assert_pixel(&frame, 699, 100, bg(), 1);
+    assert_pixel(&frame, 1000, 300, bg(), 1);
+
+    // What the window manager was told.
+    let state = &c.wm(wm).state;
+    assert_eq!(state.window("red").dimensions, Some((500, 400)));
+    assert_eq!(state.window("blue").title.as_deref(), Some("stub blue"));
+    assert!(state.window("red").identifier.is_some());
+    let output = &state.outputs[0];
+    assert_eq!(output.geometry, Some((0, 0, 1280, 720)));
+    assert_eq!(output.usable_area, Some((0, 0, 1280, 720)));
+    assert_eq!(output.scale, Some(1.0));
+    assert!(output.wl_output.is_some());
+    assert!(state.seats[0].wl_seat.is_some());
+}
+
+/// Without a window manager (and without the fallback placement) windows
+/// are not shown.
+#[test]
+fn no_window_manager_shows_no_windows() {
+    let mut c = Compositor::start("wm-none");
+    let client = c.spawn_client(&["--window", "red=ff0000"]);
+    // The window is configured (the client may choose its size) and maps.
+    c.run_until("the window to map", |c| {
+        c.state.scene.toplevels().any(|n| n.mapped)
+    });
+    let _ = client;
+    c.settle();
+    let frame = c.frame();
+    assert_pixel(&frame, 640, 360, bg(), 1);
+    assert_pixel(&frame, 200, 150, bg(), 1);
+}
+
+/// (b) A retarget animates with the spring: stepping the clock shows
+/// positions between start and target, never beyond it, and ends exactly on
+/// the target; a retarget mid-way continues without a jump.
+#[test]
+fn retarget_animates_with_a_spring() {
+    let mut c = Compositor::start_with("wm-spring", |o| {
+        o.manual_clock = true;
+        o.record_frames = true;
+        o.refresh_mhz = 1_000_000;
+    });
+    let wm = c.connect_wm();
+    let target = Rc::new(Cell::new(100));
+    let policy_target = target.clone();
+    c.wm(wm).state.policy = Some(Box::new(move |wm, qh| {
+        let Some(index) = wm.window_index("red") else {
+            return;
+        };
+        let node = wm.node(index, qh);
+        node.set_motion_spring(Property::Position, 400.0, 1.0);
+        node.set_position(policy_target.get(), 100);
+        wm.windows[index].object.propose_size(300, 200);
+    }));
+    c.spawn_client(&["--window", "red=ff0000"]);
+    c.wait_for_windows_shown(&["red"]);
+    let id = c.window_id("red");
+    assert_eq!(c.window_geometry("red").loc, (100, 100).into());
+
+    // Move to 700.
+    c.state.frame_log.as_mut().unwrap().clear();
+    target.set(700);
+    let updates = c.wm(wm).state.updates;
+    c.wm(wm).request_update();
+    c.run_until("the update", |c| {
+        c.wm(wm).state.updates > updates && !c.wm(wm).state.in_update && c.state.frame_done()
+    });
+    for _ in 0..120 {
+        c.step(FRAME);
+    }
+    let path = xs(c.state.frame_log.as_ref().unwrap(), id);
+    eprintln!("x per frame: {path:?}");
+    let between = path.iter().filter(|x| **x > 100.0 && **x < 700.0).count();
+    assert!(between >= 5, "too few intermediate positions: {path:?}");
+    assert!(
+        path.windows(2).all(|w| w[1] >= w[0]),
+        "not monotonic: {path:?}"
+    );
+    assert!(path.iter().all(|x| *x <= 700.0), "overshoot: {path:?}");
+    assert_eq!(path.last().copied(), Some(700.0));
+    assert!(c.state.frame_is_current(), "still moving after two seconds");
+    let frame = c.frame();
+    c.save(&frame, "end");
+    assert_pixel(&frame, 700, 100, RED, 1);
+    assert_pixel(&frame, 999, 299, RED, 1);
+    assert_pixel(&frame, 699, 150, bg(), 1);
+
+    // Back towards 200, and half-way there on to 1000: the motion turns
+    // around smoothly instead of jumping.
+    c.state.frame_log.as_mut().unwrap().clear();
+    target.set(200);
+    let updates = c.wm(wm).state.updates;
+    c.wm(wm).request_update();
+    c.run_until("the update", |c| {
+        c.wm(wm).state.updates > updates && !c.wm(wm).state.in_update && c.state.frame_done()
+    });
+    for _ in 0..6 {
+        c.step(FRAME);
+    }
+    target.set(900);
+    let updates = c.wm(wm).state.updates;
+    c.wm(wm).request_update();
+    c.run_until("the update", |c| {
+        c.wm(wm).state.updates > updates && !c.wm(wm).state.in_update && c.state.frame_done()
+    });
+    for _ in 0..120 {
+        c.step(FRAME);
+    }
+    let path = xs(c.state.frame_log.as_ref().unwrap(), id);
+    eprintln!("x per frame: {path:?}");
+    let steps: Vec<f64> = path.windows(2).map(|w| w[1] - w[0]).collect();
+    let largest = steps.iter().fold(0.0f64, |m, s| m.max(s.abs()));
+    // The first frames move left; after the retarget the steps change
+    // gradually (no step much larger than the largest before it).
+    assert!(steps[0] < 0.0, "{path:?}");
+    let turn = steps.iter().position(|s| *s > 0.0).expect("never turned");
+    let before = steps[..turn].iter().fold(0.0f64, |m, s| m.max(s.abs()));
+    assert!(
+        steps[turn] <= before * 1.5 + 1.0,
+        "jump at the turn: {path:?}"
+    );
+    assert!(largest < 200.0, "{path:?}");
+    assert!(path.iter().all(|x| *x <= 900.0), "overshoot: {path:?}");
+    assert_eq!(path.last().copied(), Some(900.0));
+}
+
+/// (c) An update is atomic: two windows moved in one update never appear in
+/// a frame with only one of them moved, even when the window manager sends
+/// the two requests far apart and frames are made in between.
+#[test]
+fn an_update_applies_atomically() {
+    let mut c = Compositor::start_with("wm-atomic", |o| {
+        o.manual_clock = true;
+        o.record_frames = true;
+        o.refresh_mhz = 1_000_000;
+    });
+    let wm = c.connect_wm();
+    c.wm(wm).state.policy = Some(Box::new(|wm, qh| {
+        for (app, y) in [("red", 0), ("blue", 300)] {
+            if let Some(index) = wm.window_index(app)
+                && wm.windows[index].node.is_none()
+            {
+                let node = wm.node(index, qh);
+                node.set_motion_spring(Property::Position, 300.0, 1.0);
+                node.set_position(0, y);
+                wm.windows[index].object.propose_size(300, 200);
+            }
+        }
+    }));
+    c.spawn_client(&["--window", "red=ff0000", "--window", "blue=0000ff"]);
+    c.wait_for_windows_shown(&["red", "blue"]);
+    let (red, blue) = (c.window_id("red"), c.window_id("blue"));
+
+    // The next update moves red at once, and blue only after some frames.
+    c.state.frame_log.as_mut().unwrap().clear();
+    c.wm(wm).state.auto_finish = false;
+    c.wm(wm).state.policy = Some(Box::new(|wm, qh| {
+        let index = wm.window_index("red").unwrap();
+        wm.node(index, qh).set_position(500, 0);
+    }));
+    let updates = c.wm(wm).state.updates;
+    c.wm(wm).request_update();
+    c.run_until("the update to start", |c| c.wm(wm).state.updates > updates);
+    for _ in 0..5 {
+        c.step(FRAME);
+        c.state.schedule_frame();
+        c.run_for(Duration::from_millis(5));
+    }
+    assert_eq!(
+        c.window_geometry("red").loc,
+        (0, 0).into(),
+        "red moved before the update finished"
+    );
+    let frame = c.frame();
+    assert_pixel(&frame, 100, 100, RED, 1);
+
+    let index = c.wm(wm).state.window_index("blue").unwrap();
+    let qh = c.wm(wm).qh();
+    c.wm(wm).state.node(index, &qh).set_position(500, 300);
+    c.wm(wm).finish_update();
+    c.wm(wm).state.auto_finish = true;
+    c.run_until("the update to apply", |c| c.state.scene.is_moving());
+    for _ in 0..60 {
+        c.step(FRAME);
+    }
+    let log = c.state.frame_log.clone().unwrap();
+    assert!(log.len() > 5, "too few frames: {}", log.len());
+    for frame in &log {
+        let x = |id| frame.nodes.iter().find(|n| n.id == id).unwrap().rect[0];
+        assert_eq!(
+            x(red),
+            x(blue),
+            "one window moved without the other: {frame:?}"
+        );
+    }
+    assert_eq!(c.window_geometry("red").loc, (500, 0).into());
+    assert_eq!(c.window_geometry("blue").loc, (500, 300).into());
+}
+
+/// (d) A layer surface with an exclusive zone shrinks the usable area the
+/// window manager is told, is reported with its geometry, and is drawn above
+/// windows.
+#[test]
+fn layer_surface_reserves_space_and_draws_above_windows() {
+    let mut c = Compositor::start("wm-layer");
+    let wm = c.connect_wm();
+    c.wm(wm).state.policy = Some(Box::new(|wm, qh| {
+        // Deliberately over the bar: the bar must stay on top.
+        wm.place("red", qh, (0, 0, 1280, 720));
+    }));
+    let client = c.spawn_client(&[
+        "--layer",
+        "bar=00ff00",
+        "--layer-anchor",
+        "top,left,right",
+        "--layer-size",
+        "0x40",
+        "--layer-exclusive",
+        "40",
+        "--window",
+        "red=ff0000",
+    ]);
+    wait_for_line(&mut c, client, "layer-configure bar 1280 40");
+    c.wait_for_windows(&["red"]);
+    c.run_until("the usable area", |c| {
+        c.wm(wm).state.outputs[0].usable_area == Some((0, 40, 1280, 680))
+    });
+    let state = &c.wm(wm).state;
+    let layer = &state.layers[0];
+    assert_eq!(layer.namespace.as_deref(), Some("bar"));
+    assert_eq!(layer.layer, Some(2));
+    assert_eq!(layer.geometry, Some((0, 0, 1280, 40)));
+
+    c.settle();
+    let frame = c.frame();
+    c.save(&frame, "frame");
+    assert_pixel(&frame, 640, 20, GREEN, 1);
+    assert_pixel(&frame, 0, 0, GREEN, 1);
+    assert_pixel(&frame, 640, 39, GREEN, 1);
+    assert_pixel(&frame, 640, 40, RED, 1);
+    assert_pixel(&frame, 640, 400, RED, 1);
+}
+
+/// (e) A key binding of the window manager fires `pressed` and `released`
+/// and its key does not reach the focused client; an unbound key does.
+#[test]
+fn key_binding_takes_its_key_and_others_reach_the_client() {
+    let mut c = Compositor::start("wm-keys");
+    let wm = c.connect_wm();
+    c.wm(wm).state.policy = Some(Box::new(|wm, qh| {
+        wm.place("red", qh, (0, 0, 400, 300));
+        if let Some(index) = wm.window_index("red") {
+            let window = wm.windows[index].object.clone();
+            wm.seats[0].object.focus_window(&window);
+        }
+        if wm.key_bindings.is_empty() {
+            // mod4 + a
+            let object =
+                wm.seats[0]
+                    .object
+                    .get_key_binding(0x61, limen_seat_v1::Modifiers::Mod4, qh, Tag);
+            object.enable();
+            wm.key_bindings.push(WmKeyBinding {
+                object,
+                pressed: 0,
+                released: 0,
+            });
+        }
+    }));
+    let client = c.spawn_client(&["--window", "red=ff0000"]);
+    c.wait_for_windows(&["red"]);
+    wait_for_line(&mut c, client, "keyboard-enter red");
+
+    const KEY_LEFTMETA: u32 = 125;
+    const KEY_A: u32 = 30;
+    const KEY_B: u32 = 48;
+    c.state.key(KEY_LEFTMETA, true);
+    c.state.tap(KEY_A);
+    c.state.key(KEY_LEFTMETA, false);
+    c.state.tap(KEY_B);
+    wait_for_line(&mut c, client, &format!("key red {KEY_B} released"));
+    c.run_until("the binding events", |c| {
+        let b = &c.wm(wm).state.key_bindings[0];
+        b.pressed == 1 && b.released == 1
+    });
+    let lines = c.client(client).lines();
+    assert!(
+        lines.contains(&format!("key red {KEY_LEFTMETA} pressed")),
+        "{lines:?}"
+    );
+    assert!(
+        lines.contains(&format!("key red {KEY_B} pressed")),
+        "{lines:?}"
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.starts_with(&format!("key red {KEY_A} "))),
+        "the bound key reached the client: {lines:?}"
+    );
+}
+
+/// (f) When the window manager goes away, windows stay where they are; a
+/// window manager that connects later is told about them and takes them
+/// over from where they are.
+#[test]
+fn windows_survive_a_window_manager_restart() {
+    let mut c = Compositor::start("wm-restart");
+    let first = c.connect_wm();
+    c.wm(first).state.policy = Some(Box::new(|wm, qh| {
+        wm.place("red", qh, (100, 100, 300, 200));
+        wm.place("blue", qh, (600, 100, 300, 200));
+    }));
+    c.spawn_client(&["--window", "red=ff0000", "--window", "blue=0000ff"]);
+    c.wait_for_windows(&["red", "blue"]);
+
+    c.disconnect_wm(first);
+    c.run_until("limen to notice", |c| !c.state.wm.is_bound());
+    c.run_for(Duration::from_millis(100));
+    c.settle();
+    assert_eq!(c.window_geometry("red").loc, (100, 100).into());
+    let frame = c.frame();
+    assert_pixel(&frame, 250, 200, RED, 1);
+    assert_pixel(&frame, 750, 200, BLUE, 1);
+
+    // A new window manager: told everything in its first update.
+    let second = c.connect_wm();
+    c.run_until("the first update", |c| c.wm(second).state.updates >= 1);
+    {
+        let state = &c.wm(second).state;
+        let mut apps: Vec<_> = state
+            .windows
+            .iter()
+            .filter_map(|w| w.app_id.clone())
+            .collect();
+        apps.sort();
+        assert_eq!(apps, ["blue", "red"]);
+        assert_eq!(state.window("red").dimensions, Some((300, 200)));
+        assert_eq!(state.outputs.len(), 1);
+        assert_eq!(state.seats.len(), 1);
+    }
+    // Taking a node does not move the window...
+    c.wm(second).state.policy = Some(Box::new(|wm, qh| {
+        for index in 0..wm.windows.len() {
+            wm.node(index, qh);
+        }
+    }));
+    c.wm(second).request_update();
+    c.run_until("the nodes", |c| {
+        c.wm(second).state.windows.iter().all(|w| w.node.is_some()) && !c.wm(second).state.in_update
+    });
+    c.settle();
+    assert_eq!(c.window_geometry("red").loc, (100, 100).into());
+    assert_eq!(c.window_geometry("blue").loc, (600, 100).into());
+    // ...and the new window manager moves it from there.
+    c.wm(second).state.policy = Some(Box::new(|wm, qh| {
+        wm.place("red", qh, (100, 400, 300, 200));
+    }));
+    c.wm(second).request_update();
+    c.run_until("red to move", |c| {
+        c.window_geometry("red").loc == (100, 400).into()
+    });
+    c.settle();
+    let frame = c.frame();
+    assert_pixel(&frame, 250, 500, RED, 1);
+    assert_pixel(&frame, 250, 200, bg(), 1);
+}
+
+/// (g) A second window manager gets `already_bound`; ordinary clients do not
+/// even see the global.
+#[test]
+fn second_window_manager_is_refused() {
+    let mut c = Compositor::start("wm-second");
+    let first = c.connect_wm();
+    c.run_until("the first update", |c| c.wm(first).state.updates >= 1);
+    let second = c.connect_wm();
+    c.run_until("the protocol error", |c| {
+        c.wm(second).conn.protocol_error().is_some()
+    });
+    let error = c.wm(second).conn.protocol_error().unwrap();
+    assert_eq!(
+        error.code,
+        limen_window_manager_v1::Error::AlreadyBound as u32
+    );
+    assert_eq!(error.object_interface, "limen_window_manager_v1");
+    c.run_for(Duration::from_millis(50));
+    assert!(c.wm(first).conn.protocol_error().is_none());
+    assert!(c.state.wm.is_bound());
+
+    // A client on the ordinary socket does not see the global.
+    let mut plain = crate::support::wm::TestWm::connect_registry_only(&c.socket_path()).unwrap();
+    let deadline = std::time::Instant::now() + crate::harness::TIMEOUT;
+    while !plain.state.registry_done {
+        assert!(std::time::Instant::now() < deadline);
+        c.dispatch(Duration::from_millis(5));
+        plain.pump().unwrap();
+    }
+    assert!(plain.has_global("wl_compositor"));
+    assert!(!plain.has_global("limen_window_manager_v1"));
+    assert!(c.wm(first).has_global("limen_window_manager_v1"));
+}
+
+/// (h) Opacity, scale and a rounded clip, at sampled pixels.
+#[test]
+fn opacity_scale_and_clip_render() {
+    let mut c = Compositor::start("wm-looks");
+    let wm = c.connect_wm();
+    c.wm(wm).state.policy = Some(Box::new(|wm, qh| {
+        if let Some(index) = wm.window_index("faded") {
+            let node = wm.node(index, qh);
+            node.set_position(100, 100);
+            node.set_opacity(0.5);
+            wm.windows[index].object.propose_size(400, 200);
+        }
+        if let Some(index) = wm.window_index("small") {
+            let node = wm.node(index, qh);
+            node.set_position(600, 100);
+            node.set_scale(0.5);
+            wm.windows[index].object.propose_size(400, 200);
+        }
+        if let Some(index) = wm.window_index("round") {
+            let node = wm.node(index, qh);
+            node.set_position(100, 400);
+            node.set_clip(0, 0, 400, 200, 50.0, 50.0, 0.0, 20.0);
+            wm.windows[index].object.propose_size(400, 200);
+        }
+    }));
+    c.spawn_client(&[
+        "--window",
+        "faded=ff0000",
+        "--window",
+        "small=0000ff",
+        "--window",
+        "round=00ff00",
+    ]);
+    c.wait_for_windows(&["faded", "small", "round"]);
+    let frame = c.frame();
+    c.save(&frame, "frame");
+
+    // Half opacity: red and the background mixed in linear light.
+    let mix = |fg: u8, bg: u8| {
+        let fg = srgb_to_linear(f32::from(fg) / 255.0);
+        let bg = srgb_to_linear(f32::from(bg) / 255.0);
+        (linear_to_srgb(fg * 0.5 + bg * 0.5) * 255.0).round() as u8
+    };
+    let b = bg();
+    let expected = [mix(255, b[0]), mix(0, b[1]), mix(0, b[2])];
+    assert_pixel(&frame, 300, 200, expected, 2);
+
+    // Half scale around the top-left corner: 200x100 at (600, 100).
+    assert_pixel(&frame, 600, 100, BLUE, 1);
+    assert_pixel(&frame, 799, 199, BLUE, 1);
+    assert_pixel(&frame, 801, 150, bg(), 1);
+    assert_pixel(&frame, 700, 201, bg(), 1);
+
+    // Clip with radii 50 (top-left, top-right), 0 (bottom-right), 20
+    // (bottom-left).
+    assert_pixel(&frame, 300, 500, GREEN, 1);
+    assert_pixel(&frame, 101, 401, bg(), 1);
+    assert_pixel(&frame, 498, 401, bg(), 1);
+    assert_pixel(&frame, 499, 599, GREEN, 1);
+    assert_pixel(&frame, 101, 598, bg(), 1);
+    assert_pixel(&frame, 115, 585, GREEN, 1);
+    assert_pixel(&frame, 300, 400, GREEN, 1);
+}
+
+/// (i) A decoration surface is drawn with its window, below it at its
+/// offset, and moves with it.
+#[test]
+fn decoration_is_drawn_with_its_window_and_moves_with_it() {
+    let mut c = Compositor::start("wm-decoration");
+    let wm = c.connect_wm();
+    let x = Rc::new(Cell::new(200));
+    let decorated = Rc::new(Cell::new(false));
+    let (policy_x, policy_decorated) = (x.clone(), decorated.clone());
+    let keep = Rc::new(RefCell::new(Vec::new()));
+    let policy_keep = keep.clone();
+    c.wm(wm).state.policy = Some(Box::new(move |wm, qh| {
+        wm.place("red", qh, (policy_x.get(), 200, 400, 300));
+        let Some(index) = wm.window_index("red") else {
+            return;
+        };
+        if !policy_decorated.get() {
+            policy_decorated.set(true);
+            let (surface, buffer) = wm.solid_surface(qh, (420, 320), YELLOW);
+            let decoration = wm.windows[index].object.get_decoration(
+                &surface,
+                limen_decoration_v1::Placement::Below,
+                qh,
+                Tag,
+            );
+            decoration.set_offset(-10, -10);
+            surface.attach(Some(&buffer), 0, 0);
+            surface.damage_buffer(0, 0, 420, 320);
+            surface.commit();
+            policy_keep.borrow_mut().push((surface, decoration));
+        }
+    }));
+    c.spawn_client(&["--window", "red=ff0000"]);
+    c.wait_for_windows(&["red"]);
+    c.settle();
+    let frame = c.frame();
+    c.save(&frame, "before");
+    assert_pixel(&frame, 195, 195, YELLOW, 1);
+    assert_pixel(&frame, 605, 505, YELLOW, 1);
+    assert_pixel(&frame, 400, 350, RED, 1);
+    assert_pixel(&frame, 185, 195, bg(), 1);
+
+    x.set(600);
+    c.wm(wm).request_update();
+    c.run_until("red to move", |c| {
+        c.window_geometry("red").loc == (600, 200).into()
+    });
+    c.settle();
+    let frame = c.frame();
+    c.save(&frame, "after");
+    assert_pixel(&frame, 595, 195, YELLOW, 1);
+    assert_pixel(&frame, 800, 350, RED, 1);
+    assert_pixel(&frame, 195, 195, bg(), 1);
+    assert_pixel(&frame, 400, 350, bg(), 1);
+    drop(keep);
+}
+
+/// A commit with a new size is held until the window manager has finished
+/// the update that reported the new dimensions: while it works, the old
+/// buffer stays on screen.
+#[test]
+fn a_resized_buffer_waits_for_the_update_that_reports_it() {
+    let mut c = Compositor::start_with("wm-resize-hold", |o| {
+        // Long enough that only the update can release it.
+        o.hold_timeouts.buffer = Duration::from_secs(20);
+    });
+    let wm = c.connect_wm();
+    let width = Rc::new(Cell::new(300));
+    let policy_width = width.clone();
+    let held = Rc::new(Cell::new(false));
+    let policy_held = held.clone();
+    c.wm(wm).state.policy = Some(Box::new(move |wm, qh| {
+        wm.place("red", qh, (0, 0, policy_width.get(), 200));
+        // Keep the update that reports the new size open.
+        let reported = wm
+            .window_index("red")
+            .and_then(|i| wm.windows[i].dimensions);
+        if !policy_held.get() && reported == Some((600, 200)) {
+            policy_held.set(true);
+            wm.auto_finish = false;
+        }
+    }));
+    let client = c.spawn_client(&["--window", "red=ff0000"]);
+    c.wait_for_windows(&["red"]);
+    assert_eq!(c.window_geometry("red").size, (300, 200).into());
+
+    width.set(600);
+    c.wm(wm).request_update();
+    wait_for_line(&mut c, client, "configure red 600 200");
+    // The next update reports the new size; it stays open.
+    c.run_until("the dimensions", |c| {
+        c.wm(wm).state.window("red").dimensions == Some((600, 200)) && c.wm(wm).state.in_update
+    });
+    c.run_for(Duration::from_millis(200));
+    c.settle();
+    assert_eq!(
+        c.state
+            .scene
+            .node(c.window_id("red"))
+            .unwrap()
+            .committed_size(),
+        (300, 200).into()
+    );
+    let frame = c.frame();
+    assert_pixel(&frame, 450, 100, bg(), 1);
+
+    c.wm(wm).finish_update();
+    c.wm(wm).state.auto_finish = true;
+    c.run_until("the new size", |c| {
+        c.window_geometry("red").size == (600, 200).into()
+    });
+    c.settle();
+    let frame = c.frame();
+    assert_pixel(&frame, 450, 100, RED, 1);
+}
+
+/// A drag: a pointer binding starts a pointer operation and direct mode,
+/// the window follows the pointer's motion exactly, and on release a spring
+/// takes over from the last direct position with the pointer's velocity.
+#[test]
+fn pointer_binding_drags_a_window_in_direct_mode() {
+    #[derive(Default)]
+    struct Drag {
+        handled_presses: u32,
+        start: Option<(f64, f64)>,
+        dragging: bool,
+        released: bool,
+    }
+    let mut c = Compositor::start("wm-drag");
+    let wm = c.connect_wm();
+    let drag = Rc::new(RefCell::new(Drag::default()));
+    let policy_drag = drag.clone();
+    c.wm(wm).state.policy = Some(Box::new(move |wm, qh| {
+        let Some(index) = wm.window_index("red") else {
+            return;
+        };
+        if wm.windows[index].node.is_none() {
+            wm.place("red", qh, (100, 100, 300, 200));
+        }
+        if wm.pointer_bindings.is_empty() {
+            const BTN_LEFT: u32 = 0x110;
+            let object = wm.seats[0].object.get_pointer_binding(
+                BTN_LEFT,
+                limen_seat_v1::Modifiers::Mod4,
+                qh,
+                Tag,
+            );
+            object.enable();
+            wm.pointer_bindings.push(WmPointerBinding {
+                object,
+                pressed: 0,
+                released: 0,
+            });
+        }
+        let node = wm.node(index, qh);
+        let mut drag = policy_drag.borrow_mut();
+        if wm.pointer_bindings[0].pressed > drag.handled_presses {
+            drag.handled_presses = wm.pointer_bindings[0].pressed;
+            wm.seats[0].object.start_pointer_op();
+            node.begin_direct();
+            drag.dragging = true;
+        }
+        if drag.start.is_none() {
+            drag.start = wm.direct_started.first().copied();
+        }
+        if let (true, Some((x, y)), Some((dx, dy))) =
+            (drag.dragging, drag.start, wm.pointer_op_motion)
+        {
+            node.set_direct_position(x + dx, y + dy);
+            if let Some((vx, vy)) = wm.pointer_op_release.take() {
+                // Land where the pointer let go.
+                node.set_motion_spring(Property::Position, 600.0, 1.0);
+                node.set_position((x + dx).round() as i32, (y + dy).round() as i32);
+                node.end_direct(vx, vy);
+                wm.seats[0].object.end_pointer_op();
+                drag.dragging = false;
+                drag.released = true;
+            }
+        }
+    }));
+    c.spawn_client(&["--window", "red=ff0000"]);
+    c.wait_for_windows(&["red"]);
+
+    const KEY_LEFTMETA: u32 = 125;
+    const BTN_LEFT: u32 = 0x110;
+    c.state.pointer_to(150.0, 150.0);
+    c.state.key(KEY_LEFTMETA, true);
+    c.state.button(BTN_LEFT, true);
+    c.run_until("direct mode", |_| drag.borrow().start.is_some());
+    assert_eq!(drag.borrow().start, Some((100.0, 100.0)));
+
+    c.state.pointer_to(200.0, 180.0);
+    c.run_until("the window to follow", |c| {
+        c.window_geometry("red").loc == (150, 130).into()
+    });
+    c.state.pointer_to(250.0, 200.0);
+    c.run_until("the window to follow", |c| {
+        c.window_geometry("red").loc == (200, 150).into()
+    });
+    c.state.button(BTN_LEFT, false);
+    c.state.key(KEY_LEFTMETA, false);
+    c.run_until("the release", |_| drag.borrow().released);
+    c.run_until("the binding release", |c| {
+        c.wm(wm).state.pointer_bindings[0].released == 1
+    });
+    c.settle();
+    assert_eq!(c.window_geometry("red").loc, (200, 150).into());
+    let frame = c.frame();
+    assert_pixel(&frame, 350, 250, RED, 1);
+    assert_pixel(&frame, 150, 120, bg(), 1);
+}

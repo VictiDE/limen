@@ -1,0 +1,1462 @@
+//! `limen_window_management_v1`: the one window manager.
+//!
+//! # Trust
+//!
+//! The global is shown only to clients that connected through the window
+//! manager's own socket (`--wm-socket NAME`, by default the main socket's
+//! name with `-wm` appended). limen marks those clients privileged when it
+//! accepts them, and [`GlobalDispatch::can_view`] hides the global from every
+//! other client, so they can neither see nor bind it. Whoever may connect to
+//! that socket (file permissions of the runtime directory, or the session
+//! starting the window manager with the socket in its environment) is the
+//! window manager. Only one may be bound at a time; a second bind, by the
+//! same or another privileged client, gets `already_bound`.
+//!
+//! # The update sequence
+//!
+//! limen keeps, per announced object, what it last told the window manager.
+//! When the window manager is not inside an update and something differs
+//! from that (or a one-shot event such as a triggered binding is queued, or
+//! the window manager asked with `update_dirty`), limen sends the
+//! differences as events, then `update_start`, and numbers the update. State
+//! events are therefore only ever sent outside an update. Requests marked
+//! "update state" are recorded into a [`Transaction`] and applied together at
+//! `update_finish`, between two frames, followed by the configures they
+//! need and the release of everything held for that update.
+//!
+//! # Holds
+//!
+//! limen never waits for the window manager in its frame loop. It holds back
+//! three things, each until the update that reported it is finished, or a
+//! timeout ([`HoldTimeouts`]):
+//!
+//! - the initial configure of a new window (sent at the end of the update
+//!   that announced the window, with the size and states chosen in it);
+//! - a window commit whose content size differs from the last one seen: a
+//!   smithay commit blocker keeps the commit (and the old buffer on screen)
+//!   until the update that reported the new `dimensions` is finished, so a
+//!   decoration redrawn in that update with `sync_next_commit` appears in the
+//!   same frame;
+//! - the seat's input after a triggered binding (see `input`).
+//!
+//! An update not finished within the unresponsive timeout gets the
+//! `unresponsive` error, which disconnects the window manager.
+//!
+//! # Without a window manager
+//!
+//! Before any window manager has placed a window, windows are not shown
+//! (unless `--fallback-placement`). When the window manager goes away,
+//! windows keep their place, stacking and focus, everything held is
+//! released, and a window manager that binds later is told the whole state
+//! in its first update.
+
+mod objects;
+
+use std::time::{Duration, Instant};
+
+use calloop::{
+    RegistrationToken,
+    timer::{TimeoutAction, Timer},
+};
+use limen_protocols::window_management::server::{
+    limen_decoration_v1::LimenDecorationV1,
+    limen_key_binding_v1::LimenKeyBindingV1,
+    limen_layer_v1::{self, LimenLayerV1},
+    limen_node_v1::LimenNodeV1,
+    limen_output_v1::LimenOutputV1,
+    limen_pointer_binding_v1::LimenPointerBindingV1,
+    limen_seat_v1::LimenSeatV1,
+    limen_shell_surface_v1::LimenShellSurfaceV1,
+    limen_window_manager_v1::{self, LimenWindowManagerV1},
+    limen_window_v1::{self, LimenWindowV1},
+};
+use smithay::{
+    backend::renderer::buffer_dimensions,
+    reexports::wayland_server::{
+        Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
+        backend::{ClientId, GlobalId},
+        protocol::wl_surface::WlSurface,
+    },
+    utils::{Logical, Rectangle, Size},
+    wayland::{
+        compositor::{Barrier, BufferAssignment, SurfaceAttributes, add_blocker, with_states},
+        shell::{
+            wlr_layer::{KeyboardInteractivity, Layer},
+            xdg::SurfaceCachedState,
+        },
+    },
+};
+
+use crate::{
+    Limen,
+    input::{keyboard::KeyBindingSpec, pointer::PointerBindingSpec},
+    scene::{
+        NodeId,
+        transaction::{Applied, Transaction},
+    },
+    state::ClientState,
+};
+
+/// How long limen holds things back for the window manager.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HoldTimeouts {
+    /// A new window's initial configure.
+    pub configure: Duration,
+    /// A window commit with a new size.
+    pub buffer: Duration,
+    /// Input after a triggered binding.
+    pub input: Duration,
+    /// An update in progress, before the window manager is disconnected
+    /// with `unresponsive`.
+    pub unresponsive: Duration,
+}
+
+impl Default for HoldTimeouts {
+    fn default() -> Self {
+        Self {
+            configure: Duration::from_millis(300),
+            buffer: Duration::from_millis(300),
+            input: Duration::from_millis(300),
+            unresponsive: Duration::from_secs(10),
+        }
+    }
+}
+
+/// The global's version.
+const VERSION: u32 = 1;
+
+/// The name of a global as the registry advertises it.
+///
+/// wayland-server does not expose it; the pure-Rust backend's `GlobalId`
+/// prints it as `id` in its debug form, which is what this reads.
+pub fn global_name(global: &GlobalId) -> Option<u32> {
+    let debug = format!("{global:?}");
+    let start = debug.find("id: ")? + 4;
+    let digits: String = debug[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
+}
+
+/// What the window manager was last told about a window.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct WindowReport {
+    app_id: Option<String>,
+    title: Option<String>,
+    parent: Option<NodeId>,
+    size_hints: [i32; 4],
+    dimensions: Option<(i32, i32)>,
+    decoration_hint: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct OutputReport {
+    geometry: Rectangle<i32, Logical>,
+    scale: f64,
+    usable_area: Rectangle<i32, Logical>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct LayerReport {
+    layer: u32,
+    keyboard_interactivity: u32,
+    geometry: Rectangle<i32, Logical>,
+}
+
+pub(crate) struct WindowEntry {
+    id: NodeId,
+    object: LimenWindowV1,
+    reported: Option<WindowReport>,
+    closed: bool,
+    node: Option<LimenNodeV1>,
+}
+
+pub(crate) struct LayerEntry {
+    id: NodeId,
+    object: LimenLayerV1,
+    reported: Option<LayerReport>,
+    closed: bool,
+}
+
+pub(crate) struct ShellEntry {
+    id: NodeId,
+    object: LimenShellSurfaceV1,
+    node: Option<LimenNodeV1>,
+}
+
+pub(crate) struct KeyBinding {
+    id: u64,
+    object: LimenKeyBindingV1,
+    keysym: u32,
+    modifiers: u32,
+    enabled: bool,
+}
+
+pub(crate) struct PointerBinding {
+    id: u64,
+    object: LimenPointerBindingV1,
+    button: u32,
+    modifiers: u32,
+    enabled: bool,
+}
+
+/// An event that is not state: sent once, before the next `update_start`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum OneShot {
+    KeyPressed(u64),
+    KeyReleased(u64),
+    PointerPressed(u64),
+    PointerReleased(u64),
+    DirectStarted(NodeId, [f64; 2]),
+    WindowRequest(NodeId, WindowRequest),
+    WindowInteraction(NodeId),
+    ShellInteraction(NodeId),
+    PointerOpRelease([f64; 2]),
+}
+
+/// What a client asked about its window; passed on to the window manager.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WindowRequest {
+    Move,
+    Resize(u32),
+    Maximize,
+    Unmaximize,
+    Fullscreen,
+    ExitFullscreen,
+    Minimize,
+}
+
+/// A surface whose next commit is applied with the current update.
+pub(crate) struct SyncRequest {
+    surface: WlSurface,
+    update: u64,
+    committed: bool,
+    /// The object to post `no_commit` on.
+    object: SyncObject,
+}
+
+pub(crate) enum SyncObject {
+    Decoration(LimenDecorationV1),
+    Shell(LimenShellSurfaceV1),
+}
+
+/// The bound window manager.
+pub struct WmSession {
+    pub id: u64,
+    manager: LimenWindowManagerV1,
+    client: Client,
+    /// The update in progress.
+    update: Option<u64>,
+    last_update: u64,
+    update_started: Option<Instant>,
+    /// The window manager asked for an update.
+    dirty: bool,
+    transaction: Transaction,
+    windows: Vec<WindowEntry>,
+    shells: Vec<ShellEntry>,
+    output: Option<(LimenOutputV1, Option<OutputReport>)>,
+    seat: Option<LimenSeatV1>,
+    /// The window manager destroyed these; they are not announced again.
+    output_destroyed: bool,
+    seat_destroyed: bool,
+    layers: Vec<LayerEntry>,
+    key_bindings: Vec<KeyBinding>,
+    pointer_bindings: Vec<PointerBinding>,
+    one_shots: Vec<OneShot>,
+    syncs: Vec<SyncRequest>,
+    unresponsive_timer: Option<RegistrationToken>,
+    next_binding: u64,
+}
+
+impl WmSession {
+    fn window(&self, id: NodeId) -> Option<&WindowEntry> {
+        self.windows.iter().find(|w| w.id == id)
+    }
+
+    fn window_mut(&mut self, id: NodeId) -> Option<&mut WindowEntry> {
+        self.windows.iter_mut().find(|w| w.id == id)
+    }
+}
+
+/// Something held back for the window manager.
+#[derive(Debug)]
+enum HoldKind {
+    /// A window commit with a new size.
+    Buffer,
+    /// A commit synced with an update (`sync_next_commit`).
+    Sync,
+}
+
+#[derive(Debug)]
+struct Hold {
+    id: u64,
+    kind: HoldKind,
+    barrier: Barrier,
+    client: Client,
+    /// The update that reported it (buffer holds) or that it belongs to
+    /// (sync holds).
+    update: Option<u64>,
+    timer: Option<RegistrationToken>,
+}
+
+#[derive(Debug)]
+struct ConfigureHold {
+    window: NodeId,
+    update: Option<u64>,
+    timer: Option<RegistrationToken>,
+}
+
+/// The protocol's state in limen.
+pub struct WmState {
+    pub global: GlobalId,
+    pub session: Option<WmSession>,
+    pub timeouts: HoldTimeouts,
+    next_session: u64,
+    holds: Vec<Hold>,
+    configure_holds: Vec<ConfigureHold>,
+    next_hold: u64,
+}
+
+impl std::fmt::Debug for WmState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WmState")
+            .field("bound", &self.session.is_some())
+            .field("holds", &self.holds.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// User data of the manager object: the session it belongs to (0 for a
+/// rejected second bind).
+#[derive(Debug)]
+pub struct ManagerData {
+    session: u64,
+}
+
+impl WmState {
+    pub fn new(display: &DisplayHandle, timeouts: HoldTimeouts) -> Self {
+        let global = display.create_global::<Limen, LimenWindowManagerV1, ()>(VERSION, ());
+        Self {
+            global,
+            session: None,
+            timeouts,
+            next_session: 1,
+            holds: Vec::new(),
+            configure_holds: Vec::new(),
+            next_hold: 1,
+        }
+    }
+
+    /// Whether a window manager is bound.
+    pub fn is_bound(&self) -> bool {
+        self.session.is_some()
+    }
+
+    /// Whether `session` is the bound window manager's.
+    pub(crate) fn current(&self, session: u64) -> Option<&WmSession> {
+        self.session.as_ref().filter(|s| s.id == session)
+    }
+
+    pub(crate) fn current_mut(&mut self, session: u64) -> Option<&mut WmSession> {
+        self.session.as_mut().filter(|s| s.id == session)
+    }
+
+    /// Number of things held back now (tests look at it).
+    pub fn held(&self) -> usize {
+        self.holds.len() + self.configure_holds.len()
+    }
+}
+
+impl GlobalDispatch<LimenWindowManagerV1, ()> for Limen {
+    fn bind(
+        state: &mut Self,
+        _handle: &DisplayHandle,
+        client: &Client,
+        resource: New<LimenWindowManagerV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        if state.wm.session.is_some() {
+            let manager = data_init.init(resource, ManagerData { session: 0 });
+            manager.post_error(
+                limen_window_manager_v1::Error::AlreadyBound,
+                "a window manager is already bound",
+            );
+            return;
+        }
+        let id = state.wm.next_session;
+        state.wm.next_session += 1;
+        let manager = data_init.init(resource, ManagerData { session: id });
+        tracing::info!(session = id, "a window manager bound");
+        state.wm.session = Some(WmSession {
+            id,
+            manager,
+            client: client.clone(),
+            update: None,
+            last_update: 0,
+            update_started: None,
+            dirty: true,
+            transaction: Transaction::default(),
+            windows: Vec::new(),
+            shells: Vec::new(),
+            output: None,
+            seat: None,
+            output_destroyed: false,
+            seat_destroyed: false,
+            layers: Vec::new(),
+            key_bindings: Vec::new(),
+            pointer_bindings: Vec::new(),
+            one_shots: Vec::new(),
+            syncs: Vec::new(),
+            unresponsive_timer: None,
+            next_binding: 1,
+        });
+    }
+
+    fn can_view(client: Client, _global_data: &()) -> bool {
+        client
+            .get_data::<ClientState>()
+            .is_some_and(|data| data.privileged)
+    }
+}
+
+impl Dispatch<LimenWindowManagerV1, ManagerData> for Limen {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        manager: &LimenWindowManagerV1,
+        request: limen_window_manager_v1::Request,
+        data: &ManagerData,
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        use limen_window_manager_v1::Request;
+        let session = data.session;
+        match request {
+            Request::Stop => {
+                if state.wm.current(session).is_some() {
+                    manager.finished();
+                    state.wm_end_session();
+                }
+            }
+            Request::Destroy => {}
+            Request::UpdateFinish => {
+                let in_update = state.wm.current(session).and_then(|s| s.update);
+                match in_update {
+                    Some(update) => state.wm_finish_update(update),
+                    None if state.wm.current(session).is_some() => {
+                        manager.post_error(
+                            limen_window_manager_v1::Error::SequenceOrder,
+                            "update_finish without an update in progress",
+                        );
+                    }
+                    None => {}
+                }
+            }
+            Request::UpdateDirty => {
+                if let Some(s) = state.wm.current_mut(session) {
+                    s.dirty = true;
+                }
+            }
+            Request::GetShellSurface { id, surface } => {
+                state.wm_get_shell_surface(session, manager, id, surface, data_init);
+            }
+            Request::ExitSession if state.wm.current(session).is_some() => {
+                tracing::info!("the window manager ended the session");
+                state.loop_signal.stop();
+            }
+            _ => {}
+        }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        _client: ClientId,
+        _resource: &LimenWindowManagerV1,
+        data: &ManagerData,
+    ) {
+        if state.wm.current(data.session).is_some() {
+            tracing::info!(session = data.session, "the window manager went away");
+            state.wm_end_session();
+        }
+    }
+}
+
+/// The content size a pending commit would give a toplevel: its window
+/// geometry, or its buffer's logical size. `None` if the commit attaches no
+/// new buffer.
+fn pending_content_size(surface: &WlSurface) -> Option<Size<i32, Logical>> {
+    with_states(surface, |states| {
+        let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+        let attributes = attributes.pending();
+        let buffer = match &attributes.buffer {
+            Some(BufferAssignment::NewBuffer(buffer)) => buffer.clone(),
+            _ => return None,
+        };
+        let scale = attributes.buffer_scale.max(1);
+        let dimensions = buffer_dimensions(&buffer)?;
+        let size = Size::from((dimensions.w / scale, dimensions.h / scale));
+        let geometry = states
+            .cached_state
+            .get::<SurfaceCachedState>()
+            .pending()
+            .geometry;
+        Some(geometry.map(|g| g.size).unwrap_or(size))
+    })
+}
+
+impl Limen {
+    /// Sequence check for an "update state" request: posts `sequence_order`
+    /// and returns false outside an update.
+    pub(crate) fn wm_check_update(&self, session: u64) -> bool {
+        match self.wm.current(session) {
+            Some(s) if s.update.is_some() => true,
+            Some(s) => {
+                s.manager.post_error(
+                    limen_window_manager_v1::Error::SequenceOrder,
+                    "update state request outside an update",
+                );
+                false
+            }
+            // Inert object of a gone window manager: ignored.
+            None => false,
+        }
+    }
+
+    /// Records an update-state request of the current session.
+    pub(crate) fn wm_push(&mut self, session: u64, op: crate::scene::transaction::Op) {
+        if let Some(s) = self.wm.current_mut(session) {
+            s.transaction.push(op);
+        }
+    }
+
+    /// The window manager went away (disconnected, stopped or destroyed its
+    /// manager object): release everything held, keep windows where they are.
+    pub(crate) fn wm_end_session(&mut self) {
+        let Some(session) = self.wm.session.take() else {
+            return;
+        };
+        if let Some(timer) = session.unresponsive_timer {
+            self.loop_handle.remove(timer);
+        }
+        let holds: Vec<u64> = self.wm.holds.iter().map(|h| h.id).collect();
+        for id in holds {
+            self.release_hold(id);
+        }
+        let windows: Vec<NodeId> = self.wm.configure_holds.iter().map(|h| h.window).collect();
+        for window in windows {
+            self.release_configure(window);
+        }
+        self.release_input();
+        let now = self.backend.now();
+        for node in self.scene.toplevels_mut() {
+            if node.props.direct {
+                node.props.direct = false;
+                node.props.position.release([0.0, 0.0], now);
+            }
+        }
+        let layers: Vec<NodeId> = self.scene.layers().map(|l| l.id).collect();
+        for id in layers {
+            if let Some(layer) = self.scene.layer_mut(id) {
+                layer.position_override = None;
+                layer.hidden = false;
+            }
+        }
+        self.input.pointer_op = None;
+        self.input
+            .swallowed_keys
+            .values_mut()
+            .for_each(|b| *b = None);
+        self.input
+            .swallowed_buttons
+            .values_mut()
+            .for_each(|b| *b = None);
+        drop(session);
+        self.windows_changed();
+        self.mark_changed();
+    }
+
+    // Holds.
+
+    fn add_hold(
+        &mut self,
+        kind: HoldKind,
+        barrier: Barrier,
+        client: Client,
+        timeout: Option<Duration>,
+    ) {
+        let id = self.wm.next_hold;
+        self.wm.next_hold += 1;
+        let timer = timeout.and_then(|timeout| {
+            self.loop_handle
+                .insert_source(Timer::from_duration(timeout), move |_, _, state| {
+                    tracing::debug!(hold = id, "hold timed out");
+                    if let Some(hold) = state.wm.holds.iter_mut().find(|h| h.id == id) {
+                        hold.timer = None;
+                    }
+                    state.release_hold(id);
+                    TimeoutAction::Drop
+                })
+                .ok()
+        });
+        self.wm.holds.push(Hold {
+            id,
+            kind,
+            barrier,
+            client,
+            update: None,
+            timer,
+        });
+    }
+
+    fn release_hold(&mut self, id: u64) {
+        let Some(index) = self.wm.holds.iter().position(|h| h.id == id) else {
+            return;
+        };
+        let hold = self.wm.holds.remove(index);
+        if let Some(timer) = hold.timer {
+            self.loop_handle.remove(timer);
+        }
+        hold.barrier.signal();
+        let dh = self.display_handle.clone();
+        if let Some(data) = hold.client.get_data::<ClientState>() {
+            data.compositor_state.blocker_cleared(self, &dh);
+        }
+        self.mark_changed();
+    }
+
+    /// Called before a toplevel commit is applied: a commit with a new
+    /// content size is held until the window manager has seen the size.
+    pub(crate) fn window_pre_commit(&mut self, surface: &WlSurface) {
+        let Some(id) = self.scene.node_for_surface(surface) else {
+            return;
+        };
+        let Some(size) = pending_content_size(surface) else {
+            return;
+        };
+        let node = self.scene.node_mut(id).unwrap();
+        if node.latest_size == Some(size) {
+            return;
+        }
+        node.latest_size = Some(size);
+        if self.wm.session.is_none() {
+            return;
+        }
+        let Some(client) = surface.client() else {
+            return;
+        };
+        let barrier = Barrier::new(false);
+        add_blocker(surface, barrier.clone());
+        let timeout = self.wm.timeouts.buffer;
+        self.add_hold(HoldKind::Buffer, barrier, client, Some(timeout));
+    }
+
+    /// Called before a decoration or shell surface commit is applied: the
+    /// first commit after `sync_next_commit` waits for the update.
+    pub(crate) fn sync_pre_commit(&mut self, surface: &WlSurface) {
+        let Some(session) = &mut self.wm.session else {
+            return;
+        };
+        let Some(sync) = session
+            .syncs
+            .iter_mut()
+            .find(|s| &s.surface == surface && !s.committed)
+        else {
+            return;
+        };
+        sync.committed = true;
+        let update = sync.update;
+        let Some(client) = surface.client() else {
+            return;
+        };
+        let barrier = Barrier::new(false);
+        add_blocker(surface, barrier.clone());
+        self.add_hold(HoldKind::Sync, barrier, client, None);
+        if let Some(hold) = self.wm.holds.last_mut() {
+            hold.update = Some(update);
+        }
+    }
+
+    /// The initial configure of a new window waits for the update that
+    /// announces it. Returns false (send it now) when no window manager is
+    /// bound.
+    pub(crate) fn hold_initial_configure(&mut self, window: NodeId) -> bool {
+        if self.wm.session.is_none() {
+            return false;
+        }
+        if self.wm.configure_holds.iter().any(|h| h.window == window) {
+            return true;
+        }
+        let timeout = self.wm.timeouts.configure;
+        let timer = self
+            .loop_handle
+            .insert_source(Timer::from_duration(timeout), move |_, _, state| {
+                tracing::debug!(?window, "initial configure hold timed out");
+                if let Some(hold) = state
+                    .wm
+                    .configure_holds
+                    .iter_mut()
+                    .find(|h| h.window == window)
+                {
+                    hold.timer = None;
+                }
+                state.release_configure(window);
+                TimeoutAction::Drop
+            })
+            .ok();
+        self.wm.configure_holds.push(ConfigureHold {
+            window,
+            update: None,
+            timer,
+        });
+        true
+    }
+
+    fn release_configure(&mut self, window: NodeId) {
+        let Some(index) = self
+            .wm
+            .configure_holds
+            .iter()
+            .position(|h| h.window == window)
+        else {
+            return;
+        };
+        let hold = self.wm.configure_holds.remove(index);
+        if let Some(timer) = hold.timer {
+            self.loop_handle.remove(timer);
+        }
+        if let Some(node) = self.scene.node(window) {
+            let toplevel = node.toplevel();
+            if toplevel.alive() && !toplevel.is_initial_configure_sent() {
+                self.apply_decoration_mode(window);
+                self.scene.node(window).unwrap().toplevel().send_configure();
+            }
+        }
+    }
+
+    /// Puts the decoration mode for a window into its pending state.
+    pub(crate) fn apply_decoration_mode(&self, window: NodeId) {
+        use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode;
+        let Some(node) = self.scene.node(window) else {
+            return;
+        };
+        if node.decoration_hint == 0 {
+            return;
+        }
+        // Without a window manager limen asks for server-side decorations
+        // (nobody draws them, but neither does the client); with one, the
+        // window manager decides, client-side by default.
+        let mode = match node.decoration_mode {
+            Some(1) => Mode::ServerSide,
+            Some(_) => Mode::ClientSide,
+            None if self.wm.session.is_some() => Mode::ClientSide,
+            None => Mode::ServerSide,
+        };
+        node.toplevel()
+            .with_pending_state(|state| state.decoration_mode = Some(mode));
+    }
+
+    // One-shot events from input and clients.
+
+    fn wm_queue(&mut self, event: OneShot) {
+        if let Some(session) = &mut self.wm.session {
+            session.one_shots.push(event);
+        }
+    }
+
+    pub(crate) fn wm_enabled_key_bindings(&self) -> Vec<KeyBindingSpec> {
+        self.wm
+            .session
+            .as_ref()
+            .map(|s| {
+                s.key_bindings
+                    .iter()
+                    .filter(|b| b.enabled)
+                    .map(|b| KeyBindingSpec {
+                        id: b.id,
+                        keysym: b.keysym,
+                        modifiers: b.modifiers,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn wm_enabled_pointer_bindings(&self) -> Vec<PointerBindingSpec> {
+        self.wm
+            .session
+            .as_ref()
+            .map(|s| {
+                s.pointer_bindings
+                    .iter()
+                    .filter(|b| b.enabled)
+                    .map(|b| PointerBindingSpec {
+                        id: b.id,
+                        button: b.button,
+                        modifiers: b.modifiers,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn wm_key_binding_pressed(&mut self, id: u64) {
+        self.wm_queue(OneShot::KeyPressed(id));
+    }
+
+    pub(crate) fn wm_key_binding_released(&mut self, id: u64) {
+        self.wm_queue(OneShot::KeyReleased(id));
+    }
+
+    pub(crate) fn wm_pointer_binding_pressed(&mut self, id: u64) {
+        self.wm_queue(OneShot::PointerPressed(id));
+    }
+
+    pub(crate) fn wm_pointer_binding_released(&mut self, id: u64) {
+        self.wm_queue(OneShot::PointerReleased(id));
+    }
+
+    pub(crate) fn wm_pointer_op_released(&mut self, velocity: [f64; 2]) {
+        self.wm_queue(OneShot::PointerOpRelease(velocity));
+    }
+
+    pub(crate) fn wm_window_interaction(&mut self, id: NodeId) {
+        self.wm_queue(OneShot::WindowInteraction(id));
+    }
+
+    pub(crate) fn wm_shell_interaction(&mut self, id: NodeId) {
+        self.wm_queue(OneShot::ShellInteraction(id));
+    }
+
+    pub(crate) fn wm_window_request(&mut self, id: NodeId, request: WindowRequest) {
+        self.wm_queue(OneShot::WindowRequest(id, request));
+    }
+
+    // The update sequence.
+
+    /// Starts an update if the window manager is idle and something changed.
+    /// Called after every dispatch.
+    pub(crate) fn wm_maybe_start_update(&mut self) {
+        let Some(session) = &self.wm.session else {
+            return;
+        };
+        if session.update.is_some() {
+            return;
+        }
+        let pointer_moved = self.input.pointer_op.is_some_and(|op| op.moved);
+        let changed = session.dirty
+            || !session.one_shots.is_empty()
+            || pointer_moved
+            || self.wm_has_state_changes();
+        if !changed {
+            return;
+        }
+        self.wm_send_changes();
+        let session = self.wm.session.as_mut().unwrap();
+        session.dirty = false;
+        session.last_update += 1;
+        let update = session.last_update;
+        session.update = Some(update);
+        session.update_started = Some(Instant::now());
+        session.manager.update_start();
+        let session_id = session.id;
+
+        for hold in &mut self.wm.holds {
+            if matches!(hold.kind, HoldKind::Buffer) && hold.update.is_none() {
+                hold.update = Some(update);
+            }
+        }
+        for hold in &mut self.wm.configure_holds {
+            if hold.update.is_none() {
+                hold.update = Some(update);
+            }
+        }
+        if let Some(hold) = &mut self.input.hold
+            && hold.reported_in.is_none()
+        {
+            hold.reported_in = Some(update);
+        }
+
+        let timeout = self.wm.timeouts.unresponsive;
+        let timer = self
+            .loop_handle
+            .insert_source(Timer::from_duration(timeout), move |_, _, state| {
+                if let Some(session) = state.wm.current_mut(session_id)
+                    && session.update == Some(update)
+                {
+                    session.unresponsive_timer = None;
+                    tracing::warn!("the window manager did not finish an update in time");
+                    session.manager.post_error(
+                        limen_window_manager_v1::Error::Unresponsive,
+                        "the update was not finished in time",
+                    );
+                    state.wm_end_session();
+                }
+                TimeoutAction::Drop
+            })
+            .ok();
+        self.wm.session.as_mut().unwrap().unresponsive_timer = timer;
+    }
+
+    /// `update_finish`: applies the update, sends configures, releases what
+    /// was held for it.
+    fn wm_finish_update(&mut self, update: u64) {
+        let session = self.wm.session.as_mut().unwrap();
+        session.update = None;
+        session.update_started = None;
+        if let Some(timer) = session.unresponsive_timer.take() {
+            self.loop_handle.remove(timer);
+        }
+        let transaction = std::mem::take(&mut session.transaction);
+
+        // A synced surface must have committed.
+        let mut missing = Vec::new();
+        for sync in std::mem::take(&mut session.syncs) {
+            if sync.update != update {
+                session.syncs.push(sync);
+            } else if !sync.committed {
+                missing.push(sync.object);
+            }
+        }
+        if !missing.is_empty() {
+            use limen_protocols::window_management::server::{
+                limen_decoration_v1, limen_shell_surface_v1,
+            };
+            let message = "no commit between sync_next_commit and update_finish";
+            for object in missing {
+                match object {
+                    SyncObject::Decoration(d) => {
+                        d.post_error(limen_decoration_v1::Error::NoCommit, message)
+                    }
+                    SyncObject::Shell(s) => {
+                        s.post_error(limen_shell_surface_v1::Error::NoCommit, message)
+                    }
+                }
+            }
+            // The window manager is disconnected; its session ends then.
+            return;
+        }
+
+        let applied = self.apply_transaction(transaction);
+        self.wm_after_apply(applied);
+
+        // New windows get their initial configure now, with what this
+        // update chose.
+        let windows: Vec<NodeId> = self
+            .wm
+            .configure_holds
+            .iter()
+            .filter(|h| h.update.is_some_and(|u| u <= update))
+            .map(|h| h.window)
+            .collect();
+        for window in windows {
+            self.release_configure(window);
+        }
+        // Held buffers and synced commits appear in the same frame.
+        let holds: Vec<u64> = self
+            .wm
+            .holds
+            .iter()
+            .filter(|h| h.update.is_some_and(|u| u <= update))
+            .map(|h| h.id)
+            .collect();
+        for id in holds {
+            self.release_hold(id);
+        }
+        if self
+            .input
+            .hold
+            .as_ref()
+            .is_some_and(|h| h.reported_in.is_some_and(|u| u <= update))
+        {
+            self.release_input();
+        }
+        self.mark_changed();
+    }
+
+    fn wm_after_apply(&mut self, applied: Applied) {
+        if let Some(session) = &mut self.wm.session {
+            for (id, enabled) in applied.key_bindings {
+                if let Some(b) = session.key_bindings.iter_mut().find(|b| b.id == id) {
+                    b.enabled = enabled;
+                }
+            }
+            for (id, enabled) in applied.pointer_bindings {
+                if let Some(b) = session.pointer_bindings.iter_mut().find(|b| b.id == id) {
+                    b.enabled = enabled;
+                }
+            }
+            for (id, position) in applied.direct_started {
+                session.one_shots.push(OneShot::DirectStarted(id, position));
+            }
+        }
+        if let Some(active) = applied.pointer_op {
+            self.set_pointer_op(active);
+        }
+    }
+
+    // Reporting.
+
+    fn window_report(&self, id: NodeId) -> Option<WindowReport> {
+        let node = self.scene.node(id)?;
+        let toplevel = node.toplevel();
+        let parent = toplevel
+            .parent()
+            .and_then(|surface| self.scene.node_for_surface(&surface));
+        let (min, max) = with_states(toplevel.wl_surface(), |states| {
+            let mut cached = states.cached_state.get::<SurfaceCachedState>();
+            let current = cached.current();
+            (current.min_size, current.max_size)
+        });
+        Some(WindowReport {
+            app_id: node.app_id(),
+            title: node.title(),
+            parent,
+            size_hints: [min.w, min.h, max.w, max.h],
+            dimensions: node.latest_size.map(|s| (s.w, s.h)),
+            decoration_hint: node.decoration_hint,
+        })
+    }
+
+    fn output_report(&self) -> OutputReport {
+        let output = self.backend.output();
+        OutputReport {
+            geometry: self.scene.output_area,
+            scale: output.current_scale().fractional_scale(),
+            usable_area: self.scene.usable_area(),
+        }
+    }
+
+    fn layer_report(&self, id: NodeId) -> Option<LayerReport> {
+        let layer = self.scene.layer(id)?;
+        let cached = layer.surface.cached_state();
+        Some(LayerReport {
+            layer: match layer.surface.layer() {
+                Layer::Background => 0,
+                Layer::Bottom => 1,
+                Layer::Top => 2,
+                Layer::Overlay => 3,
+            },
+            keyboard_interactivity: match cached.keyboard_interactivity {
+                KeyboardInteractivity::None => 0,
+                KeyboardInteractivity::Exclusive => 1,
+                KeyboardInteractivity::OnDemand => 2,
+            },
+            geometry: self.scene.layer_geometry(layer),
+        })
+    }
+
+    /// Windows the window manager may be told about.
+    fn announceable_windows(&self) -> Vec<NodeId> {
+        self.scene
+            .toplevels()
+            .filter(|n| n.initial_commit && n.toplevel().alive())
+            .map(|n| n.id)
+            .collect()
+    }
+
+    fn announceable_layers(&self) -> Vec<NodeId> {
+        self.scene
+            .layers()
+            .filter(|l| l.configured)
+            .map(|l| l.id)
+            .collect()
+    }
+
+    /// Whether any state differs from what the window manager was told.
+    fn wm_has_state_changes(&self) -> bool {
+        let Some(session) = &self.wm.session else {
+            return false;
+        };
+        if session
+            .output
+            .as_ref()
+            .is_none_or(|(_, r)| r.as_ref() != Some(&self.output_report()))
+            || session.seat.is_none()
+        {
+            return true;
+        }
+        let windows = self.announceable_windows();
+        for entry in session.windows.iter().filter(|w| !w.closed) {
+            if !windows.contains(&entry.id) {
+                return true;
+            }
+            if entry.reported != self.window_report(entry.id) {
+                return true;
+            }
+        }
+        // Windows the window manager has no object for (closed entries
+        // count: a window whose object the window manager destroyed is not
+        // announced again).
+        if windows.iter().any(|id| session.window(*id).is_none()) {
+            return true;
+        }
+        let layers = self.announceable_layers();
+        for entry in session.layers.iter().filter(|l| !l.closed) {
+            if !layers.contains(&entry.id) || entry.reported != self.layer_report(entry.id) {
+                return true;
+            }
+        }
+        layers
+            .iter()
+            .any(|id| !session.layers.iter().any(|l| l.id == *id))
+    }
+
+    /// Sends every difference between the state and what the window manager
+    /// was told, and the queued one-shot events.
+    fn wm_send_changes(&mut self) {
+        let dh = self.display_handle.clone();
+        let output_report = self.output_report();
+        let output_global = self.backend.output_global().and_then(global_name);
+        let seat_global = self.seat.global().as_ref().and_then(global_name);
+        let windows = self.announceable_windows();
+        let window_reports: Vec<(NodeId, Option<WindowReport>, String)> = windows
+            .iter()
+            .map(|id| {
+                (
+                    *id,
+                    self.window_report(*id),
+                    self.scene.node(*id).unwrap().identifier.clone(),
+                )
+            })
+            .collect();
+        let layers = self.announceable_layers();
+        let layer_reports: Vec<(NodeId, Option<LayerReport>, String)> = layers
+            .iter()
+            .map(|id| {
+                (
+                    *id,
+                    self.layer_report(*id),
+                    self.scene
+                        .layer(*id)
+                        .map(|l| l.surface.namespace().to_string())
+                        .unwrap_or_default(),
+                )
+            })
+            .collect();
+        let pointer = self.input.pointer;
+        let pointer_changed = self.input.reported_pointer != Some(pointer);
+        self.input.reported_pointer = Some(pointer);
+        let pointer_op = self
+            .input
+            .pointer_op
+            .as_mut()
+            .and_then(|op| std::mem::take(&mut op.moved).then_some(op.delta));
+
+        let session = self.wm.session.as_mut().unwrap();
+        let client = session.client.clone();
+        let manager = session.manager.clone();
+        let version = manager.version();
+        let session_id = session.id;
+
+        // Output.
+        if session.output.is_none()
+            && !session.output_destroyed
+            && let Ok(object) = client.create_resource::<LimenOutputV1, objects::ObjectData, Limen>(
+                &dh,
+                version,
+                objects::ObjectData::new(session_id, NodeId(0)),
+            )
+        {
+            manager.output(&object);
+            if let Some(name) = output_global {
+                object.wl_output(name);
+            }
+            session.output = Some((object, None));
+        }
+        let (output_destroyed, seat_destroyed) = (session.output_destroyed, session.seat_destroyed);
+        if let Some((object, reported)) = session.output.as_mut().filter(|_| !output_destroyed) {
+            let old = reported.clone().unwrap_or(OutputReport {
+                scale: -1.0,
+                ..OutputReport::default()
+            });
+            let new = &output_report;
+            if old.geometry != new.geometry {
+                let g = new.geometry;
+                object.geometry(g.loc.x, g.loc.y, g.size.w, g.size.h);
+            }
+            if old.scale != new.scale {
+                object.scale(new.scale);
+            }
+            if old.usable_area != new.usable_area {
+                let u = new.usable_area;
+                object.usable_area(u.loc.x, u.loc.y, u.size.w, u.size.h);
+            }
+            *reported = Some(output_report);
+        }
+
+        // Seat.
+        if session.seat.is_none()
+            && !session.seat_destroyed
+            && let Ok(object) = client.create_resource::<LimenSeatV1, objects::ObjectData, Limen>(
+                &dh,
+                version,
+                objects::ObjectData::new(session_id, NodeId(0)),
+            )
+        {
+            manager.seat(&object);
+            if let Some(name) = seat_global {
+                object.wl_seat(name);
+            }
+            session.seat = Some(object);
+        }
+        if let Some(seat) = session.seat.as_ref().filter(|_| !seat_destroyed) {
+            if pointer_changed {
+                seat.pointer_position(pointer[0], pointer[1]);
+            }
+            if let Some([dx, dy]) = pointer_op {
+                seat.pointer_op_motion(dx, dy);
+            }
+        }
+
+        // Windows: closed ones, then new ones and changes. Entries of
+        // windows that are gone and that the window manager can no longer
+        // hear about are dropped.
+        for entry in session.windows.iter_mut().filter(|w| !w.closed) {
+            if !windows.contains(&entry.id) {
+                entry.object.closed();
+                entry.closed = true;
+            }
+        }
+        for (id, report, identifier) in &window_reports {
+            if report.is_none() {
+                continue;
+            }
+            if session.window(*id).is_none() {
+                let Ok(object) = client
+                    .create_resource::<LimenWindowV1, objects::ObjectData, Limen>(
+                        &dh,
+                        version,
+                        objects::ObjectData::new(session_id, *id),
+                    )
+                else {
+                    continue;
+                };
+                manager.window(&object);
+                object.identifier(identifier.clone());
+                session.windows.push(WindowEntry {
+                    id: *id,
+                    object,
+                    reported: None,
+                    closed: false,
+                    node: None,
+                });
+            }
+        }
+        // Parents refer to window objects, so they go after all windows
+        // exist.
+        let objects: Vec<(NodeId, LimenWindowV1)> = session
+            .windows
+            .iter()
+            .filter(|w| !w.closed)
+            .map(|w| (w.id, w.object.clone()))
+            .collect();
+        for (id, report, _) in &window_reports {
+            let Some(report) = report else { continue };
+            let Some(entry) = session.window_mut(*id).filter(|w| !w.closed) else {
+                continue;
+            };
+            let first = entry.reported.is_none();
+            let old = entry.reported.clone().unwrap_or_default();
+            let object = &entry.object;
+            if first || old.app_id != report.app_id {
+                object.app_id(report.app_id.clone());
+            }
+            if first || old.title != report.title {
+                object.title(report.title.clone());
+            }
+            if old.parent != report.parent {
+                let parent = report
+                    .parent
+                    .and_then(|p| objects.iter().find(|(id, _)| *id == p))
+                    .map(|(_, o)| o);
+                object.parent(parent);
+            }
+            if first || old.size_hints != report.size_hints {
+                let [a, b, c, d] = report.size_hints;
+                object.size_hints(a, b, c, d);
+            }
+            if let Some((w, h)) = report.dimensions
+                && old.dimensions != report.dimensions
+            {
+                object.dimensions(w, h);
+            }
+            if first || old.decoration_hint != report.decoration_hint {
+                use limen_window_v1::DecorationHint;
+                object.decoration_hint(match report.decoration_hint {
+                    1 => DecorationHint::PrefersClient,
+                    2 => DecorationHint::PrefersServer,
+                    3 => DecorationHint::NoPreference,
+                    _ => DecorationHint::OnlyClient,
+                });
+            }
+            entry.reported = Some(report.clone());
+        }
+
+        // Layers.
+        for entry in session.layers.iter_mut().filter(|l| !l.closed) {
+            if !layers.contains(&entry.id) {
+                entry.object.closed();
+                entry.closed = true;
+            }
+        }
+        let output_object = session.output.as_ref().map(|(o, _)| o.clone());
+        for (id, report, namespace) in &layer_reports {
+            let Some(report) = report else { continue };
+            if !session.layers.iter().any(|l| l.id == *id) {
+                let Ok(object) = client
+                    .create_resource::<LimenLayerV1, objects::ObjectData, Limen>(
+                        &dh,
+                        version,
+                        objects::ObjectData::new(session_id, *id),
+                    )
+                else {
+                    continue;
+                };
+                manager.layer(&object);
+                object.namespace(namespace.clone());
+                if let Some(output) = &output_object {
+                    object.output(output);
+                }
+                session.layers.push(LayerEntry {
+                    id: *id,
+                    object,
+                    reported: None,
+                    closed: false,
+                });
+            }
+            let Some(entry) = session.layers.iter_mut().find(|l| l.id == *id && !l.closed) else {
+                continue;
+            };
+            let old = entry.reported.clone();
+            let object = &entry.object;
+            if old.as_ref().is_none_or(|o| o.layer != report.layer) {
+                use limen_layer_v1::Layer as L;
+                object.layer(match report.layer {
+                    0 => L::Background,
+                    1 => L::Bottom,
+                    2 => L::Top,
+                    _ => L::Overlay,
+                });
+            }
+            if old
+                .as_ref()
+                .is_none_or(|o| o.keyboard_interactivity != report.keyboard_interactivity)
+            {
+                use limen_layer_v1::KeyboardInteractivity as K;
+                object.keyboard_interactivity(match report.keyboard_interactivity {
+                    1 => K::Exclusive,
+                    2 => K::OnDemand,
+                    _ => K::None,
+                });
+            }
+            if old.as_ref().is_none_or(|o| o.geometry != report.geometry) {
+                let g = report.geometry;
+                object.geometry(g.loc.x, g.loc.y, g.size.w, g.size.h);
+            }
+            entry.reported = Some(report.clone());
+        }
+
+        // One-shot events.
+        for event in std::mem::take(&mut session.one_shots) {
+            match event {
+                OneShot::KeyPressed(id) => {
+                    if let Some(b) = session.key_bindings.iter().find(|b| b.id == id) {
+                        b.object.pressed();
+                    }
+                }
+                OneShot::KeyReleased(id) => {
+                    if let Some(b) = session.key_bindings.iter().find(|b| b.id == id) {
+                        b.object.released();
+                    }
+                }
+                OneShot::PointerPressed(id) => {
+                    if let Some(b) = session.pointer_bindings.iter().find(|b| b.id == id) {
+                        b.object.pressed();
+                    }
+                }
+                OneShot::PointerReleased(id) => {
+                    if let Some(b) = session.pointer_bindings.iter().find(|b| b.id == id) {
+                        b.object.released();
+                    }
+                }
+                OneShot::DirectStarted(id, [x, y]) => {
+                    let node = session.window(id).and_then(|w| w.node.clone()).or_else(|| {
+                        session
+                            .shells
+                            .iter()
+                            .find(|s| s.id == id)
+                            .and_then(|s| s.node.clone())
+                    });
+                    if let Some(node) = node {
+                        node.direct_started(x, y);
+                    }
+                }
+                OneShot::WindowRequest(id, request) => {
+                    let Some(entry) = session.window(id).filter(|w| !w.closed) else {
+                        continue;
+                    };
+                    let object = &entry.object;
+                    match request {
+                        WindowRequest::Move => {
+                            if let Some(seat) = &session.seat {
+                                object.move_requested(seat);
+                            }
+                        }
+                        WindowRequest::Resize(edges) => {
+                            if let Some(seat) = &session.seat {
+                                object.resize_requested(
+                                    seat,
+                                    limen_window_v1::Edges::from_bits_truncate(edges),
+                                );
+                            }
+                        }
+                        WindowRequest::Maximize => object.maximize_requested(),
+                        WindowRequest::Unmaximize => object.unmaximize_requested(),
+                        WindowRequest::Fullscreen => {
+                            object.fullscreen_requested(output_object.as_ref())
+                        }
+                        WindowRequest::ExitFullscreen => object.exit_fullscreen_requested(),
+                        WindowRequest::Minimize => object.minimize_requested(),
+                    }
+                }
+                OneShot::WindowInteraction(id) => {
+                    if let (Some(seat), Some(entry)) =
+                        (&session.seat, session.window(id).filter(|w| !w.closed))
+                    {
+                        seat.window_interaction(&entry.object);
+                    }
+                }
+                OneShot::ShellInteraction(id) => {
+                    if let (Some(seat), Some(entry)) =
+                        (&session.seat, session.shells.iter().find(|s| s.id == id))
+                    {
+                        seat.shell_surface_interaction(&entry.object);
+                    }
+                }
+                OneShot::PointerOpRelease([vx, vy]) => {
+                    if let Some(seat) = &session.seat {
+                        seat.pointer_op_release(vx, vy);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_global_names_from_the_debug_form() {
+        let display = smithay::reexports::wayland_server::Display::<Limen>::new().unwrap();
+        let dh = display.handle();
+        let first = dh.create_global::<Limen, LimenWindowManagerV1, ()>(1, ());
+        let second = dh.create_global::<Limen, LimenWindowManagerV1, ()>(1, ());
+        assert_eq!(global_name(&first), Some(1));
+        assert_eq!(global_name(&second), Some(2));
+        drop(display);
+    }
+}
