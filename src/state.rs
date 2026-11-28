@@ -1,6 +1,10 @@
 //! The one state struct the event loop owns.
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::Context;
 use calloop::{
@@ -24,21 +28,29 @@ use smithay::{
         compositor::{CompositorClientState, CompositorState},
         output::OutputManagerState,
         presentation::{PresentationState, Refresh},
-        shell::xdg::{XdgShellState, decoration::XdgDecorationState},
+        shell::{
+            wlr_layer::WlrLayerShellState,
+            xdg::{XdgShellState, decoration::XdgDecorationState},
+        },
         shm::ShmState,
     },
 };
 
 use crate::{
     backend::{Backend, BackendKind, HeadlessBackend},
-    protocol::materials::MaterialsState,
+    input::InputState,
+    motion::{Motion, property},
+    protocol::{
+        materials::MaterialsState,
+        wm::{HoldTimeouts, WmState},
+    },
     render::{
         GpuDevice, Renderer,
         capture::RgbaImage,
         color::Srgb8,
         frame::{FrameOutcome, render_frame},
     },
-    scene::{NodeId, Scene, placement},
+    scene::{NodeBox, NodeId, Placement, Scene, placement},
 };
 
 /// The default background: a dark blue-grey, as 8-bit sRGB.
@@ -61,6 +73,19 @@ pub struct Options {
     /// Render on a software (CPU) Vulkan adapter such as lavapipe, even if a
     /// GPU is present. Tests use this for reproducible pictures.
     pub software_gpu: bool,
+    /// The window manager's socket, named like `socket`. `None` appends
+    /// `-wm` to the main socket's name.
+    pub wm_socket: Option<String>,
+    /// Place windows that no window manager placed in equal columns.
+    /// Without it, such windows are not shown.
+    pub fallback_placement: bool,
+    /// How long limen holds things back for the window manager.
+    pub hold_timeouts: HoldTimeouts,
+    /// Headless only: motion time advances only through
+    /// [`Limen::advance_clock`], so tests can step it.
+    pub manual_clock: bool,
+    /// Keep a [`FrameRecord`] of every rendered frame in `Limen::frame_log`.
+    pub record_frames: bool,
     /// High-contrast mode: materials are opaque fills.
     pub high_contrast: bool,
 }
@@ -75,6 +100,11 @@ impl Default for Options {
             refresh_mhz: 60_000,
             background: DEFAULT_BACKGROUND,
             software_gpu: false,
+            wm_socket: None,
+            fallback_placement: false,
+            hold_timeouts: HoldTimeouts::default(),
+            manual_clock: false,
+            record_frames: false,
             high_contrast: false,
         }
     }
@@ -97,6 +127,9 @@ pub fn parse_size(s: &str) -> Result<(u32, u32), String> {
 #[derive(Debug, Default)]
 pub struct ClientState {
     pub compositor_state: CompositorClientState,
+    /// Connected through the window manager's socket: may see and bind
+    /// `limen_window_manager_v1`.
+    pub privileged: bool,
 }
 
 impl ClientData for ClientState {
@@ -107,6 +140,14 @@ impl ClientData for ClientState {
     fn disconnected(&self, client_id: ClientId, reason: DisconnectReason) {
         tracing::debug!(?client_id, ?reason, "client disconnected");
     }
+}
+
+/// What one rendered frame showed, for tests: the motion time it was made
+/// at and the box of every visible node.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FrameRecord {
+    pub time: Duration,
+    pub nodes: Vec<NodeBox>,
 }
 
 /// Counters that tests and logs look at.
@@ -127,6 +168,9 @@ pub struct Limen {
     pub socket_path: PathBuf,
     /// What clients put in `WAYLAND_DISPLAY`.
     pub socket_name: String,
+    /// The window manager's socket, and what it puts in `WAYLAND_DISPLAY`.
+    pub wm_socket_path: PathBuf,
+    pub wm_socket_name: String,
 
     pub compositor_state: CompositorState,
     pub shm_state: ShmState,
@@ -137,6 +181,10 @@ pub struct Limen {
     pub seat_state: SeatState<Limen>,
     pub seat: Seat<Limen>,
     pub popups: PopupManager,
+    pub layer_shell_state: WlrLayerShellState,
+    pub wm: WmState,
+    pub input: InputState,
+    pub fallback_placement: bool,
     pub materials: MaterialsState,
 
     pub scene: Scene,
@@ -144,6 +192,8 @@ pub struct Limen {
     pub backend: Backend,
     pub background: Srgb8,
     pub stats: FrameStats,
+    /// Every rendered frame, when `Options::record_frames` is set.
+    pub frame_log: Option<Vec<FrameRecord>>,
 
     /// Bumped by every change that can alter the picture.
     generation: u64,
@@ -173,7 +223,13 @@ impl Limen {
         let (gpu, backend) = match options.backend {
             BackendKind::Headless => {
                 let gpu = GpuDevice::new_headless(options.software_gpu)?;
-                let backend = HeadlessBackend::new(&gpu, &dh, options.size, options.refresh_mhz)?;
+                let backend = HeadlessBackend::new(
+                    &gpu,
+                    &dh,
+                    options.size,
+                    options.refresh_mhz,
+                    options.manual_clock,
+                )?;
                 (gpu, Backend::Headless(backend))
             }
             kind @ (BackendKind::Drm | BackendKind::Nested) => {
@@ -184,30 +240,41 @@ impl Limen {
         renderer.material.high_contrast = options.high_contrast;
 
         let (socket, socket_path) = bind_socket(&options)?;
-        let socket_name = match &options.socket {
-            Some(name) if name.contains('/') => socket_path.display().to_string(),
-            _ => socket_path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-        };
+        let socket_name = socket_display_name(&options.socket, &socket_path);
+        let wm_socket_option = Some(match &options.wm_socket {
+            Some(name) => name.clone(),
+            None if options.socket.as_deref().is_some_and(|s| s.contains('/')) => {
+                format!("{}-wm", socket_path.display())
+            }
+            None => format!("{socket_name}-wm"),
+        });
+        let (wm_socket, wm_socket_path) = bind_socket(&Options {
+            socket: wm_socket_option.clone(),
+            ..options.clone()
+        })?;
+        let wm_socket_name = socket_display_name(&wm_socket_option, &wm_socket_path);
 
-        loop_handle
-            .insert_source(
-                Generic::new(socket, Interest::READ, PollMode::Level),
-                |_, socket, state| {
-                    while let Some(stream) = socket.accept()? {
-                        if let Err(err) = state
-                            .display_handle
-                            .insert_client(stream, Arc::new(ClientState::default()))
-                        {
-                            tracing::warn!("cannot add a client: {err}");
+        for (socket, privileged) in [(socket, false), (wm_socket, true)] {
+            loop_handle
+                .insert_source(
+                    Generic::new(socket, Interest::READ, PollMode::Level),
+                    move |_, socket, state| {
+                        while let Some(stream) = socket.accept()? {
+                            let data = ClientState {
+                                privileged,
+                                ..ClientState::default()
+                            };
+                            if let Err(err) =
+                                state.display_handle.insert_client(stream, Arc::new(data))
+                            {
+                                tracing::warn!("cannot add a client: {err}");
+                            }
                         }
-                    }
-                    Ok(PostAction::Continue)
-                },
-            )
-            .map_err(|e| anyhow::anyhow!("inserting the socket source: {e}"))?;
+                        Ok(PostAction::Continue)
+                    },
+                )
+                .map_err(|e| anyhow::anyhow!("inserting the socket source: {e}"))?;
+        }
 
         // The display is moved into its callback; only its fd is polled.
         let display_fd = display
@@ -231,17 +298,19 @@ impl Limen {
         let xdg_shell_state = XdgShellState::new::<Self>(&dh);
         let xdg_decoration_state = XdgDecorationState::new::<Self>(&dh);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&dh);
+        let layer_shell_state = WlrLayerShellState::new::<Self>(&dh);
+        let wm = WmState::new(&dh, options.hold_timeouts);
         let presentation_state = PresentationState::new::<Self>(&dh, clock.id() as u32);
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&dh, "seat0");
-        // No input devices exist yet; the keyboard and pointer objects do, so
-        // that clients find a usual seat.
+        // Their events come from the backend (headless: from tests).
         seat.add_keyboard(XkbConfig::default(), 600, 25)
             .context("creating the keyboard (xkb keymap)")?;
         seat.add_pointer();
         let materials = MaterialsState::new(&dh, options.high_contrast);
 
         let output_area = output_area(backend.output());
+        let scene = Scene::new(backend.output().clone(), output_area);
         let mut state = Self {
             display_handle: dh,
             loop_handle,
@@ -249,6 +318,8 @@ impl Limen {
             clock,
             socket_path,
             socket_name,
+            wm_socket_path,
+            wm_socket_name,
             compositor_state,
             shm_state,
             xdg_shell_state,
@@ -259,11 +330,16 @@ impl Limen {
             seat,
             popups: PopupManager::default(),
             materials,
-            scene: Scene::new(output_area),
+            layer_shell_state,
+            wm,
+            input: InputState::default(),
+            fallback_placement: options.fallback_placement,
+            scene,
             renderer,
             backend,
             background: options.background,
             stats: FrameStats::default(),
+            frame_log: options.record_frames.then(Vec::new),
             generation: 1,
             evaluated_generation: 0,
         };
@@ -275,6 +351,7 @@ impl Limen {
     /// Call after every dispatch of the event loop.
     pub fn after_dispatch(&mut self) {
         self.popups.cleanup();
+        self.wm_maybe_start_update();
         if let Err(err) = self.display_handle.flush_clients() {
             tracing::warn!("flushing clients: {err}");
         }
@@ -291,29 +368,60 @@ impl Limen {
     }
 
     /// True when no change is waiting to be looked at by a frame: every
-    /// commit so far has been rendered or found to change nothing.
+    /// commit so far has been rendered or found to change nothing, and
+    /// nothing is moving.
     pub fn frame_is_current(&self) -> bool {
+        self.frame_done() && !self.scene.is_moving()
+    }
+
+    /// True when every change so far has been looked at by a frame, even if
+    /// something is still moving (with the manual clock, motion only goes on
+    /// when the clock is advanced).
+    pub fn frame_done(&self) -> bool {
         self.evaluated_generation == self.generation && !self.backend.frame_pending()
     }
 
-    /// The window policy hook, called when a toplevel appears or goes away.
+    /// Advances the headless backend's manual clock (see
+    /// `Options::manual_clock`) and asks for a frame if anything moves.
+    pub fn advance_clock(&mut self, by: Duration) {
+        self.backend.advance_clock(by);
+        if self.scene.is_moving() {
+            self.mark_changed();
+        }
+    }
+
+    /// The window policy hook, called when a toplevel appears or goes away
+    /// and when the window manager goes away.
     ///
-    /// TEMPORARY: runs the built-in placement. The next step replaces this
-    /// body with events to the `limen_window_management_v1` client; the
-    /// geometry it commits then comes back through [`Self::set_window_geometry`].
+    /// The window manager places windows through
+    /// `limen_window_management_v1`; until one has, windows are not shown.
+    /// With `--fallback-placement`, windows that no window manager placed
+    /// are put into equal columns while no window manager is bound.
     pub(crate) fn windows_changed(&mut self) {
+        if !self.fallback_placement || self.wm.is_bound() {
+            return;
+        }
         for (id, geometry) in placement::arrange(&self.scene) {
             self.set_window_geometry(id, geometry);
         }
     }
 
     /// Puts a window at `geometry` (output coordinates of its window
-    /// geometry) and asks the client for that size.
+    /// geometry) at once and asks the client for that size. The fallback
+    /// placement's entry point.
     pub fn set_window_geometry(&mut self, id: NodeId, geometry: Rectangle<i32, Logical>) {
+        let now = self.backend.now();
         let Some(node) = self.scene.node_mut(id) else {
             return;
         };
-        node.geometry = geometry;
+        if node.placement == Placement::None {
+            node.placement = Placement::Fallback;
+        }
+        node.props.set_motion(property::ALL, Motion::Instant);
+        node.props
+            .position
+            .set_target([f64::from(geometry.loc.x), f64::from(geometry.loc.y)], now);
+        node.proposed_size = Some(geometry.size);
         let toplevel = node.toplevel().clone();
         toplevel.with_pending_state(|state| {
             state.size = Some(geometry.size);
@@ -325,10 +433,12 @@ impl Limen {
         self.mark_changed();
     }
 
-    /// The output is due a frame: render it if anything changed, then answer
-    /// frame callbacks. Called by the backend.
+    /// The output is due a frame: advance motion, render if anything
+    /// changed, then answer frame callbacks. Called by the backend.
     pub fn output_due(&mut self) {
         let frame_time = self.clock.now();
+        let motion_time = self.backend.now();
+        let moving = self.scene.advance(motion_time);
         self.evaluated_generation = self.generation;
         let output = self.backend.output().clone();
         let scale = output.current_scale().integer_scale();
@@ -336,7 +446,7 @@ impl Limen {
         let background = self.background.to_linear();
 
         let mut feedback = OutputPresentationFeedback::new(&output);
-        for node in self.scene.toplevels().filter(|n| n.mapped) {
+        for node in self.scene.toplevels().filter(|n| n.is_visible()) {
             node.window.take_presentation_feedback(
                 &mut feedback,
                 |_, _| Some(output.clone()),
@@ -364,6 +474,12 @@ impl Limen {
         match outcome {
             FrameOutcome::Rendered => {
                 self.stats.rendered += 1;
+                if let Some(log) = &mut self.frame_log {
+                    log.push(FrameRecord {
+                        time: motion_time,
+                        nodes: self.scene.node_boxes(),
+                    });
+                }
                 let sequence = self.backend.frame_submitted();
                 tracing::trace!(sequence, surfaces = surfaces.len(), "frame rendered");
                 feedback.presented(
@@ -386,15 +502,34 @@ impl Limen {
         }
 
         // Frame callbacks: visible windows every frame, hidden ones (not
-        // mapped yet) at most about once a second.
+        // mapped or not placed yet) at most about once a second.
         for node in self.scene.toplevels() {
-            let visible = node.mapped;
+            let visible = node.is_visible();
             node.window.send_frame(
                 &output,
                 frame_time,
                 Some(Duration::from_millis(995)),
                 |_, _| visible.then(|| output.clone()),
             );
+        }
+        let throttle = Some(Duration::from_millis(995));
+        let mut others: Vec<smithay::reexports::wayland_server::protocol::wl_surface::WlSurface> =
+            Vec::new();
+        others.extend(self.scene.shells().map(|s| s.surface.clone()));
+        others.extend(self.scene.layers().map(|l| l.surface.wl_surface().clone()));
+        others.extend(
+            self.scene
+                .toplevels()
+                .flat_map(|n| n.decorations.iter().map(|d| d.surface.clone())),
+        );
+        for surface in others {
+            send_frames_for_tree(&surface, &output, frame_time, throttle);
+        }
+
+        // Keep frames coming while anything moves. With the manual clock,
+        // time stands still between steps, so the next step asks instead.
+        if moving && !self.backend.clock_is_manual() {
+            self.mark_changed();
         }
     }
 
@@ -410,6 +545,29 @@ impl Limen {
         if let Some(node) = self.scene.node(id) {
             node.toplevel().send_close();
         }
+    }
+}
+
+/// Sends frame callbacks for a surface tree that is not a window.
+fn send_frames_for_tree(
+    surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+    output: &smithay::output::Output,
+    time: smithay::utils::Time<Monotonic>,
+    throttle: Option<Duration>,
+) {
+    smithay::desktop::utils::send_frames_surface_tree(surface, output, time, throttle, |_, _| {
+        Some(output.clone())
+    });
+}
+
+/// What clients put in `WAYLAND_DISPLAY` for a socket bound from `option`.
+fn socket_display_name(option: &Option<String>, path: &Path) -> String {
+    match option {
+        Some(name) if name.contains('/') => path.display().to_string(),
+        _ => path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
     }
 }
 
@@ -457,8 +615,8 @@ fn bind_socket(options: &Options) -> anyhow::Result<(ListeningSocket, PathBuf)> 
     }
 }
 
-/// Initial state every toplevel gets: tiled on all edges, since the
-/// placement puts it into a column.
+/// Initial state toplevels get from the fallback placement: tiled on all
+/// edges, since it puts them into columns.
 pub(crate) fn initial_toplevel_states(state: &mut smithay::wayland::shell::xdg::ToplevelState) {
     for s in [
         xdg_toplevel::State::TiledLeft,

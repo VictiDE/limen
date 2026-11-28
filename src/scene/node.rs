@@ -1,34 +1,227 @@
-//! A node of the scene. Only toplevel windows exist so far; layer surfaces,
-//! the WM's decoration surfaces and groups will be further kinds. Animated
-//! properties (springs towards a target) come with `motion`.
+//! Nodes of the scene: windows (xdg toplevels with their decorations and
+//! popups), the window manager's shell surfaces, and layer surfaces.
+//!
+//! Windows and shell surfaces are placed through [`NodeProps`]: targets set
+//! by the window manager (or by the fallback placement) and the motion
+//! towards them. Layer surfaces are arranged by the layer-shell rules.
+
+use std::time::Duration;
 
 use smithay::{
-    desktop::Window,
+    desktop::{LayerSurface, Window},
     reexports::wayland_server::protocol::wl_surface::WlSurface,
-    utils::{Logical, Rectangle, Size},
+    utils::{Logical, Point, Rectangle, Size},
     wayland::{
         compositor::with_states,
         shell::xdg::{ToplevelSurface, XdgToplevelSurfaceData},
     },
 };
 
-/// Identifies a node for as long as the scene lives; never reused.
+use crate::motion::{Animated, Motion, Tolerance, property};
+
+/// Identifies a node (window, shell surface or layer surface) for as long as
+/// the compositor lives; never reused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NodeId(pub u64);
+
+/// A rounded rectangle relative to a node's box: x, y, width, height, then
+/// the radii top-left, top-right, bottom-right, bottom-left.
+pub type ClipValue = [f64; 8];
+
+/// Where a node is and where it is going.
+#[derive(Debug, Clone)]
+pub struct NodeProps {
+    /// Top-left corner of the box, global logical coordinates.
+    pub position: Animated<2>,
+    /// The box size before scaling.
+    pub size: Animated<2>,
+    /// The box size the window manager asked for; 0 follows the content in
+    /// that dimension.
+    pub explicit_size: [i32; 2],
+    pub scale: Animated<1>,
+    pub opacity: Animated<1>,
+    pub clip: Animated<8>,
+    pub clip_enabled: bool,
+    pub hidden: bool,
+    /// The position is in direct mode (a drag).
+    pub direct: bool,
+}
+
+impl Default for NodeProps {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NodeProps {
+    /// A new node: no position or size yet (the first ones apply without
+    /// motion), scale 1, opacity 1, no clip, shown, default motion.
+    pub fn new() -> Self {
+        Self {
+            position: Animated::new(Tolerance::PIXELS),
+            size: Animated::new(Tolerance::PIXELS),
+            explicit_size: [0, 0],
+            scale: Animated::with_value([1.0], Tolerance::FACTOR),
+            opacity: Animated::with_value([1.0], Tolerance::FACTOR),
+            clip: Animated::new(Tolerance::PIXELS),
+            clip_enabled: false,
+            hidden: false,
+            direct: false,
+        }
+    }
+
+    /// Sets the motion of the selected properties for later target changes.
+    pub fn set_motion(&mut self, properties: u32, motion: Motion) {
+        if properties & property::POSITION != 0 {
+            self.position.set_motion(motion);
+        }
+        if properties & property::SIZE != 0 {
+            self.size.set_motion(motion);
+        }
+        if properties & property::SCALE != 0 {
+            self.scale.set_motion(motion);
+        }
+        if properties & property::OPACITY != 0 {
+            self.opacity.set_motion(motion);
+        }
+        if properties & property::CLIP != 0 {
+            self.clip.set_motion(motion);
+        }
+    }
+
+    /// Advances every motion to `now`; returns whether anything still moves.
+    pub fn advance(&mut self, now: Duration) -> bool {
+        // Not short-circuiting: every property advances.
+        let moving = [
+            if self.direct {
+                false
+            } else {
+                self.position.advance(now)
+            },
+            self.size.advance(now),
+            self.scale.advance(now),
+            self.opacity.advance(now),
+            self.clip.advance(now),
+        ];
+        moving.iter().any(|m| *m)
+    }
+
+    pub fn is_moving(&self) -> bool {
+        (!self.direct && self.position.is_moving())
+            || self.size.is_moving()
+            || self.scale.is_moving()
+            || self.opacity.is_moving()
+            || self.clip.is_moving()
+    }
+
+    /// Hides the node; motions under way jump to their targets.
+    pub fn hide(&mut self) {
+        self.hidden = true;
+        if !self.direct {
+            self.position.finish();
+        }
+        self.size.finish();
+        self.scale.finish();
+        self.opacity.finish();
+        self.clip.finish();
+    }
+
+    /// The box size for content of `content` size: the explicit size where
+    /// one is set, else the content's.
+    pub fn box_target(&self, content: Size<i32, Logical>) -> [f64; 2] {
+        let pick = |explicit: i32, content: i32| {
+            if explicit > 0 { explicit } else { content }
+        };
+        [
+            f64::from(pick(self.explicit_size[0], content.w)),
+            f64::from(pick(self.explicit_size[1], content.h)),
+        ]
+    }
+
+    /// Updates the box target after the content size or the explicit size
+    /// changed.
+    pub fn retarget_size(&mut self, content: Size<i32, Logical>, now: Duration) {
+        let target = self.box_target(content);
+        if target[0] <= 0.0 || target[1] <= 0.0 {
+            return;
+        }
+        self.size.set_target(target, now);
+    }
+
+    /// Sets or removes the clip. Enabling a clip applies its first value
+    /// without motion; removing it is immediate.
+    pub fn set_clip(&mut self, clip: Option<ClipValue>, now: Duration) {
+        match clip {
+            None => self.clip_enabled = false,
+            Some(value) if !self.clip_enabled => {
+                self.clip.set_value(value, now);
+                self.clip.jump(value);
+                self.clip_enabled = true;
+            }
+            Some(value) => self.clip.set_target(value, now),
+        }
+    }
+
+    /// Where the box is drawn now: top-left corner, size before scaling.
+    pub fn current_box(&self, content: Size<i32, Logical>) -> ([f64; 2], [f64; 2]) {
+        let position = self.position.value();
+        let size = if self.size.is_initialized() {
+            self.size.value()
+        } else {
+            [f64::from(content.w), f64::from(content.h)]
+        };
+        (position, size)
+    }
+}
+
+/// How a window got its place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    /// Not placed yet: not shown.
+    None,
+    /// By limen's own fallback placement (`--fallback-placement`).
+    Fallback,
+    /// By a window manager.
+    Wm,
+}
+
+/// A surface of the window manager attached to a window.
+#[derive(Debug, Clone)]
+pub struct Decoration {
+    pub id: u64,
+    pub surface: WlSurface,
+    /// Drawn above the window content (else below).
+    pub above: bool,
+    /// Relative to the top-left corner of the window's content, unscaled.
+    pub offset: Point<i32, Logical>,
+}
 
 /// An xdg toplevel and where it is.
 #[derive(Debug)]
 pub struct ToplevelNode {
     pub id: NodeId,
+    /// Unique, never reused; announced to the window manager.
+    pub identifier: String,
     /// smithay's window wrapper: bounding box, window geometry, popups,
     /// frame callbacks and presentation feedback for the whole surface tree.
     pub window: Window,
-    /// Where the window geometry (as set by the client with
-    /// `xdg_surface.set_window_geometry`) sits on the output. Set by the
-    /// window policy.
-    pub geometry: Rectangle<i32, Logical>,
+    pub props: NodeProps,
+    pub placement: Placement,
+    /// The toplevel has made its initial commit.
+    pub initial_commit: bool,
     /// The toplevel has committed a buffer.
     pub mapped: bool,
+    /// The content size of the latest commit, applied or held back.
+    pub latest_size: Option<Size<i32, Logical>>,
+    /// The last size asked of the client, if any.
+    pub proposed_size: Option<Size<i32, Logical>>,
+    /// What the client said about decorations (`limen_window_v1.decoration_hint`).
+    pub decoration_hint: u32,
+    /// Who draws decorations, as the window manager last said
+    /// (`limen_window_v1.decoration_mode`).
+    pub decoration_mode: Option<u32>,
+    /// Decorations, in creation order.
+    pub decorations: Vec<Decoration>,
 }
 
 impl ToplevelNode {
@@ -55,6 +248,21 @@ impl ToplevelNode {
         self.window.geometry().size
     }
 
+    /// Where the window's content is drawn now, before scaling, rounded to
+    /// whole logical pixels.
+    pub fn geometry(&self) -> Rectangle<i32, Logical> {
+        let (position, size) = self.props.current_box(self.committed_size());
+        Rectangle::new(
+            (position[0].round() as i32, position[1].round() as i32).into(),
+            (size[0].round() as i32, size[1].round() as i32).into(),
+        )
+    }
+
+    /// Shown in frames: placed, mapped and not hidden.
+    pub fn is_visible(&self) -> bool {
+        self.placement != Placement::None && self.mapped && !self.props.hidden
+    }
+
     fn with_role_data<T>(
         &self,
         f: impl FnOnce(&smithay::wayland::shell::xdg::XdgToplevelSurfaceRoleAttributes) -> Option<T>,
@@ -64,4 +272,35 @@ impl ToplevelNode {
             f(&data.lock().unwrap())
         })
     }
+}
+
+/// A surface of the window manager placed on its own.
+#[derive(Debug)]
+pub struct ShellNode {
+    pub id: NodeId,
+    pub surface: WlSurface,
+    pub props: NodeProps,
+    /// The window manager has made its node.
+    pub placed: bool,
+    pub mapped: bool,
+}
+
+impl ShellNode {
+    pub fn is_visible(&self) -> bool {
+        self.placed && self.mapped && !self.props.hidden
+    }
+}
+
+/// A layer-shell surface.
+#[derive(Debug)]
+pub struct LayerNode {
+    pub id: NodeId,
+    pub surface: LayerSurface,
+    /// Where the window manager put it instead of the arrangement.
+    pub position_override: Option<Point<i32, Logical>>,
+    /// Hidden by the window manager.
+    pub hidden: bool,
+    /// The initial configure has been sent.
+    pub configured: bool,
+    pub mapped: bool,
 }

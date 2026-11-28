@@ -37,14 +37,11 @@
 use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
-use smithay::{
-    utils::{Logical, Physical, Rectangle, Size},
-    wayland::compositor::SurfaceData,
-};
+use smithay::wayland::compositor::SurfaceData;
 
 use super::{
     backdrop::{Capture, MAX_SIGMA, Pyramid, highest_step, ladder_steps_between},
-    compose::Quad,
+    compose::{Quad, QuadClip},
 };
 use crate::{
     protocol::materials::{MaterialRegion, SurfaceBackgroundEffect, SurfaceMaterials},
@@ -125,7 +122,7 @@ pub struct GlassRegion {
     /// x, y, width, height.
     pub rect: [f32; 4],
     /// The area drawn: the shape plus one pixel for the antialiased edge,
-    /// clipped to the surface. x0, y0, x1, y1.
+    /// clipped to the surface and to the node's clip. x0, y0, x1, y1.
     pub bounds: [f32; 4],
     /// Clamped corner radii: top left, top right, bottom right, bottom left.
     pub radii: [f32; 4],
@@ -142,8 +139,11 @@ pub struct GlassRegion {
     pub tint: [f32; 4],
     /// Rim light intensity and width.
     pub rim: [f32; 2],
-    /// The surface's opacity (1 until nodes fade).
+    /// The node's opacity: multiplies the coverage.
     pub opacity: f32,
+    /// The node's rounded clip in output pixels, if it clips the surface;
+    /// `bounds` are already cut to its rectangle.
+    pub clip: Option<QuadClip>,
     /// Output pixels per logical pixel.
     pub scale: f32,
     /// Draw an opaque fill of this linear colour instead of glass.
@@ -266,17 +266,32 @@ fn srgb_colour(rgb: [f64; 3]) -> [f32; 3] {
     rgb.map(|c| srgb_to_linear(c.clamp(0.0, 1.0) as f32))
 }
 
+/// Where a surface is drawn, as the compose pass draws it: the material
+/// regions of the surface follow the same mapping.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SurfaceMapping {
+    /// The rectangle the surface covers on the output (x, y, width,
+    /// height), with the node's position, box fitting and scale applied.
+    pub dst: [f32; 4],
+    /// The surface's own size in logical pixels.
+    pub logical: [f64; 2],
+    /// The node's opacity.
+    pub opacity: f32,
+    /// The node's rounded clip, in output pixels, if it clips this surface.
+    pub clip: Option<QuadClip>,
+}
+
 /// The glass of one surface, from its committed material state: first the
 /// `ext-background-effect` blur, then the `limen_materials_v1` regions,
 /// bottom to top.
 ///
-/// `dst` is where the surface lands on the output and `logical` its size in
-/// logical pixels; regions follow the same mapping, so they move and scale
-/// with the surface.
+/// Regions are in surface-local logical pixels and follow the surface's
+/// mapping onto the output: they move, are fitted and scale with it (blur,
+/// radii, refraction and rim scale too), fade with the node's opacity and
+/// are cut by the node's clip, exactly like the surface itself.
 pub fn surface_glass(
     states: &SurfaceData,
-    dst: Rectangle<i32, Physical>,
-    logical: Size<i32, Logical>,
+    mapping: SurfaceMapping,
     high_contrast: bool,
 ) -> Vec<GlassRegion> {
     let regions: Vec<MaterialRegion> = if states.cached_state.has::<SurfaceMaterials>() {
@@ -299,15 +314,32 @@ pub fn surface_glass(
     } else {
         Vec::new()
     };
-    if (regions.is_empty() && effect.is_empty()) || logical.w <= 0 || logical.h <= 0 {
+    let [dx, dy, dw, dh] = mapping.dst;
+    let [lw, lh] = mapping.logical;
+    if (regions.is_empty() && effect.is_empty())
+        || lw <= 0.0
+        || lh <= 0.0
+        || dw <= 0.0
+        || dh <= 0.0
+        || mapping.opacity <= 0.0
+    {
         return Vec::new();
     }
 
-    let sx = dst.size.w as f32 / logical.w as f32;
-    let sy = dst.size.h as f32 / logical.h as f32;
+    let sx = dw / lw as f32;
+    let sy = dh / lh as f32;
     let scale = 0.5 * (sx + sy);
-    let (ox, oy) = (dst.loc.x as f32, dst.loc.y as f32);
-    let clip = [ox, oy, ox + dst.size.w as f32, oy + dst.size.h as f32];
+    let (ox, oy) = (dx, dy);
+    let mut clip = [ox, oy, ox + dw, oy + dh];
+    if let Some(c) = mapping.clip {
+        let [cx, cy, cw, ch] = c.rect;
+        match intersect(clip, [cx, cy, cx + cw, cy + ch]) {
+            Some(r) => clip = r,
+            None => return Vec::new(),
+        }
+    }
+    let opacity = mapping.opacity.min(1.0);
+    let node_clip = mapping.clip;
     let mut out = Vec::new();
     let mut push = |rect: [f32; 4], make: &dyn Fn([f32; 4], [f32; 4]) -> GlassRegion| {
         let shape = [rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]];
@@ -334,7 +366,8 @@ pub fn surface_glass(
             band: 0.0,
             tint: [0.0; 4],
             rim: [0.0; 2],
-            opacity: 1.0,
+            opacity,
+            clip: node_clip,
             scale,
             fill: None,
         });
@@ -380,7 +413,8 @@ pub fn surface_glass(
                 region.rim_light.0.clamp(0.0, 1.0) as f32,
                 region.rim_light.1 as f32 * scale,
             ],
-            opacity: 1.0,
+            opacity,
+            clip: node_clip,
             scale,
             fill,
         });
@@ -500,6 +534,8 @@ struct Instance {
     tint: [f32; 4],
     light: [f32; 4],
     frost: [f32; 4],
+    clip_rect: [f32; 4],
+    clip_radii: [f32; 4],
 }
 
 impl Instance {
@@ -518,6 +554,9 @@ impl Instance {
             tint,
             light: [r.rim[0], r.rim[1], r.opacity, r.top_step() as f32],
             frost: [halo_sigma, halo_mix, bevel_tilt(r.depth, r.band), 0.0],
+            // A width of 0 means no clip.
+            clip_rect: r.clip.map(|c| c.rect).unwrap_or_default(),
+            clip_radii: r.clip.map(|c| c.radii).unwrap_or_default(),
         }
     }
 }
@@ -636,6 +675,8 @@ impl MaterialPass {
                             5 => Float32x4,
                             6 => Float32x4,
                             7 => Float32x4,
+                            8 => Float32x4,
+                            9 => Float32x4,
                         ],
                     })],
                 },
@@ -911,6 +952,7 @@ mod tests {
             tint: [0.0; 4],
             rim: [0.0; 2],
             opacity: 1.0,
+            clip: None,
             scale: 1.0,
             fill: None,
         }

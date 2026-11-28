@@ -2,24 +2,32 @@
 //!
 //! For now the answer is all or nothing: a frame is described by what it
 //! would show (output size, background, and for every surface its buffer
-//! contents, where it lands and which part of the buffer it shows). If that
+//! contents, where it lands, which part of the buffer it shows, its opacity
+//! and clip). If that
 //! description equals the one of the last frame, nothing is painted. Per-region
 //! damage (client damage, moved rectangles) is the next refinement and keeps
 //! this interface: [`Damage::Full`] becomes a list of rectangles.
 
-use smithay::utils::{Logical, Physical, Rectangle};
+use smithay::utils::{Logical, Rectangle};
 
-use super::{import::ImportedFrom, passes::material::GlassRegion};
+use super::{
+    import::ImportedFrom,
+    passes::{compose::QuadClip, material::GlassRegion},
+};
 
 /// One drawn surface, as far as damage is concerned.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DrawnSurface {
     pub contents: ImportedFrom,
-    pub dst: Rectangle<i32, Physical>,
+    /// x, y, width, height in output pixels.
+    pub dst: [f32; 4],
     pub src: Rectangle<f64, Logical>,
-    /// The glass drawn under the surface, if any. Glass reads what is
-    /// behind it, so with per-region damage a change anywhere in a region's
-    /// dependency area (see `passes::material`) must dirty the region.
+    pub opacity: f32,
+    pub clip: Option<QuadClip>,
+    /// The glass drawn under the surface, if any, with the surface's
+    /// opacity and clip applied. Glass reads what is behind it, so with
+    /// per-region damage a change anywhere in a region's dependency area
+    /// (see `passes::material`) must dirty the region.
     pub glass: Vec<GlassRegion>,
 }
 

@@ -6,6 +6,7 @@
 
 pub mod backend;
 pub mod input;
+pub mod motion;
 pub mod protocol;
 pub mod render;
 pub mod scene;
@@ -46,9 +47,15 @@ pub fn run(options: Options, extras: RunExtras) -> anyhow::Result<()> {
         })
         .map_err(|e| anyhow::anyhow!("inserting the signal source: {e}"))?;
 
-    tracing::info!(socket = %state.socket_path.display(), "limen is running");
-    // Tell whoever started us where clients connect; one line, easy to parse.
+    tracing::info!(
+        socket = %state.socket_path.display(),
+        wm_socket = %state.wm_socket_path.display(),
+        "limen is running"
+    );
+    // Tell whoever started us where clients connect; one line each, easy to
+    // parse. The window manager connects to the second socket.
     println!("WAYLAND_DISPLAY={}", state.socket_name);
+    println!("LIMEN_WM_DISPLAY={}", state.wm_socket_name);
 
     event_loop
         .run(None, &mut state, |state| state.after_dispatch())

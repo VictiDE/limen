@@ -4,17 +4,23 @@ use smithay::{
     delegate_xdg_decoration, delegate_xdg_shell,
     desktop::{PopupKind, Window, find_popup_root_surface, get_popup_toplevel_coords},
     reexports::{
-        wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode,
-        wayland_server::protocol::wl_seat,
+        wayland_protocols::xdg::{
+            decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode,
+            shell::server::xdg_toplevel,
+        },
+        wayland_server::protocol::{wl_output, wl_seat},
     },
     utils::Serial,
-    wayland::shell::xdg::{
-        PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
-        decoration::XdgDecorationHandler,
+    wayland::{
+        compositor::add_pre_commit_hook,
+        shell::xdg::{
+            PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
+            decoration::XdgDecorationHandler,
+        },
     },
 };
 
-use crate::{Limen, state::initial_toplevel_states};
+use crate::{Limen, protocol::wm::WindowRequest, state::initial_toplevel_states};
 
 impl XdgShellHandler for Limen {
     fn xdg_shell_state(&mut self) -> &mut XdgShellState {
@@ -22,7 +28,13 @@ impl XdgShellHandler for Limen {
     }
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
-        surface.with_pending_state(initial_toplevel_states);
+        if self.fallback_placement && !self.wm.is_bound() {
+            surface.with_pending_state(initial_toplevel_states);
+        }
+        // A commit with a new size waits for the window manager.
+        add_pre_commit_hook::<Limen, _>(surface.wl_surface(), |state, _, surface| {
+            state.window_pre_commit(surface)
+        });
         self.scene.add_toplevel(Window::new_wayland_window(surface));
         self.windows_changed();
     }
@@ -30,9 +42,78 @@ impl XdgShellHandler for Limen {
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         if let Some(id) = self.scene.node_for_surface(surface.wl_surface()) {
             self.scene.remove(id);
+            if self.input.wm_focus == crate::input::FocusTarget::Window(id) {
+                self.input.wm_focus = crate::input::FocusTarget::None;
+            }
+            self.refresh_keyboard_focus();
             self.windows_changed();
             self.mark_changed();
         }
+    }
+
+    fn move_request(&mut self, surface: ToplevelSurface, _seat: wl_seat::WlSeat, _serial: Serial) {
+        self.toplevel_request(&surface, WindowRequest::Move);
+    }
+
+    fn resize_request(
+        &mut self,
+        surface: ToplevelSurface,
+        _seat: wl_seat::WlSeat,
+        _serial: Serial,
+        edges: xdg_toplevel::ResizeEdge,
+    ) {
+        // xdg edges to limen_window_v1.edges (top 1, bottom 2, left 4, right 8).
+        use xdg_toplevel::ResizeEdge as E;
+        let bits = match edges {
+            E::Top => 1,
+            E::Bottom => 2,
+            E::Left => 4,
+            E::Right => 8,
+            E::TopLeft => 1 | 4,
+            E::TopRight => 1 | 8,
+            E::BottomLeft => 2 | 4,
+            E::BottomRight => 2 | 8,
+            _ => return,
+        };
+        self.toplevel_request(&surface, WindowRequest::Resize(bits));
+    }
+
+    fn maximize_request(&mut self, surface: ToplevelSurface) {
+        self.toplevel_request(&surface, WindowRequest::Maximize);
+        // The configure the protocol requires in reply; the window manager
+        // decides the states.
+        if surface.is_initial_configure_sent() {
+            surface.send_configure();
+        }
+    }
+
+    fn unmaximize_request(&mut self, surface: ToplevelSurface) {
+        self.toplevel_request(&surface, WindowRequest::Unmaximize);
+        if surface.is_initial_configure_sent() {
+            surface.send_configure();
+        }
+    }
+
+    fn fullscreen_request(
+        &mut self,
+        surface: ToplevelSurface,
+        _output: Option<wl_output::WlOutput>,
+    ) {
+        self.toplevel_request(&surface, WindowRequest::Fullscreen);
+        if surface.is_initial_configure_sent() {
+            surface.send_configure();
+        }
+    }
+
+    fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
+        self.toplevel_request(&surface, WindowRequest::ExitFullscreen);
+        if surface.is_initial_configure_sent() {
+            surface.send_configure();
+        }
+    }
+
+    fn minimize_request(&mut self, surface: ToplevelSurface) {
+        self.toplevel_request(&surface, WindowRequest::Minimize);
     }
 
     fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
@@ -70,6 +151,12 @@ impl XdgShellHandler for Limen {
 }
 
 impl Limen {
+    fn toplevel_request(&mut self, surface: &ToplevelSurface, request: WindowRequest) {
+        if let Some(id) = self.scene.node_for_surface(surface.wl_surface()) {
+            self.wm_window_request(id, request);
+        }
+    }
+
     /// Keeps a popup inside the output, relative to its parent's window
     /// geometry.
     fn unconstrain_popup(&self, popup: &PopupSurface) {
@@ -86,29 +173,45 @@ impl Limen {
         };
         let mut target = self.scene.output_area;
         target.loc -= get_popup_toplevel_coords(&kind);
-        target.loc -= node.geometry.loc;
+        target.loc -= node.geometry().loc;
         popup.with_pending_state(|state| {
             state.geometry = state.positioner.get_unconstrained_geometry(target);
         });
     }
 }
 
-/// Decorations are drawn by the window manager (server side), always.
+/// xdg-decoration: what the client prefers goes to the window manager as a
+/// hint; the window manager decides the mode (`set_decoration_mode`).
+/// Without a window manager, limen asks for server-side decorations.
 impl XdgDecorationHandler for Limen {
     fn new_decoration(&mut self, toplevel: ToplevelSurface) {
-        toplevel
-            .with_pending_state(|state| state.decoration_mode = Some(DecorationMode::ServerSide));
-        if toplevel.is_initial_configure_sent() {
-            toplevel.send_pending_configure();
-        }
+        self.decoration_hint(&toplevel, 3);
     }
 
-    fn request_mode(&mut self, toplevel: ToplevelSurface, _mode: DecorationMode) {
-        self.new_decoration(toplevel);
+    fn request_mode(&mut self, toplevel: ToplevelSurface, mode: DecorationMode) {
+        let hint = match mode {
+            DecorationMode::ClientSide => 1,
+            DecorationMode::ServerSide => 2,
+            _ => 3,
+        };
+        self.decoration_hint(&toplevel, hint);
     }
 
     fn unset_mode(&mut self, toplevel: ToplevelSurface) {
-        self.new_decoration(toplevel);
+        self.decoration_hint(&toplevel, 3);
+    }
+}
+
+impl Limen {
+    fn decoration_hint(&mut self, toplevel: &ToplevelSurface, hint: u32) {
+        let Some(id) = self.scene.node_for_surface(toplevel.wl_surface()) else {
+            return;
+        };
+        self.scene.node_mut(id).unwrap().decoration_hint = hint;
+        self.apply_decoration_mode(id);
+        if toplevel.is_initial_configure_sent() {
+            toplevel.send_pending_configure();
+        }
     }
 }
 

@@ -1,25 +1,75 @@
-//! Stacking order and surface positions for the output.
+//! Stacking order and what is drawn where.
+//!
+//! The scene keeps windows and shell surfaces in one stacking order and
+//! layer surfaces by layer. [`Scene::visible_surfaces`] turns it into the
+//! list of surfaces of one frame, back to front: background and bottom
+//! layers, the nodes, top and overlay layers. Each surface comes with the
+//! rectangle it covers on screen (position, box fitting and scale applied),
+//! its opacity and its clip.
+
+use std::time::Duration;
 
 use smithay::{
     backend::renderer::utils::RendererSurfaceStateUserData,
-    desktop::{PopupManager, Window},
+    desktop::{LayerSurface, PopupManager, Window, layer_map_for_output},
+    output::Output,
     reexports::wayland_server::{DisplayHandle, protocol::wl_surface::WlSurface},
-    utils::{Logical, Point, Rectangle},
-    wayland::compositor::{
-        Cacheable, SurfaceAttributes, SurfaceData, TraversalAction, add_pre_commit_hook,
-        with_states, with_surface_tree_upward,
+    utils::{Logical, Point, Rectangle, Size},
+    wayland::{
+        compositor::{
+            Cacheable, SurfaceAttributes, SurfaceData, TraversalAction, add_pre_commit_hook,
+            with_states, with_surface_tree_upward,
+        },
+        shell::wlr_layer::Layer,
     },
 };
 
-use super::node::{NodeId, ToplevelNode};
+use super::node::{
+    ClipValue, Decoration, LayerNode, NodeId, NodeProps, Placement, ShellNode, ToplevelNode,
+};
 use crate::Limen;
 
-/// One surface to draw, with the position of its top-left corner on the
-/// output.
+/// What a drawn surface belongs to, for input routing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Owner {
+    /// A window's content, its subsurfaces and popups.
+    Window(NodeId),
+    /// A decoration of the window.
+    Decoration(NodeId),
+    Shell(NodeId),
+    Layer(NodeId),
+}
+
+/// A rounded rectangle in global logical coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SceneClip {
+    /// x, y, width, height.
+    pub rect: [f64; 4],
+    /// top-left, top-right, bottom-right, bottom-left.
+    pub radii: [f64; 4],
+}
+
+/// One surface to draw.
 #[derive(Debug, Clone)]
 pub struct SceneSurface {
     pub surface: WlSurface,
-    pub location: Point<i32, Logical>,
+    /// The rectangle the surface covers, global logical coordinates: x, y,
+    /// width, height.
+    pub dst: [f64; 4],
+    /// The surface's own size in logical pixels (before fitting and scale).
+    pub logical_size: [f64; 2],
+    pub opacity: f32,
+    pub clip: Option<SceneClip>,
+    pub owner: Owner,
+}
+
+/// A node's box as drawn, for tests and logs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NodeBox {
+    pub id: NodeId,
+    /// x, y, width, height on screen (scale applied).
+    pub rect: [f64; 4],
+    pub opacity: f64,
 }
 
 /// The sum of the `wl_surface.offset` (or `attach` dx/dy) a surface has
@@ -69,97 +119,592 @@ pub fn track_surface_offset(surface: &WlSurface) {
     });
 }
 
-/// The toplevels of one output, bottom to top.
+/// Maps a node's local coordinates (relative to its content's top-left
+/// corner, unscaled) to the screen.
+#[derive(Debug, Clone, Copy)]
+struct NodeTransform {
+    origin: [f64; 2],
+    /// Box fitting times scale, per axis.
+    factor: [f64; 2],
+    opacity: f32,
+}
+
+impl NodeTransform {
+    fn identity(origin: Point<i32, Logical>) -> Self {
+        Self {
+            origin: [f64::from(origin.x), f64::from(origin.y)],
+            factor: [1.0, 1.0],
+            opacity: 1.0,
+        }
+    }
+
+    fn rect(&self, location: Point<i32, Logical>, size: Size<i32, Logical>) -> [f64; 4] {
+        [
+            self.origin[0] + f64::from(location.x) * self.factor[0],
+            self.origin[1] + f64::from(location.y) * self.factor[1],
+            f64::from(size.w) * self.factor[0],
+            f64::from(size.h) * self.factor[1],
+        ]
+    }
+}
+
+/// Clamps the radii of a clip so that adjacent radii fit the side between
+/// them (as CSS does: all radii shrink by one factor).
+pub fn clamp_radii(width: f64, height: f64, radii: [f64; 4]) -> [f64; 4] {
+    let [tl, tr, br, bl] = radii;
+    let mut factor: f64 = 1.0;
+    for (sum, side) in [
+        (tl + tr, width),
+        (bl + br, width),
+        (tl + bl, height),
+        (tr + br, height),
+    ] {
+        if sum > side && sum > 0.0 {
+            factor = factor.min(side / sum);
+        }
+    }
+    radii.map(|r| (r * factor).max(0.0))
+}
+
+/// Windows, shell surfaces and layer surfaces of the one output.
 #[derive(Debug)]
 pub struct Scene {
-    nodes: Vec<ToplevelNode>,
+    windows: Vec<ToplevelNode>,
+    shells: Vec<ShellNode>,
+    layers: Vec<LayerNode>,
+    /// Windows and shell surfaces, bottom to top.
+    stacking: Vec<NodeId>,
     next_id: u64,
+    next_decoration: u64,
+    output: Output,
     /// The output's area in the global space.
     pub output_area: Rectangle<i32, Logical>,
 }
 
 impl Scene {
-    pub fn new(output_area: Rectangle<i32, Logical>) -> Self {
+    pub fn new(output: Output, output_area: Rectangle<i32, Logical>) -> Self {
         Self {
-            nodes: Vec::new(),
+            windows: Vec::new(),
+            shells: Vec::new(),
+            layers: Vec::new(),
+            stacking: Vec::new(),
             next_id: 1,
+            next_decoration: 1,
+            output,
             output_area,
         }
     }
 
-    /// Adds a toplevel on top of the stack, unmapped and without a place yet.
-    pub fn add_toplevel(&mut self, window: Window) -> NodeId {
+    fn take_id(&mut self) -> NodeId {
         let id = NodeId(self.next_id);
         self.next_id += 1;
-        self.nodes.push(ToplevelNode {
+        id
+    }
+
+    /// Adds a toplevel on top of the stack, unmapped and without a place yet.
+    pub fn add_toplevel(&mut self, window: Window) -> NodeId {
+        let id = self.take_id();
+        self.windows.push(ToplevelNode {
             id,
+            identifier: format!("limen-window-{}", id.0),
             window,
-            geometry: Rectangle::default(),
+            props: NodeProps::new(),
+            placement: Placement::None,
+            initial_commit: false,
             mapped: false,
+            latest_size: None,
+            proposed_size: None,
+            decoration_hint: 0,
+            decoration_mode: None,
+            decorations: Vec::new(),
         });
+        self.stacking.push(id);
         id
     }
 
     pub fn remove(&mut self, id: NodeId) -> Option<ToplevelNode> {
-        let index = self.nodes.iter().position(|n| n.id == id)?;
-        Some(self.nodes.remove(index))
+        let index = self.windows.iter().position(|n| n.id == id)?;
+        self.stacking.retain(|s| *s != id);
+        Some(self.windows.remove(index))
     }
 
-    /// Toplevels bottom to top.
+    /// Toplevels in creation order.
     pub fn toplevels(&self) -> impl Iterator<Item = &ToplevelNode> {
-        self.nodes.iter()
+        self.windows.iter()
+    }
+
+    pub fn toplevels_mut(&mut self) -> impl Iterator<Item = &mut ToplevelNode> {
+        self.windows.iter_mut()
     }
 
     pub fn node(&self, id: NodeId) -> Option<&ToplevelNode> {
-        self.nodes.iter().find(|n| n.id == id)
+        self.windows.iter().find(|n| n.id == id)
     }
 
     pub fn node_mut(&mut self, id: NodeId) -> Option<&mut ToplevelNode> {
-        self.nodes.iter_mut().find(|n| n.id == id)
+        self.windows.iter_mut().find(|n| n.id == id)
     }
 
     /// The node whose toplevel surface is `surface`.
     pub fn node_for_surface(&self, surface: &WlSurface) -> Option<NodeId> {
-        self.nodes
+        self.windows
             .iter()
             .find(|n| n.wl_surface() == surface)
             .map(|n| n.id)
     }
 
-    /// Every surface to draw, back to front: each mapped toplevel with its
-    /// subsurfaces, then its popups, in stacking order.
+    /// Adds a shell surface on top of the stack, not shown until it has a
+    /// node.
+    pub fn add_shell(&mut self, surface: WlSurface) -> NodeId {
+        let id = self.take_id();
+        self.shells.push(ShellNode {
+            id,
+            surface,
+            props: NodeProps::new(),
+            placed: false,
+            mapped: false,
+        });
+        self.stacking.push(id);
+        id
+    }
+
+    pub fn remove_shell(&mut self, id: NodeId) {
+        self.shells.retain(|s| s.id != id);
+        self.stacking.retain(|s| *s != id);
+    }
+
+    pub fn shells(&self) -> impl Iterator<Item = &ShellNode> {
+        self.shells.iter()
+    }
+
+    pub fn shell(&self, id: NodeId) -> Option<&ShellNode> {
+        self.shells.iter().find(|n| n.id == id)
+    }
+
+    pub fn shell_mut(&mut self, id: NodeId) -> Option<&mut ShellNode> {
+        self.shells.iter_mut().find(|n| n.id == id)
+    }
+
+    pub fn shell_for_surface(&self, surface: &WlSurface) -> Option<NodeId> {
+        self.shells
+            .iter()
+            .find(|n| &n.surface == surface)
+            .map(|n| n.id)
+    }
+
+    /// The placement properties of a window or shell surface.
+    pub fn props_mut(&mut self, id: NodeId) -> Option<&mut NodeProps> {
+        if let Some(window) = self.windows.iter_mut().find(|n| n.id == id) {
+            return Some(&mut window.props);
+        }
+        self.shells
+            .iter_mut()
+            .find(|n| n.id == id)
+            .map(|n| &mut n.props)
+    }
+
+    pub fn props(&self, id: NodeId) -> Option<&NodeProps> {
+        if let Some(window) = self.node(id) {
+            return Some(&window.props);
+        }
+        self.shell(id).map(|n| &n.props)
+    }
+
+    /// The content size of a window or shell surface.
+    pub fn content_size(&self, id: NodeId) -> Size<i32, Logical> {
+        if let Some(window) = self.node(id) {
+            return window.committed_size();
+        }
+        self.shell(id)
+            .map(|s| surface_size(&s.surface))
+            .unwrap_or_default()
+    }
+
+    /// Attaches a decoration surface to a window; returns its id.
+    pub fn add_decoration(&mut self, window: NodeId, surface: WlSurface, above: bool) -> u64 {
+        let id = self.next_decoration;
+        self.next_decoration += 1;
+        if let Some(node) = self.node_mut(window) {
+            node.decorations.push(Decoration {
+                id,
+                surface,
+                above,
+                offset: Point::default(),
+            });
+        }
+        id
+    }
+
+    pub fn remove_decoration(&mut self, id: u64) {
+        for window in &mut self.windows {
+            window.decorations.retain(|d| d.id != id);
+        }
+    }
+
+    pub fn decoration_mut(&mut self, id: u64) -> Option<&mut Decoration> {
+        self.windows
+            .iter_mut()
+            .flat_map(|w| w.decorations.iter_mut())
+            .find(|d| d.id == id)
+    }
+
+    /// The window a decoration surface belongs to.
+    pub fn decoration_for_surface(&self, surface: &WlSurface) -> Option<(NodeId, u64)> {
+        self.windows.iter().find_map(|w| {
+            w.decorations
+                .iter()
+                .find(|d| &d.surface == surface)
+                .map(|d| (w.id, d.id))
+        })
+    }
+
+    // Stacking.
+
+    /// Windows and shell surfaces, bottom to top.
+    pub fn stacking(&self) -> &[NodeId] {
+        &self.stacking
+    }
+
+    pub fn place_top(&mut self, id: NodeId) {
+        if self.stacking.contains(&id) {
+            self.stacking.retain(|s| *s != id);
+            self.stacking.push(id);
+        }
+    }
+
+    pub fn place_bottom(&mut self, id: NodeId) {
+        if self.stacking.contains(&id) {
+            self.stacking.retain(|s| *s != id);
+            self.stacking.insert(0, id);
+        }
+    }
+
+    /// Places `id` directly above (`above`) or below `other`.
+    pub fn place_next_to(&mut self, id: NodeId, other: NodeId, above: bool) {
+        if id == other || !self.stacking.contains(&id) || !self.stacking.contains(&other) {
+            return;
+        }
+        self.stacking.retain(|s| *s != id);
+        let index = self.stacking.iter().position(|s| *s == other).unwrap();
+        self.stacking
+            .insert(if above { index + 1 } else { index }, id);
+    }
+
+    // Layers.
+
+    pub fn add_layer(&mut self, surface: LayerSurface) -> NodeId {
+        let id = self.take_id();
+        self.layers.push(LayerNode {
+            id,
+            surface,
+            position_override: None,
+            hidden: false,
+            configured: false,
+            mapped: false,
+        });
+        id
+    }
+
+    pub fn remove_layer(&mut self, id: NodeId) -> Option<LayerNode> {
+        let index = self.layers.iter().position(|l| l.id == id)?;
+        Some(self.layers.remove(index))
+    }
+
+    pub fn layers(&self) -> impl DoubleEndedIterator<Item = &LayerNode> {
+        self.layers.iter()
+    }
+
+    pub fn layer(&self, id: NodeId) -> Option<&LayerNode> {
+        self.layers.iter().find(|l| l.id == id)
+    }
+
+    pub fn layer_mut(&mut self, id: NodeId) -> Option<&mut LayerNode> {
+        self.layers.iter_mut().find(|l| l.id == id)
+    }
+
+    pub fn layer_for_surface(&self, surface: &WlSurface) -> Option<NodeId> {
+        self.layers
+            .iter()
+            .find(|l| l.surface.wl_surface() == surface)
+            .map(|l| l.id)
+    }
+
+    /// Where a layer surface is, in global coordinates: the arrangement or
+    /// the window manager's override, and the size it was given (or its
+    /// buffer's, once it has one).
+    pub fn layer_geometry(&self, layer: &LayerNode) -> Rectangle<i32, Logical> {
+        let map = layer_map_for_output(&self.output);
+        let arranged = map
+            .layer_geometry(&layer.surface)
+            .map(|g| g.loc - layer.surface.bbox().loc)
+            .unwrap_or_default();
+        drop(map);
+        let location = layer
+            .position_override
+            .unwrap_or(self.output_area.loc + arranged);
+        let mut size = layer
+            .surface
+            .layer_surface()
+            .with_pending_state(|state| state.size)
+            .unwrap_or_default();
+        if layer.mapped {
+            let committed = surface_size(layer.surface.wl_surface());
+            if committed.w > 0 && committed.h > 0 {
+                size = committed;
+            }
+        }
+        Rectangle::new(location, size)
+    }
+
+    /// The part of the output not reserved by exclusive zones.
+    pub fn usable_area(&self) -> Rectangle<i32, Logical> {
+        let mut zone = layer_map_for_output(&self.output).non_exclusive_zone();
+        zone.loc += self.output_area.loc;
+        zone
+    }
+
+    // Motion.
+
+    /// Advances every node's motion to `now`; returns whether anything still
+    /// moves.
+    pub fn advance(&mut self, now: Duration) -> bool {
+        let mut moving = false;
+        for window in &mut self.windows {
+            moving |= window.props.advance(now);
+        }
+        for shell in &mut self.shells {
+            moving |= shell.props.advance(now);
+        }
+        moving
+    }
+
+    /// Whether any visible node is moving.
+    pub fn is_moving(&self) -> bool {
+        self.windows.iter().any(|w| w.props.is_moving())
+            || self.shells.iter().any(|s| s.props.is_moving())
+    }
+
+    // Drawing.
+
+    fn transform(props: &NodeProps, content: Size<i32, Logical>) -> NodeTransform {
+        let (position, size) = props.current_box(content);
+        let scale = props.scale.value()[0];
+        let fit = |b: f64, c: i32| if c > 0 { b / f64::from(c) } else { 1.0 };
+        NodeTransform {
+            origin: [position[0].round(), position[1].round()],
+            factor: [
+                fit(size[0], content.w) * scale,
+                fit(size[1], content.h) * scale,
+            ],
+            opacity: props.opacity.value()[0].clamp(0.0, 1.0) as f32,
+        }
+    }
+
+    fn clip(props: &NodeProps, transform: &NodeTransform) -> Option<SceneClip> {
+        if !props.clip_enabled {
+            return None;
+        }
+        let [x, y, w, h, tl, tr, br, bl]: ClipValue = props.clip.value();
+        if w <= 0.0 || h <= 0.0 {
+            return None;
+        }
+        let scale = props.scale.value()[0];
+        let radii = clamp_radii(w, h, [tl, tr, br, bl]).map(|r| r * scale);
+        Some(SceneClip {
+            rect: [
+                transform.origin[0] + x * scale,
+                transform.origin[1] + y * scale,
+                w * scale,
+                h * scale,
+            ],
+            radii,
+        })
+    }
+
+    fn push_window(&self, out: &mut Vec<SceneSurface>, node: &ToplevelNode) {
+        let content = node.committed_size();
+        let transform = Self::transform(&node.props, content);
+        let clip = Self::clip(&node.props, &transform);
+        let owner = Owner::Window(node.id);
+        let decoration = Owner::Decoration(node.id);
+        for d in node.decorations.iter().filter(|d| !d.above) {
+            push_surface_tree(out, &d.surface, d.offset, &transform, None, decoration);
+        }
+        // The window geometry's corner is the content's corner; the surface
+        // origin is that far up and left of it.
+        let window_geometry = node.window.geometry();
+        let origin = Point::default() - window_geometry.loc;
+        push_surface_tree(out, node.wl_surface(), origin, &transform, clip, owner);
+        for d in node.decorations.iter().filter(|d| d.above) {
+            push_surface_tree(out, &d.surface, d.offset, &transform, None, decoration);
+        }
+        for (popup, popup_offset) in PopupManager::popups_for_surface(node.wl_surface()) {
+            let popup_origin = popup_offset - popup.geometry().loc;
+            push_surface_tree(
+                out,
+                popup.wl_surface(),
+                popup_origin,
+                &transform,
+                None,
+                owner,
+            );
+        }
+    }
+
+    fn push_layers(&self, out: &mut Vec<SceneSurface>, layer: Layer) {
+        for node in self
+            .layers
+            .iter()
+            .filter(|l| l.mapped && !l.hidden && l.surface.layer() == layer)
+        {
+            let geometry = self.layer_geometry(node);
+            let transform = NodeTransform::identity(geometry.loc);
+            let owner = Owner::Layer(node.id);
+            let surface = node.surface.wl_surface();
+            push_surface_tree(out, surface, Point::default(), &transform, None, owner);
+            for (popup, popup_offset) in PopupManager::popups_for_surface(surface) {
+                let popup_origin = popup_offset - popup.geometry().loc;
+                push_surface_tree(
+                    out,
+                    popup.wl_surface(),
+                    popup_origin,
+                    &transform,
+                    None,
+                    owner,
+                );
+            }
+        }
+    }
+
+    /// Every surface to draw, back to front.
     pub fn visible_surfaces(&self) -> Vec<SceneSurface> {
         let mut out = Vec::new();
-        for node in self.nodes.iter().filter(|n| n.mapped) {
-            let window_geometry = node.window.geometry();
-            // The window geometry's corner goes to node.geometry.loc; the
-            // surface origin is that far up and left of it.
-            let origin = node.geometry.loc - window_geometry.loc;
-            push_surface_tree(&mut out, node.wl_surface(), origin);
-            for (popup, popup_offset) in PopupManager::popups_for_surface(node.wl_surface()) {
-                let popup_origin = node.geometry.loc + popup_offset - popup.geometry().loc;
-                push_surface_tree(&mut out, popup.wl_surface(), popup_origin);
+        self.push_layers(&mut out, Layer::Background);
+        self.push_layers(&mut out, Layer::Bottom);
+        for id in &self.stacking {
+            if let Some(node) = self.node(*id) {
+                if node.is_visible() {
+                    self.push_window(&mut out, node);
+                }
+            } else if let Some(shell) = self.shell(*id)
+                && shell.is_visible()
+            {
+                let content = surface_size(&shell.surface);
+                let transform = Self::transform(&shell.props, content);
+                let clip = Self::clip(&shell.props, &transform);
+                let owner = Owner::Shell(shell.id);
+                push_surface_tree(
+                    &mut out,
+                    &shell.surface,
+                    Point::default(),
+                    &transform,
+                    clip,
+                    owner,
+                );
             }
+        }
+        self.push_layers(&mut out, Layer::Top);
+        self.push_layers(&mut out, Layer::Overlay);
+        out
+    }
+
+    /// The boxes of the visible nodes, bottom to top, as drawn now.
+    pub fn node_boxes(&self) -> Vec<NodeBox> {
+        let mut out = Vec::new();
+        for id in &self.stacking {
+            let (props, content) = if let Some(node) = self.node(*id) {
+                if !node.is_visible() {
+                    continue;
+                }
+                (&node.props, node.committed_size())
+            } else if let Some(shell) = self.shell(*id) {
+                if !shell.is_visible() {
+                    continue;
+                }
+                (&shell.props, surface_size(&shell.surface))
+            } else {
+                continue;
+            };
+            let (position, size) = props.current_box(content);
+            let scale = props.scale.value()[0];
+            out.push(NodeBox {
+                id: *id,
+                rect: [
+                    position[0].round(),
+                    position[1].round(),
+                    size[0] * scale,
+                    size[1] * scale,
+                ],
+                opacity: props.opacity.value()[0],
+            });
         }
         out
     }
+
+    /// The topmost surface at `point` (global coordinates) and the point in
+    /// that surface's local coordinates. Input regions are not looked at yet:
+    /// a surface takes input wherever it is drawn (inside its clip).
+    pub fn surface_under(
+        &self,
+        point: Point<f64, Logical>,
+    ) -> Option<(SceneSurface, Point<f64, Logical>)> {
+        let surfaces = self.visible_surfaces();
+        surfaces.into_iter().rev().find_map(|s| {
+            let [x, y, w, h] = s.dst;
+            let inside = point.x >= x && point.y >= y && point.x < x + w && point.y < y + h;
+            let in_clip = s.clip.is_none_or(|c| {
+                let [cx, cy, cw, ch] = c.rect;
+                point.x >= cx && point.y >= cy && point.x < cx + cw && point.y < cy + ch
+            });
+            if !inside || !in_clip || w <= 0.0 || h <= 0.0 {
+                return None;
+            }
+            let local = Point::from((
+                (point.x - x) * s.logical_size[0] / w,
+                (point.y - y) * s.logical_size[1] / h,
+            ));
+            Some((s, local))
+        })
+    }
+}
+
+/// The logical size of a surface's current buffer (zero without one).
+pub fn surface_size(surface: &WlSurface) -> Size<i32, Logical> {
+    with_states(surface, |states| {
+        states
+            .data_map
+            .get::<RendererSurfaceStateUserData>()
+            .and_then(|s| s.lock().unwrap().view().map(|v| v.dst))
+            .unwrap_or_default()
+    })
 }
 
 /// Appends `root` and its subsurfaces in drawing order. Surfaces without a
 /// buffer are skipped together with their children.
-fn push_surface_tree(out: &mut Vec<SceneSurface>, root: &WlSurface, origin: Point<i32, Logical>) {
+fn push_surface_tree(
+    out: &mut Vec<SceneSurface>,
+    root: &WlSurface,
+    origin: Point<i32, Logical>,
+    transform: &NodeTransform,
+    clip: Option<SceneClip>,
+    owner: Owner,
+) {
     with_surface_tree_upward(
         root,
         origin,
         |_, states, location| match surface_location(states, *location) {
-            Some(location) => TraversalAction::DoChildren(location),
+            Some((location, _)) => TraversalAction::DoChildren(location),
             None => TraversalAction::SkipChildren,
         },
         |surface, states, location| {
-            if let Some(location) = surface_location(states, *location) {
+            if let Some((location, size)) = surface_location(states, *location) {
                 out.push(SceneSurface {
                     surface: surface.clone(),
-                    location,
+                    dst: transform.rect(location, size),
+                    logical_size: [f64::from(size.w), f64::from(size.h)],
+                    opacity: transform.opacity,
+                    clip,
+                    owner,
                 });
             }
         },
@@ -167,12 +712,12 @@ fn push_surface_tree(out: &mut Vec<SceneSurface>, root: &WlSurface, origin: Poin
     );
 }
 
-/// Where a surface lands, given where its parent's origin is; `None` if it
-/// has nothing to show.
+/// Where a surface lands (given where its parent's origin is) and its size;
+/// `None` if it has nothing to show.
 fn surface_location(
     states: &SurfaceData,
     parent: Point<i32, Logical>,
-) -> Option<Point<i32, Logical>> {
+) -> Option<(Point<i32, Logical>, Size<i32, Logical>)> {
     let view = states
         .data_map
         .get::<RendererSurfaceStateUserData>()?
@@ -183,5 +728,23 @@ fn surface_location(
     if states.role == Some("subsurface") {
         location += states.cached_state.get::<SurfaceOffset>().current().total;
     }
-    Some(location)
+    Some((location, view.dst))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn radii_shrink_to_fit_their_sides() {
+        assert_eq!(clamp_radii(100.0, 100.0, [10.0; 4]), [10.0; 4]);
+        assert_eq!(
+            clamp_radii(100.0, 40.0, [30.0, 30.0, 30.0, 30.0]),
+            [20.0; 4]
+        );
+        assert_eq!(
+            clamp_radii(100.0, 100.0, [80.0, 80.0, 0.0, 0.0]),
+            [50.0, 50.0, 0.0, 0.0]
+        );
+    }
 }

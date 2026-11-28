@@ -36,6 +36,7 @@ limen-protocols = { path = "../limen-protocols", features = ["server"] }
 # Used by tools/stub-client only.
 wayland-client = "0.31.15"
 wayland-protocols = { version = "0.32.13", features = ["client"] }
+wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 rustix = { version = "1", features = ["fs", "event"] }
 signal-hook = "0.3"
 
@@ -47,3 +48,5 @@ limen-protocols = { path = "../limen-protocols", features = ["client"] }
 
 [dev-dependencies]
 rustix = { version = "1", features = ["process"] }
+# The in-test window manager speaks the protocol from the client side.
+limen-protocols = { path = "../limen-protocols", features = ["client"] }

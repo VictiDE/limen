@@ -1,4 +1,5 @@
-//! Windows: placement, pictures, blending, subsurfaces, popups.
+//! Windows without a window manager, placed by `--fallback-placement`:
+//! placement, pictures, blending, subsurfaces, popups.
 
 use limen::{
     render::color::{linear_to_srgb, srgb_to_linear},
@@ -28,7 +29,7 @@ fn centre(r: Rectangle<i32, Logical>) -> (u32, u32) {
 /// where the scene says they are.
 #[test]
 fn two_windows_side_by_side() {
-    let mut compositor = Compositor::start("two-windows");
+    let mut compositor = Compositor::start_fallback("two-windows");
     let client = compositor.spawn_client(&["--window", "red=ff0000", "--window", "blue=0000ff"]);
     compositor.wait_for_windows(&["red", "blue"]);
 
@@ -91,7 +92,7 @@ fn wait_for_lines(client: &mut crate::harness::ChildProcess, lines: &[&str]) {
 /// A translucent window is blended with the background in linear light.
 #[test]
 fn translucent_window_blends_in_linear_light() {
-    let mut compositor = Compositor::start("translucent");
+    let mut compositor = Compositor::start_fallback("translucent");
     // White at alpha 0x80, through an Argb8888 buffer.
     compositor.spawn_client(&["--window", "glass=80ffffff"]);
     compositor.wait_for_windows(&["glass"]);
@@ -119,7 +120,7 @@ fn translucent_window_blends_in_linear_light() {
 /// its positioner's place relative to the parent's window geometry.
 #[test]
 fn subsurface_and_popup() {
-    let mut compositor = Compositor::start("subsurface-popup");
+    let mut compositor = Compositor::start_fallback("subsurface-popup");
     let client = compositor.spawn_client(&[
         "--window",
         "main=ff0000",
@@ -156,7 +157,7 @@ fn subsurface_and_popup() {
 /// When a window closes, the placement gives its column to the others.
 #[test]
 fn closing_a_window_gives_its_column_back() {
-    let mut compositor = Compositor::start("close");
+    let mut compositor = Compositor::start_fallback("close");
     compositor.spawn_client(&["--window", "left=ff0000", "--window", "right=0000ff"]);
     compositor.wait_for_windows(&["left", "right"]);
 

@@ -1,0 +1,285 @@
+//! Changes that apply together with one frame.
+//!
+//! The window manager's requests inside an update are recorded here, not
+//! applied. `update_finish` applies the whole transaction at once, between
+//! two frames, so no frame ever shows part of an update. Motion parameters
+//! apply first, so that they govern the target changes of the same update
+//! whatever the order of the requests; everything else applies in request
+//! order (which matters only for stacking and for repeated requests).
+
+use smithay::{
+    reexports::wayland_protocols::xdg::{
+        decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode,
+        shell::server::xdg_toplevel,
+    },
+    utils::{Logical, Point},
+};
+
+use super::{NodeId, Placement, node::ClipValue};
+use crate::{Limen, input::FocusTarget, motion::Motion};
+
+/// One change requested by the window manager.
+#[derive(Debug, Clone)]
+pub enum Op {
+    /// The window manager made a node for a window or shell surface.
+    NodeCreated(NodeId),
+    Position(NodeId, [f64; 2]),
+    Size(NodeId, [i32; 2]),
+    Scale(NodeId, f64),
+    Opacity(NodeId, f64),
+    Clip(NodeId, Option<ClipValue>),
+    Show(NodeId),
+    Hide(NodeId),
+    PlaceTop(NodeId),
+    PlaceBottom(NodeId),
+    PlaceAbove(NodeId, NodeId),
+    PlaceBelow(NodeId, NodeId),
+    Motion(NodeId, u32, Motion),
+    BeginDirect(NodeId),
+    DirectPosition(NodeId, [f64; 2]),
+    EndDirect(NodeId, [f64; 2]),
+    ProposeSize(NodeId, [i32; 2]),
+    States(NodeId, u32),
+    DecorationMode(NodeId, u32),
+    Close(NodeId),
+    DecorationOffset(u64, Point<i32, Logical>),
+    LayerPosition(NodeId, Option<Point<i32, Logical>>),
+    LayerHidden(NodeId, bool),
+    Focus(FocusTarget),
+    KeyBindingEnabled(u64, bool),
+    PointerBindingEnabled(u64, bool),
+    StartPointerOp,
+    EndPointerOp,
+}
+
+/// The requests of one update, in order.
+#[derive(Debug, Default)]
+pub struct Transaction {
+    pub ops: Vec<Op>,
+}
+
+impl Transaction {
+    pub fn push(&mut self, op: Op) {
+        self.ops.push(op);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+}
+
+/// What applying a transaction produced for the window manager.
+#[derive(Debug, Default)]
+pub struct Applied {
+    /// Nodes that entered direct mode, with the position they stopped at.
+    pub direct_started: Vec<(NodeId, [f64; 2])>,
+    pub key_bindings: Vec<(u64, bool)>,
+    pub pointer_bindings: Vec<(u64, bool)>,
+    pub pointer_op: Option<bool>,
+}
+
+/// xdg_toplevel states from `limen_window_v1.states`.
+fn xdg_states(states: u32) -> Vec<xdg_toplevel::State> {
+    use xdg_toplevel::State;
+    [
+        (1, State::Maximized),
+        (2, State::Fullscreen),
+        (4, State::Resizing),
+        (8, State::TiledLeft),
+        (16, State::TiledRight),
+        (32, State::TiledTop),
+        (64, State::TiledBottom),
+    ]
+    .into_iter()
+    .filter(|(bit, _)| states & bit != 0)
+    .map(|(_, state)| state)
+    .collect()
+}
+
+impl Limen {
+    /// Applies a transaction at the current motion time. Configures that the
+    /// changes need are sent, unless the window's initial configure is still
+    /// held (the hold sends it).
+    pub(crate) fn apply_transaction(&mut self, transaction: Transaction) -> Applied {
+        let now = self.backend.now();
+        // Everything moves from where it is now.
+        self.scene.advance(now);
+        let mut applied = Applied::default();
+        let mut configure = Vec::new();
+        let mut focus = None;
+
+        for op in &transaction.ops {
+            if let Op::Motion(id, properties, motion) = op
+                && let Some(props) = self.scene.props_mut(*id)
+            {
+                props.set_motion(*properties, *motion);
+            }
+        }
+
+        for op in transaction.ops {
+            match op {
+                Op::Motion(..) => {}
+                Op::NodeCreated(id) => {
+                    if let Some(node) = self.scene.node_mut(id) {
+                        let was = node.placement;
+                        node.placement = Placement::Wm;
+                        if was == Placement::None {
+                            self.scene.place_top(id);
+                        }
+                    } else if let Some(shell) = self.scene.shell_mut(id)
+                        && !shell.placed
+                    {
+                        shell.placed = true;
+                        self.scene.place_top(id);
+                    }
+                }
+                Op::Position(id, target) => {
+                    if let Some(props) = self.scene.props_mut(id) {
+                        if props.direct {
+                            props.position.store_target(target);
+                        } else {
+                            props.position.set_target(target, now);
+                        }
+                    }
+                }
+                Op::Size(id, size) => {
+                    let content = self.scene.content_size(id);
+                    if let Some(props) = self.scene.props_mut(id) {
+                        props.explicit_size = size;
+                        props.retarget_size(content, now);
+                    }
+                }
+                Op::Scale(id, scale) => {
+                    if let Some(props) = self.scene.props_mut(id) {
+                        props.scale.set_target([scale], now);
+                    }
+                }
+                Op::Opacity(id, opacity) => {
+                    if let Some(props) = self.scene.props_mut(id) {
+                        props.opacity.set_target([opacity], now);
+                    }
+                }
+                Op::Clip(id, clip) => {
+                    if let Some(props) = self.scene.props_mut(id) {
+                        props.set_clip(clip, now);
+                    }
+                }
+                Op::Show(id) => {
+                    if let Some(props) = self.scene.props_mut(id) {
+                        props.hidden = false;
+                    }
+                }
+                Op::Hide(id) => {
+                    if let Some(props) = self.scene.props_mut(id) {
+                        props.hide();
+                    }
+                }
+                Op::PlaceTop(id) => self.scene.place_top(id),
+                Op::PlaceBottom(id) => self.scene.place_bottom(id),
+                Op::PlaceAbove(id, other) => self.scene.place_next_to(id, other, true),
+                Op::PlaceBelow(id, other) => self.scene.place_next_to(id, other, false),
+                Op::BeginDirect(id) => {
+                    if let Some(props) = self.scene.props_mut(id) {
+                        props.position.freeze(now);
+                        props.direct = true;
+                        applied.direct_started.push((id, props.position.value()));
+                    }
+                }
+                Op::DirectPosition(id, position) => {
+                    if let Some(props) = self.scene.props_mut(id) {
+                        props.position.set_value(position, now);
+                    }
+                }
+                Op::EndDirect(id, velocity) => {
+                    if let Some(props) = self.scene.props_mut(id) {
+                        props.direct = false;
+                        props.position.release(velocity, now);
+                    }
+                }
+                Op::ProposeSize(id, [w, h]) => {
+                    if let Some(node) = self.scene.node_mut(id) {
+                        let size = (w > 0 || h > 0).then(|| (w, h).into());
+                        node.proposed_size = size;
+                        node.toplevel()
+                            .with_pending_state(|state| state.size = size);
+                        configure.push(id);
+                    }
+                }
+                Op::States(id, states) => {
+                    if let Some(node) = self.scene.node(id) {
+                        node.toplevel().with_pending_state(|state| {
+                            for s in xdg_states(u32::MAX) {
+                                state.states.unset(s);
+                            }
+                            for s in xdg_states(states) {
+                                state.states.set(s);
+                            }
+                        });
+                        configure.push(id);
+                    }
+                }
+                Op::DecorationMode(id, mode) => {
+                    if let Some(node) = self.scene.node_mut(id) {
+                        node.decoration_mode = Some(mode);
+                        if node.decoration_hint != 0 {
+                            let mode = if mode == 1 {
+                                DecorationMode::ServerSide
+                            } else {
+                                DecorationMode::ClientSide
+                            };
+                            node.toplevel()
+                                .with_pending_state(|state| state.decoration_mode = Some(mode));
+                            configure.push(id);
+                        }
+                    }
+                }
+                Op::Close(id) => {
+                    if let Some(node) = self.scene.node(id) {
+                        node.toplevel().send_close();
+                    }
+                }
+                Op::DecorationOffset(decoration, offset) => {
+                    if let Some(d) = self.scene.decoration_mut(decoration) {
+                        d.offset = offset;
+                    }
+                }
+                Op::LayerPosition(id, position) => {
+                    if let Some(layer) = self.scene.layer_mut(id) {
+                        layer.position_override = position;
+                    }
+                }
+                Op::LayerHidden(id, hidden) => {
+                    if let Some(layer) = self.scene.layer_mut(id) {
+                        layer.hidden = hidden;
+                    }
+                }
+                Op::Focus(target) => focus = Some(target),
+                Op::KeyBindingEnabled(id, enabled) => applied.key_bindings.push((id, enabled)),
+                Op::PointerBindingEnabled(id, enabled) => {
+                    applied.pointer_bindings.push((id, enabled))
+                }
+                Op::StartPointerOp => applied.pointer_op = Some(true),
+                Op::EndPointerOp => applied.pointer_op = Some(false),
+            }
+        }
+
+        if let Some(target) = focus {
+            self.input.wm_focus = target;
+        }
+        // Focus also decides the activated state, which needs a configure.
+        configure.extend(self.update_keyboard_focus());
+
+        configure.sort();
+        configure.dedup();
+        for id in configure {
+            if let Some(node) = self.scene.node(id) {
+                let toplevel = node.toplevel();
+                if toplevel.is_initial_configure_sent() && toplevel.alive() {
+                    toplevel.send_pending_configure();
+                }
+            }
+        }
+        self.mark_changed();
+        applied
+    }
+}

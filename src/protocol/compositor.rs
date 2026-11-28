@@ -20,6 +20,10 @@ use smithay::{
 
 use crate::{Limen, scene::tree::track_surface_offset, state::ClientState};
 
+// Pre-commit hooks of toplevels (size holds) and of window-manager surfaces
+// (synced commits) are added where those roles are given: `protocol::xdg`
+// and `protocol::wm`.
+
 impl CompositorHandler for Limen {
     fn compositor_state(&mut self) -> &mut CompositorState {
         &mut self.compositor_state
@@ -52,23 +56,12 @@ impl CompositorHandler for Limen {
         }
 
         if let Some(id) = self.scene.node_for_surface(&root) {
-            let node = self.scene.node_mut(id).expect("node exists");
-            node.window.on_commit();
-            if &root == surface {
-                let toplevel = node.toplevel().clone();
-                if !toplevel.is_initial_configure_sent() {
-                    toplevel.send_configure();
-                }
-                let has_buffer =
-                    with_renderer_surface_state(surface, |s| s.buffer().is_some()).unwrap_or(false);
-                if node.mapped != has_buffer {
-                    node.mapped = has_buffer;
-                    tracing::debug!(
-                        app_id = node.app_id().unwrap_or_default(),
-                        mapped = has_buffer,
-                        "toplevel mapped state changed"
-                    );
-                }
+            self.toplevel_committed(id, &root, &root == surface);
+        } else if self.layer_committed(&root) {
+        } else if let Some(id) = self.scene.shell_for_surface(&root) {
+            let mapped = crate::scene::tree::surface_size(&root).w > 0;
+            if let Some(shell) = self.scene.shell_mut(id) {
+                shell.mapped = mapped;
             }
         }
 
@@ -81,6 +74,55 @@ impl CompositorHandler for Limen {
         }
 
         self.mark_changed();
+    }
+}
+
+impl Limen {
+    /// A toplevel's surface tree committed (`root_commit`: the toplevel
+    /// surface itself).
+    fn toplevel_committed(
+        &mut self,
+        id: crate::scene::NodeId,
+        root: &WlSurface,
+        root_commit: bool,
+    ) {
+        let now = self.backend.now();
+        let node = self.scene.node_mut(id).expect("node exists");
+        node.window.on_commit();
+        if !root_commit {
+            return;
+        }
+        let toplevel = node.toplevel().clone();
+        if !toplevel.is_initial_configure_sent() {
+            node.initial_commit = true;
+            // With a window manager, the initial configure waits for the
+            // update that announces the window.
+            if !self.hold_initial_configure(id) {
+                self.apply_decoration_mode(id);
+                toplevel.send_configure();
+            }
+        }
+        let has_buffer =
+            with_renderer_surface_state(root, |s| s.buffer().is_some()).unwrap_or(false);
+        let node = self.scene.node_mut(id).expect("node exists");
+        if node.mapped != has_buffer {
+            node.mapped = has_buffer;
+            if !has_buffer {
+                node.latest_size = None;
+            }
+            tracing::debug!(
+                app_id = node.app_id().unwrap_or_default(),
+                mapped = has_buffer,
+                "toplevel mapped state changed"
+            );
+        }
+        if has_buffer {
+            let content = node.committed_size();
+            if node.latest_size.is_none() {
+                node.latest_size = Some(content);
+            }
+            node.props.retarget_size(content, now);
+        }
     }
 }
 

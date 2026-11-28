@@ -12,6 +12,8 @@
 mod harness;
 #[path = "../scenarios/reference.rs"]
 mod reference;
+#[path = "../support/mod.rs"]
+mod support;
 
 mod bench;
 mod pictures;
@@ -67,17 +69,20 @@ impl<'a> SceneWindow<'a> {
     }
 }
 
-/// Starts a compositor of `size`, opens `windows` (bottom to top) in one
-/// stub client, puts each where it says, and waits until a frame shows them
-/// with their materials.
+/// Starts a compositor of `size` without a window manager, opens `windows`
+/// (bottom to top) in one stub client, puts each where it says, and waits
+/// until a frame shows them with their materials. The scenes with a window
+/// manager are in `wm.rs`.
 pub fn glass_scene(
     name: &str,
     size: (u32, u32),
     configure: impl FnOnce(&mut Options),
     windows: &[SceneWindow<'_>],
 ) -> Compositor {
+    // No window manager here: the test places the windows itself.
     let mut compositor = Compositor::start_with(name, |o| {
         o.size = size;
+        o.fallback_placement = true;
         configure(o);
     });
     let mut args: Vec<String> = Vec::new();

@@ -5,13 +5,17 @@ use std::{path::PathBuf, process::ExitCode};
 use limen::{Options, RunExtras, state::parse_size};
 
 const USAGE: &str = "\
-usage: limen [--backend headless|drm|nested] [--socket NAME] [--size WxH]
-             [--screenshot-on-exit FILE.png] [--high-contrast]
+usage: limen [--backend headless|drm|nested] [--socket NAME] [--wm-socket NAME]
+             [--size WxH] [--fallback-placement] [--screenshot-on-exit FILE.png]
+             [--high-contrast]
 
   --backend             output backend (default: headless; drm and nested are not implemented yet)
   --socket              Wayland socket name in $XDG_RUNTIME_DIR, or an absolute path
                         (default: $LIMEN_SOCKET, else the first free wayland-N)
+  --wm-socket           the window manager's socket; only clients connecting there see
+                        limen_window_manager_v1 (default: the socket's name with -wm appended)
   --size                headless output size in pixels (default: 1280x720)
+  --fallback-placement  show windows no window manager has placed, in equal columns
   --screenshot-on-exit  save the last frame as PNG when stopped by SIGINT/SIGTERM
   --high-contrast       draw materials (glass) as opaque fills";
 
@@ -27,6 +31,8 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<(Options, RunExt
         match arg.as_str() {
             "--backend" => options.backend = value("--backend")?.parse()?,
             "--socket" => options.socket = Some(value("--socket")?),
+            "--wm-socket" => options.wm_socket = Some(value("--wm-socket")?),
+            "--fallback-placement" => options.fallback_placement = true,
             "--size" => options.size = parse_size(&value("--size")?)?,
             "--screenshot-on-exit" => {
                 extras.screenshot_on_exit = Some(PathBuf::from(value("--screenshot-on-exit")?))
@@ -83,10 +89,15 @@ mod tests {
             "800x600",
             "--screenshot-on-exit",
             "/tmp/x.png",
+            "--wm-socket",
+            "limen-test-wm",
+            "--fallback-placement",
         ])
         .unwrap();
         assert_eq!(options.backend, BackendKind::Headless);
         assert_eq!(options.socket.as_deref(), Some("limen-test"));
+        assert_eq!(options.wm_socket.as_deref(), Some("limen-test-wm"));
+        assert!(options.fallback_placement);
         assert_eq!(options.size, (800, 600));
         assert_eq!(extras.screenshot_on_exit, Some(PathBuf::from("/tmp/x.png")));
         assert!(!options.high_contrast);

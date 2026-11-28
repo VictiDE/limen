@@ -29,7 +29,9 @@
 //    encoding), so smooth dark gradients do not band.
 //
 // Everything is premultiplied: the glass is opaque inside the shape and its
-// coverage fades the edge over what is below.
+// coverage fades the edge over what is below. The coverage is also
+// multiplied by the node's opacity and cut by the node's rounded clip, as
+// the compose pass does for the surface the glass belongs to.
 
 struct Globals {
     output_size: vec2<f32>,
@@ -62,6 +64,10 @@ struct Region {
     @location(6) light: vec4<f32>,
     // x: halo σ, y: halo mix, z: sin θ_max of the bevel.
     @location(7) frost: vec4<f32>,
+    // The node's clip: x, y, width, height (width 0: no clip)...
+    @location(8) clip_rect: vec4<f32>,
+    // ...and its radii, top left, top right, bottom right, bottom left.
+    @location(9) clip_radii: vec4<f32>,
 }
 
 struct VertexOutput {
@@ -73,6 +79,8 @@ struct VertexOutput {
     @location(4) @interpolate(flat) tint: vec4<f32>,
     @location(5) @interpolate(flat) light: vec4<f32>,
     @location(6) @interpolate(flat) frost: vec4<f32>,
+    @location(7) @interpolate(flat) clip_rect: vec4<f32>,
+    @location(8) @interpolate(flat) clip_radii: vec4<f32>,
 }
 
 @vertex
@@ -93,6 +101,8 @@ fn vs_main(@builtin(vertex_index) index: u32, region: Region) -> VertexOutput {
     out.tint = region.tint;
     out.light = region.light;
     out.frost = region.frost;
+    out.clip_rect = region.clip_rect;
+    out.clip_radii = region.clip_radii;
     return out;
 }
 
@@ -144,6 +154,25 @@ fn rounded_rect(p: vec2<f32>, rect: vec4<f32>, r: vec4<f32>) -> vec3<f32> {
         g = vec2<f32>(0.0, 1.0);
     }
     return vec3<f32>(d, g);
+}
+
+// How much of the pixel centred at `p` the node's clip lets through: the
+// same signed distance and anti-aliasing as the compose pass uses for the
+// surface, so glass and surface are cut along the same edge.
+fn clip_coverage(p: vec2<f32>, rect: vec4<f32>, radii: vec4<f32>) -> f32 {
+    if rect.z <= 0.0 {
+        return 1.0;
+    }
+    let half = rect.zw * 0.5;
+    let d = p - (rect.xy + half);
+    // y grows downwards: top corners have d.y < 0.
+    var r = select(radii.x, radii.y, d.x > 0.0);
+    if d.y > 0.0 {
+        r = select(radii.w, radii.z, d.x > 0.0);
+    }
+    let q = abs(d) - half + vec2<f32>(r);
+    let distance = min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0))) - r;
+    return clamp(0.5 - distance, 0.0, 1.0);
 }
 
 // ---- Backdrop ------------------------------------------------------------
@@ -292,7 +321,8 @@ const RIM_GAIN: f32 = 0.55;
 fn fs_glass(in: VertexOutput) -> @location(0) vec4<f32> {
     let p = in.position.xy;
     let shape = rounded_rect(p, in.rect, in.radii);
-    let coverage = clamp(0.5 - shape.x, 0.0, 1.0) * in.light.z;
+    let coverage = clamp(0.5 - shape.x, 0.0, 1.0) * in.light.z
+        * clip_coverage(p, in.clip_rect, in.clip_radii);
     if coverage <= 0.0 {
         discard;
     }
@@ -361,7 +391,8 @@ fn fs_glass(in: VertexOutput) -> @location(0) vec4<f32> {
 @fragment
 fn fs_fill(in: VertexOutput) -> @location(0) vec4<f32> {
     let shape = rounded_rect(in.position.xy, in.rect, in.radii);
-    let coverage = clamp(0.5 - shape.x, 0.0, 1.0) * in.light.z;
+    let coverage = clamp(0.5 - shape.x, 0.0, 1.0) * in.light.z
+        * clip_coverage(in.position.xy, in.clip_rect, in.clip_radii);
     if coverage <= 0.0 {
         discard;
     }

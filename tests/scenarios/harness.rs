@@ -18,6 +18,8 @@ use std::{
 use calloop::EventLoop;
 use limen::{Limen, Options, render::capture::RgbaImage};
 
+use crate::support::wm::TestWm;
+
 /// How long any wait may take before the test fails.
 pub const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -128,10 +130,12 @@ impl Drop for ChildProcess {
     }
 }
 
-/// A headless compositor driven by the test thread.
+/// A headless compositor driven by the test thread, with stub clients as
+/// child processes and test window managers pumped after every turn.
 pub struct Compositor {
     // Clients go first so that they are stopped before the compositor.
     clients: Vec<ChildProcess>,
+    pub wms: Vec<Option<TestWm>>,
     pub state: Limen,
     pub event_loop: EventLoop<'static, Limen>,
     runtime_dir: RuntimeDir,
@@ -144,6 +148,12 @@ impl Compositor {
         Self::start_with(name, |_| {})
     }
 
+    /// Starts a compositor that places windows itself (`--fallback-placement`),
+    /// for tests without a window manager.
+    pub fn start_fallback(name: &str) -> Self {
+        Self::start_with(name, |o| o.fallback_placement = true)
+    }
+
     pub fn start_with(name: &str, configure: impl FnOnce(&mut Options)) -> Self {
         init_logging();
         let runtime_dir = RuntimeDir::new(name);
@@ -153,11 +163,18 @@ impl Compositor {
             software_gpu: software_gpu(),
             ..Options::default()
         };
+        // Holds end with the window manager's update; generous timeouts keep
+        // a busy test host from ending them first. Tests of the timeouts set
+        // their own.
+        options.hold_timeouts.configure = Duration::from_secs(2);
+        options.hold_timeouts.buffer = Duration::from_secs(2);
+        options.hold_timeouts.input = Duration::from_secs(2);
         configure(&mut options);
         let event_loop = EventLoop::try_new().expect("creating the event loop");
         let state = Limen::new(&event_loop, options).expect("starting limen");
         Self {
             clients: Vec::new(),
+            wms: Vec::new(),
             state,
             event_loop,
             runtime_dir,
@@ -181,12 +198,56 @@ impl Compositor {
         &mut self.clients[index]
     }
 
-    /// One turn of the event loop.
+    /// Connects a test window manager to the window-manager socket; returns
+    /// its index for [`Self::wm`].
+    pub fn connect_wm(&mut self) -> usize {
+        let wm =
+            TestWm::connect(&self.state.wm_socket_path).expect("connecting the window manager");
+        self.wms.push(Some(wm));
+        let index = self.wms.len() - 1;
+        self.run_until("the window manager to bind", |c| c.wm(index).is_bound());
+        index
+    }
+
+    pub fn wm(&mut self, index: usize) -> &mut TestWm {
+        self.wms[index]
+            .as_mut()
+            .expect("the window manager was disconnected")
+    }
+
+    /// Closes a test window manager's connection.
+    pub fn disconnect_wm(&mut self, index: usize) {
+        self.wms[index] = None;
+    }
+
+    /// The path of the main socket, for clients the test connects itself.
+    pub fn socket_path(&self) -> PathBuf {
+        self.state.socket_path.clone()
+    }
+
+    /// One turn of the event loop, then the window managers read and answer.
     pub fn dispatch(&mut self, timeout: Duration) {
         self.event_loop
             .dispatch(Some(timeout), &mut self.state)
             .expect("dispatching the event loop");
         self.state.after_dispatch();
+        for wm in self.wms.iter_mut().flatten() {
+            // A window manager that got a protocol error stays in the list;
+            // tests look at its connection.
+            let _ = wm.pump();
+        }
+        self.event_loop
+            .dispatch(Some(Duration::ZERO), &mut self.state)
+            .expect("dispatching the event loop");
+        self.state.after_dispatch();
+    }
+
+    /// Advances the manual clock by `by` and waits for the frame at that
+    /// time.
+    pub fn step(&mut self, by: Duration) {
+        self.state.advance_clock(by);
+        self.dispatch(Duration::ZERO);
+        self.run_until("the frame of a clock step", |c| c.state.frame_done());
     }
 
     /// Runs the loop for `duration`.
@@ -203,8 +264,13 @@ impl Compositor {
         while !done(self) {
             assert!(
                 Instant::now() < deadline,
-                "timed out waiting for {what}; client output: {:?}",
-                self.clients.iter().map(|c| c.lines()).collect::<Vec<_>>()
+                "timed out waiting for {what}; client output: {:?}; window manager log: {:?}",
+                self.clients.iter().map(|c| c.lines()).collect::<Vec<_>>(),
+                self.wms
+                    .iter()
+                    .flatten()
+                    .map(|w| w.state.log.clone())
+                    .collect::<Vec<_>>()
             );
             self.dispatch(Duration::from_millis(10));
         }
@@ -217,23 +283,49 @@ impl Compositor {
         });
     }
 
-    /// Waits until toplevels with these app ids are mapped at the size they
-    /// were configured to, and a frame shows them.
+    /// Waits until toplevels with these app ids are shown at the size they
+    /// were asked for, and a frame shows them.
     pub fn wait_for_windows(&mut self, app_ids: &[&str]) {
         self.run_until(&format!("windows {app_ids:?}"), |c| {
             let scene = &c.state.scene;
             let ready = app_ids.iter().all(|app_id| {
                 scene.toplevels().any(|n| {
                     n.app_id().as_deref() == Some(*app_id)
-                        && n.mapped
-                        && n.committed_size() == n.geometry.size
+                        && n.is_visible()
+                        && n.proposed_size.is_none_or(|s| s == n.committed_size())
                 })
             });
             ready && c.state.frame_is_current()
         });
     }
 
-    /// The geometry of the toplevel with `app_id`.
+    /// Like [`Self::wait_for_windows`], for the manual clock: does not wait
+    /// for motion to end.
+    pub fn wait_for_windows_shown(&mut self, app_ids: &[&str]) {
+        self.run_until(&format!("windows {app_ids:?}"), |c| {
+            let scene = &c.state.scene;
+            let ready = app_ids.iter().all(|app_id| {
+                scene.toplevels().any(|n| {
+                    n.app_id().as_deref() == Some(*app_id)
+                        && n.is_visible()
+                        && n.proposed_size.is_none_or(|s| s == n.committed_size())
+                })
+            });
+            ready && c.state.frame_done()
+        });
+    }
+
+    /// The node id of the toplevel with `app_id`.
+    pub fn window_id(&self, app_id: &str) -> limen::scene::NodeId {
+        self.state
+            .scene
+            .toplevels()
+            .find(|n| n.app_id().as_deref() == Some(app_id))
+            .unwrap_or_else(|| panic!("no window {app_id}"))
+            .id
+    }
+
+    /// The geometry of the toplevel with `app_id`, as drawn now.
     pub fn window_geometry(
         &self,
         app_id: &str,
@@ -243,7 +335,7 @@ impl Compositor {
             .toplevels()
             .find(|n| n.app_id().as_deref() == Some(app_id))
             .unwrap_or_else(|| panic!("no window {app_id}"))
-            .geometry
+            .geometry()
     }
 
     /// Reads the last frame back.

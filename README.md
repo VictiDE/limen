@@ -8,27 +8,35 @@ The VictiDE compositor: a Wayland compositor in Rust with its own wgpu renderer.
 
 ## Status
 
-Milestone 1, step 1: the headless compositor.
+Milestone 1, step 2: the window-manager protocol, motion and layer-shell, headless.
 
-- Headless backend: one output (default 1280x720, scale 1) rendered into an offscreen texture, frames on demand, the last frame readable as RGBA and as PNG.
-- wgpu (Vulkan) renderer: shm import (`Argb8888`, `Xrgb8888`), compose in linear light into `Rgba16Float`, present to 8-bit sRGB, no frame when nothing changed.
-- Protocols through smithay 0.7: `wl_compositor`, `wl_subcompositor`, `wl_shm`, `xdg_wm_base` (toplevels, minimal popups), `xdg-decoration` (always server-side), `wl_seat` (no devices), `wl_output`/`xdg-output`, `wp_presentation`, frame callbacks.
-- Window placement is a temporary built-in column layout, until `limen_window_management_v1` exists.
-- Materials: `limen_materials_v1` and `ext-background-effect-v1`. Glass is drawn under surfaces in the same frame: blur at each region's own Gaussian σ (a half-octave ladder built once per capture), refraction through a rounded bevel, frost, tint, rim light, rounded corners; glass on glass; high contrast (`--high-contrast`, or `Limen::set_high_contrast` live) draws opaque fills. See the Materials section of the architecture document.
-- Not yet: DRM/KMS, the nested backend, input devices, dmabuf, `layer-shell`, `limen_window_management_v1`, motion, the session lock.
+- Headless backend: one output (default 1280x720, scale 1) rendered into an offscreen texture, frames on demand, the last frame readable as RGBA and as PNG; a manual clock and injected keyboard and pointer events for tests.
+- wgpu (Vulkan) renderer: shm import (`Argb8888`, `Xrgb8888`), compose in linear light into `Rgba16Float` with per-node position, box fitting, scale, opacity and rounded clip, present to 8-bit sRGB, no frame when nothing changed.
+- Protocols through smithay 0.7: `wl_compositor`, `wl_subcompositor`, `wl_shm`, `xdg_wm_base` (toplevels, minimal popups), `xdg-decoration`, `wl_seat`, `wl_output`/`xdg-output`, `wp_presentation`, `zwlr_layer_shell_v1`, frame callbacks.
+- `limen_window_management_v1` for the one window manager, on its own socket: the update sequence, the holds, windows, nodes with springs, timed and direct motion, decorations, shell surfaces, the output, layers, focus, key and pointer bindings, pointer operations. See [docs/architecture.md](docs/architecture.md#window-management).
+- Without a window manager, windows are not shown; `--fallback-placement` puts windows no window manager placed into columns.
+- Materials: `limen_materials_v1` and `ext-background-effect-v1`, on any surface: windows and their subsurfaces and popups, decorations, shell surfaces, layer surfaces. Glass is drawn under its surface in the same frame: blur at each region's own Gaussian σ (a half-octave ladder built once per capture), refraction through a rounded bevel, frost, tint, rim light, rounded corners; glass on glass. Glass follows its node: position, box fitting, scale, opacity, clip, show and hide, stacking; region changes are held with the buffer they were committed with. High contrast (`--high-contrast`, or `Limen::set_high_contrast` live) draws opaque fills. See [docs/architecture.md](docs/architecture.md#materials).
+- Not yet: DRM/KMS, the nested backend, libinput, dmabuf, the session lock.
 
 ## Running
 
 ```
-limen --backend headless --socket limen-0 --size 1280x720 --screenshot-on-exit /tmp/limen.png
+limen --backend headless --socket limen-0 --size 1280x720 --fallback-placement \
+      --screenshot-on-exit /tmp/limen.png
 WAYLAND_DISPLAY=limen-0 stub-client --window red=ff0000 --window blue=0000ff
+WAYLAND_DISPLAY=limen-0 stub-client --layer bar=00ff00 --layer-anchor top,left,right \
+      --layer-size 0x32 --layer-exclusive 32
 ```
 
-Glass from the stub client: a transparent window with a region (see `tools/stub-client/main.rs` for every key):
+The window manager connects to `limen-0-wm` (`--wm-socket NAME` to change it); limen prints both names at start (`WAYLAND_DISPLAY=`, `LIMEN_WM_DISPLAY=`).
+
+Glass from the stub client: a transparent window or layer surface with a region (see `tools/stub-client/main.rs` for every key):
 
 ```
 WAYLAND_DISPLAY=limen-0 stub-client --window back=000000 --pattern showcase \
     --window glass=00000000 --material 'rect=40,40,400,240;radius=24;blur=20;refraction=12,24;tint=ffffff,0.1;rim=0.5,1.5'
+WAYLAND_DISPLAY=limen-0 stub-client --layer bar=00000000 --layer-anchor top,left,right \
+    --layer-size 0x40 --layer-exclusive 40 --material 'rect=0,0,1280,40;blur=24;tint=ffffff,0.08'
 ```
 
 `--backend drm` and `--backend nested` exit with "not implemented yet".

@@ -1,5 +1,11 @@
 //! Compose: the background and every surface, back to front, into the linear
 //! working image.
+//!
+//! Each surface is one instanced quad: where it lands (position, and size
+//! including any box fitting and node scale), which part of its texture it
+//! shows, its opacity (the node's, applied to the premultiplied colour) and
+//! an optional rounded clip with per-corner radii, evaluated per pixel with
+//! one pixel of anti-aliasing.
 
 use bytemuck::{Pod, Zeroable};
 
@@ -16,6 +22,16 @@ pub struct Quad<'a> {
     pub opacity: f32,
     /// The texture has no alpha channel.
     pub opaque: bool,
+    pub clip: Option<QuadClip>,
+}
+
+/// A rounded rectangle that clips a quad, in output pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct QuadClip {
+    /// x, y, width, height.
+    pub rect: [f32; 4],
+    /// top-left, top-right, bottom-right, bottom-left.
+    pub radii: [f32; 4],
 }
 
 #[repr(C)]
@@ -24,6 +40,8 @@ struct QuadInstance {
     dst: [f32; 4],
     src: [f32; 4],
     params: [f32; 4],
+    clip_rect: [f32; 4],
+    clip_radii: [f32; 4],
 }
 
 #[repr(C)]
@@ -100,6 +118,8 @@ impl ComposePass {
                         0 => Float32x4,
                         1 => Float32x4,
                         2 => Float32x4,
+                        3 => Float32x4,
+                        4 => Float32x4,
                     ],
                 })],
             },
@@ -184,7 +204,14 @@ impl ComposePass {
             .map(|q| QuadInstance {
                 dst: q.dst,
                 src: q.src,
-                params: [q.opacity, if q.opaque { 1.0 } else { 0.0 }, 0.0, 0.0],
+                params: [
+                    q.opacity,
+                    if q.opaque { 1.0 } else { 0.0 },
+                    if q.clip.is_some() { 1.0 } else { 0.0 },
+                    0.0,
+                ],
+                clip_rect: q.clip.map(|c| c.rect).unwrap_or_default(),
+                clip_radii: q.clip.map(|c| c.radii).unwrap_or_default(),
             })
             .collect();
         let bytes: &[u8] = bytemuck::cast_slice(&instances);

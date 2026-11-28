@@ -1,4 +1,229 @@
-//! Input. Only the seat exists so far; libinput devices come with the DRM
-//! backend, and the nested backend will forward its host's events.
+//! Input: keyboard focus, key and pointer bindings, pointer focus and
+//! pointer operations, on smithay's seat (xkbcommon keymaps).
+//!
+//! Events come from a backend. Only the headless backend exists, and its
+//! events come from tests through [`Limen::inject`]; libinput devices come
+//! with the DRM backend, and the nested backend will forward its host's.
+//!
+//! After a binding triggers, the seat's further input is queued until the
+//! window manager has finished the update that reported the binding (or a
+//! timeout passes), so that the window manager can change focus or bindings
+//! without racing later input.
 
+pub mod keyboard;
+pub mod pointer;
 pub mod seat;
+
+use std::collections::{HashMap, VecDeque};
+
+use calloop::{
+    RegistrationToken,
+    timer::{TimeoutAction, Timer},
+};
+use smithay::reexports::wayland_server::{Resource, protocol::wl_surface::WlSurface};
+
+use crate::{Limen, scene::NodeId};
+
+/// One input event from a backend.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum InputEvent {
+    /// A key, by Linux evdev code (`KEY_A` = 30).
+    Key { code: u32, pressed: bool },
+    /// The pointer moved to a global position.
+    PointerMotion { x: f64, y: f64 },
+    /// A pointer button, by Linux code (`BTN_LEFT` = 0x110).
+    PointerButton { button: u32, pressed: bool },
+}
+
+/// What the window manager gave keyboard focus to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FocusTarget {
+    #[default]
+    None,
+    Window(NodeId),
+    Shell(NodeId),
+    Layer(NodeId),
+}
+
+/// Input queued behind a triggered binding.
+#[derive(Debug)]
+pub struct InputHold {
+    /// The update that reported the binding, once it started.
+    pub reported_in: Option<u64>,
+    timer: Option<RegistrationToken>,
+}
+
+/// A pointer operation (interactive move or resize) in progress.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PointerOp {
+    pub start: [f64; 2],
+    /// Total motion since the start.
+    pub delta: [f64; 2],
+    /// The motion has changed since it was last reported.
+    pub moved: bool,
+    pub released: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct InputState {
+    /// Focus as the window manager set it (or the fallback).
+    pub wm_focus: FocusTarget,
+    /// The surface that has keyboard focus now.
+    pub keyboard_focus: Option<WlSurface>,
+    /// Keys whose press went to a binding: the release goes there too. The
+    /// value is the binding, `None` when it was destroyed since.
+    pub swallowed_keys: HashMap<u32, Option<u64>>,
+    pub swallowed_buttons: HashMap<u32, Option<u64>>,
+    pub hold: Option<InputHold>,
+    pub queue: VecDeque<InputEvent>,
+    /// Global pointer position.
+    pub pointer: [f64; 2],
+    /// The pointer position last told to the window manager.
+    pub reported_pointer: Option<[f64; 2]>,
+    pub pointer_focus: Option<WlSurface>,
+    pub pressed_buttons: Vec<u32>,
+    pub pointer_op: Option<PointerOp>,
+    /// Recent pointer positions with their time in seconds, for the release
+    /// velocity of a pointer operation.
+    pub pointer_trail: VecDeque<(f64, [f64; 2])>,
+    /// Milliseconds for input event timestamps.
+    start: Option<std::time::Instant>,
+}
+
+impl InputState {
+    pub fn time_ms(&mut self) -> u32 {
+        let start = *self.start.get_or_insert_with(std::time::Instant::now);
+        start.elapsed().as_millis() as u32
+    }
+}
+
+impl Limen {
+    /// Feeds one input event into the seat, as a backend would. While input
+    /// is held behind a triggered binding, the event is queued.
+    pub fn inject(&mut self, event: InputEvent) {
+        if self.input.hold.is_some() {
+            self.input.queue.push_back(event);
+            return;
+        }
+        self.process_input(event);
+    }
+
+    fn process_input(&mut self, event: InputEvent) {
+        match event {
+            InputEvent::Key { code, pressed } => self.handle_key(code, pressed),
+            InputEvent::PointerMotion { x, y } => self.handle_pointer_motion(x, y),
+            InputEvent::PointerButton { button, pressed } => {
+                self.handle_pointer_button(button, pressed)
+            }
+        }
+    }
+
+    /// Queues the seat's further input until the update that reports the
+    /// binding that just triggered is finished, for at most the input hold
+    /// timeout.
+    pub(crate) fn hold_input(&mut self) {
+        if self.input.hold.is_some() {
+            return;
+        }
+        let timeout = self.wm.timeouts.input;
+        let timer = self
+            .loop_handle
+            .insert_source(Timer::from_duration(timeout), |_, _, state| {
+                tracing::debug!("input hold timed out");
+                if let Some(hold) = &mut state.input.hold {
+                    hold.timer = None;
+                }
+                state.release_input();
+                TimeoutAction::Drop
+            })
+            .ok();
+        self.input.hold = Some(InputHold {
+            reported_in: None,
+            timer,
+        });
+    }
+
+    /// Ends the input hold and processes queued input, until a binding
+    /// holds input again.
+    pub(crate) fn release_input(&mut self) {
+        let Some(hold) = self.input.hold.take() else {
+            return;
+        };
+        if let Some(timer) = hold.timer {
+            self.loop_handle.remove(timer);
+        }
+        while self.input.hold.is_none() {
+            let Some(event) = self.input.queue.pop_front() else {
+                break;
+            };
+            self.process_input(event);
+        }
+    }
+
+    /// Works out which surface gets keyboard focus and tells the seat.
+    /// Returns the windows whose activated state changed (they need a
+    /// configure).
+    pub(crate) fn update_keyboard_focus(&mut self) -> Vec<NodeId> {
+        let exclusive_layer = self.scene.layers().rev().find(|l| {
+            use smithay::wayland::shell::wlr_layer::{KeyboardInteractivity, Layer};
+            l.mapped
+                && matches!(l.surface.layer(), Layer::Top | Layer::Overlay)
+                && l.surface.cached_state().keyboard_interactivity
+                    == KeyboardInteractivity::Exclusive
+        });
+        let surface = if let Some(layer) = exclusive_layer {
+            Some(layer.surface.wl_surface().clone())
+        } else {
+            match self.input.wm_focus {
+                FocusTarget::None => None,
+                FocusTarget::Window(id) => self.scene.node(id).map(|n| n.wl_surface().clone()),
+                FocusTarget::Shell(id) => self.scene.shell(id).map(|s| s.surface.clone()),
+                FocusTarget::Layer(id) => self.scene.layer(id).and_then(|l| {
+                    l.surface
+                        .can_receive_keyboard_focus()
+                        .then(|| l.surface.wl_surface().clone())
+                }),
+            }
+        };
+        let surface = surface.filter(|s| s.is_alive());
+        if surface == self.input.keyboard_focus {
+            return Vec::new();
+        }
+        let old = std::mem::replace(&mut self.input.keyboard_focus, surface.clone());
+        if let Some(keyboard) = self.seat.get_keyboard() {
+            let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+            keyboard.set_focus(self, surface.clone(), serial);
+        }
+        // The activated state follows keyboard focus.
+        use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State;
+        let mut changed = Vec::new();
+        for (target, activated) in [(old, false), (surface, true)] {
+            let Some(target) = target else { continue };
+            if let Some(id) = self.scene.node_for_surface(&target) {
+                let node = self.scene.node(id).unwrap();
+                node.toplevel().with_pending_state(|state| {
+                    if activated {
+                        state.states.set(State::Activated);
+                    } else {
+                        state.states.unset(State::Activated);
+                    }
+                });
+                changed.push(id);
+            }
+        }
+        changed
+    }
+
+    /// Keyboard focus may have to move because a surface went away or a
+    /// layer surface changed; sends the configures that needs.
+    pub(crate) fn refresh_keyboard_focus(&mut self) {
+        for id in self.update_keyboard_focus() {
+            if let Some(node) = self.scene.node(id) {
+                let toplevel = node.toplevel();
+                if toplevel.is_initial_configure_sent() && toplevel.alive() {
+                    toplevel.send_pending_configure();
+                }
+            }
+        }
+    }
+}
