@@ -148,7 +148,10 @@ pub fn gaussian_taps(sigma: f32, halving: bool) -> Vec<Tap> {
     for tap in &mut all {
         tap.weight /= sum;
     }
-    assert!(all.len() <= MAX_TAPS, "kernel of σ {sigma} needs too many taps");
+    assert!(
+        all.len() <= MAX_TAPS,
+        "kernel of σ {sigma} needs too many taps"
+    );
     all
 }
 
@@ -171,10 +174,10 @@ enum Step {
 fn steps_up_to(top: u32) -> Vec<Step> {
     let mut steps = Vec::new();
     for j in 0..LEVELS {
-        if 2 * j + 1 <= top {
+        if 2 * j < top {
             steps.push(Step::A(j));
         }
-        if 2 * j + 2 <= top {
+        if 2 * j + 1 < top {
             steps.push(Step::B(j));
         }
     }
@@ -567,14 +570,8 @@ impl BackdropPass {
             }
         };
         // Same order as `all_specs`, so the offsets match.
-        let a_passes: Vec<[Pass; 2]> = a_specs
-            .iter()
-            .map(|[h, v]| [build(h), build(v)])
-            .collect();
-        let b_passes: Vec<[Pass; 2]> = b_specs
-            .iter()
-            .map(|[h, v]| [build(h), build(v)])
-            .collect();
+        let a_passes: Vec<[Pass; 2]> = a_specs.iter().map(|[h, v]| [build(h), build(v)]).collect();
+        let b_passes: Vec<[Pass; 2]> = b_specs.iter().map(|[h, v]| [build(h), build(v)]).collect();
         drop(a_specs);
         drop(b_specs);
 

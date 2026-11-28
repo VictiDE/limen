@@ -5,15 +5,19 @@
 // signed distance to its edge (per-corner radii; negative inside) for the
 // antialiased coverage, then:
 //
-// 1. refraction: near the edge the glass is a rounded bevel (a quarter
-//    circle over the refraction band). A view ray through the bevel bends by
-//    Snell's law (index 1.5) and reaches the backdrop further inside; the
-//    displacement follows tan(θ − asin(sin θ / n)) with sin θ = how far into
-//    the band the pixel is from its inner side, normalized to `depth` at the
-//    edge. Red, green and blue use slightly different indices (dispersion).
-//    The direction is the distance field's gradient, which is continuous
-//    around corners; where the backdrop is squeezed (minified) the blur is
-//    widened by the squeeze so the edge does not alias;
+// 1. refraction: near the edge the glass is a rounded bevel, a circular arc
+//    over the refraction band whose tilt grows from 0 at the band's inner
+//    side to θ_max at the edge (sin θ = sin θ_max · u, u = 0..1 across the
+//    band). A vertical view ray through the bevel bends by Snell's law
+//    (index 1.5) and reaches the backdrop further inside, displaced in
+//    proportion to tan(θ − asin(sin θ / n)), normalized to `depth` at the
+//    edge. θ_max is chosen per region (on the CPU) so that the displacement
+//    never grows faster than 0.8 px per pixel: the edge magnifies what is
+//    behind it, strongly, but never folds it into a mirrored copy. Red,
+//    green and blue use slightly different indices (dispersion). The
+//    direction is the distance field's gradient, which is continuous around
+//    corners. Where the backdrop would still be squeezed (a depth larger
+//    than the band allows), the blur is widened so the edge does not alias;
 // 2. the blurred backdrop at the requested σ (see backdrop.rs): the two
 //    neighbouring ladder steps, mixed to the requested variance, each read
 //    with a cubic B-spline;
@@ -56,7 +60,7 @@ struct Region {
     @location(5) tint: vec4<f32>,
     // x: rim intensity, y: rim width, z: opacity, w: highest ladder step.
     @location(6) light: vec4<f32>,
-    // x: halo σ, y: halo mix.
+    // x: halo σ, y: halo mix, z: sin θ_max of the bevel.
     @location(7) frost: vec4<f32>,
 }
 
@@ -218,27 +222,27 @@ fn backdrop(p: vec2<f32>, sigma: f32, top: u32) -> vec3<f32> {
 
 const IOR: f32 = 1.5;
 // Red bends a little less and blue a little more than green.
-const IOR_RED: f32 = 1.47;
-const IOR_BLUE: f32 = 1.54;
-// tan(90° − asin(1 / 1.5)): the deviation at the very edge, for IOR.
-const EDGE_DEVIATION: f32 = 1.118034;
+const IOR_RED: f32 = 1.485;
+const IOR_BLUE: f32 = 1.52;
 
-// Lateral deviation of a vertical view ray through a circular bevel, where
-// `s` = sin of the surface's tilt (0 at the inner side of the band, 1 at the
-// edge); 1 at the edge for IOR.
-fn bevel(s: f32, ior: f32) -> f32 {
-    let theta = asin(s);
-    let inside = asin(s / ior);
-    return tan(theta - inside) / EDGE_DEVIATION;
+// tan of the deviation of a vertical ray entering a surface tilted by θ
+// (s = sin θ).
+fn deviation(s: f32, ior: f32) -> f32 {
+    return tan(asin(s) - asin(s / ior));
 }
 
-// d bevel / d s, for the squeeze at the edge.
-fn bevel_slope(s_in: f32, ior: f32) -> f32 {
-    let s = min(s_in, 0.999);
-    let delta = asin(s) - asin(s / ior);
-    let t = tan(delta);
-    let d_delta = 1.0 / sqrt(1.0 - s * s) - 1.0 / (ior * sqrt(1.0 - s * s / (ior * ior)));
-    return (1.0 + t * t) * d_delta / EDGE_DEVIATION;
+// The displacement profile across the band, 0 at its inner side (u = 0) and
+// 1 at the edge (u = 1) for IOR.
+fn bevel(u: f32, ior: f32, tilt: f32) -> f32 {
+    return deviation(tilt * u, ior) / deviation(tilt, IOR);
+}
+
+// d bevel / d u for IOR.
+fn bevel_slope(u: f32, tilt: f32) -> f32 {
+    let s = min(tilt * u, 0.999);
+    let t = deviation(s, IOR);
+    let d = 1.0 / sqrt(1.0 - s * s) - 1.0 / (IOR * sqrt(1.0 - s * s / (IOR * IOR)));
+    return (1.0 + t * t) * tilt * d / deviation(tilt, IOR);
 }
 
 // ---- Colour --------------------------------------------------------------
@@ -304,13 +308,14 @@ fn fs_glass(in: VertexOutput) -> @location(0) vec4<f32> {
         let bevel_field = rounded_rect(p, in.rect, in.bevel_radii);
         // 1 at the edge (and in the corners beyond the bevel's own shape),
         // 0 at the inner side of the band and further in.
-        let s = clamp(1.0 + bevel_field.x / band, 0.0, 1.0);
+        let u = clamp(1.0 + bevel_field.x / band, 0.0, 1.0);
+        let tilt = in.frost.z;
         direction = bevel_field.yz;
-        shift = depth * vec3<f32>(bevel(s, IOR_RED), bevel(s, IOR), bevel(s, IOR_BLUE));
-        if s > 0.0 && s < 1.0 {
+        shift = depth * vec3<f32>(bevel(u, IOR_RED, tilt), bevel(u, IOR, tilt), bevel(u, IOR_BLUE, tilt));
+        if u > 0.0 && u < 1.0 {
             // How much faster the sample moves than the pixel, across the
             // edge: past 1, neighbouring pixels skip backdrop texels.
-            let stretch = abs(1.0 - depth * bevel_slope(s, IOR) / band);
+            let stretch = abs(1.0 - depth * bevel_slope(u, tilt) / band);
             squeeze = min(0.5 * sqrt(max(stretch * stretch - 1.0, 0.0)), depth);
         }
     }

@@ -739,7 +739,8 @@ pub fn decompose_region(region: &RegionAttributes) -> Vec<Rectangle<i32, Logical
     let inside = |x: i32, y: i32| {
         let mut inside = false;
         for (kind, r) in rects {
-            let hit = x >= r.loc.x && x < r.loc.x + r.size.w && y >= r.loc.y && y < r.loc.y + r.size.h;
+            let hit =
+                x >= r.loc.x && x < r.loc.x + r.size.w && y >= r.loc.y && y < r.loc.y + r.size.h;
             if hit {
                 inside = matches!(kind, RectangleKind::Add);
             }

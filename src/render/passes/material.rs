@@ -56,11 +56,65 @@ pub const MAX_CAPTURES: usize = 4;
 /// Blur of `ext-background-effect` regions, in logical pixels (σ).
 pub const BACKGROUND_EFFECT_BLUR: f32 = 14.0;
 /// Extra blur at frost 1, in logical pixels (σ).
-const FROST_BLUR: f32 = 10.0;
+const FROST_BLUR: f32 = 14.0;
 /// Share of the light that frost 1 scatters into the wide halo.
-const FROST_HALO_MIX: f32 = 0.4;
+const FROST_HALO_MIX: f32 = 0.45;
 /// The halo is at least this wide, in logical pixels (σ).
 const FROST_HALO_MIN: f32 = 28.0;
+/// Index of refraction of the glass (the shader uses the same).
+const IOR: f32 = 1.5;
+/// The steepest the displacement may grow across the band, in pixels of
+/// displacement per pixel: below 1 the edge magnifies what is behind it
+/// without folding it over.
+const MAX_BEVEL_SLOPE: f32 = 0.8;
+
+/// tan of the deviation of a vertical ray entering a surface tilted by θ,
+/// for s = sin θ (as in the shader).
+fn deviation(s: f32) -> f32 {
+    (s.asin() - (s / IOR).asin()).tan()
+}
+
+/// The slope of the normalized displacement profile at the edge, for a
+/// bevel whose steepest tilt has sine `tilt`: 1 for a flat bevel (the
+/// profile is then linear), growing without bound as the bevel gets
+/// vertical at the edge.
+fn edge_slope(tilt: f32) -> f32 {
+    let t = deviation(tilt);
+    let d =
+        1.0 / (1.0 - tilt * tilt).sqrt() - 1.0 / (IOR * (1.0 - tilt * tilt / (IOR * IOR)).sqrt());
+    (1.0 + t * t) * tilt * d / t
+}
+
+/// The sine of the steepest tilt of the bevel for a refraction of `depth`
+/// over `band` pixels: as steep as possible (a rounder, more glass-like
+/// edge) while the displacement grows by at most [`MAX_BEVEL_SLOPE`] per
+/// pixel. When even a flat bevel is too steep (depth close to the band),
+/// the bevel is flat and the shader widens the blur where it folds.
+pub fn bevel_tilt(depth: f32, band: f32) -> f32 {
+    const FLAT: f32 = 0.05;
+    const STEEP: f32 = 0.995;
+    if depth <= 0.0 || band <= 0.0 {
+        return 0.0;
+    }
+    let allowed = MAX_BEVEL_SLOPE * band / depth;
+    if allowed <= edge_slope(FLAT) {
+        return FLAT;
+    }
+    if allowed >= edge_slope(STEEP) {
+        return STEEP;
+    }
+    let (mut lo, mut hi) = (FLAT, STEEP);
+    for _ in 0..40 {
+        let mid = 0.5 * (lo + hi);
+        if edge_slope(mid) > allowed {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    lo
+}
+
 /// The high-contrast fill when a region has no tint: dark grey (sRGB 0x20).
 const DEFAULT_FILL: [f32; 3] = [0.014_444, 0.014_444, 0.014_444];
 
@@ -144,7 +198,12 @@ impl GlassRegion {
 pub fn clamp_radii(radii: [f32; 4], width: f32, height: f32) -> [f32; 4] {
     let [tl, tr, br, bl] = radii.map(|r| r.max(0.0));
     let mut factor: f32 = 1.0;
-    for (sum, side) in [(tl + tr, width), (bl + br, width), (tl + bl, height), (tr + br, height)] {
+    for (sum, side) in [
+        (tl + tr, width),
+        (bl + br, width),
+        (tl + bl, height),
+        (tr + br, height),
+    ] {
         if sum > side && sum > 0.0 {
             factor = factor.min(side / sum);
         }
@@ -157,12 +216,22 @@ fn grow(r: [f32; 4], by: f32) -> [f32; 4] {
 }
 
 fn intersect(a: [f32; 4], b: [f32; 4]) -> Option<[f32; 4]> {
-    let r = [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])];
+    let r = [
+        a[0].max(b[0]),
+        a[1].max(b[1]),
+        a[2].min(b[2]),
+        a[3].min(b[3]),
+    ];
     (r[0] < r[2] && r[1] < r[3]).then_some(r)
 }
 
 fn union(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
-    [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
+    [
+        a[0].min(b[0]),
+        a[1].min(b[1]),
+        a[2].max(b[2]),
+        a[3].max(b[3]),
+    ]
 }
 
 fn srgb_colour(rgb: [f64; 3]) -> [f32; 3] {
@@ -210,12 +279,7 @@ pub fn surface_glass(
     let sy = dst.size.h as f32 / logical.h as f32;
     let scale = 0.5 * (sx + sy);
     let (ox, oy) = (dst.loc.x as f32, dst.loc.y as f32);
-    let clip = [
-        ox,
-        oy,
-        ox + dst.size.w as f32,
-        oy + dst.size.h as f32,
-    ];
+    let clip = [ox, oy, ox + dst.size.w as f32, oy + dst.size.h as f32];
     let mut out = Vec::new();
     let mut push = |rect: [f32; 4], make: &dyn Fn([f32; 4], [f32; 4]) -> GlassRegion| {
         let shape = [rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]];
@@ -273,7 +337,7 @@ pub fn surface_glass(
         let tint = region.tint;
         let rgb = srgb_colour([tint.rgba[0], tint.rgba[1], tint.rgba[2]]);
         let factor = (tint.rgba[3] * tint.amount).clamp(0.0, 1.0) as f32;
-        let fill = high_contrast.then(|| if factor > 0.0 { rgb } else { DEFAULT_FILL });
+        let fill = high_contrast.then_some(if factor > 0.0 { rgb } else { DEFAULT_FILL });
         push(rect, &|rect, bounds| GlassRegion {
             rect,
             bounds,
@@ -362,7 +426,8 @@ pub fn plan_layers(
                 // Entirely off screen: nothing to draw.
                 continue;
             };
-            let reusable = current.is_some() && !dirty.iter().any(|d| intersect(*d, depends).is_some());
+            let reusable =
+                current.is_some() && !dirty.iter().any(|d| intersect(*d, depends).is_some());
             match current {
                 Some(c) if reusable || plan.captures.len() >= MAX_CAPTURES => {
                     let capture = &mut plan.captures[c];
@@ -420,8 +485,13 @@ impl Instance {
             bevel_radii: r.bevel_radii,
             optics: [r.sigma, r.frost_sigma(), r.depth, r.band],
             tint,
-            light: [r.rim[0], r.rim[1], r.opacity, r.top_step().min(LADDER_TOP) as f32],
-            frost: [halo_sigma, halo_mix, 0.0, 0.0],
+            light: [
+                r.rim[0],
+                r.rim[1],
+                r.opacity,
+                r.top_step().min(LADDER_TOP) as f32,
+            ],
+            frost: [halo_sigma, halo_mix, bevel_tilt(r.depth, r.band), 0.0],
         }
     }
 }
@@ -601,7 +671,12 @@ impl MaterialPass {
         }
     }
 
-    fn upload(&mut self, gpu: &crate::render::GpuDevice, globals: Globals, regions: &[GlassRegion]) {
+    fn upload(
+        &mut self,
+        gpu: &crate::render::GpuDevice,
+        globals: Globals,
+        regions: &[GlassRegion],
+    ) {
         gpu.queue
             .write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
         let instances: Vec<Instance> = regions.iter().map(Instance::new).collect();
@@ -701,37 +776,40 @@ pub fn encode_layers(
     let plan = plan_layers(&areas, glass, working.size, high_contrast);
 
     let device = &renderer.gpu.device;
-    if !plan.captures.is_empty() {
-        if state.pyramid.as_ref().is_none_or(|p| p.size != working.size) {
-            let pyramid = renderer.backdrop.pyramid(device, working.size);
-            state.bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("material glass"),
-                layout: &renderer.material.glass_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: renderer.material.globals.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&renderer.material.sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(&pyramid.base_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(&pyramid.a_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(&pyramid.b_view),
-                    },
-                ],
-            }));
-            state.pyramid = Some(pyramid);
-        }
+    if !plan.captures.is_empty()
+        && state
+            .pyramid
+            .as_ref()
+            .is_none_or(|p| p.size != working.size)
+    {
+        let pyramid = renderer.backdrop.pyramid(device, working.size);
+        state.bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("material glass"),
+            layout: &renderer.material.glass_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: renderer.material.globals.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&renderer.material.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&pyramid.base_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&pyramid.a_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&pyramid.b_view),
+                },
+            ],
+        }));
+        state.pyramid = Some(pyramid);
     }
     let padded = state.pyramid.as_ref().map_or(working.size, |p| p.padded);
     let globals = Globals {
@@ -741,7 +819,9 @@ pub fn encode_layers(
         _pad: [0.0; 2],
     };
     renderer.compose.upload(&renderer.gpu, working.size, quads);
-    renderer.material.upload(&renderer.gpu, globals, &plan.regions);
+    renderer
+        .material
+        .upload(&renderer.gpu, globals, &plan.regions);
 
     let mut cleared = false;
     let mut stats = renderer.material.stats;
@@ -827,6 +907,24 @@ mod tests {
     }
 
     #[test]
+    fn the_bevel_never_folds_the_backdrop() {
+        assert_eq!(bevel_tilt(0.0, 20.0), 0.0);
+        for (depth, band) in [(2.0, 40.0), (8.0, 24.0), (12.0, 24.0), (16.0, 30.0)] {
+            let tilt = bevel_tilt(depth, band);
+            assert!(tilt > 0.05 && tilt < 1.0, "{depth}/{band}: {tilt}");
+            // The displacement's slope at the edge, where it is steepest.
+            let slope = depth * edge_slope(tilt) / band;
+            assert!(slope <= MAX_BEVEL_SLOPE + 1e-3, "{depth}/{band}: {slope}");
+            assert!(
+                slope > MAX_BEVEL_SLOPE - 0.02 || tilt > 0.99,
+                "{depth}/{band}: {slope}"
+            );
+        }
+        // Deeper than the band allows: a flat bevel.
+        assert_eq!(bevel_tilt(30.0, 24.0), 0.05);
+    }
+
+    #[test]
     fn radii_are_clamped_to_fit() {
         assert_eq!(clamp_radii([10.0; 4], 100.0, 50.0), [10.0; 4]);
         assert_eq!(clamp_radii([40.0; 4], 100.0, 50.0), [25.0; 4]);
@@ -845,7 +943,11 @@ mod tests {
 
     #[test]
     fn glass_is_drawn_between_what_is_behind_and_its_surface() {
-        let quads = [[0.0, 0.0, 1920.0, 1080.0], [100.0, 100.0, 400.0, 300.0], [0.0; 4]];
+        let quads = [
+            [0.0, 0.0, 1920.0, 1080.0],
+            [100.0, 100.0, 400.0, 300.0],
+            [0.0; 4],
+        ];
         let bar = [region(100.0, 100.0, 400.0, 40.0, 20.0)];
         let glass: Vec<&[GlassRegion]> = vec![&[], &bar, &[]];
         let plan = plan_layers(&quads, &glass, OUTPUT, false);
@@ -964,7 +1066,11 @@ mod tests {
         let glass: Vec<&[GlassRegion]> = vec![&[], &r];
         let plan = plan_layers(&quads, &glass, OUTPUT, true);
         assert!(plan.captures.is_empty());
-        assert!(plan.steps.iter().all(|s| !matches!(s, PlanStep::Capture(_))));
+        assert!(
+            plan.steps
+                .iter()
+                .all(|s| !matches!(s, PlanStep::Capture(_)))
+        );
         assert!(plan.steps.contains(&PlanStep::Glass(0..1)));
     }
 
