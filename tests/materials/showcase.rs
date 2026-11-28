@@ -1,11 +1,20 @@
 //! Showcase pictures for people to judge the glass by: a colourful
 //! wallpaper at 1920x1080 with panels of different materials, glass on
-//! glass, and the same scene in high contrast. They go to
-//! `target/showcase/`; the test only checks that they were made.
+//! glass, and the same scene in high contrast; and a desktop placed by a
+//! window manager: a glass bar over two windows, one with a glass frame.
+//! They go to `target/showcase/`; the tests only check that they were made
+//! and that the glass on glass took its captures.
 
-use std::path::PathBuf;
+use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
-use crate::{SceneWindow, glass_scene, rect};
+use limen_protocols::window_management::client::limen_decoration_v1;
+
+use crate::{
+    SceneWindow, glass_scene,
+    harness::Compositor,
+    rect,
+    support::wm::{Glass, Tag},
+};
 
 const SIZE: (u32, u32) = (1920, 1080);
 
@@ -93,4 +102,106 @@ fn showcase_pictures() {
         .frame()
         .save_png(&dir.join("glass-high-contrast.png"))
         .expect("saving the high-contrast showcase");
+}
+
+/// The desktop: a showcase wallpaper on a background layer, a glass bar on
+/// the top layer, an editor window (translucent, so its glass frame shows
+/// through it) with a glass frame decoration whose title area slides under
+/// the bar, and an opaque terminal over the editor's corner. Placed by the
+/// test window manager, which also draws the frame.
+#[test]
+fn desktop_showcase() {
+    let mut c = Compositor::start_with("showcase-desktop", |o| o.size = SIZE);
+    let wm = c.connect_wm();
+    let kept: Rc<RefCell<Vec<Box<dyn std::any::Any>>>> = Rc::new(RefCell::new(Vec::new()));
+    let policy_kept = kept.clone();
+    c.wm(wm).state.policy = Some(Box::new(move |wm, qh| {
+        wm.place("editor", qh, (200, 64, 1000, 640));
+        wm.place("terminal", qh, (1060, 380, 720, 500));
+        let Some(index) = wm.window_index("editor") else {
+            return;
+        };
+        if !policy_kept.borrow().is_empty() {
+            return;
+        }
+        // The frame: 14 px at the sides and bottom, a 40 px title area.
+        let (w, h) = (1000 + 28, 640 + 54);
+        let surface = wm.compositor.as_ref().unwrap().create_surface(qh, Tag);
+        let decoration = wm.windows[index].object.get_decoration(
+            &surface,
+            limen_decoration_v1::Placement::Below,
+            qh,
+            Tag,
+        );
+        decoration.set_offset(-14, -40);
+        let glass = Glass {
+            radius: 20.0,
+            tint: Some(([255, 255, 255, 255], 0.12)),
+            refraction: (10.0, 20.0),
+            rim: (0.55, 1.5),
+            ..Glass::new((0, 0, w, h), 24.0)
+        };
+        let objects = wm.glass(qh, &surface, &[glass]);
+        let buffer = wm.buffer(qh, (w, h), [0, 0, 0, 0]);
+        surface.attach(Some(&buffer), 0, 0);
+        surface.damage_buffer(0, 0, w, h);
+        surface.commit();
+        policy_kept
+            .borrow_mut()
+            .push(Box::new((surface, decoration, objects, buffer)));
+    }));
+    let client = c.spawn_client(&[
+        "--layer",
+        "wallpaper=000000",
+        "--pattern",
+        "showcase",
+        "--layer-layer",
+        "background",
+        "--layer-anchor",
+        "top,bottom,left,right",
+        "--layer",
+        "bar=00000000",
+        "--layer-anchor",
+        "top,left,right",
+        "--layer-size",
+        "0x44",
+        "--layer-exclusive",
+        "44",
+        "--material",
+        "rect=0,0,1920,44;blur=22;tint=ffffff,0.10;rim=0.45,1.5",
+        "--window",
+        "editor=b0101828",
+        "--window",
+        "terminal=1a1f2b",
+    ]);
+    c.run_until("the bar's glass", |c| {
+        c.client(client).has_line("materials bar 1")
+    });
+    c.wait_for_windows(&["editor", "terminal"]);
+    c.run_until("both glasses", |c| {
+        c.state.renderer.material_stats().glass_regions >= 2
+    });
+    // One more frame, to count its captures.
+    let before = c.state.renderer.material_stats();
+    c.wm(wm).state.policy = Some(Box::new(|wm, qh| {
+        wm.place("terminal", qh, (1040, 380, 720, 500));
+    }));
+    let updates = c.wm(wm).state.updates;
+    c.wm(wm).request_update();
+    c.run_until("the update", |c| c.wm(wm).state.updates > updates);
+    c.settle();
+    let after = c.state.renderer.material_stats();
+    assert!(after.frames > before.frames);
+    // The bar over the frame's title area: a second capture every frame.
+    assert_eq!(
+        after.captures - before.captures,
+        2 * (after.frames - before.frames)
+    );
+
+    let path = showcase_dir().join("desktop.png");
+    c.frame()
+        .save_png(&path)
+        .expect("saving the desktop showcase");
+    eprintln!("showcase: {}", path.display());
+    drop(kept);
 }

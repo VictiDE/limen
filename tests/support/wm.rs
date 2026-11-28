@@ -419,7 +419,7 @@ impl WmState {
 }
 
 /// A glass region for [`WmState::glass`]: a rounded rectangle in surface
-/// coordinates, a blur and an optional tint.
+/// coordinates, a blur, an optional tint, refraction and rim light.
 #[allow(dead_code, reason = "used by the materials tests only")]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Glass {
@@ -428,6 +428,10 @@ pub struct Glass {
     pub blur: f64,
     /// sRGB colour (straight alpha) and amount.
     pub tint: Option<([u8; 4], f64)>,
+    /// Depth and band width; zero for none.
+    pub refraction: (f64, f64),
+    /// Intensity and width; zero for none.
+    pub rim: (f64, f64),
 }
 
 #[allow(dead_code, reason = "used by the materials tests only")]
@@ -438,6 +442,8 @@ impl Glass {
             radius: 0.0,
             blur,
             tint: None,
+            refraction: (0.0, 0.0),
+            rim: (0.0, 0.0),
         }
     }
 
@@ -456,6 +462,8 @@ impl Glass {
                 amount,
             );
         }
+        region.set_refraction(self.refraction.0, self.refraction.1);
+        region.set_rim_light(self.rim.0, self.rim.1);
     }
 }
 
