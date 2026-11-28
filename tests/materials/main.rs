@@ -19,6 +19,7 @@ mod bench;
 mod pictures;
 mod protocol;
 mod showcase;
+mod wm;
 
 use harness::Compositor;
 use limen::{Options, render::capture::RgbaImage, render::color::srgb_to_linear};

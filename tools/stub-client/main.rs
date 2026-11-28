@@ -7,7 +7,7 @@
 //!             [--subsurface-offset DX,DY] [--popup COLOR] [--duration SECONDS]
 //!             [--layer NAMESPACE=COLOR [--layer-anchor EDGES] [--layer-size WxH]
 //!              [--layer-exclusive N] [--layer-layer LAYER] [--layer-keyboard MODE]
-//!              [--material SPEC]...] ...
+//!              [--pattern NAME] [--material SPEC]...] ...
 //! ```
 //!
 //! COLOR is `rrggbb` or `aarrggbb` (straight alpha; the client premultiplies).
@@ -23,9 +23,12 @@
 //!   detail, for looking at glass.
 //! - `--material SPEC` adds a `limen_materials_v1` region, attached with the
 //!   window's first buffer. SPEC is `key=value` pairs separated by `;`:
-//!   `rect=X,Y,W,H` (required), `radius=R` or `radius=TL,TR,BR,BL`,
-//!   `blur=SIGMA`, `refraction=DEPTH,WIDTH`, `frost=AMOUNT`,
-//!   `tint=COLOR,AMOUNT`, `rim=INTENSITY,WIDTH`.
+//!   `rect=X,Y,W,H` or `inset=N` (one is required), `radius=R` or
+//!   `radius=TL,TR,BR,BL`, `blur=SIGMA`, `refraction=DEPTH,WIDTH`,
+//!   `frost=AMOUNT`, `tint=COLOR,AMOUNT`, `rim=INTENSITY,WIDTH`. `inset=N`
+//!   covers the whole surface but N pixels at each side, and follows the
+//!   surface's size: a new size sends the new shape in the same commit as
+//!   the new buffer.
 //! - `--background-effect X,Y,W,H` sets an `ext-background-effect-v1` blur
 //!   region.
 //!
@@ -40,9 +43,10 @@
 //! dimension stretches between anchors), exclusive zone, layer
 //! (`background`, `bottom`, `top`, `overlay`; default `top`) and keyboard
 //! interactivity (`none`, `exclusive`, `on_demand`). It is drawn at the size
-//! the compositor configures. `--material` after a `--layer` gives that
-//! layer surface a region, as for a window (a glass bar is a transparent
-//! layer with a region).
+//! the compositor configures. `--pattern` and `--material` after a `--layer`
+//! apply to that layer surface as they do to a window (a wallpaper is a
+//! background layer with a pattern, a glass bar a transparent layer with a
+//! region).
 //!
 //! The client prints one line per event on stdout (`configure APP W H`,
 //! `frame APP`, `popup-configure X Y W H`, `closed APP`,
@@ -189,6 +193,8 @@ impl Pattern {
 #[derive(Debug, Clone, PartialEq)]
 struct MaterialSpec {
     rect: (i32, i32, i32, i32),
+    /// Instead of `rect`: the surface's size less this at each side.
+    inset: Option<i32>,
     radii: [f64; 4],
     blur: f64,
     refraction: (f64, f64),
@@ -207,6 +213,7 @@ impl MaterialSpec {
         };
         let mut out = Self {
             rect: (0, 0, 0, 0),
+            inset: None,
             radii: [0.0; 4],
             blur: 0.0,
             refraction: (0.0, 0.0),
@@ -224,6 +231,10 @@ impl MaterialSpec {
                         return Err(bad("rect"));
                     };
                     out.rect = (x as i32, y as i32, w as i32, h as i32);
+                    has_rect = true;
+                }
+                "inset" => {
+                    out.inset = Some(numbers(value, "inset")?[0] as i32);
                     has_rect = true;
                 }
                 "radius" => {
@@ -260,6 +271,20 @@ impl MaterialSpec {
         }
         Ok(out)
     }
+
+    /// The region's rectangle on a surface of `size`.
+    fn rect_on(&self, size: (i32, i32)) -> (i32, i32, i32, i32) {
+        match self.inset {
+            Some(n) => (n, n, (size.0 - 2 * n).max(0), (size.1 - 2 * n).max(0)),
+            None => self.rect,
+        }
+    }
+
+    fn set_shape(&self, region: &LimenMaterialRegionV1, size: (i32, i32)) {
+        let (x, y, w, h) = self.rect_on(size);
+        let [tl, tr, br, bl] = self.radii;
+        region.set_rounded_rect(x, y, w, h, tl, tr, br, bl);
+    }
 }
 
 /// What the arguments say about one window.
@@ -282,6 +307,7 @@ struct LayerArgs {
     exclusive: i32,
     layer: zwlr_layer_shell_v1::Layer,
     keyboard: zwlr_layer_surface_v1::KeyboardInteractivity,
+    pattern: Option<Pattern>,
     materials: Vec<MaterialSpec>,
 }
 
@@ -324,11 +350,13 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                 });
             }
             "--pattern" => {
-                let pattern = Pattern::parse(&value("--pattern")?)?;
-                out.windows
-                    .last_mut()
-                    .ok_or("--pattern comes after a --window")?
-                    .pattern = Some(pattern);
+                let pattern = Some(Pattern::parse(&value("--pattern")?)?);
+                let target = if layer_last {
+                    out.layers.last_mut().map(|l| &mut l.pattern)
+                } else {
+                    out.windows.last_mut().map(|w| &mut w.pattern)
+                };
+                *target.ok_or("--pattern comes after a --window or --layer")? = pattern;
             }
             "--material" => {
                 let spec = MaterialSpec::parse(&value("--material")?)?;
@@ -383,6 +411,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                     exclusive: 0,
                     layer: zwlr_layer_shell_v1::Layer::Top,
                     keyboard: zwlr_layer_surface_v1::KeyboardInteractivity::None,
+                    pattern: None,
                     materials: Vec::new(),
                 });
             }
@@ -933,9 +962,19 @@ impl App {
         if index == 0 && self.subsurface.is_none() {
             self.create_subsurface(qh);
         }
-        // Materials go with the first buffer, in the same commit.
-        let announce = self.attach_materials(index, qh);
+        // Materials go with the first buffer, in the same commit; regions
+        // that follow the size get their new shape with every new buffer.
+        let announce = self.attach_materials(index, (w, h), qh);
         let window = &mut self.windows[index];
+        if announce.is_none()
+            && let Some((_, regions)) = &window.material_objects
+        {
+            for (spec, region) in window.materials.iter().zip(regions) {
+                if spec.inset.is_some() {
+                    spec.set_shape(region, (w, h));
+                }
+            }
+        }
         window.surface.attach(Some(&buffer), 0, 0);
         window.surface.damage_buffer(0, 0, w, h);
         window.surface.frame(qh, index);
@@ -954,7 +993,12 @@ impl App {
     /// Creates the window's material regions and background effect, if it
     /// asks for them and has none yet; they apply with the next commit.
     /// Returns the number of regions created.
-    fn attach_materials(&mut self, index: usize, qh: &QueueHandle<App>) -> Option<usize> {
+    fn attach_materials(
+        &mut self,
+        index: usize,
+        size: (i32, i32),
+        qh: &QueueHandle<App>,
+    ) -> Option<usize> {
         let window = &self.windows[index];
         let wanted = window
             .background_effect
@@ -972,7 +1016,8 @@ impl App {
             return None;
         }
         let manager = self.material_manager.as_ref()?;
-        let (materials, regions) = create_regions(manager, &window.surface, &window.materials, qh);
+        let (materials, regions) =
+            create_regions(manager, &window.surface, &window.materials, size, qh);
         let count = regions.len();
         self.windows[index].material_objects = Some((materials, regions));
         Some(count)
@@ -996,7 +1041,11 @@ impl App {
             layer.surface.commit();
             return;
         }
-        let buffer = match solid_buffer(self, qh, size, layer.args.colour) {
+        let buffer = match layer.args.pattern {
+            Some(pattern) => pattern_buffer(self, qh, size, pattern),
+            None => solid_buffer(self, qh, size, layer.args.colour),
+        };
+        let buffer = match buffer {
             Ok(buffer) => buffer,
             Err(message) => {
                 self.failed = Some(message);
@@ -1004,7 +1053,7 @@ impl App {
             }
         };
         // Materials go with the first buffer, in the same commit.
-        let announce = self.attach_layer_materials(index, qh);
+        let announce = self.attach_layer_materials(index, size, qh);
         let layer = &mut self.layers[index];
         layer.surface.attach(Some(&buffer), 0, 0);
         layer.surface.damage_buffer(0, 0, size.0, size.1);
@@ -1033,13 +1082,18 @@ impl App {
     /// Creates the layer's material regions, if it asks for them and has
     /// none yet; they apply with the next commit. Returns the number of
     /// regions created.
-    fn attach_layer_materials(&mut self, index: usize, qh: &QueueHandle<App>) -> Option<usize> {
+    fn attach_layer_materials(
+        &mut self,
+        index: usize,
+        size: (i32, i32),
+        qh: &QueueHandle<App>,
+    ) -> Option<usize> {
         let layer = &self.layers[index];
         if layer.args.materials.is_empty() || layer.material_objects.is_some() {
             return None;
         }
         let manager = self.material_manager.as_ref()?;
-        let objects = create_regions(manager, &layer.surface, &layer.args.materials, qh);
+        let objects = create_regions(manager, &layer.surface, &layer.args.materials, size, qh);
         let count = objects.1.len();
         self.layers[index].material_objects = Some(objects);
         Some(count)
@@ -1133,6 +1187,7 @@ fn create_regions(
     manager: &LimenMaterialManagerV1,
     surface: &WlSurface,
     specs: &[MaterialSpec],
+    size: (i32, i32),
     qh: &QueueHandle<App>,
 ) -> (LimenSurfaceMaterialsV1, Vec<LimenMaterialRegionV1>) {
     let materials = manager.get_surface_materials(surface, qh, ());
@@ -1141,9 +1196,7 @@ fn create_regions(
         .iter()
         .map(|spec| {
             let region = materials.get_region(qh, ());
-            let (x, y, w, h) = spec.rect;
-            let [tl, tr, br, bl] = spec.radii;
-            region.set_rounded_rect(x, y, w, h, tl, tr, br, bl);
+            spec.set_shape(&region, size);
             region.set_blur(spec.blur);
             region.set_refraction(spec.refraction.0, spec.refraction.1);
             region.set_frost(spec.frost);
@@ -1524,6 +1577,9 @@ mod tests {
         assert_eq!(window.materials[1].radii, [0.0; 4]);
         assert!(MaterialSpec::parse("blur=3").is_err());
         assert!(MaterialSpec::parse("rect=1,2,3;").is_err());
+        let inset = MaterialSpec::parse("inset=8;blur=4").unwrap();
+        assert_eq!(inset.rect_on((400, 300)), (8, 8, 384, 284));
+        assert_eq!(inset.rect_on((10, 10)), (8, 8, 0, 0));
     }
 
     #[test]
