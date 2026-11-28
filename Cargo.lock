@@ -504,6 +504,7 @@ dependencies = [
  "anyhow",
  "bytemuck",
  "calloop",
+ "limen-protocols",
  "png",
  "pollster",
  "rustix",
@@ -515,6 +516,17 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "wgpu",
+]
+
+[[package]]
+name = "limen-protocols"
+version = "0.1.0"
+dependencies = [
+ "bitflags",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-scanner",
+ "wayland-server",
 ]
 
 [[package]]
