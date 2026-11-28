@@ -765,3 +765,87 @@ fn pointer_binding_drags_a_window_in_direct_mode() {
     assert_pixel(&frame, 350, 250, RED, 1);
     assert_pixel(&frame, 150, 120, bg(), 1);
 }
+
+/// A shell surface of the window manager is placed through its node, on top
+/// of the stacking order when its node is made.
+#[test]
+fn shell_surface_is_placed_through_its_node() {
+    let mut c = Compositor::start("wm-shell");
+    let wm = c.connect_wm();
+    let keep = Rc::new(RefCell::new(Vec::new()));
+    let policy_keep = keep.clone();
+    c.wm(wm).state.policy = Some(Box::new(move |wm, qh| {
+        wm.place("red", qh, (100, 100, 400, 300));
+        if policy_keep.borrow().is_empty() && wm.window_index("red").is_some() {
+            let (surface, buffer) = wm.solid_surface(qh, (200, 100), YELLOW);
+            let shell = wm.manager().get_shell_surface(&surface, qh, Tag);
+            let node = shell.get_node(qh, Tag);
+            node.set_position(300, 250);
+            surface.attach(Some(&buffer), 0, 0);
+            surface.damage_buffer(0, 0, 200, 100);
+            surface.commit();
+            policy_keep.borrow_mut().push((surface, shell, node));
+        }
+    }));
+    c.spawn_client(&["--window", "red=ff0000"]);
+    c.wait_for_windows(&["red"]);
+    c.run_until("the shell surface", |c| {
+        c.state.scene.shells().any(|s| s.is_visible())
+    });
+    c.settle();
+    let frame = c.frame();
+    c.save(&frame, "frame");
+    assert_pixel(&frame, 350, 300, YELLOW, 1);
+    assert_pixel(&frame, 499, 349, YELLOW, 1);
+    assert_pixel(&frame, 200, 200, RED, 1);
+    assert_pixel(&frame, 550, 300, bg(), 1);
+    drop(keep);
+}
+
+/// Update-state requests outside an update are the `sequence_order` error.
+#[test]
+fn update_state_outside_an_update_is_an_error() {
+    let mut c = Compositor::start("wm-sequence");
+    let wm = c.connect_wm();
+    c.run_until("the first update", |c| c.wm(wm).state.updates >= 1);
+    c.wm(wm).state.manager().update_finish();
+    c.run_until("the protocol error", |c| {
+        c.wm(wm).conn.protocol_error().is_some()
+    });
+    let error = c.wm(wm).conn.protocol_error().unwrap();
+    assert_eq!(
+        error.code,
+        limen_window_manager_v1::Error::SequenceOrder as u32
+    );
+    c.run_until("limen to drop the window manager", |c| {
+        !c.state.wm.is_bound()
+    });
+}
+
+/// A window manager that does not finish an update in time is disconnected
+/// with `unresponsive`; windows stay.
+#[test]
+fn unresponsive_window_manager_is_disconnected() {
+    let mut c = Compositor::start_with("wm-unresponsive", |o| {
+        o.hold_timeouts.unresponsive = Duration::from_millis(300);
+    });
+    let wm = c.connect_wm();
+    c.wm(wm).state.policy = Some(Box::new(|wm, qh| {
+        wm.place("red", qh, (100, 100, 300, 200));
+    }));
+    c.spawn_client(&["--window", "red=ff0000"]);
+    c.wait_for_windows(&["red"]);
+    c.wm(wm).state.auto_finish = false;
+    c.wm(wm).request_update();
+    c.run_until("the protocol error", |c| {
+        c.wm(wm).conn.protocol_error().is_some()
+    });
+    let error = c.wm(wm).conn.protocol_error().unwrap();
+    assert_eq!(
+        error.code,
+        limen_window_manager_v1::Error::Unresponsive as u32
+    );
+    assert!(!c.state.wm.is_bound());
+    c.settle();
+    assert_pixel(&c.frame(), 250, 200, RED, 1);
+}

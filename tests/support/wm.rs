@@ -27,6 +27,7 @@ use limen_protocols::window_management::client::{
     limen_output_v1::{self, LimenOutputV1},
     limen_pointer_binding_v1::{self, LimenPointerBindingV1},
     limen_seat_v1::{self, LimenSeatV1},
+    limen_shell_surface_v1::{self, LimenShellSurfaceV1},
     limen_window_manager_v1::{self, LimenWindowManagerV1},
     limen_window_v1::{self, LimenWindowV1},
 };
@@ -683,6 +684,18 @@ impl Dispatch<WlShmPool, Tag> for WmState {
         _: &mut Self,
         _: &WlShmPool,
         _: <WlShmPool as Proxy>::Event,
+        _: &Tag,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<LimenShellSurfaceV1, Tag> for WmState {
+    fn event(
+        _: &mut Self,
+        _: &LimenShellSurfaceV1,
+        _: limen_shell_surface_v1::Event,
         _: &Tag,
         _: &Connection,
         _: &QueueHandle<Self>,
