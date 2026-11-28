@@ -2,8 +2,10 @@
 //! xdg toplevels filled with solid colours through wl_shm.
 //!
 //! ```text
-//! stub-client --window APP_ID=COLOR [--window ...] [--subsurface COLOR]
+//! stub-client [--window APP_ID=COLOR ...] [--subsurface COLOR]
 //!             [--subsurface-offset DX,DY] [--popup COLOR] [--duration SECONDS]
+//!             [--layer NAMESPACE=COLOR [--layer-anchor EDGES] [--layer-size WxH]
+//!              [--layer-exclusive N] [--layer-layer LAYER] [--layer-keyboard MODE]] ...
 //! ```
 //!
 //! COLOR is `rrggbb` or `aarrggbb` (straight alpha; the client premultiplies).
@@ -14,10 +16,20 @@
 //! opens a 120x80 xdg popup anchored at (40, 200) of the first window's
 //! geometry once it is mapped.
 //!
+//! `--layer` opens a wlr-layer-shell surface; the options after it set its
+//! anchor (comma-separated `top,bottom,left,right`), requested size (0 in a
+//! dimension stretches between anchors), exclusive zone, layer
+//! (`background`, `bottom`, `top`, `overlay`; default `top`) and keyboard
+//! interactivity (`none`, `exclusive`, `on_demand`). It is drawn at the size
+//! the compositor configures.
+//!
 //! The client prints one line per event on stdout (`configure APP W H`,
-//! `frame APP`, `popup-configure X Y W H`, `closed APP`) and exits on SIGTERM
-//! or SIGINT, after `--duration`, when every window was closed, or when the
-//! compositor goes away.
+//! `frame APP`, `popup-configure X Y W H`, `closed APP`,
+//! `layer-configure NAMESPACE W H`, `keyboard-enter NAME`,
+//! `keyboard-leave NAME`, `key NAME CODE pressed|released` with the Linux
+//! key code, where NAME is the app id or layer namespace) and exits on
+//! SIGTERM or SIGINT, after `--duration`, when every window was closed, or
+//! when the compositor goes away.
 
 use std::{
     io::Write,
@@ -37,7 +49,9 @@ use wayland_client::{
         wl_buffer::{self, WlBuffer},
         wl_callback::{self, WlCallback},
         wl_compositor::WlCompositor,
+        wl_keyboard::{self, WlKeyboard},
         wl_registry::WlRegistry,
+        wl_seat::{self, WlSeat},
         wl_shm::{self, WlShm},
         wl_shm_pool::WlShmPool,
         wl_subcompositor::WlSubcompositor,
@@ -57,6 +71,10 @@ use wayland_protocols::xdg::{
         xdg_toplevel::{self, XdgToplevel},
         xdg_wm_base::{self, XdgWmBase},
     },
+};
+use wayland_protocols_wlr::layer_shell::v1::client::{
+    zwlr_layer_shell_v1::{self, ZwlrLayerShellV1},
+    zwlr_layer_surface_v1::{self, ZwlrLayerSurfaceV1},
 };
 
 const DEFAULT_SIZE: (i32, i32) = (400, 300);
@@ -116,6 +134,18 @@ impl Argb {
     }
 }
 
+/// A layer surface to open.
+#[derive(Debug, Clone)]
+struct LayerArgs {
+    namespace: String,
+    colour: Argb,
+    anchor: zwlr_layer_surface_v1::Anchor,
+    size: (u32, u32),
+    exclusive: i32,
+    layer: zwlr_layer_shell_v1::Layer,
+    keyboard: zwlr_layer_surface_v1::KeyboardInteractivity,
+}
+
 #[derive(Debug, Default)]
 struct Args {
     windows: Vec<(String, Argb)>,
@@ -123,6 +153,12 @@ struct Args {
     subsurface_offset: Option<(i32, i32)>,
     popup: Option<Argb>,
     duration: Option<Duration>,
+    layers: Vec<LayerArgs>,
+}
+
+fn parse_pair<T: std::str::FromStr>(v: &str, separator: char) -> Option<(T, T)> {
+    let (a, b) = v.split_once(separator)?;
+    Some((a.parse().ok()?, b.parse().ok()?))
 }
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
@@ -152,11 +188,75 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                 let secs: f64 = v.parse().map_err(|_| format!("bad duration {v:?}"))?;
                 out.duration = Some(Duration::from_secs_f64(secs));
             }
+            "--layer" => {
+                let v = value("--layer")?;
+                let (namespace, colour) = v
+                    .split_once('=')
+                    .ok_or(format!("--layer wants NAMESPACE=COLOR, got {v:?}"))?;
+                out.layers.push(LayerArgs {
+                    namespace: namespace.to_string(),
+                    colour: Argb::parse(colour)?,
+                    anchor: zwlr_layer_surface_v1::Anchor::empty(),
+                    size: (0, 0),
+                    exclusive: 0,
+                    layer: zwlr_layer_shell_v1::Layer::Top,
+                    keyboard: zwlr_layer_surface_v1::KeyboardInteractivity::None,
+                });
+            }
+            option @ ("--layer-anchor" | "--layer-size" | "--layer-exclusive" | "--layer-layer"
+            | "--layer-keyboard") => {
+                let v = value(option)?;
+                let layer = out
+                    .layers
+                    .last_mut()
+                    .ok_or(format!("{option} needs a --layer before it"))?;
+                match option {
+                    "--layer-anchor" => {
+                        use zwlr_layer_surface_v1::Anchor;
+                        for edge in v.split(',').filter(|e| !e.is_empty()) {
+                            layer.anchor |= match edge {
+                                "top" => Anchor::Top,
+                                "bottom" => Anchor::Bottom,
+                                "left" => Anchor::Left,
+                                "right" => Anchor::Right,
+                                other => return Err(format!("unknown edge {other:?}")),
+                            };
+                        }
+                    }
+                    "--layer-size" => {
+                        layer.size = parse_pair(&v, 'x').ok_or(format!("bad size {v:?}"))?;
+                    }
+                    "--layer-exclusive" => {
+                        layer.exclusive = v.parse().map_err(|_| format!("bad zone {v:?}"))?;
+                    }
+                    "--layer-layer" => {
+                        use zwlr_layer_shell_v1::Layer;
+                        layer.layer = match v.as_str() {
+                            "background" => Layer::Background,
+                            "bottom" => Layer::Bottom,
+                            "top" => Layer::Top,
+                            "overlay" => Layer::Overlay,
+                            other => return Err(format!("unknown layer {other:?}")),
+                        };
+                    }
+                    _ => {
+                        use zwlr_layer_surface_v1::KeyboardInteractivity as K;
+                        layer.keyboard = match v.as_str() {
+                            "none" => K::None,
+                            "exclusive" => K::Exclusive,
+                            "on_demand" => K::OnDemand,
+                            other => return Err(format!("unknown keyboard mode {other:?}")),
+                        };
+                    }
+                }
+            }
             other => return Err(format!("unknown argument {other:?}")),
         }
     }
-    if out.windows.is_empty() {
-        return Err("at least one --window APP_ID=COLOR is needed".to_string());
+    if out.windows.is_empty() && out.layers.is_empty() {
+        return Err(
+            "at least one --window APP_ID=COLOR or --layer NAMESPACE=COLOR is needed".to_string(),
+        );
     }
     Ok(out)
 }
@@ -171,6 +271,14 @@ struct Window {
     pending_size: (i32, i32),
     size: Option<(i32, i32)>,
     mapped: bool,
+    closed: bool,
+}
+
+struct Layer {
+    args: LayerArgs,
+    surface: WlSurface,
+    layer_surface: ZwlrLayerSurfaceV1,
+    size: Option<(i32, i32)>,
     closed: bool,
 }
 
@@ -199,8 +307,15 @@ struct App {
     subsurface: Option<Subsurface>,
     popup_colour: Option<Argb>,
     popup: Option<Popup>,
+    layers: Vec<Layer>,
+    _keyboard: Option<WlKeyboard>,
+    /// Name (app id or namespace) of the surface with keyboard focus.
+    keyboard_focus: Option<String>,
     failed: Option<String>,
 }
+
+/// User data of layer surface objects: the index in `App::layers`.
+struct LayerTag(usize);
 
 /// User data of objects that belong to the popup.
 struct PopupTag;
@@ -245,6 +360,16 @@ fn run(args: Args) -> Result<(), String> {
         .map_err(bind_err("xdg_wm_base"))?;
     let subcompositor: Option<WlSubcompositor> = globals.bind(&qh, 1..=1, ()).ok();
     let decorations: Option<ZxdgDecorationManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
+    let seat: Option<WlSeat> = globals.bind(&qh, 1..=7, ()).ok();
+    let layer_shell: Option<ZwlrLayerShellV1> = if args.layers.is_empty() {
+        None
+    } else {
+        Some(
+            globals
+                .bind(&qh, 1..=4, ())
+                .map_err(bind_err("zwlr_layer_shell_v1"))?,
+        )
+    };
     if args.subsurface.is_some() && subcompositor.is_none() {
         return Err("the compositor has no wl_subcompositor".to_string());
     }
@@ -280,6 +405,38 @@ fn run(args: Args) -> Result<(), String> {
         })
         .collect();
 
+    let layers = args
+        .layers
+        .iter()
+        .enumerate()
+        .map(|(index, layer)| {
+            let shell = layer_shell.as_ref().unwrap();
+            let surface = compositor.create_surface(&qh, ());
+            let layer_surface = shell.get_layer_surface(
+                &surface,
+                None,
+                layer.layer,
+                layer.namespace.clone(),
+                &qh,
+                LayerTag(index),
+            );
+            layer_surface.set_anchor(layer.anchor);
+            layer_surface.set_size(layer.size.0, layer.size.1);
+            layer_surface.set_exclusive_zone(layer.exclusive);
+            layer_surface.set_keyboard_interactivity(layer.keyboard);
+            surface.commit();
+            Layer {
+                args: layer.clone(),
+                surface,
+                layer_surface,
+                size: None,
+                closed: false,
+            }
+        })
+        .collect();
+
+    let keyboard = seat.as_ref().map(|seat| seat.get_keyboard(&qh, ()));
+
     let mut app = App {
         compositor,
         shm,
@@ -291,6 +448,9 @@ fn run(args: Args) -> Result<(), String> {
         subsurface: None,
         popup_colour: args.popup,
         popup: None,
+        layers,
+        _keyboard: keyboard,
+        keyboard_focus: None,
         failed: None,
     };
 
@@ -298,7 +458,7 @@ fn run(args: Args) -> Result<(), String> {
     loop {
         if stop.load(Ordering::Relaxed)
             || deadline.is_some_and(|d| Instant::now() >= d)
-            || app.windows.iter().all(|w| w.closed)
+            || (app.windows.iter().all(|w| w.closed) && app.layers.iter().all(|l| l.closed))
         {
             break;
         }
@@ -413,6 +573,53 @@ impl App {
         if index == 0 && first_map {
             self.create_popup(qh);
         }
+    }
+
+    fn draw_layer(&mut self, index: usize, size: (u32, u32), qh: &QueueHandle<App>) {
+        let layer = &self.layers[index];
+        let size = (
+            if size.0 > 0 {
+                size.0
+            } else {
+                layer.args.size.0.max(1)
+            } as i32,
+            if size.1 > 0 {
+                size.1
+            } else {
+                layer.args.size.1.max(1)
+            } as i32,
+        );
+        if layer.size == Some(size) {
+            layer.surface.commit();
+            return;
+        }
+        let buffer = match solid_buffer(self, qh, size, layer.args.colour) {
+            Ok(buffer) => buffer,
+            Err(message) => {
+                self.failed = Some(message);
+                return;
+            }
+        };
+        let layer = &mut self.layers[index];
+        layer.surface.attach(Some(&buffer), 0, 0);
+        layer.surface.damage_buffer(0, 0, size.0, size.1);
+        layer.surface.commit();
+        layer.size = Some(size);
+    }
+
+    /// The app id or namespace of a surface of this client.
+    fn surface_name(&self, surface: &WlSurface) -> String {
+        self.windows
+            .iter()
+            .find(|w| &w.surface == surface)
+            .map(|w| w.app_id.clone())
+            .or_else(|| {
+                self.layers
+                    .iter()
+                    .find(|l| &l.surface == surface)
+                    .map(|l| l.args.namespace.clone())
+            })
+            .unwrap_or_else(|| "unknown".to_string())
     }
 
     fn create_subsurface(&mut self, qh: &QueueHandle<App>) {
@@ -661,6 +868,87 @@ impl Dispatch<ZxdgToplevelDecorationV1, usize> for App {
     }
 }
 
+impl Dispatch<ZwlrLayerSurfaceV1, LayerTag> for App {
+    fn event(
+        app: &mut Self,
+        layer_surface: &ZwlrLayerSurfaceV1,
+        event: zwlr_layer_surface_v1::Event,
+        tag: &LayerTag,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_layer_surface_v1::Event::Configure {
+                serial,
+                width,
+                height,
+            } => {
+                layer_surface.ack_configure(serial);
+                say(format_args!(
+                    "layer-configure {} {width} {height}",
+                    app.layers[tag.0].args.namespace
+                ));
+                app.draw_layer(tag.0, (width, height), qh);
+            }
+            zwlr_layer_surface_v1::Event::Closed => {
+                let layer = &mut app.layers[tag.0];
+                layer.layer_surface.destroy();
+                layer.surface.destroy();
+                layer.closed = true;
+                say(format_args!("layer-closed {}", layer.args.namespace));
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlKeyboard, ()> for App {
+    fn event(
+        app: &mut Self,
+        _: &WlKeyboard,
+        event: wl_keyboard::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_keyboard::Event::Enter { surface, .. } => {
+                let name = app.surface_name(&surface);
+                say(format_args!("keyboard-enter {name}"));
+                app.keyboard_focus = Some(name);
+            }
+            wl_keyboard::Event::Leave { surface, .. } => {
+                let name = app.surface_name(&surface);
+                say(format_args!("keyboard-leave {name}"));
+                app.keyboard_focus = None;
+            }
+            wl_keyboard::Event::Key { key, state, .. } => {
+                let state = match state {
+                    WEnum::Value(wl_keyboard::KeyState::Pressed) => "pressed",
+                    _ => "released",
+                };
+                let name = app.keyboard_focus.as_deref().unwrap_or("none");
+                say(format_args!("key {name} {key} {state}"));
+            }
+            // The keymap's file descriptor is closed when the event drops.
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlSeat, ()> for App {
+    fn event(
+        _: &mut Self,
+        _: &WlSeat,
+        _: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+delegate_noop!(App: ignore ZwlrLayerShellV1);
 delegate_noop!(App: ignore WlCompositor);
 delegate_noop!(App: ignore WlSurface);
 delegate_noop!(App: ignore WlShm);
@@ -704,5 +992,26 @@ mod tests {
         assert_eq!(args.duration, Some(Duration::from_millis(1500)));
         assert!(parse_args(Vec::<String>::new()).is_err());
         assert!(parse_args(["--window", "nocolour"].map(String::from)).is_err());
+
+        let args = parse_args(
+            [
+                "--layer",
+                "bar=00ff00",
+                "--layer-anchor",
+                "top,left,right",
+                "--layer-size",
+                "0x32",
+                "--layer-exclusive",
+                "32",
+            ]
+            .map(String::from),
+        )
+        .unwrap();
+        let layer = &args.layers[0];
+        assert_eq!(layer.namespace, "bar");
+        assert_eq!(layer.size, (0, 32));
+        assert_eq!(layer.exclusive, 32);
+        assert!(layer.anchor.contains(zwlr_layer_surface_v1::Anchor::Left));
+        assert!(parse_args(["--layer-size", "1x1"].map(String::from)).is_err());
     }
 }
