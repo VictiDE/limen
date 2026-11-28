@@ -13,6 +13,7 @@ mod harness;
 #[path = "../scenarios/reference.rs"]
 mod reference;
 
+mod bench;
 mod pictures;
 mod protocol;
 mod showcase;

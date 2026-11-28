@@ -209,10 +209,12 @@ fn backdrop(p: vec2<f32>, sigma: f32, top: u32) -> vec3<f32> {
     let s_lo = ladder_sigma(lo);
     let s_hi = ladder_sigma(hi);
     let w = clamp((sigma * sigma - s_lo * s_lo) / (s_hi * s_hi - s_lo * s_lo), 0.0, 1.0);
-    if w <= 0.0 {
+    // On a step (within rounding), read that step alone: the ladder only
+    // computes the steps the CPU expects to be read.
+    if w < 0.001 {
         return ladder_step(p, lo);
     }
-    if w >= 1.0 {
+    if w > 0.999 {
         return ladder_step(p, hi);
     }
     return mix(ladder_step(p, lo), ladder_step(p, hi), w);

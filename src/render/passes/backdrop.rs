@@ -22,7 +22,10 @@
 //!
 //! - `A0 = G(1.29) * base`;
 //! - `A(j+1) = halve(G(√5 texels of level j) * A(j))`;
-//! - `B(j) = G(√2 texels) * A(j)`.
+//! - `B(j) = G(√2 texels) * A(j)`;
+//! - when nothing reads A0 or B0 (any blur from 2.83 px up), A1 is made
+//!   straight from the base, `A1 = halve(G(2.58) * base)`, which saves the
+//!   two full-resolution passes of A0.
 //!
 //! The stored σ are slightly below the step's σ (1.29 instead of 1.41 and
 //! 1.91 instead of 2 texels) because the material pass reads the levels with
@@ -75,6 +78,8 @@ const STORED_A: f32 = 1.290_994_4;
 const STEP_DOWN: f32 = 2.236_068;
 /// Added from A(j) to B(j), in texels of level j: √(11/3 − 5/3).
 const STEP_ACROSS: f32 = SQRT_2;
+/// A1 straight from the base, in texels of level 0: 2 · STORED_A.
+const BASE_TO_A1: f32 = 2.581_989;
 /// Kernels reach this many standard deviations.
 const KERNEL_REACH: f32 = 3.5;
 const MAX_TAPS: usize = 16;
@@ -84,14 +89,34 @@ pub fn ladder_sigma(k: u32) -> f32 {
     if k == 0 { 0.0 } else { SQRT_2.powi(k as i32) }
 }
 
-/// The lowest ladder step at or above `sigma` (output pixels): the steps up
-/// to it are what a region with that blur needs.
+/// The lowest ladder step at or above `sigma` (output pixels).
 pub fn ladder_step_for(sigma: f32) -> u32 {
     if sigma <= 0.0 {
         return 0;
     }
     let k = (2.0 * sigma.log2() - 1e-4).ceil();
     (k.max(1.0) as u32).min(LADDER_TOP)
+}
+
+/// The highest ladder step at or below `sigma` (output pixels).
+fn ladder_step_below(sigma: f32) -> u32 {
+    if sigma < SQRT_2 {
+        return 0;
+    }
+    ((2.0 * sigma.log2() + 1e-4).floor().max(0.0) as u32).min(LADDER_TOP)
+}
+
+/// The ladder steps (as a bit mask, bit k for step k) that a blur anywhere
+/// from `low` to `high` output pixels reads: the steps bracketing every σ
+/// in between.
+pub fn ladder_steps_between(low: f32, high: f32) -> u32 {
+    let (from, to) = (ladder_step_below(low), ladder_step_for(high.max(low)));
+    (from..=to).fold(0, |mask, k| mask | (1 << k))
+}
+
+/// The highest step in a mask of ladder steps.
+pub fn highest_step(steps: u32) -> u32 {
+    31 - steps.max(1).leading_zeros()
 }
 
 /// One bilinear tap: offset from the output texel's centre (input texels)
@@ -166,32 +191,45 @@ fn pass_reach(sigma: f32, input_texel: f32) -> f32 {
 enum Step {
     /// A(j)
     A(u32),
+    /// A1, straight from the base (A0 is not computed).
+    A1FromBase,
     /// B(j)
     B(u32),
 }
 
-/// The steps up to ladder step `top`, in the order they are computed.
-fn steps_up_to(top: u32) -> Vec<Step> {
+/// What to compute for the ladder steps in `wanted` (a mask, bit k for
+/// step k), in order: chain A down to the highest step (each A level is
+/// made from the one above), and only the B levels that are wanted.
+fn steps_for(wanted: u32) -> Vec<Step> {
+    let top = highest_step(wanted);
+    // Steps 1 (A0) and 2 (B0) are the full-resolution ones.
+    let skip_a0 = wanted & 0b110 == 0 && top >= 3;
     let mut steps = Vec::new();
     for j in 0..LEVELS {
         if 2 * j < top {
-            steps.push(Step::A(j));
+            match j {
+                0 if skip_a0 => {}
+                1 if skip_a0 => steps.push(Step::A1FromBase),
+                _ => steps.push(Step::A(j)),
+            }
         }
-        if 2 * j + 1 < top {
+        if wanted & (1 << (2 * j + 2)) != 0 {
             steps.push(Step::B(j));
         }
     }
     steps
 }
 
-/// How far a capture up to ladder step `top` reads around the area its
-/// regions sample: the sum of the reach of every pass, plus the B-spline's
-/// support on the top level.
-pub fn capture_margin(top: u32) -> f32 {
+/// How far a capture of the ladder steps in `wanted` reads around the area
+/// its regions sample: the sum of the reach of every pass, plus the
+/// B-spline's support on the top level.
+pub fn capture_margin(wanted: u32) -> f32 {
+    let top = highest_step(wanted);
     let mut margin = 2.0;
-    for step in steps_up_to(top) {
+    for step in steps_for(wanted) {
         margin += match step {
             Step::A(0) => pass_reach(STORED_A, 1.0),
+            Step::A1FromBase => pass_reach(BASE_TO_A1, 1.0),
             Step::A(j) => pass_reach(STEP_DOWN, (1u32 << (j - 1)) as f32),
             Step::B(j) => pass_reach(STEP_ACROSS, (1u32 << j) as f32),
         };
@@ -262,6 +300,7 @@ pub struct Pyramid {
     /// Horizontal and vertical pass of each step, by step.
     a_passes: Vec<[Pass; 2]>,
     b_passes: Vec<[Pass; 2]>,
+    a1_from_base: [Pass; 2],
 }
 
 /// A capture: what is copied and blurred, in output pixels.
@@ -269,8 +308,15 @@ pub struct Pyramid {
 pub struct Capture {
     /// x0, y0, x1, y1: the union of the areas its regions sample.
     pub area: [f32; 4],
-    /// The highest ladder step its regions sample.
-    pub top: u32,
+    /// The ladder steps its regions sample, bit k for step k.
+    pub steps: u32,
+}
+
+impl Capture {
+    /// The highest ladder step it computes.
+    pub fn top(&self) -> u32 {
+        highest_step(self.steps)
+    }
 }
 
 impl BackdropPass {
@@ -499,8 +545,39 @@ impl BackdropPass {
             ]);
         }
 
+        let level1 = level(1);
+        let a1_spec = [
+            Spec {
+                input: &base_view,
+                in_valid: size,
+                in_texture: size,
+                horizontal: true,
+                halving: true,
+                sigma: BASE_TO_A1,
+                target: Target::Scratch,
+                size: (level1.0, size.1),
+                texel: (2, 1),
+            },
+            Spec {
+                input: &scratch_view,
+                in_valid: (level1.0, size.1),
+                in_texture: padded,
+                horizontal: false,
+                halving: true,
+                sigma: BASE_TO_A1,
+                target: Target::A(1),
+                size: level1,
+                texel: (2, 2),
+            },
+        ];
+
         // Parameters of every pass, at aligned offsets of one buffer.
-        let all_specs: Vec<&Spec<'_>> = a_specs.iter().chain(&b_specs).flatten().collect();
+        let all_specs: Vec<&Spec<'_>> = a_specs
+            .iter()
+            .chain(&b_specs)
+            .chain(std::iter::once(&a1_spec))
+            .flatten()
+            .collect();
         let mut bytes = vec![0u8; stride * all_specs.len()];
         for (slot, spec) in all_specs.iter().enumerate() {
             let taps = gaussian_taps(spec.sigma, spec.halving);
@@ -572,6 +649,7 @@ impl BackdropPass {
         // Same order as `all_specs`, so the offsets match.
         let a_passes: Vec<[Pass; 2]> = a_specs.iter().map(|[h, v]| [build(h), build(v)]).collect();
         let b_passes: Vec<[Pass; 2]> = b_specs.iter().map(|[h, v]| [build(h), build(v)]).collect();
+        let a1_from_base = [build(&a1_spec[0]), build(&a1_spec[1])];
         drop(a_specs);
         drop(b_specs);
 
@@ -591,11 +669,12 @@ impl BackdropPass {
             _params: params,
             a_passes,
             b_passes,
+            a1_from_base,
         }
     }
 
     /// Records one capture: copies the working image into the base and
-    /// computes the ladder up to `capture.top`, inside the capture's area
+    /// computes the ladder steps `capture.steps`, inside the capture's area
     /// grown by [`capture_margin`]. Returns the number of blur passes.
     pub fn encode_capture(
         &self,
@@ -604,7 +683,7 @@ impl BackdropPass {
         working: &wgpu::Texture,
         capture: &Capture,
     ) -> u32 {
-        let margin = capture_margin(capture.top);
+        let margin = capture_margin(capture.steps);
         let [x0, y0, x1, y1] = capture.area;
         let grown = [x0 - margin, y0 - margin, x1 + margin, y1 + margin];
 
@@ -646,9 +725,10 @@ impl BackdropPass {
         );
 
         let mut passes = 0;
-        for step in steps_up_to(capture.top) {
+        for step in steps_for(capture.steps) {
             let pair = match step {
                 Step::A(j) => &pyramid.a_passes[j as usize],
+                Step::A1FromBase => &pyramid.a1_from_base,
                 Step::B(j) => &pyramid.b_passes[j as usize],
             };
             for pass in pair {
@@ -752,6 +832,14 @@ mod tests {
     }
 
     #[test]
+    fn a1_from_the_base_equals_a1_from_a0() {
+        // Both are the base blurred by 2 · STORED_A at level 0.
+        let via_a0 = (STORED_A.powi(2) + STEP_DOWN.powi(2)).sqrt();
+        assert!((via_a0 - BASE_TO_A1).abs() < 1e-4);
+        assert!(gaussian_taps(BASE_TO_A1, true).len() <= MAX_TAPS);
+    }
+
+    #[test]
     fn the_chain_composes_to_the_step_sigmas() {
         // A(j) stored σ in output pixels, built by adding variances.
         let mut a = STORED_A;
@@ -769,11 +857,44 @@ mod tests {
 
     #[test]
     fn margin_grows_with_the_top_step() {
-        assert!(capture_margin(1) < capture_margin(5));
-        assert!(capture_margin(5) < capture_margin(LADDER_TOP));
+        let upto = |k: u32| (1u32 << (k + 1)) - 1;
+        assert!(capture_margin(upto(1)) < capture_margin(upto(5)));
+        assert!(capture_margin(upto(5)) < capture_margin(upto(LADDER_TOP)));
         // At least three standard deviations of the top step.
         for k in 1..=LADDER_TOP {
-            assert!(capture_margin(k) >= 3.0 * ladder_sigma(k), "step {k}");
+            assert!(capture_margin(1 << k) >= 3.0 * ladder_sigma(k), "step {k}");
         }
+    }
+
+    #[test]
+    fn only_the_wanted_steps_are_computed() {
+        // σ 22: between steps 8 (B3) and 9 (A4). Chain A down to A4, and
+        // B3 only.
+        let wanted = ladder_steps_between(22.0, 22.0);
+        assert_eq!(wanted, (1 << 8) | (1 << 9));
+        assert_eq!(
+            steps_for(wanted),
+            [
+                Step::A1FromBase,
+                Step::A(2),
+                Step::A(3),
+                Step::B(3),
+                Step::A(4)
+            ]
+        );
+        // Small blurs read A0 or B0, so A0 is computed.
+        assert_eq!(steps_for(0b1100), [Step::A(0), Step::B(0), Step::A(1)]);
+        // A range of σ wants every step in between.
+        assert_eq!(
+            ladder_steps_between(2.0, 4.0),
+            (1 << 2) | (1 << 3) | (1 << 4)
+        );
+        // On a step exactly: that step alone.
+        assert_eq!(ladder_steps_between(4.0, 4.0), 1 << 4);
+        // Below the first step: the sharp copy and step 1.
+        assert_eq!(ladder_steps_between(0.0, 1.0), 0b11);
+        assert_eq!(ladder_steps_between(0.0, 0.0), 1);
+        assert_eq!(highest_step(1), 0);
+        assert_eq!(highest_step(0b1010), 3);
     }
 }

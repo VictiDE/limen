@@ -1,0 +1,109 @@
+//! What glass costs per frame at 1920x1080. Ignored by default; run on the
+//! GPU in release mode:
+//!
+//! ```text
+//! LIMEN_TEST_GPU=hardware cargo test --release --test materials -- --ignored --nocapture bench
+//! ```
+//!
+//! Each frame is forced to render in full (damage reset), submitted and
+//! waited for, so the figure is wall time per frame: CPU encoding plus GPU
+//! work plus the wait. The difference from the scene without glass is what
+//! the glass costs.
+
+use std::time::Instant;
+
+use crate::{SceneWindow, glass_scene, harness::Compositor, rect};
+
+const SIZE: (u32, u32) = (1920, 1080);
+const FRAMES: u32 = 300;
+
+/// Milliseconds per frame: wall time (encode, submit, wait for the GPU) and
+/// the CPU's share (building and encoding the frame).
+fn time_frames(compositor: &mut Compositor) -> (f64, f64) {
+    let mut run = |n: u32| {
+        let mut cpu = 0.0;
+        for _ in 0..n {
+            compositor.state.backend.frame_parts().1.reset_damage();
+            let start = Instant::now();
+            compositor.state.output_due();
+            cpu += start.elapsed().as_secs_f64();
+            compositor
+                .state
+                .renderer
+                .gpu
+                .device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .expect("waiting for the GPU");
+        }
+        cpu
+    };
+    run(20);
+    let start = Instant::now();
+    let cpu = run(FRAMES);
+    let per_frame = |t: f64| t * 1000.0 / f64::from(FRAMES);
+    (per_frame(start.elapsed().as_secs_f64()), per_frame(cpu))
+}
+
+#[test]
+#[ignore = "a benchmark; run it on purpose"]
+fn bench_glass_frame() {
+    let backdrop_only = || vec![SceneWindow::backdrop("showcase", SIZE)];
+    let mut baseline = glass_scene("bench-baseline", SIZE, |_| {}, &backdrop_only());
+    let base = time_frames(&mut baseline);
+    drop(baseline);
+
+    let bar = || {
+        vec![
+            SceneWindow::backdrop("showcase", SIZE),
+            SceneWindow::glass(
+                "bar",
+                rect(0, 0, 1920, 46),
+                &["rect=0,0,1920,46;radius=0,0,18,18;blur=22;tint=ffffff,0.1;rim=0.45,1.5"],
+            ),
+        ]
+    };
+    let mut one_bar = glass_scene("bench-bar", SIZE, |_| {}, &bar());
+    let bar_ms = time_frames(&mut one_bar);
+    drop(one_bar);
+
+    let panels = || {
+        let materials: Vec<&str> = super::showcase::PANELS.iter().map(|(_, m)| *m).collect();
+        vec![
+            SceneWindow::backdrop("showcase", SIZE),
+            SceneWindow::glass("panels", rect(0, 0, 1920, 1080), &materials),
+            SceneWindow::glass("popup", rect(520, 330, 380, 210), &[super::showcase::POPUP]),
+        ]
+    };
+    let mut showcase = glass_scene("bench-showcase", SIZE, |_| {}, &panels());
+    let stats = showcase.state.renderer.material_stats();
+    let showcase_ms = time_frames(&mut showcase);
+    let after = showcase.state.renderer.material_stats();
+    let captures = (after.captures - stats.captures) as f64 / f64::from(FRAMES + 20);
+    let passes = (after.blur_passes - stats.blur_passes) as f64 / f64::from(FRAMES + 20);
+    drop(showcase);
+
+    let mut contrast = glass_scene(
+        "bench-high-contrast",
+        SIZE,
+        |o| o.high_contrast = true,
+        &panels(),
+    );
+    let contrast_ms = time_frames(&mut contrast);
+    let adapter = contrast.state.renderer.gpu.info.name.clone();
+
+    eprintln!(
+        "adapter: {adapter}, {}x{}, {FRAMES} frames each",
+        SIZE.0, SIZE.1
+    );
+    let line = |name: &str, (wall, cpu): (f64, f64)| {
+        eprintln!(
+            "{name:34} {wall:.3} ms/frame (+{:.3} over no glass), CPU encoding {cpu:.3} ms",
+            wall - base.0
+        );
+    };
+    line("no glass:", base);
+    line("one bar (σ 22):", bar_ms);
+    line("showcase (9 regions, 2 surfaces):", showcase_ms);
+    eprintln!("    showcase: {captures:.0} captures, {passes:.0} blur passes per frame");
+    line("showcase in high contrast:", contrast_ms);
+}

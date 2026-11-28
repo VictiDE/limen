@@ -43,7 +43,7 @@ use smithay::{
 };
 
 use super::{
-    backdrop::{Capture, LADDER_TOP, MAX_SIGMA, Pyramid, ladder_step_for},
+    backdrop::{Capture, MAX_SIGMA, Pyramid, highest_step, ladder_steps_between},
     compose::Quad,
 };
 use crate::{
@@ -167,16 +167,44 @@ impl GlassRegion {
         (sigma.min(MAX_SIGMA), self.frost * FROST_HALO_MIX)
     }
 
+    /// The most the shader widens the blur at the refracting edge, where
+    /// the backdrop would be squeezed: half the excess of the sample's speed
+    /// over the pixel's. Zero unless the depth is too large for the band
+    /// (see [`bevel_tilt`]); at most the depth.
+    fn edge_widening(&self) -> f32 {
+        if self.depth <= 0.0 || self.band <= 0.0 {
+            return 0.0;
+        }
+        let slope = self.depth * edge_slope(bevel_tilt(self.depth, self.band)) / self.band;
+        let stretch = (slope - 1.0).max(1.0);
+        (0.5 * (stretch * stretch - 1.0).sqrt()).min(self.depth)
+    }
+
     /// The largest σ the shader may ask for: the blur with frost, the
-    /// widening against aliasing at the refracting edge (at most the
-    /// depth), and the frost halo.
+    /// widening at the refracting edge, and the frost halo.
     fn sigma_needed(&self) -> f32 {
-        let blur = (self.total_sigma().powi(2) + self.depth.powi(2)).sqrt();
+        let blur = (self.total_sigma().powi(2) + self.edge_widening().powi(2)).sqrt();
         blur.max(self.halo().0).min(MAX_SIGMA)
     }
 
+    /// The ladder steps the shader may read for this region (bit k for
+    /// step k): around every σ from the plain blur to the blur widened at a
+    /// refracting edge, and around the frost halo.
+    fn steps(&self) -> u32 {
+        let low = self.total_sigma().min(MAX_SIGMA);
+        let high = (self.total_sigma().powi(2) + self.edge_widening().powi(2))
+            .sqrt()
+            .min(MAX_SIGMA);
+        let mut steps = ladder_steps_between(low, high);
+        let (halo, _) = self.halo();
+        if halo > 0.0 {
+            steps |= ladder_steps_between(halo, halo);
+        }
+        steps
+    }
+
     fn top_step(&self) -> u32 {
-        ladder_step_for(self.sigma_needed())
+        highest_step(self.steps())
     }
 
     /// Where the region reads the backdrop: its bounds grown by the
@@ -412,7 +440,7 @@ pub fn plan_layers(
         if !high_contrast {
             let mut sample: Option<[f32; 4]> = None;
             let mut depends: Option<[f32; 4]> = None;
-            let mut top = 0;
+            let mut steps = 0;
             for r in regions.iter() {
                 if let Some(a) = intersect(r.sample_area(), screen) {
                     sample = Some(sample.map_or(a, |s| union(s, a)));
@@ -420,7 +448,7 @@ pub fn plan_layers(
                 if let Some(a) = intersect(r.dependency_area(), screen) {
                     depends = Some(depends.map_or(a, |s| union(s, a)));
                 }
-                top = top.max(r.top_step());
+                steps |= r.steps();
             }
             let (Some(sample), Some(depends)) = (sample, depends) else {
                 // Entirely off screen: nothing to draw.
@@ -432,10 +460,13 @@ pub fn plan_layers(
                 Some(c) if reusable || plan.captures.len() >= MAX_CAPTURES => {
                     let capture = &mut plan.captures[c];
                     capture.area = union(capture.area, sample);
-                    capture.top = capture.top.max(top);
+                    capture.steps |= steps;
                 }
                 _ => {
-                    plan.captures.push(Capture { area: sample, top });
+                    plan.captures.push(Capture {
+                        area: sample,
+                        steps,
+                    });
                     let c = plan.captures.len() - 1;
                     plan.steps.push(PlanStep::Capture(c));
                     current = Some(c);
@@ -485,12 +516,7 @@ impl Instance {
             bevel_radii: r.bevel_radii,
             optics: [r.sigma, r.frost_sigma(), r.depth, r.band],
             tint,
-            light: [
-                r.rim[0],
-                r.rim[1],
-                r.opacity,
-                r.top_step().min(LADDER_TOP) as f32,
-            ],
+            light: [r.rim[0], r.rim[1], r.opacity, r.top_step() as f32],
             frost: [halo_sigma, halo_mix, bevel_tilt(r.depth, r.band), 0.0],
         }
     }
@@ -960,7 +986,7 @@ mod tests {
                 PlanStep::Compose(1..3),
             ]
         );
-        assert_eq!(plan.captures[0].top, ladder_step_for(20.0));
+        assert_eq!(plan.captures[0].steps, ladder_steps_between(20.0, 20.0));
     }
 
     #[test]
@@ -1022,7 +1048,7 @@ mod tests {
         );
         let second = plan.captures[1];
         assert!(second.area[0] >= 390.0 && second.area[2] <= 610.0);
-        assert_eq!(second.top, ladder_step_for(4.0));
+        assert_eq!(second.steps, ladder_steps_between(4.0, 4.0));
     }
 
     #[test]
@@ -1082,8 +1108,13 @@ mod tests {
         assert!(frosted.top_step() > plain.top_step());
         let mut lens = region(0.0, 0.0, 100.0, 100.0, 0.0);
         assert_eq!(lens.top_step(), 0);
+        // A lens whose bevel does not fold reads the sharp copy only.
         lens.depth = 12.0;
         lens.band = 24.0;
-        assert_eq!(lens.top_step(), ladder_step_for(12.0));
+        assert_eq!(lens.steps(), 1);
+        // One that folds (deeper than its band) is blurred where it does.
+        lens.depth = 60.0;
+        assert!(lens.top_step() > 0);
+        assert_eq!(lens.steps().count_ones(), lens.top_step() + 1);
     }
 }

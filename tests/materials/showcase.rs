@@ -10,7 +10,7 @@ use crate::{SceneWindow, glass_scene, rect};
 const SIZE: (u32, u32) = (1920, 1080);
 
 /// The panels: (what they show, material).
-const PANELS: &[(&str, &str)] = &[
+pub const PANELS: &[(&str, &str)] = &[
     (
         "bar: blur, faint white tint, rim",
         "rect=0,0,1920,46;radius=0,0,18,18;blur=22;tint=ffffff,0.10;rim=0.45,1.5",
@@ -46,7 +46,7 @@ const PANELS: &[(&str, &str)] = &[
 ];
 
 /// A small glass popup over the card: glass on glass.
-const POPUP: &str =
+pub const POPUP: &str =
     "rect=0,0,380,210;radius=24;blur=12;refraction=12,26;tint=ffffff,0.10;rim=0.65,1.5";
 
 fn showcase_dir() -> PathBuf {
