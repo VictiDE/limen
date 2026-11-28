@@ -31,6 +31,7 @@ use smithay::{
 
 use crate::{
     backend::{Backend, BackendKind, HeadlessBackend},
+    protocol::materials::MaterialsState,
     render::{
         GpuDevice, Renderer,
         capture::RgbaImage,
@@ -60,6 +61,8 @@ pub struct Options {
     /// Render on a software (CPU) Vulkan adapter such as lavapipe, even if a
     /// GPU is present. Tests use this for reproducible pictures.
     pub software_gpu: bool,
+    /// High-contrast mode: materials are opaque fills.
+    pub high_contrast: bool,
 }
 
 impl Default for Options {
@@ -72,6 +75,7 @@ impl Default for Options {
             refresh_mhz: 60_000,
             background: DEFAULT_BACKGROUND,
             software_gpu: false,
+            high_contrast: false,
         }
     }
 }
@@ -133,6 +137,7 @@ pub struct Limen {
     pub seat_state: SeatState<Limen>,
     pub seat: Seat<Limen>,
     pub popups: PopupManager,
+    pub materials: MaterialsState,
 
     pub scene: Scene,
     pub renderer: Renderer,
@@ -175,7 +180,8 @@ impl Limen {
                 anyhow::bail!("the {kind} backend is not implemented yet")
             }
         };
-        let renderer = Renderer::new(gpu);
+        let mut renderer = Renderer::new(gpu);
+        renderer.material.high_contrast = options.high_contrast;
 
         let (socket, socket_path) = bind_socket(&options)?;
         let socket_name = match &options.socket {
@@ -233,6 +239,7 @@ impl Limen {
         seat.add_keyboard(XkbConfig::default(), 600, 25)
             .context("creating the keyboard (xkb keymap)")?;
         seat.add_pointer();
+        let materials = MaterialsState::new(&dh, options.high_contrast);
 
         let output_area = output_area(backend.output());
         let mut state = Self {
@@ -251,6 +258,7 @@ impl Limen {
             seat_state,
             seat,
             popups: PopupManager::default(),
+            materials,
             scene: Scene::new(output_area),
             renderer,
             backend,

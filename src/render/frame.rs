@@ -12,7 +12,10 @@ use super::{
     color::LinearRgba,
     damage::{Damage, DamageTracker, DrawnSurface, FrameDescription},
     import::{ImportedFrom, Importer, SurfaceTextureSlot},
-    passes::compose::Quad,
+    passes::{
+        compose::Quad,
+        material::{self, GlassOutputState, Working},
+    },
 };
 use crate::scene::SceneSurface;
 
@@ -21,6 +24,7 @@ use crate::scene::SceneSurface;
 pub struct OutputRenderState {
     working: Option<WorkingImage>,
     damage: DamageTracker,
+    glass: GlassOutputState,
 }
 
 impl OutputRenderState {
@@ -33,7 +37,7 @@ impl OutputRenderState {
 #[derive(Debug)]
 struct WorkingImage {
     size: (u32, u32),
-    _texture: wgpu::Texture,
+    texture: wgpu::Texture,
     view: wgpu::TextureView,
     present_input: wgpu::BindGroup,
 }
@@ -69,9 +73,10 @@ pub fn render_frame(
         layout: &renderer.compose.texture_layout,
         sampler: &renderer.compose.sampler,
     };
+    let high_contrast = renderer.material.high_contrast;
     let prepared: Vec<Prepared> = surfaces
         .iter()
-        .filter_map(|surface| prepare_surface(&importer, surface, scale))
+        .filter_map(|surface| prepare_surface(&importer, surface, scale, high_contrast))
         .collect();
 
     let description = FrameDescription {
@@ -87,7 +92,6 @@ pub fn render_frame(
         state.working = Some(create_working_image(renderer, target.size));
     }
     let working = state.working.as_ref().unwrap();
-    let device = &renderer.gpu.device;
 
     let quads: Vec<Quad<'_>> = prepared
         .iter()
@@ -108,19 +112,29 @@ pub fn render_frame(
         })
         .collect();
 
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("frame"),
-    });
-    renderer.compose.encode(
-        &renderer.gpu,
+    let mut encoder = renderer
+        .gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("frame"),
+        });
+    let glass: Vec<&[material::GlassRegion]> =
+        prepared.iter().map(|p| p.drawn.glass.as_slice()).collect();
+    material::encode_layers(
+        renderer,
+        &mut state.glass,
         &mut encoder,
-        &working.view,
-        target.size,
+        Working {
+            texture: &working.texture,
+            view: &working.view,
+            size: target.size,
+        },
         background,
         &quads,
+        &glass,
     );
     renderer.present.encode(
-        device,
+        &renderer.gpu.device,
         &mut encoder,
         &working.present_input,
         target.view,
@@ -145,14 +159,17 @@ fn create_working_image(renderer: &Renderer, size: (u32, u32)) -> WorkingImage {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: WORKING_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            // COPY_SRC: the backdrop is copied out of it.
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     let present_input = renderer.present.input(&renderer.gpu.device, &view);
     WorkingImage {
         size,
-        _texture: texture,
+        texture,
         view,
         present_input,
     }
@@ -164,6 +181,7 @@ fn prepare_surface(
     importer: &Importer<'_>,
     surface: &SceneSurface,
     scale: i32,
+    high_contrast: bool,
 ) -> Option<Prepared> {
     with_states(&surface.surface, |states| {
         let renderer_state = states.data_map.get::<RendererSurfaceStateUserData>()?;
@@ -214,6 +232,7 @@ fn prepare_surface(
                 contents: texture.source.clone(),
                 dst,
                 src: view.src,
+                glass: material::surface_glass(states, dst, view.dst, high_contrast),
             },
         })
     })

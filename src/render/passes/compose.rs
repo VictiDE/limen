@@ -165,6 +165,13 @@ impl ComposePass {
         background: LinearRgba,
         quads: &[Quad<'_>],
     ) {
+        self.upload(gpu, size, quads);
+        self.draw(encoder, target, Some(background), 0..quads.len(), quads);
+    }
+
+    /// Uploads the frame's quads; [`Self::draw`] then draws ranges of them.
+    /// The material pass uses the two to put glass between surfaces.
+    pub fn upload(&mut self, gpu: &GpuDevice, size: (u32, u32), quads: &[Quad<'_>]) {
         let (device, queue) = (&gpu.device, &gpu.queue);
         let globals = Globals {
             output_size: [size.0 as f32, size.1 as f32],
@@ -196,7 +203,22 @@ impl ComposePass {
             }
             queue.write_buffer(self.instances.as_ref().unwrap(), 0, bytes);
         }
+    }
 
+    /// Records drawing `quads[range]` (as uploaded) into `target`, after
+    /// clearing it to `clear` if given.
+    pub fn draw(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        clear: Option<LinearRgba>,
+        range: std::ops::Range<usize>,
+        quads: &[Quad<'_>],
+    ) {
+        let load = match clear {
+            Some(background) => wgpu::LoadOp::Clear(background.to_wgpu()),
+            None => wgpu::LoadOp::Load,
+        };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("compose"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -204,19 +226,19 @@ impl ComposePass {
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(background.to_wgpu()),
+                    load,
                     store: wgpu::StoreOp::Store,
                 },
             })],
             ..Default::default()
         });
-        if quads.is_empty() {
+        if range.is_empty() {
             return;
         }
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.globals_group, &[]);
         pass.set_vertex_buffer(0, self.instances.as_ref().unwrap().slice(..));
-        for (i, quad) in quads.iter().enumerate() {
+        for (i, quad) in quads.iter().enumerate().take(range.end).skip(range.start) {
             let i = i as u32;
             pass.set_bind_group(1, quad.bind_group, &[]);
             pass.draw(0..4, i..i + 1);

@@ -6,13 +6,14 @@ use limen::{Options, RunExtras, state::parse_size};
 
 const USAGE: &str = "\
 usage: limen [--backend headless|drm|nested] [--socket NAME] [--size WxH]
-             [--screenshot-on-exit FILE.png]
+             [--screenshot-on-exit FILE.png] [--high-contrast]
 
   --backend             output backend (default: headless; drm and nested are not implemented yet)
   --socket              Wayland socket name in $XDG_RUNTIME_DIR, or an absolute path
                         (default: $LIMEN_SOCKET, else the first free wayland-N)
   --size                headless output size in pixels (default: 1280x720)
-  --screenshot-on-exit  save the last frame as PNG when stopped by SIGINT/SIGTERM";
+  --screenshot-on-exit  save the last frame as PNG when stopped by SIGINT/SIGTERM
+  --high-contrast       draw materials (glass) as opaque fills";
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<(Options, RunExtras), String> {
     let mut options = Options {
@@ -30,6 +31,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<(Options, RunExt
             "--screenshot-on-exit" => {
                 extras.screenshot_on_exit = Some(PathBuf::from(value("--screenshot-on-exit")?))
             }
+            "--high-contrast" => options.high_contrast = true,
             "-h" | "--help" => return Err(USAGE.to_string()),
             other => return Err(format!("unknown argument {other:?}\n{USAGE}")),
         }
@@ -87,6 +89,8 @@ mod tests {
         assert_eq!(options.socket.as_deref(), Some("limen-test"));
         assert_eq!(options.size, (800, 600));
         assert_eq!(extras.screenshot_on_exit, Some(PathBuf::from("/tmp/x.png")));
+        assert!(!options.high_contrast);
+        assert!(parse(&["--high-contrast"]).unwrap().0.high_contrast);
     }
 
     #[test]

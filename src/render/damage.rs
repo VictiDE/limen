@@ -9,7 +9,7 @@
 
 use smithay::utils::{Logical, Physical, Rectangle};
 
-use super::import::ImportedFrom;
+use super::{import::ImportedFrom, passes::material::GlassRegion};
 
 /// One drawn surface, as far as damage is concerned.
 #[derive(Debug, Clone, PartialEq)]
@@ -17,6 +17,10 @@ pub struct DrawnSurface {
     pub contents: ImportedFrom,
     pub dst: Rectangle<i32, Physical>,
     pub src: Rectangle<f64, Logical>,
+    /// The glass drawn under the surface, if any. Glass reads what is
+    /// behind it, so with per-region damage a change anywhere in a region's
+    /// dependency area (see `passes::material`) must dirty the region.
+    pub glass: Vec<GlassRegion>,
 }
 
 /// Everything a frame depends on.
