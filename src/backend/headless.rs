@@ -1,0 +1,178 @@
+//! The headless backend: one output that paints into an offscreen texture.
+//!
+//! Frames are produced on demand. Something that changes the picture asks for
+//! a frame; a timer then fires at the next refresh slot of the virtual output
+//! (never earlier than one refresh interval after the previous frame) and the
+//! compositor renders, if the damage tracker finds that anything changed.
+
+use std::time::{Duration, Instant};
+
+use calloop::{
+    LoopHandle, RegistrationToken,
+    timer::{TimeoutAction, Timer},
+};
+use smithay::{
+    output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
+    reexports::wayland_server::{DisplayHandle, backend::GlobalId},
+    utils::Transform,
+};
+
+use crate::{
+    Limen,
+    backend::Backend,
+    render::{
+        GpuDevice, RenderTarget,
+        capture::{RgbaImage, read_rgba_texture},
+        frame::OutputRenderState,
+    },
+};
+
+/// The pixel format of the headless output: 8-bit sRGB, which is also what
+/// a screenshot wants.
+pub const HEADLESS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+#[derive(Debug)]
+pub struct HeadlessBackend {
+    output: Output,
+    _output_global: GlobalId,
+    size: (u32, u32),
+    refresh: Duration,
+    target: wgpu::Texture,
+    target_view: wgpu::TextureView,
+    render_state: OutputRenderState,
+    timer: Option<RegistrationToken>,
+    last_frame_at: Option<Instant>,
+    sequence: u64,
+}
+
+impl HeadlessBackend {
+    /// Creates the output and its global.
+    ///
+    /// `refresh_mhz` is the refresh rate of the virtual output in millihertz.
+    pub fn new(
+        gpu: &GpuDevice,
+        display: &DisplayHandle,
+        size: (u32, u32),
+        refresh_mhz: u32,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(size.0 > 0 && size.1 > 0, "the output size must not be zero");
+        let max = gpu.device.limits().max_texture_dimension_2d;
+        anyhow::ensure!(
+            size.0 <= max && size.1 <= max,
+            "the output size {}x{} exceeds the GPU limit of {max}",
+            size.0,
+            size.1
+        );
+
+        let output = Output::new(
+            "HEADLESS-1".to_string(),
+            PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: "VictiDE".to_string(),
+                model: "limen headless".to_string(),
+            },
+        );
+        let mode = Mode {
+            size: (size.0 as i32, size.1 as i32).into(),
+            refresh: refresh_mhz as i32,
+        };
+        output.change_current_state(
+            Some(mode),
+            Some(Transform::Normal),
+            Some(Scale::Integer(1)),
+            Some((0, 0).into()),
+        );
+        output.set_preferred(mode);
+        let output_global = output.create_global::<Limen>(display);
+
+        let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("headless output"),
+            size: wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: HEADLESS_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+
+        Ok(Self {
+            output,
+            _output_global: output_global,
+            size,
+            refresh: Duration::from_secs_f64(1000.0 / f64::from(refresh_mhz.max(1))),
+            target,
+            target_view,
+            render_state: OutputRenderState::default(),
+            timer: None,
+            last_frame_at: None,
+            sequence: 0,
+        })
+    }
+
+    pub fn output(&self) -> &Output {
+        &self.output
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    /// The refresh interval of the virtual output.
+    pub fn refresh(&self) -> Duration {
+        self.refresh
+    }
+
+    pub fn frame_pending(&self) -> bool {
+        self.timer.is_some()
+    }
+
+    pub fn schedule_frame(&mut self, handle: &LoopHandle<'static, Limen>) {
+        if self.timer.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        let deadline = match self.last_frame_at {
+            Some(last) if last + self.refresh > now => last + self.refresh,
+            _ => now,
+        };
+        let token = handle.insert_source(Timer::from_deadline(deadline), |_, _, state| {
+            let Backend::Headless(backend) = &mut state.backend;
+            backend.timer = None;
+            backend.last_frame_at = Some(Instant::now());
+            state.output_due();
+            TimeoutAction::Drop
+        });
+        match token {
+            Ok(token) => self.timer = Some(token),
+            Err(err) => tracing::error!("cannot insert the frame timer: {err}"),
+        }
+    }
+
+    pub fn frame_parts(&mut self) -> (RenderTarget<'_>, &mut OutputRenderState) {
+        (
+            RenderTarget {
+                view: &self.target_view,
+                format: HEADLESS_FORMAT,
+                size: self.size,
+            },
+            &mut self.render_state,
+        )
+    }
+
+    pub fn frame_submitted(&mut self) -> u64 {
+        self.sequence += 1;
+        self.sequence
+    }
+
+    /// Reads the last rendered frame back from the GPU.
+    pub fn read_last_frame(&self, gpu: &GpuDevice) -> anyhow::Result<RgbaImage> {
+        read_rgba_texture(gpu, &self.target)
+    }
+}

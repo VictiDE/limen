@@ -1,0 +1,48 @@
+//! The renderer: own code on wgpu (Vulkan); smithay's renderers are not used.
+//!
+//! A frame is composed in linear light into a floating-point working image
+//! ([`WORKING_FORMAT`]) and then converted into the output's format by the
+//! present pass. See `docs/architecture.md` for the order of passes.
+
+pub mod capture;
+pub mod color;
+pub mod damage;
+pub mod device;
+pub mod frame;
+pub mod import;
+pub mod passes;
+
+pub use device::GpuDevice;
+
+use passes::{compose::ComposePass, present::PresentPass};
+
+/// The working format frames are blended in: linear light, half floats.
+pub const WORKING_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+/// Where a frame goes: the output's image for this frame.
+#[derive(Debug, Clone, Copy)]
+pub struct RenderTarget<'a> {
+    pub view: &'a wgpu::TextureView,
+    pub format: wgpu::TextureFormat,
+    pub size: (u32, u32),
+}
+
+/// Everything that lives as long as the GPU device: pipelines, layouts, samplers.
+#[derive(Debug)]
+pub struct Renderer {
+    pub gpu: GpuDevice,
+    pub(crate) compose: ComposePass,
+    pub(crate) present: PresentPass,
+}
+
+impl Renderer {
+    pub fn new(gpu: GpuDevice) -> Self {
+        let compose = ComposePass::new(&gpu.device);
+        let present = PresentPass::new(&gpu.device);
+        Self {
+            gpu,
+            compose,
+            present,
+        }
+    }
+}

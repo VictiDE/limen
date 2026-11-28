@@ -1,0 +1,225 @@
+//! Compose: the background and every surface, back to front, into the linear
+//! working image.
+
+use bytemuck::{Pod, Zeroable};
+
+use crate::render::{GpuDevice, WORKING_FORMAT, color::LinearRgba};
+
+/// One textured rectangle.
+#[derive(Debug)]
+pub struct Quad<'a> {
+    pub bind_group: &'a wgpu::BindGroup,
+    /// x, y, width, height in output pixels.
+    pub dst: [f32; 4],
+    /// u, v, width, height in texture coordinates.
+    pub src: [f32; 4],
+    pub opacity: f32,
+    /// The texture has no alpha channel.
+    pub opaque: bool,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct QuadInstance {
+    dst: [f32; 4],
+    src: [f32; 4],
+    params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct Globals {
+    output_size: [f32; 2],
+    _pad: [f32; 2],
+}
+
+#[derive(Debug)]
+pub struct ComposePass {
+    pipeline: wgpu::RenderPipeline,
+    globals: wgpu::Buffer,
+    globals_group: wgpu::BindGroup,
+    /// Layout of a surface texture's bind group: texture and sampler.
+    pub texture_layout: wgpu::BindGroupLayout,
+    pub sampler: wgpu::Sampler,
+    instances: Option<wgpu::Buffer>,
+}
+
+impl ComposePass {
+    pub fn new(device: &wgpu::Device) -> Self {
+        let shader = device.create_shader_module(wgpu::include_wgsl!("../shaders/compose.wgsl"));
+        let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("compose globals"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("surface texture"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("compose"),
+            bind_group_layouts: &[Some(&globals_layout), Some(&texture_layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("compose"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<QuadInstance>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![
+                        0 => Float32x4,
+                        1 => Float32x4,
+                        2 => Float32x4,
+                    ],
+                })],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: WORKING_FORMAT,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let globals = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("compose globals"),
+            size: std::mem::size_of::<Globals>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let globals_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("compose globals"),
+            layout: &globals_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: globals.as_entire_binding(),
+            }],
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("surface"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        Self {
+            pipeline,
+            globals,
+            globals_group,
+            texture_layout,
+            sampler,
+            instances: None,
+        }
+    }
+
+    /// Records the pass: clear `target` to `background`, then draw `quads`
+    /// in order.
+    pub fn encode(
+        &mut self,
+        gpu: &GpuDevice,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        background: LinearRgba,
+        quads: &[Quad<'_>],
+    ) {
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let globals = Globals {
+            output_size: [size.0 as f32, size.1 as f32],
+            _pad: [0.0; 2],
+        };
+        queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
+
+        let instances: Vec<QuadInstance> = quads
+            .iter()
+            .map(|q| QuadInstance {
+                dst: q.dst,
+                src: q.src,
+                params: [q.opacity, if q.opaque { 1.0 } else { 0.0 }, 0.0, 0.0],
+            })
+            .collect();
+        let bytes: &[u8] = bytemuck::cast_slice(&instances);
+        if !bytes.is_empty() {
+            let fits = self
+                .instances
+                .as_ref()
+                .is_some_and(|b| b.size() >= bytes.len() as u64);
+            if !fits {
+                self.instances = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("compose quads"),
+                    size: (bytes.len() as u64).next_power_of_two().max(1024),
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+            }
+            queue.write_buffer(self.instances.as_ref().unwrap(), 0, bytes);
+        }
+
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("compose"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(background.to_wgpu()),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        if quads.is_empty() {
+            return;
+        }
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.globals_group, &[]);
+        pass.set_vertex_buffer(0, self.instances.as_ref().unwrap().slice(..));
+        for (i, quad) in quads.iter().enumerate() {
+            let i = i as u32;
+            pass.set_bind_group(1, quad.bind_group, &[]);
+            pass.draw(0..4, i..i + 1);
+        }
+    }
+}

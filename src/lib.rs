@@ -1,0 +1,63 @@
+//! limen, the VictiDE compositor.
+//!
+//! The binary in `main.rs` only parses arguments; everything else lives in this
+//! library so that the scenario tests can run a compositor inside the test
+//! process and look at its state and its frames directly.
+
+pub mod backend;
+pub mod input;
+pub mod protocol;
+pub mod render;
+pub mod scene;
+pub mod state;
+
+pub use backend::BackendKind;
+pub use state::{Limen, Options};
+
+use std::path::PathBuf;
+
+use anyhow::Context;
+use calloop::{
+    EventLoop,
+    signals::{Signal, Signals},
+};
+
+/// What `run` does besides compositing.
+#[derive(Debug, Default, Clone)]
+pub struct RunExtras {
+    /// Save the last rendered frame as PNG here when the compositor stops.
+    pub screenshot_on_exit: Option<PathBuf>,
+}
+
+/// Runs the compositor until SIGINT or SIGTERM.
+pub fn run(options: Options, extras: RunExtras) -> anyhow::Result<()> {
+    let mut event_loop: EventLoop<'static, Limen> =
+        EventLoop::try_new().context("creating the event loop")?;
+    // Block the signals before any other thread exists (the GPU driver starts
+    // some), so that they all inherit the mask and the signals reach the loop.
+    let signals = Signals::new(&[Signal::SIGINT, Signal::SIGTERM]).context("blocking signals")?;
+    let mut state = Limen::new(&event_loop, options)?;
+
+    event_loop
+        .handle()
+        .insert_source(signals, |event, _, state| {
+            tracing::info!(signal = ?event.signal(), "stopping");
+            state.loop_signal.stop();
+        })
+        .map_err(|e| anyhow::anyhow!("inserting the signal source: {e}"))?;
+
+    tracing::info!(socket = %state.socket_path.display(), "limen is running");
+    // Tell whoever started us where clients connect; one line, easy to parse.
+    println!("WAYLAND_DISPLAY={}", state.socket_name);
+
+    event_loop
+        .run(None, &mut state, |state| state.after_dispatch())
+        .context("running the event loop")?;
+
+    if let Some(path) = extras.screenshot_on_exit {
+        let image = state.read_last_frame()?;
+        image.save_png(&path)?;
+        tracing::info!(path = %path.display(), "saved the last frame");
+    }
+    Ok(())
+}

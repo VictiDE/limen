@@ -1,0 +1,220 @@
+//! Builds and submits one frame for one output.
+
+use smithay::{
+    backend::renderer::utils::RendererSurfaceStateUserData,
+    reexports::wayland_server::Resource,
+    utils::{Physical, Rectangle},
+    wayland::compositor::with_states,
+};
+
+use super::{
+    RenderTarget, Renderer, WORKING_FORMAT,
+    color::LinearRgba,
+    damage::{Damage, DamageTracker, DrawnSurface, FrameDescription},
+    import::{ImportedFrom, Importer, SurfaceTextureSlot},
+    passes::compose::Quad,
+};
+use crate::scene::SceneSurface;
+
+/// What the renderer keeps per output between frames.
+#[derive(Debug, Default)]
+pub struct OutputRenderState {
+    working: Option<WorkingImage>,
+    damage: DamageTracker,
+}
+
+impl OutputRenderState {
+    /// Makes the next frame paint in full.
+    pub fn reset_damage(&mut self) {
+        self.damage.reset();
+    }
+}
+
+#[derive(Debug)]
+struct WorkingImage {
+    size: (u32, u32),
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    present_input: wgpu::BindGroup,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameOutcome {
+    /// A frame was rendered and submitted to the target.
+    Rendered,
+    /// Nothing changed since the last frame; the target was not touched.
+    Unchanged,
+}
+
+/// One surface ready to draw.
+struct Prepared {
+    bind_group: wgpu::BindGroup,
+    opaque: bool,
+    uv: [f32; 4],
+    drawn: DrawnSurface,
+}
+
+/// Renders `surfaces` (back to front) over `background` into `target`,
+/// unless the frame would equal the last one.
+pub fn render_frame(
+    renderer: &mut Renderer,
+    state: &mut OutputRenderState,
+    target: RenderTarget<'_>,
+    scale: i32,
+    background: LinearRgba,
+    surfaces: &[SceneSurface],
+) -> FrameOutcome {
+    let importer = Importer {
+        gpu: &renderer.gpu,
+        layout: &renderer.compose.texture_layout,
+        sampler: &renderer.compose.sampler,
+    };
+    let prepared: Vec<Prepared> = surfaces
+        .iter()
+        .filter_map(|surface| prepare_surface(&importer, surface, scale))
+        .collect();
+
+    let description = FrameDescription {
+        size: target.size,
+        background: [background.r, background.g, background.b, background.a],
+        surfaces: prepared.iter().map(|p| p.drawn.clone()).collect(),
+    };
+    if state.damage.damage(description) == Damage::None {
+        return FrameOutcome::Unchanged;
+    }
+
+    if state.working.as_ref().is_none_or(|w| w.size != target.size) {
+        state.working = Some(create_working_image(renderer, target.size));
+    }
+    let working = state.working.as_ref().unwrap();
+    let device = &renderer.gpu.device;
+
+    let quads: Vec<Quad<'_>> = prepared
+        .iter()
+        .map(|p| {
+            let dst = p.drawn.dst;
+            Quad {
+                bind_group: &p.bind_group,
+                dst: [
+                    dst.loc.x as f32,
+                    dst.loc.y as f32,
+                    dst.size.w as f32,
+                    dst.size.h as f32,
+                ],
+                src: p.uv,
+                opacity: 1.0,
+                opaque: p.opaque,
+            }
+        })
+        .collect();
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("frame"),
+    });
+    renderer.compose.encode(
+        &renderer.gpu,
+        &mut encoder,
+        &working.view,
+        target.size,
+        background,
+        &quads,
+    );
+    renderer.present.encode(
+        device,
+        &mut encoder,
+        &working.present_input,
+        target.view,
+        target.format,
+    );
+    renderer.gpu.queue.submit([encoder.finish()]);
+    FrameOutcome::Rendered
+}
+
+fn create_working_image(renderer: &Renderer, size: (u32, u32)) -> WorkingImage {
+    let texture = renderer
+        .gpu
+        .device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("working image"),
+            size: wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: WORKING_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let present_input = renderer.present.input(&renderer.gpu.device, &view);
+    WorkingImage {
+        size,
+        _texture: texture,
+        view,
+        present_input,
+    }
+}
+
+/// Imports the surface's current buffer if it is not on the GPU yet, and
+/// works out where it lands.
+fn prepare_surface(
+    importer: &Importer<'_>,
+    surface: &SceneSurface,
+    scale: i32,
+) -> Option<Prepared> {
+    with_states(&surface.surface, |states| {
+        let renderer_state = states.data_map.get::<RendererSurfaceStateUserData>()?;
+        let renderer_state = renderer_state.lock().unwrap();
+        let view = renderer_state.view()?;
+        let buffer = renderer_state.buffer()?;
+        let buffer_size = renderer_state.buffer_size()?;
+        if buffer_size.w <= 0 || buffer_size.h <= 0 || view.dst.w <= 0 || view.dst.h <= 0 {
+            return None;
+        }
+        let commit = renderer_state.current_commit();
+
+        states
+            .data_map
+            .insert_if_missing_threadsafe(SurfaceTextureSlot::default);
+        let mut slot = states.data_map.get::<SurfaceTextureSlot>()?.lock().unwrap();
+        let wanted = ImportedFrom {
+            buffer: buffer.id(),
+            commit,
+        };
+        if slot.as_ref().map(|t| &t.source) != Some(&wanted) {
+            match importer.import_buffer(buffer, commit, slot.take()) {
+                Ok(texture) => *slot = Some(texture),
+                Err(err) => {
+                    tracing::warn!(surface = ?surface.surface.id(), "cannot import buffer: {err}");
+                    return None;
+                }
+            }
+        }
+        let texture = slot.as_ref()?;
+
+        let dst: Rectangle<i32, Physical> = Rectangle::new(
+            surface.location.to_physical(scale),
+            view.dst.to_physical(scale),
+        );
+        let (bw, bh) = (f64::from(buffer_size.w), f64::from(buffer_size.h));
+        let uv = [
+            (view.src.loc.x / bw) as f32,
+            (view.src.loc.y / bh) as f32,
+            (view.src.size.w / bw) as f32,
+            (view.src.size.h / bh) as f32,
+        ];
+        Some(Prepared {
+            bind_group: texture.bind_group.clone(),
+            opaque: texture.opaque,
+            uv,
+            drawn: DrawnSurface {
+                contents: texture.source.clone(),
+                dst,
+                src: view.src,
+            },
+        })
+    })
+}

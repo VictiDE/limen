@@ -1,0 +1,112 @@
+//! `limen` command line: arguments, backend choice, start-up.
+
+use std::{path::PathBuf, process::ExitCode};
+
+use limen::{Options, RunExtras, state::parse_size};
+
+const USAGE: &str = "\
+usage: limen [--backend headless|drm|nested] [--socket NAME] [--size WxH]
+             [--screenshot-on-exit FILE.png]
+
+  --backend             output backend (default: headless; drm and nested are not implemented yet)
+  --socket              Wayland socket name in $XDG_RUNTIME_DIR, or an absolute path
+                        (default: $LIMEN_SOCKET, else the first free wayland-N)
+  --size                headless output size in pixels (default: 1280x720)
+  --screenshot-on-exit  save the last frame as PNG when stopped by SIGINT/SIGTERM";
+
+fn parse_args(args: impl IntoIterator<Item = String>) -> Result<(Options, RunExtras), String> {
+    let mut options = Options {
+        socket: std::env::var("LIMEN_SOCKET").ok().filter(|s| !s.is_empty()),
+        ..Options::default()
+    };
+    let mut extras = RunExtras::default();
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let mut value = |name: &str| args.next().ok_or(format!("{name} needs a value"));
+        match arg.as_str() {
+            "--backend" => options.backend = value("--backend")?.parse()?,
+            "--socket" => options.socket = Some(value("--socket")?),
+            "--size" => options.size = parse_size(&value("--size")?)?,
+            "--screenshot-on-exit" => {
+                extras.screenshot_on_exit = Some(PathBuf::from(value("--screenshot-on-exit")?))
+            }
+            "-h" | "--help" => return Err(USAGE.to_string()),
+            other => return Err(format!("unknown argument {other:?}\n{USAGE}")),
+        }
+    }
+    Ok((options, extras))
+}
+
+fn main() -> ExitCode {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .init();
+
+    let (options, extras) = match parse_args(std::env::args().skip(1)) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::from(2);
+        }
+    };
+    match limen::run(options, extras) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("limen: {err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use limen::BackendKind;
+
+    fn parse(args: &[&str]) -> Result<(Options, RunExtras), String> {
+        parse_args(args.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn parses_all_arguments() {
+        let (options, extras) = parse(&[
+            "--backend",
+            "headless",
+            "--socket",
+            "limen-test",
+            "--size",
+            "800x600",
+            "--screenshot-on-exit",
+            "/tmp/x.png",
+        ])
+        .unwrap();
+        assert_eq!(options.backend, BackendKind::Headless);
+        assert_eq!(options.socket.as_deref(), Some("limen-test"));
+        assert_eq!(options.size, (800, 600));
+        assert_eq!(extras.screenshot_on_exit, Some(PathBuf::from("/tmp/x.png")));
+    }
+
+    #[test]
+    fn names_the_unimplemented_backends() {
+        assert_eq!(
+            parse(&["--backend", "drm"]).unwrap().0.backend,
+            BackendKind::Drm
+        );
+        assert_eq!(
+            parse(&["--backend", "nested"]).unwrap().0.backend,
+            BackendKind::Nested
+        );
+        assert!(parse(&["--backend", "x11"]).is_err());
+    }
+
+    #[test]
+    fn rejects_bad_input() {
+        assert!(parse(&["--size", "800"]).is_err());
+        assert!(parse(&["--size", "0x600"]).is_err());
+        assert!(parse(&["--socket"]).is_err());
+        assert!(parse(&["--frobnicate"]).is_err());
+    }
+}
