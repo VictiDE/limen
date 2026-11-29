@@ -127,6 +127,10 @@ pub struct Options {
     /// (`--allow-any-lock-client`). Without a channel any unsandboxed
     /// client may lock anyway (standalone use, as other compositors).
     pub allow_any_lock_client: bool,
+    /// The lock state file (`--state-file`, `protocol::lock::StateFile`): a
+    /// name in the runtime directory or an absolute path. `None`: the
+    /// socket's path with `.state` appended.
+    pub state_file: Option<String>,
     /// The client protocols: output scale, cursor.
     pub clients: crate::protocol::clients::ClientOptions,
     /// Kiosk placement (`--kiosk`, see `crate::kiosk`): every toplevel
@@ -158,6 +162,7 @@ impl Default for Options {
             explicit_sync: true,
             launcher_fd: None,
             allow_any_lock_client: false,
+            state_file: None,
             clients: Default::default(),
             kiosk: false,
         }
@@ -309,6 +314,11 @@ pub struct Limen {
     pub frame_log: Option<Vec<FrameRecord>>,
     /// Recovery from a lost GPU device (`crate::gpu_loss`).
     pub gpu_recovery: crate::gpu_loss::GpuRecovery,
+    /// The launcher channel (`--launcher-fd`, `protocol::launcher`).
+    pub launcher: Option<crate::protocol::launcher::Launcher>,
+    /// Where the lock state is written for whoever started limen
+    /// (`protocol::lock`, `--state-file`).
+    pub state_file: Option<crate::protocol::lock::StateFile>,
 
     /// Bumped by every change that can alter the picture; each output
     /// records the generation its last frame looked at
@@ -574,6 +584,8 @@ impl Limen {
             exit_requested: false,
             frame_log: options.record_frames.then(Vec::new),
             gpu_recovery: Default::default(),
+            launcher: None,
+            state_file: None,
             generation: 1,
             keep_until_display_gone,
         };
@@ -586,6 +598,11 @@ impl Limen {
         if options.clients.config.dir.is_none() {
             state.apply_keymap(&crate::config::LimenConfig::default());
         }
+        state.state_file = crate::protocol::lock::StateFile::open(
+            options.state_file.as_deref(),
+            options.runtime_dir.as_deref(),
+            &state.socket_path,
+        );
         if let Some(fd) = options.launcher_fd {
             // SAFETY: the caller hands limen this descriptor (`--launcher-fd`,
             // or a test's socket pair end) and does not use it again.

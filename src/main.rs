@@ -6,7 +6,7 @@ use limen::{BackendKind, Options, RunExtras, state::parse_size};
 
 const USAGE: &str = "\
 usage: limen [--backend headless|drm|nested] [--socket NAME] [--wm-socket NAME]
-             [--launcher-fd N [--allow-any-lock-client]]
+             [--launcher-fd N [--allow-any-lock-client]] [--state-file NAME]
              [--size WxH] [--outputs SPEC,... | --output SPEC...] [--nested-outputs N]
              [--fallback-placement] [--screenshot-on-exit FILE.png]
              [--debug-socket NAME] [--high-contrast] [--no-dmabuf] [--no-explicit-sync]
@@ -15,6 +15,7 @@ usage: limen [--backend headless|drm|nested] [--socket NAME] [--wm-socket NAME]
              [DRM options] [--nested-present auto|wsi|shm]
              [--kiosk -- COMMAND [ARG...]]
        limen debug NAME REQUEST...
+       limen --version | --features
        limen --drm-probe [--drm-device PATH] [--drm-connector NAME] [--drm-mode MODE]
              [--drm-format FORMAT]
 
@@ -28,6 +29,11 @@ usage: limen [--backend headless|drm|nested] [--socket NAME] [--wm-socket NAME]
                         manager and the lock program are handed in over it, no window-manager
                         socket is bound, and only the lock program may lock (docs/architecture.md)
   --allow-any-lock-client  with --launcher-fd, still let any unsandboxed client lock
+  --state-file NAME     where the lock state (`locked` or `unlocked`) is written at start and
+                        at every lock and unlock, and left at exit: a name in $XDG_RUNTIME_DIR
+                        or an absolute path (default: the socket's path with .state appended)
+  --version             print `limen VERSION` and exit
+  --features            print the optional features this limen has, one per line, and exit
   --size                headless output size in pixels, and the nested window's size when the
                         host leaves it to limen (default: 1280x720)
   --outputs SPEC,...    headless outputs, one per spec: WIDTHxHEIGHT[@SCALE][+X+Y][:key=value]...
@@ -87,6 +93,39 @@ Nested backend (see docs/nested.md): a window (app id limen) in the compositor W
   Ctrl+Alt+G grabs and releases the host's input (shortcuts inhibited, pointer confined).
   --nested-present P    auto (Vulkan WSI where the GPU can present to the window, else wl_shm),
                         wsi or shm (default: auto)";
+
+/// The optional features of this limen, for `--features`: what a program
+/// starting limen can probe for (one name per line, exit status 0).
+const FEATURES: &[&str] = &[
+    // --launcher-fd: the window manager and the lock program handed in.
+    "launcher-fd",
+    // Replies on the launcher channel (accepted roles, locked/unlocked).
+    "launcher-replies",
+    // limen exits with status 4 when the launcher channel closes.
+    "launcher-gone-exit",
+    // --allow-any-lock-client.
+    "allow-any-lock-client",
+    // Exit status 3 when stopped (or panicking) while locked.
+    "exit-while-locked",
+    // --state-file: the lock state written to a file.
+    "state-file",
+    // --kiosk -- COMMAND.
+    "kiosk",
+    // --xwayland (xwayland-satellite).
+    "xwayland",
+    // --debug-socket.
+    "debug-socket",
+    // The backends.
+    "backend-headless",
+    "backend-nested",
+    "backend-drm",
+    // --drm-probe.
+    "drm-probe",
+    // --drm-keep-frame-on-exit / --drm-blank-on-exit.
+    "drm-keep-frame",
+    // --high-contrast.
+    "high-contrast",
+];
 
 /// What the command line asks for.
 struct Parsed {
@@ -209,6 +248,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
                 options.launcher_fd = Some(fd);
             }
             "--allow-any-lock-client" => options.allow_any_lock_client = true,
+            "--state-file" => options.state_file = Some(value("--state-file")?),
             "-h" | "--help" => return Err(USAGE.to_string()),
             other => return Err(format!("unknown argument {other:?}\n{USAGE}")),
         }
@@ -243,6 +283,20 @@ fn main() -> ExitCode {
         .init();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Capability probes: on standard output, status 0, nothing else done.
+    match args.as_slice() {
+        [flag] if flag == "--version" => {
+            println!("limen {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        [flag] if flag == "--features" => {
+            for feature in FEATURES {
+                println!("{feature}");
+            }
+            return ExitCode::SUCCESS;
+        }
+        _ => {}
+    }
     if args.first().map(String::as_str) == Some("debug") {
         let [_, name, request @ ..] = args.as_slice() else {
             eprintln!("usage: limen debug NAME REQUEST...");
@@ -276,11 +330,26 @@ fn main() -> ExitCode {
             format: options.drm.format,
         })
     } else {
-        match limen::run_to_exit(options, extras) {
+        // A panic that unwinds out of the compositor while the session is
+        // locked exits with the locked status too (the panic message is
+        // printed by the hook). Aborts and signals cannot be caught; the
+        // state file says what the lock was then.
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            limen::run_to_exit(options, extras)
+        }));
+        match run {
             // Kiosk mode: the program's status.
-            Ok(Some(status)) => return ExitCode::from(status.clamp(0, 255) as u8),
-            Ok(None) => Ok(()),
-            Err(err) => Err(err),
+            Ok(Ok(Some(status))) => return ExitCode::from(status.clamp(0, 255) as u8),
+            Ok(Ok(None)) => Ok(()),
+            Ok(Err(err)) => Err(err),
+            Err(_) if limen::SESSION_LOCKED.load(std::sync::atomic::Ordering::Acquire) => {
+                eprintln!("limen: panicked while the session was locked");
+                return ExitCode::from(limen::EXIT_WHILE_LOCKED);
+            }
+            Err(_) => {
+                eprintln!("limen: panicked");
+                return ExitCode::from(101);
+            }
         }
     };
     match result {
@@ -288,6 +357,10 @@ fn main() -> ExitCode {
         Err(err) if err.is::<limen::ExitedWhileLocked>() => {
             eprintln!("limen: {err:#}");
             ExitCode::from(limen::EXIT_WHILE_LOCKED)
+        }
+        Err(err) if err.is::<limen::LauncherGone>() => {
+            eprintln!("limen: {err:#}");
+            ExitCode::from(limen::EXIT_LAUNCHER_GONE)
         }
         Err(err) => {
             eprintln!("limen: {err:#}");
@@ -339,6 +412,8 @@ mod tests {
         assert!(options.allow_any_lock_client);
         assert!(parse(&["--launcher-fd", "1"]).is_err());
         assert!(parse(&["--launcher-fd", "x"]).is_err());
+        let (options, _) = parse(&["--state-file", "limen.state"]).unwrap();
+        assert_eq!(options.state_file.as_deref(), Some("limen.state"));
         let (options, _) = parse(&["--scale", "1.5", "--draw-cursor"]).unwrap();
         assert_eq!(options.clients.scale, 1.5);
         assert!(options.clients.draw_cursor);
