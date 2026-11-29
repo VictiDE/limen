@@ -100,7 +100,14 @@ pub struct LockClient {
 
 impl LockClient {
     pub fn connect(compositor: &mut Compositor) -> Self {
-        let socket = UnixStream::connect(compositor.socket_path()).expect("connecting");
+        let path = compositor.socket_path();
+        Self::connect_to(compositor, &path)
+    }
+
+    /// Connects to another compositor's socket (a nested limen) while
+    /// `compositor` (its host) is pumped.
+    pub fn connect_to(compositor: &mut Compositor, path: &std::path::Path) -> Self {
+        let socket = UnixStream::connect(path).expect("connecting");
         let conn = Connection::from_socket(socket.try_clone().unwrap()).expect("wrapping");
         let queue = conn.new_event_queue();
         let qh = queue.handle();

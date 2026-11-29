@@ -17,6 +17,8 @@
 //! | `key CODE press\|release` | a key event by Linux code, as from a keyboard |
 //! | `pointer X Y` | moves the pointer to a global position |
 //! | `button CODE press\|release` | a pointer button by Linux code (`BTN_LEFT` = 272) |
+//! | `record-frames` | from now on every rendered frame is read back and kept (slow; tests) |
+//! | `recorded-frames DIR` | writes the kept frames as `DIR/frame-N.png` and forgets them; the reply lists each with `number`, `locked` and `confirmed` |
 //!
 //! Input goes through the same path as a real device's: bindings, the
 //! input hold, focus. `limen debug NAME REQUEST...` sends one request from
@@ -230,10 +232,37 @@ impl Limen {
                 });
                 Ok(json!({}))
             }
+            ["record-frames"] => {
+                self.record_lock_frames();
+                Ok(json!({}))
+            }
+            ["recorded-frames", dir] => {
+                let dir = Path::new(dir);
+                std::fs::create_dir_all(dir)
+                    .with_context(|| format!("creating {}", dir.display()))?;
+                let frames = self
+                    .session_lock
+                    .frames
+                    .replace(Vec::new())
+                    .unwrap_or_default();
+                let mut list = Vec::new();
+                for (i, frame) in frames.iter().enumerate() {
+                    let path = dir.join(format!("frame-{i:04}.png"));
+                    frame.image.save_png(&path)?;
+                    list.push(json!({
+                        "path": path,
+                        "number": frame.number,
+                        "locked": frame.locked,
+                        "confirmed": frame.confirmed,
+                    }));
+                }
+                Ok(json!({ "frames": list }))
+            }
             [] => anyhow::bail!("empty request"),
             _ => anyhow::bail!(
                 "unknown request {line:?} (state, screenshot PATH, dump DIR, \
-                 key CODE press|release, pointer X Y, button CODE press|release)"
+                 key CODE press|release, pointer X Y, button CODE press|release, \
+                 record-frames, recorded-frames DIR)"
             ),
         }
     }

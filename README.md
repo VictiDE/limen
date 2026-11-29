@@ -80,6 +80,7 @@ Ctrl+Alt+F1..F12 switch VTs, Ctrl+Alt+Backspace stops limen (not while the sessi
 | `dump DIR` | `DIR/state.json` and `DIR/frame.png` |
 | `key CODE press\|release` | a key by Linux code, through bindings and focus like a real keyboard |
 | `pointer X Y`, `button CODE press\|release` | the pointer, likewise |
+| `record-frames`, `recorded-frames DIR` | from now on keep every rendered frame (read back; slow); write the kept ones as PNGs with whether each was made while locked (tests of the lock) |
 
 `settled` is true when nothing moves, every change has been rendered, the window manager is idle and nothing is held back for it: wait for it before comparing a picture. From a shell: `limen debug NAME state` sends one request and prints the reply. The end-to-end scenarios in `victi-session/tests/scenarios` are built on it.
 
