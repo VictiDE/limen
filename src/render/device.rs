@@ -111,11 +111,21 @@ impl GpuDevice {
 
     /// Waits at most `timeout` for all submitted work to finish.
     pub fn wait_idle(&self, timeout: Duration) -> anyhow::Result<()> {
+        self.wait_for(None, timeout)
+    }
+
+    /// Waits at most `timeout` for `submission` (all submitted work if
+    /// `None`) to finish.
+    pub fn wait_for(
+        &self,
+        submission: Option<wgpu::SubmissionIndex>,
+        timeout: Duration,
+    ) -> anyhow::Result<()> {
         // wgpu panics on a device error in `poll` (a lost device); make it
         // an error.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.device.poll(wgpu::PollType::Wait {
-                submission_index: None,
+                submission_index: submission,
                 timeout: Some(timeout),
             })
         }));

@@ -115,16 +115,20 @@ pub fn read_rgba_texture(gpu: &GpuDevice, texture: &wgpu::Texture) -> anyhow::Re
             depth_or_array_layers: 1,
         },
     );
-    gpu.queue.submit([encoder.finish()]);
+    let copy = gpu.queue.submit([encoder.finish()]);
 
     let (sender, receiver) = std::sync::mpsc::channel();
     buffer.map_async(wgpu::MapMode::Read, .., move |result| {
         let _ = sender.send(result);
     });
-    // Waiting for the copy also runs the map callback.
-    gpu.wait_idle(GPU_WAIT).context("reading a frame back")?;
+    let started = std::time::Instant::now();
+    gpu.wait_for(Some(copy), GPU_WAIT)
+        .context("reading a frame back")?;
+    // The wait usually runs the map callback itself, but on a device that
+    // other threads poll too (tests share one), one of them may have taken
+    // the callback and not called it yet.
     receiver
-        .try_recv()
+        .recv_timeout(GPU_WAIT.saturating_sub(started.elapsed()))
         .context("the readback callback did not run")?
         .context("mapping the readback buffer")?;
 
