@@ -88,6 +88,11 @@ pub struct Options {
     pub record_frames: bool,
     /// High-contrast mode: materials are opaque fills.
     pub high_contrast: bool,
+    /// A GPU device to render with instead of creating one. Tests that run
+    /// many compositors in one process share one device: the NVIDIA driver
+    /// can deadlock when one thread destroys a device while others use
+    /// theirs. `software_gpu` is ignored then.
+    pub gpu: Option<Arc<GpuDevice>>,
 }
 
 impl Default for Options {
@@ -106,6 +111,7 @@ impl Default for Options {
             manual_clock: false,
             record_frames: false,
             high_contrast: false,
+            gpu: None,
         }
     }
 }
@@ -222,7 +228,10 @@ impl Limen {
 
         let (gpu, backend) = match options.backend {
             BackendKind::Headless => {
-                let gpu = GpuDevice::new_headless_bounded(options.software_gpu)?;
+                let gpu = match &options.gpu {
+                    Some(gpu) => Arc::clone(gpu),
+                    None => Arc::new(GpuDevice::new_headless_bounded(options.software_gpu)?),
+                };
                 let backend = HeadlessBackend::new(
                     &gpu,
                     &dh,

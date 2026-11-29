@@ -4,8 +4,10 @@
 //!
 //! Each compositor gets a private runtime directory under
 //! `/tmp/victi-test-limen-*` with its own socket, so tests run in parallel.
-//! Rendering uses a software Vulkan adapter (lavapipe) unless
-//! `LIMEN_TEST_GPU=hardware` is set.
+//! Rendering uses a software Vulkan adapter (lavapipe), a device per
+//! compositor, unless `LIMEN_TEST_GPU=hardware` is set; then all
+//! compositors of the test process share one device on the GPU
+//! ([`hardware_gpu`]).
 //!
 //! Every compositor is watched ([`Watch`]): if a test makes no progress for
 //! 90 s (a call that never returns, such as a GPU wait), the process
@@ -16,12 +18,15 @@ use std::{
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
 use calloop::EventLoop;
-use limen::{Limen, Options, render::capture::RgbaImage};
+use limen::{
+    Limen, Options,
+    render::{GpuDevice, capture::RgbaImage},
+};
 
 use crate::support::{
     watchdog::{PhaseOnDrop, Watch},
@@ -36,6 +41,24 @@ pub const LAVAPIPE_ICD: &str = "/usr/share/vulkan/icd.d/lvp_icd.json";
 /// Whether tests render on lavapipe (the default) or on the real GPU.
 pub fn software_gpu() -> bool {
     std::env::var("LIMEN_TEST_GPU").as_deref() != Ok("hardware")
+}
+
+/// The GPU device every compositor of this process renders with when
+/// testing on the GPU; created by the first test that needs it and never
+/// destroyed (the driver cleans up when the process exits).
+///
+/// One device per compositor hangs on NVIDIA (driver 620): a thread in
+/// `vkDestroyDevice` joins one of the device's driver threads, which never
+/// finishes, and every other test thread blocks on the driver's
+/// process-wide lock or the Vulkan loader's lock in its next Vulkan call.
+/// A compositor in a session
+/// has one device for its whole life, which is what this gives each test.
+/// A test that needs a device of its own sets `Options::gpu` to `None`.
+pub fn hardware_gpu() -> Arc<GpuDevice> {
+    static GPU: OnceLock<Arc<GpuDevice>> = OnceLock::new();
+    Arc::clone(GPU.get_or_init(|| {
+        Arc::new(GpuDevice::new_headless_bounded(false).expect("creating the shared GPU device"))
+    }))
 }
 
 pub fn init_logging() {
@@ -196,6 +219,7 @@ impl Compositor {
             socket: Some(format!("limen-{name}")),
             runtime_dir: Some(runtime_dir.path().to_path_buf()),
             software_gpu: software_gpu(),
+            gpu: (!software_gpu()).then(hardware_gpu),
             ..Options::default()
         };
         // Holds end with the window manager's update; generous timeouts keep
