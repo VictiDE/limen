@@ -28,7 +28,7 @@ Files marked `·` exist; the others are planned.
 limen/
   Cargo.toml           one package: the limen library and binary, and the stub-client binary
   src/
-  · main.rs            arguments, backend choice
+  · main.rs            arguments, backend choice (without --backend: nested inside a Wayland session, else drm)
   · lib.rs             start-up order and the run loop; a library so tests run limen in-process
   · debug.rs           the debug socket (--debug-socket): scene as JSON, screenshots, input
   · state.rs           the one state struct the event loop owns; the window-policy hook
@@ -36,7 +36,8 @@ limen/
     backend/
   · mod.rs             the backend enum: output, frame scheduling, frame targets
   ·   drm/             real session: libseat, KMS (atomic), scan-out images, page flips, libinput (docs/drm.md)
-      nested.rs        a window inside another compositor (development)
+  ·   nested/          a window inside another Wayland compositor: host connection, WSI or shm presentation,
+                       frame callbacks as the clock, size and scale, host input and the grab (docs/nested.md)
   · headless.rs        paints into an offscreen texture (tests)
     render/
   · device.rs          wgpu instance, adapter, device (opened through wgpu-hal); device-loss recovery (later)
@@ -81,6 +82,7 @@ limen/
       mode.rs  scale.rs  color.rs
   tests/
   · scenarios/         scripted runs against the headless backend (one test target)
+  · nested/            limen inside limen: the nested backend against a headless host in the test process
   · materials/         the materials protocol and the glass: protocol, pictures, glass with a window manager, glass on dmabufs, showcase, bench
   · dmabuf/            dmabuf import: the global, formats, failures, lifetimes, explicit sync, scaena
   · support/           an in-test window manager on limen-protocols (client side)
@@ -93,7 +95,7 @@ limen/
 ## How one frame is made
 
 1. Clients commit buffers; the WM sends the requests of an update. Commits apply to the scene when smithay applies them (unless held, below); the WM's requests collect in a `Transaction` and apply all at once at `update_finish`, between two frames.
-2. Frames are on demand: a change asks the backend for a frame, and the backend says when the output is due one (headless: a timer at the next refresh slot; DRM: after the previous page flip).
+2. Frames are on demand: a change asks the backend for a frame, and the backend says when the output is due one (headless: a timer at the next refresh slot; DRM: after the previous page flip; nested: at once, or at the host's frame callback for the frame it still shows).
 3. `motion` advances every animated property to the frame time. While anything moves, the next frame is asked for; once everything has settled, frames stop.
 4. `damage` works out what changed. If nothing did, no frame is painted.
 5. Passes run: compose, with the backdrop capture and the material pass between the surfaces that have glass (see Materials), then present.
@@ -282,6 +284,7 @@ wgpu's swapchain targets a window system, not DRM. limen allocates the output im
 - The `dmabuf` test target needs a GPU; on lavapipe it checks that no dmabuf global exists and every other test says why it is skipped. On a GPU: the global and its feedback against what the device reports; windows from dmabufs (stub client `--dmabuf`, allocated and filled with Vulkan) against the same windows from shm, byte for byte, for every format; failed imports (a modifier not offered, a memfd, a wrong plane count, `create_immed`); a buffer destroyed while shown; a swapchain of two buffers redrawn a hundred times (imported once each, every commit shown, every replaced buffer released, nothing piling up); `Y_INVERT`; explicit sync with real DRM timelines; and a real client: scaena drawing the bar of victi-shell, which allocates its own dmabufs (`LIMEN_SCAENA`, `LIMEN_SCENES`). Its tests take turns on the GPU (two or three devices each). The `materials` target draws the stripes and the panels scenes with every buffer a dmabuf and compares them with shm.
 - The `materials` test target drives `limen_materials_v1` and `ext-background-effect-v1` from a client inside the test (requests, then the compositor's loop, then a `wl_display.sync`), and checks the glass over a test backdrop of black and white stripes and colour blocks: blur in linear light and close to the requested Gaussian, untouched pixels outside, rounded corners, tint, refraction near the edge only, high contrast without a capture, glass following what moves behind it, and no frame for an unchanged scene. Its `wm` tests do the same with the test window manager, which gives its own surfaces glass: a glass bar over a window moving with a spring (stepped with the manual clock), a glass frame decoration following its window, node opacity, clip, box fitting, scale and hide/show applied to glass, glass on glass between a top layer and a decoration, and region changes held together with a held buffer. Showcase pictures for people go to `target/showcase/` (`glass.png`: panels of every material; `desktop.png`: a glass bar over two windows placed by a window manager, one with a glass frame); the ignored `bench` test measures frame cost.
 - Tests drive the `limen` binary itself (arguments, SIGTERM, the screenshot on exit, the debug socket).
+- The `nested` target runs `limen --backend nested` inside a headless limen in the test process (with test window managers on both): the host's frame shows the nested frame pixel for pixel (Vulkan WSI and the shm fallback), a resize is a new output mode, host input reaches a client inside, the grab key, stopping when the window is closed or the host dies, and frame pacing (nothing drawn while idle or hidden, never faster than the host). An ignored test runs the grab under niri. See [nested.md](nested.md).
 - The debug socket (`src/debug.rs`, `--debug-socket NAME`) is how scenarios outside the process look at limen: `state` returns the scene as JSON (node boxes as drawn, targets, focus, layers, usable area, whether everything has settled), `screenshot` and `dump` write the last frame as PNG, `key`, `pointer` and `button` inject input through the same path as a device. `victi-session/tests/scenarios` runs the whole session on it.
 - The `scanout` scenarios prove the DRM backend's GPU side without a display: the headless scene drawn again into exported scan-out images (8 and 10 bits, red/blue swapped too) and into GBM images, read back by importing the dmabuf into a second Vulkan device, equals the headless frame; frames round a swapchain with ownership transfers; a sync file from a wgpu submission signals; the dmabuf imports into the DRM driver, and becomes a framebuffer where the card node may be opened. `--backend drm` itself is never started by a test (from a console login it would take the screen).
 - Lock scenarios: the lock client dying, an output removed while locked.
@@ -291,7 +294,7 @@ wgpu's swapchain targets a window system, not DRM. limen allocates the output im
 
 DRM backend on NVIDIA, shm and dmabuf import, the compose and present passes, one output, keyboard and pointer, `xdg-shell`, `layer-shell`, a minimal `limen_window_management_v1`, one material (blur with rounding and tint), the headless backend and one scenario test.
 
-Done so far: the headless backend, shm and dmabuf import (with explicit sync), compose and present, `xdg-shell`, `layer-shell`, `limen_window_management_v1` with motion, input from tests, materials (`limen_materials_v1`, `ext-background-effect-v1`, the backdrop and material passes), the DRM backend with libinput (its GPU side proven on NVIDIA without a display, see [drm.md](drm.md)). Left: the first run on the display.
+Done so far: the headless backend, shm and dmabuf import (with explicit sync), compose and present, `xdg-shell`, `layer-shell`, `limen_window_management_v1` with motion, input from tests, materials (`limen_materials_v1`, `ext-background-effect-v1`, the backdrop and material passes), the DRM backend with libinput (its GPU side proven on NVIDIA without a display, see [drm.md](drm.md)), the nested backend (limen as a window in another Wayland compositor, see [nested.md](nested.md)). Left: the first run on the display.
 
 ## Open
 
