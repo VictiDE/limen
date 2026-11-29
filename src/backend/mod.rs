@@ -168,12 +168,13 @@ impl Backend {
         [known(properties.make), known(properties.model), serial]
     }
 
-    /// What the command line pins of `output`'s settings.
+    /// What the command line pins of `output`'s settings (nested: what
+    /// the host decides, the window's scale).
     pub fn output_pins(&self, output: &Output) -> OutputPins {
         match self {
             Self::Headless(b) => b.pins(output),
             Self::Drm(b) => b.pins(output),
-            Self::Nested(_) => OutputPins::default(),
+            Self::Nested(b) => b.pins(output),
         }
     }
 
