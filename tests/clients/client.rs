@@ -212,6 +212,32 @@ impl TestClient {
             .bind(*name, version.min(*advertised), &self.qh, ())
     }
 
+    /// Every `wl_output` global, bound at up to version 4, with its name
+    /// (after a roundtrip, `output-name` lines tell the names).
+    pub fn bind_outputs(&self) -> Vec<(u32, WlOutput)> {
+        self.state
+            .globals
+            .iter()
+            .filter(|(_, i, _)| i == "wl_output")
+            .map(|(name, _, version)| {
+                (
+                    *name,
+                    self.registry.bind(*name, (*version).min(4), &self.qh, ()),
+                )
+            })
+            .collect()
+    }
+
+    /// The name a bound `wl_output` said it has.
+    pub fn output_name(&self, output: &WlOutput) -> Option<String> {
+        let prefix = format!("output-name {} ", pid(output));
+        self.state
+            .log
+            .iter()
+            .rev()
+            .find_map(|l| l.strip_prefix(&prefix).map(str::to_string))
+    }
+
     /// A wl_shm buffer of `width` x `height` pixels; `pixel(x, y)` gives
     /// B, G, R, A (premultiplied). `Argb8888`.
     pub fn buffer(&self, width: i32, height: i32, pixel: impl Fn(i32, i32) -> [u8; 4]) -> WlBuffer {
@@ -366,7 +392,10 @@ impl Dispatch<WlRegistry, ()> for ClientState {
                 interface,
                 version,
             } => state.globals.push((name, interface, version)),
-            wl_registry::Event::GlobalRemove { name } => state.globals.retain(|g| g.0 != name),
+            wl_registry::Event::GlobalRemove { name } => {
+                state.log.push(format!("global-remove {name}"));
+                state.globals.retain(|g| g.0 != name)
+            }
             _ => {}
         }
     }
@@ -439,8 +468,18 @@ impl Dispatch<WlSurface, ()> for ClientState {
     ) {
         let id = pid(surface);
         match event {
-            wl_surface::Event::Enter { .. } => state.log.push(format!("surface-enter {id}")),
-            wl_surface::Event::Leave { .. } => state.log.push(format!("surface-leave {id}")),
+            wl_surface::Event::Enter { output } => {
+                state.log.push(format!("surface-enter {id}"));
+                state
+                    .log
+                    .push(format!("surface-enter {id} output {}", pid(&output)));
+            }
+            wl_surface::Event::Leave { output } => {
+                state.log.push(format!("surface-leave {id}"));
+                state
+                    .log
+                    .push(format!("surface-leave {id} output {}", pid(&output)));
+            }
             wl_surface::Event::PreferredBufferScale { factor } => {
                 state.log.push(format!("buffer-scale {id} {factor}"))
             }
@@ -455,14 +494,48 @@ impl Dispatch<WlSurface, ()> for ClientState {
 impl Dispatch<WlOutput, ()> for ClientState {
     fn event(
         state: &mut Self,
-        _: &WlOutput,
+        output: &WlOutput,
         event: wl_output::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_output::Event::Scale { factor } = event {
-            state.log.push(format!("output-scale {factor}"));
+        match event {
+            wl_output::Event::Scale { factor } => {
+                state.log.push(format!("output-scale {factor}"));
+            }
+            wl_output::Event::Name { name } => {
+                state.log.push(format!("output-name {} {name}", pid(output)));
+            }
+            _ => {}
+        }
+    }
+}
+
+delegate_noop!(ClientState: ignore wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_manager_v1::ZxdgOutputManagerV1);
+
+impl Dispatch<wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_v1::ZxdgOutputV1, ()>
+    for ClientState
+{
+    fn event(
+        state: &mut Self,
+        output: &wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_v1::ZxdgOutputV1,
+        event: wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_v1::Event;
+        let id = pid(output);
+        match event {
+            Event::LogicalPosition { x, y } => {
+                state.log.push(format!("xdg-output {id} position {x} {y}"))
+            }
+            Event::LogicalSize { width, height } => state
+                .log
+                .push(format!("xdg-output {id} size {width} {height}")),
+            Event::Name { name } => state.log.push(format!("xdg-output {id} name {name}")),
+            _ => {}
         }
     }
 }

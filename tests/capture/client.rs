@@ -349,6 +349,28 @@ impl CaptureClient {
 
     // Sources.
 
+    /// A source for the `index`-th `wl_output` global (limen advertises
+    /// outputs in the layout's order).
+    pub fn output_source_at(
+        &mut self,
+        compositor: &mut Compositor,
+        index: usize,
+    ) -> ExtImageCaptureSourceV1 {
+        let (name, _, version) = self
+            .state
+            .globals
+            .iter()
+            .filter(|(_, i, _)| i == "wl_output")
+            .nth(index)
+            .cloned()
+            .expect("no such wl_output");
+        let output: WlOutput = self.registry.bind(name, version.min(4), &self.qh, ());
+        let manager: ExtOutputImageCaptureSourceManagerV1 = self.bind(1);
+        let source = manager.create_source(&output, &self.qh, ());
+        self.roundtrip(compositor);
+        source
+    }
+
     pub fn output_source(&mut self, compositor: &mut Compositor) -> ExtImageCaptureSourceV1 {
         let output: WlOutput = self.bind(4);
         let manager: ExtOutputImageCaptureSourceManagerV1 = self.bind(1);

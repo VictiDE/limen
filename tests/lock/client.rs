@@ -59,6 +59,8 @@ pub struct LockSurface {
     pub configure: Option<(u32, u32, u32)>,
     /// The size its last buffer had.
     pub drawn: Option<(u32, u32)>,
+    /// The serial last acked (a serial is acked once).
+    pub acked: Option<u32>,
 }
 
 #[derive(Default)]
@@ -230,6 +232,7 @@ impl LockClient {
                 lock_surface,
                 configure: None,
                 drawn: None,
+                acked: None,
             });
         }
     }
@@ -243,7 +246,10 @@ impl LockClient {
                 continue;
             };
             let surface = self.state.surfaces[i].surface.clone();
-            self.state.surfaces[i].lock_surface.ack_configure(serial);
+            if self.state.surfaces[i].acked != Some(serial) {
+                self.state.surfaces[i].lock_surface.ack_configure(serial);
+                self.state.surfaces[i].acked = Some(serial);
+            }
             let buffer = self.shm_buffer(w as i32, h as i32, argb);
             if let Some(manager) = &self.glass
                 && self.state.surfaces[i].drawn.is_none()
