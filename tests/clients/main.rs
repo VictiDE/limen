@@ -25,6 +25,7 @@ mod config;
 mod cursor;
 mod layer;
 mod lock;
+mod lock_attack;
 mod output_management;
 mod outputs;
 mod popup;

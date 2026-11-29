@@ -18,8 +18,6 @@ use smithay::{
             wl_callback::WlCallback,
             wl_compositor::WlCompositor,
             wl_region::{self, WlRegion},
-            wl_shm::{self, WlShm},
-            wl_shm_pool::{self, WlShmPool},
             wl_subcompositor::{self, WlSubcompositor},
             wl_subsurface::WlSubsurface,
             wl_surface::{self, WlSurface},
@@ -32,7 +30,7 @@ use smithay::{
             SubsurfaceUserData, SurfaceAttributes, SurfaceUserData, get_children, get_parent,
             is_sync_subsurface, with_states,
         },
-        shm::{ShmBufferUserData, ShmHandler, ShmPoolUserData, ShmState},
+        shm::{ShmHandler, ShmState},
     },
 };
 
@@ -394,116 +392,6 @@ impl Dispatch<WlSurface, SurfaceUserData> for Limen {
     }
 }
 
-/// wl_shm: pools and buffers are counted against the client's limits
-/// (each holds the pool's fd and mapping).
-impl Dispatch<WlShm, ()> for Limen {
-    fn request(
-        state: &mut Self,
-        client: &Client,
-        resource: &WlShm,
-        request: wl_shm::Request,
-        data: &(),
-        dh: &DisplayHandle,
-        data_init: &mut DataInit<'_, Self>,
-    ) {
-        if let wl_shm::Request::CreatePool { .. } = request
-            && let Some(counts) = limits::of(client)
-            && !limits::take(
-                dh,
-                client,
-                &counts.shm_pools,
-                limits::MAX_SHM_POOLS,
-                "shm pools",
-            )
-        {
-            return;
-        }
-        <ShmState as Dispatch<WlShm, (), Self>>::request(
-            state, client, resource, request, data, dh, data_init,
-        );
-    }
-}
-
-impl Dispatch<WlShmPool, ShmPoolUserData> for Limen {
-    fn request(
-        state: &mut Self,
-        client: &Client,
-        resource: &WlShmPool,
-        request: wl_shm_pool::Request,
-        data: &ShmPoolUserData,
-        dh: &DisplayHandle,
-        data_init: &mut DataInit<'_, Self>,
-    ) {
-        // smithay posts the error for a size of zero or less, then goes
-        // on and unwraps it as a `NonZeroUsize` (a panic).
-        if let wl_shm_pool::Request::Resize { size } = request
-            && size <= 0
-        {
-            resource.post_error(wl_shm::Error::InvalidFd, "invalid wl_shm_pool size");
-            return;
-        }
-        if let wl_shm_pool::Request::CreateBuffer { .. } = request
-            && let Some(counts) = limits::of(client)
-            && !limits::take(
-                dh,
-                client,
-                &counts.shm_buffers,
-                limits::MAX_SHM_BUFFERS,
-                "shm buffers",
-            )
-        {
-            return;
-        }
-        <ShmState as Dispatch<WlShmPool, ShmPoolUserData, Self>>::request(
-            state, client, resource, request, data, dh, data_init,
-        );
-    }
-
-    fn destroyed(
-        state: &mut Self,
-        client: smithay::reexports::wayland_server::backend::ClientId,
-        resource: &WlShmPool,
-        data: &ShmPoolUserData,
-    ) {
-        limits::with_id(&state.display_handle, client.clone(), |counts| {
-            limits::give_back(&counts.shm_pools);
-        });
-        <ShmState as Dispatch<WlShmPool, ShmPoolUserData, Self>>::destroyed(
-            state, client, resource, data,
-        );
-    }
-}
-
-impl Dispatch<WlBuffer, ShmBufferUserData> for Limen {
-    fn request(
-        state: &mut Self,
-        client: &Client,
-        resource: &WlBuffer,
-        request: smithay::reexports::wayland_server::protocol::wl_buffer::Request,
-        data: &ShmBufferUserData,
-        dh: &DisplayHandle,
-        data_init: &mut DataInit<'_, Self>,
-    ) {
-        <ShmState as Dispatch<WlBuffer, ShmBufferUserData, Self>>::request(
-            state, client, resource, request, data, dh, data_init,
-        );
-    }
-
-    fn destroyed(
-        state: &mut Self,
-        client: smithay::reexports::wayland_server::backend::ClientId,
-        resource: &WlBuffer,
-        data: &ShmBufferUserData,
-    ) {
-        limits::with_id(&state.display_handle, client.clone(), |counts| {
-            limits::give_back(&counts.shm_buffers);
-        });
-        <ShmState as Dispatch<WlBuffer, ShmBufferUserData, Self>>::destroyed(
-            state, client, resource, data,
-        );
-    }
-}
-
 /// How deep a surface's subsurfaces may nest. smithay walks the tree on
 /// every commit of a member (recursively), so a deep chain costs every
 /// commit its depth: a client nesting thousands of subsurfaces stalled the
@@ -560,8 +448,7 @@ impl Dispatch<WlSubcompositor, ()> for Limen {
     }
 }
 
-// smithay's `delegate_shm!`, with the dispatch above.
-delegate_global_dispatch!(Limen: [WlShm: ()] => ShmState);
+// wl_shm: smithay's, through `protocol::limits` (descriptors per client).
 
 // smithay's `delegate_compositor!`, without wl_region and wl_surface (above).
 delegate_global_dispatch!(Limen: [WlCompositor: ()] => CompositorState);

@@ -10,7 +10,8 @@ use smithay::{
 use crate::Limen;
 
 impl SeatHandler for Limen {
-    type KeyboardFocus = WlSurface;
+    // A newtype around the surface: the lock's keyboard check (`focus`).
+    type KeyboardFocus = super::focus::KeyboardFocus;
     type PointerFocus = WlSurface;
     type TouchFocus = WlSurface;
 
@@ -26,9 +27,10 @@ impl SeatHandler for Limen {
         }
     }
 
-    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
+    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&super::focus::KeyboardFocus>) {
         // The selections follow keyboard focus (`protocol::selection`);
         // inhibitors and the input method too (`protocol::keyboard_ext`).
+        let focused = focused.map(|f| &f.0);
         self.selection_focus_changed(seat, focused);
         self.keyboard_focus_changed_ext(seat, focused);
     }

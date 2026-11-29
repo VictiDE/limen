@@ -649,6 +649,16 @@ impl TargetImporter {
         let type_index = (0..self.memory_properties.memory_type_count)
             .find(|i| types & (1 << i) != 0)
             .ok_or_else(|| TargetError::Other("no memory type fits the dmabuf".into()))?;
+        // A capture target smaller than the image would be written past its
+        // end by a driver that does not check.
+        let real = crate::render::dmabuf::dmabuf_size(fd)
+            .map_err(|e| TargetError::Other(e.to_string()))?;
+        if real < requirements.size {
+            return Err(TargetError::Other(format!(
+                "the dmabuf has {real} bytes, the image needs {}",
+                requirements.size
+            )));
+        }
         let owned = fd
             .try_clone_to_owned()
             .map_err(|e| TargetError::Other(e.to_string()))?;
@@ -662,7 +672,13 @@ impl TargetImporter {
             .push_next(&mut import)
             .push_next(&mut dedicated);
         // SAFETY: the chain describes a dedicated import of `owned`.
-        let memory = unsafe { self.device.allocate_memory(&allocate, None) }.map_err(vulkan)?;
+        let memory = match unsafe { self.device.allocate_memory(&allocate, None) } {
+            Ok(memory) => memory,
+            Err(err) => {
+                crate::render::dmabuf::drop_unless_closed(owned);
+                return Err(vulkan(err));
+            }
+        };
         // The memory owns the fd now.
         std::mem::forget(owned);
         // SAFETY: the memory was allocated for this image, at offset 0.

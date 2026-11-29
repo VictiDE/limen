@@ -727,8 +727,11 @@ impl Session {
         }
     }
 
-    /// Takes over an abandoned lock and unlocks.
+    /// Takes over an abandoned lock and unlocks. A lock that took over
+    /// may unlock only after a key reached its surface, so it
+    /// shows a surface and the test types at it.
     pub fn unlock(&mut self) {
+        use limen::backend::TestInput;
         let runtime = self.c.runtime_dir().to_path_buf();
         let mut f = Fuzzer::connect(&self.c.state.socket_path, 7, "unlocker", &runtime);
         f.get_registry();
@@ -736,7 +739,42 @@ impl Session {
         let mgr = f
             .bind("ext_session_lock_manager_v1")
             .expect("the lock global");
+        let seat = f.bind("wl_seat").unwrap();
+        f.req(seat, "get_keyboard", vec![Val::N(0)]);
         let lock = f.req(mgr, "lock", vec![Val::N(0)]).unwrap();
+        let outputs: Vec<u32> = self
+            .c
+            .state
+            .scene
+            .outputs()
+            .iter()
+            .filter_map(|_| f.bind("wl_output"))
+            .collect();
+        let mut surfaces = Vec::new();
+        for output in outputs {
+            let surface = f.surface().unwrap();
+            let ls = f
+                .req(
+                    lock,
+                    "get_lock_surface",
+                    vec![Val::N(0), Val::O(surface), Val::O(output)],
+                )
+                .unwrap();
+            surfaces.push((surface, ls));
+        }
+        assert!(f.roundtrip(&mut self.c, Duration::from_secs(20)));
+        for (surface, ls) in &surfaces {
+            let serial = f.info(*ls).configure.expect("a configure");
+            let (w, h) = f.info(*ls).size.unwrap();
+            f.req(*ls, "ack_configure", vec![Val::U(serial)]);
+            let buffer = solid_buffer(&mut f, w.max(1), h.max(1), [0, 0, 0, 0xff]);
+            f.req(
+                *surface,
+                "attach",
+                vec![Val::O(buffer), Val::I(0), Val::I(0)],
+            );
+            f.req(*surface, "commit", vec![]);
+        }
         let deadline = Instant::now() + Duration::from_secs(20);
         while !f.seen.contains_key(&("ext_session_lock_v1", "locked")) {
             assert!(
@@ -746,9 +784,22 @@ impl Session {
             assert!(!f.dead(), "the unlocker died: {:?}", f.error);
             f.pump(&mut self.c);
         }
+        while !f.seen.contains_key(&("wl_keyboard", "key")) {
+            assert!(
+                Instant::now() < deadline,
+                "no key reached the take-over lock"
+            );
+            self.c.state.key(57, true);
+            self.c.state.key(57, false);
+            f.pump(&mut self.c);
+        }
         f.req(lock, "unlock_and_destroy", vec![]);
         assert!(f.roundtrip(&mut self.c, Duration::from_secs(20)));
-        assert!(!self.c.state.scene.lock.is_locked(), "still locked");
+        assert!(
+            !self.c.state.scene.lock.is_locked(),
+            "still locked: {:?}",
+            f.error
+        );
         drop(f);
         self.wait_quiet();
     }

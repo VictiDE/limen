@@ -116,6 +116,17 @@ pub struct Options {
     pub dmabuf: bool,
     /// Offer `wp_linux_drm_syncobj_manager_v1` (explicit sync) with dmabufs.
     pub explicit_sync: bool,
+    /// The launcher channel (`--launcher-fd`, `protocol::launcher`): an
+    /// inherited Unix socket over which the session launcher hands in the
+    /// window manager's and the lock program's connections. limen takes
+    /// ownership of the descriptor. With it no window-manager socket is
+    /// bound, and only the lock program may lock (unless
+    /// `allow_any_lock_client`).
+    pub launcher_fd: Option<i32>,
+    /// With a launcher channel, still let any unsandboxed client lock
+    /// (`--allow-any-lock-client`). Without a channel any unsandboxed
+    /// client may lock anyway (standalone use, as other compositors).
+    pub allow_any_lock_client: bool,
     /// The client protocols: output scale, cursor.
     pub clients: crate::protocol::clients::ClientOptions,
 }
@@ -142,6 +153,8 @@ impl Default for Options {
             nested: NestedOptions::default(),
             dmabuf: true,
             explicit_sync: true,
+            launcher_fd: None,
+            allow_any_lock_client: false,
             clients: Default::default(),
         }
     }
@@ -164,17 +177,24 @@ pub fn parse_size(s: &str) -> Result<(u32, u32), String> {
 #[derive(Debug, Default)]
 pub struct ClientState {
     pub compositor_state: CompositorClientState,
-    /// Connected through the window manager's socket: may see and bind
+    /// Connected through the window manager's socket, or handed in by the
+    /// launcher as the window manager: may see and bind
     /// `limen_window_manager_v1`.
     pub privileged: bool,
+    /// Handed in by the launcher as the lock program (`protocol::launcher`):
+    /// may lock and take over a lock (`protocol::lock`).
+    pub locker: bool,
+    /// Handed in by the launcher (either role): not counted against the
+    /// connection limits.
+    pub trusted: bool,
     /// Connected through a `wp_security_context_v1` listener (a sandbox):
     /// sees no privileged globals (`protocol::security::is_restricted`).
     pub security_context: Option<smithay::wayland::security_context::SecurityContext>,
     /// The compositor's flag for a client gone
     /// (`SelectionGlobals::client_gone`).
     pub gone: Option<Arc<std::sync::atomic::AtomicBool>>,
-    /// What the client holds, where limits apply (`protocol::limits`).
-    pub limits: crate::protocol::limits::ClientLimits,
+    /// What it holds (`protocol::limits`).
+    pub counts: crate::protocol::limits::ClientCounts,
 }
 
 impl ClientData for ClientState {
@@ -248,6 +268,8 @@ pub struct Limen {
     /// The dmabuf and explicit-sync globals; empty when the GPU cannot
     /// import dmabufs.
     pub dmabuf: DmabufGlobals,
+    /// Listener back-off, connection counts (`protocol::limits`).
+    pub limits: crate::protocol::limits::Limits,
     /// `wlr-output-management` (`protocol::output_management`).
     pub output_management: crate::protocol::output_management::OutputManagementState,
     /// Screen capture: its globals, sessions and copies (`crate::capture`).
@@ -268,6 +290,9 @@ pub struct Limen {
     pub backend: Backend,
     pub background: Srgb8,
     pub stats: FrameStats,
+    /// The window manager ended the session (`exit_session`); the loop
+    /// stops.
+    pub exit_requested: bool,
     /// Every rendered frame, when `Options::record_frames` is set.
     pub frame_log: Option<Vec<FrameRecord>>,
 
@@ -358,33 +383,51 @@ impl Limen {
 
         let (socket, socket_path) = bind_socket(&options)?;
         let socket_name = socket_display_name(&options.socket, &socket_path);
-        let wm_socket_option = Some(match &options.wm_socket {
-            Some(name) => name.clone(),
-            None if options.socket.as_deref().is_some_and(|s| s.contains('/')) => {
-                format!("{}-wm", socket_path.display())
-            }
-            None => format!("{socket_name}-wm"),
-        });
-        let (wm_socket, wm_socket_path) = bind_socket(&Options {
-            socket: wm_socket_option.clone(),
-            ..options.clone()
-        })?;
-        let wm_socket_name = socket_display_name(&wm_socket_option, &wm_socket_path);
+        // With a launcher channel the window manager is handed in over it
+        // and no window-manager socket exists (a
+        // process that connected to it early became the next window
+        // manager). Without one, the socket is for development.
+        let mut sockets = vec![(socket, false)];
+        let (wm_socket_path, wm_socket_name) = if options.launcher_fd.is_some() {
+            (PathBuf::new(), String::new())
+        } else {
+            let wm_socket_option = Some(match &options.wm_socket {
+                Some(name) => name.clone(),
+                None if options.socket.as_deref().is_some_and(|s| s.contains('/')) => {
+                    format!("{}-wm", socket_path.display())
+                }
+                None => format!("{socket_name}-wm"),
+            });
+            let (wm_socket, wm_socket_path) = bind_socket(&Options {
+                socket: wm_socket_option.clone(),
+                ..options.clone()
+            })?;
+            sockets.push((wm_socket, true));
+            let name = socket_display_name(&wm_socket_option, &wm_socket_path);
+            (wm_socket_path, name)
+        };
 
-        for (socket, privileged) in [(socket, false), (wm_socket, true)] {
-            loop_handle
+        let mut listeners = Vec::new();
+        for (socket, privileged) in sockets {
+            // A failed accept (EMFILE, ENFILE, ...) is never fatal:
+            // the listener pauses and is enabled
+            // again after a back-off (`protocol::limits`).
+            let paused = std::rc::Rc::new(std::cell::Cell::new(false));
+            let pause = std::rc::Rc::clone(&paused);
+            let token = loop_handle
                 .insert_source(
                     Generic::new(socket, Interest::READ, PollMode::Level),
                     move |_, socket, state| {
                         loop {
-                            // An error here (out of fds: `EMFILE`) must not
-                            // end the event loop; the connection waits.
                             let stream = match socket.accept() {
                                 Ok(Some(stream)) => stream,
                                 Ok(None) => break,
                                 Err(err) => {
-                                    tracing::warn!("cannot accept a client: {err}");
-                                    break;
+                                    tracing::warn!(
+                                        "accepting a connection: {err}; the socket pauses"
+                                    );
+                                    pause.set(true);
+                                    return Ok(PostAction::Disable);
                                 }
                             };
                             if privileged {
@@ -397,16 +440,13 @@ impl Limen {
                                 gone: Some(Arc::clone(&state.clients.selection.client_gone)),
                                 ..ClientState::default()
                             };
-                            if let Err(err) =
-                                state.display_handle.insert_client(stream, Arc::new(data))
-                            {
-                                tracing::warn!("cannot add a client: {err}");
-                            }
+                            state.admit_client(stream, data);
                         }
                         Ok(PostAction::Continue)
                     },
                 )
                 .map_err(|e| anyhow::anyhow!("inserting the socket source: {e}"))?;
+            listeners.push((token, paused));
         }
 
         // The display is moved into its callback; only its fd is polled.
@@ -426,7 +466,7 @@ impl Limen {
                 move |_, _, state| {
                     // One client at a time, so that a panic in one
                     // client's requests ends only that client
-                    // (`crate::guard`).
+                    // (`crate::guard`); nothing that comes back is fatal.
                     crate::guard::dispatch_clients(&mut source.display, state);
                     Ok(PostAction::Continue)
                 },
@@ -441,7 +481,13 @@ impl Limen {
         let xdg_shell_state = XdgShellState::new::<Self>(&dh);
         let xdg_decoration_state = XdgDecorationState::new::<Self>(&dh);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&dh);
-        let layer_shell_state = WlrLayerShellState::new::<Self>(&dh);
+        // Not for sandboxed clients: a layer surface
+        // on the top or overlay layer covers every window, can take the
+        // keyboard (exclusive interactivity) and can imitate system
+        // dialogs, the portal's consent dialog among them.
+        let layer_shell_state = WlrLayerShellState::new_with_filter::<Self, _>(&dh, |client| {
+            !crate::protocol::security::is_restricted(client)
+        });
         let activation_state = XdgActivationState::new::<Self>(&dh);
         let wm = WmState::new(&dh, options.hold_timeouts);
         let presentation_state = PresentationState::new::<Self>(&dh, clock.id() as u32);
@@ -453,7 +499,10 @@ impl Limen {
         seat.add_pointer();
         seat.add_touch();
         let materials = MaterialsState::new(&dh, options.high_contrast);
-        let session_lock = SessionLock::new(&dh);
+        let session_lock = SessionLock::new(
+            &dh,
+            options.launcher_fd.is_some() && !options.allow_any_lock_client,
+        );
         let idle = Idle::new(&dh, loop_handle.clone());
         let capture = crate::capture::CaptureState::new(&dh, &renderer);
         let clients = crate::protocol::clients::ClientProtocols::new(
@@ -489,6 +538,7 @@ impl Limen {
                 &display_handle_for_globals,
             ),
             retire_timer: None,
+            limits: Default::default(),
             clients,
             guard: Default::default(),
             layer_shell_state,
@@ -504,11 +554,21 @@ impl Limen {
             backend,
             background: options.background,
             stats: FrameStats::default(),
+            exit_requested: false,
             frame_log: options.record_frames.then(Vec::new),
             generation: 1,
             keep_until_display_gone,
         };
+        for (token, paused) in listeners {
+            state.watch_paused(token, paused);
+        }
         state.create_dmabuf_globals(options.explicit_sync);
+        if let Some(fd) = options.launcher_fd {
+            // SAFETY: the caller hands limen this descriptor (`--launcher-fd`,
+            // or a test's socket pair end) and does not use it again.
+            let fd = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+            state.listen_launcher(fd)?;
+        }
         state.clients.config_pinned.high_contrast |= options.high_contrast;
         if let Some(dir) = options.clients.config.dir.clone() {
             let shared = crate::config::load_shared(&dir);
