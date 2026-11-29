@@ -22,11 +22,19 @@
 //!   client may destroy icon and buffers right away.
 
 use smithay::{
-    delegate_xdg_dialog, delegate_xdg_foreign, delegate_xdg_system_bell,
+    delegate_xdg_dialog, delegate_xdg_system_bell,
     reexports::{
-        wayland_protocols::xdg::toplevel_icon::v1::server::{
-            xdg_toplevel_icon_manager_v1::{self, XdgToplevelIconManagerV1},
-            xdg_toplevel_icon_v1::{self, XdgToplevelIconV1},
+        wayland_protocols::xdg::{
+            foreign::zv2::server::{
+                zxdg_exported_v2::ZxdgExportedV2,
+                zxdg_exporter_v2::{self, ZxdgExporterV2},
+                zxdg_imported_v2::ZxdgImportedV2,
+                zxdg_importer_v2::ZxdgImporterV2,
+            },
+            toplevel_icon::v1::server::{
+                xdg_toplevel_icon_manager_v1::{self, XdgToplevelIconManagerV1},
+                xdg_toplevel_icon_v1::{self, XdgToplevelIconV1},
+            },
         },
         wayland_server::{
             Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
@@ -40,7 +48,9 @@ use smithay::{
             dialog::{XdgDialogHandler, XdgDialogState},
         },
         shm::with_buffer_contents,
-        xdg_foreign::{XdgForeignHandler, XdgForeignState},
+        xdg_foreign::{
+            XdgExportedUserData, XdgForeignHandler, XdgForeignState, XdgImportedUserData,
+        },
         xdg_system_bell::{XdgSystemBellHandler, XdgSystemBellState},
     },
 };
@@ -308,6 +318,41 @@ impl XdgSystemBellHandler for Limen {
     }
 }
 
+/// `export_toplevel` of a surface that is no toplevel is the exporter's
+/// `invalid_surface`. smithay exports any surface, and the client that
+/// imports it and calls `set_parent_of` then gets `invalid_surface`
+/// itself: one client could get another (a portal) disconnected.
+impl Dispatch<ZxdgExporterV2, ()> for Limen {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        resource: &ZxdgExporterV2,
+        request: zxdg_exporter_v2::Request,
+        data: &(),
+        dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let zxdg_exporter_v2::Request::ExportToplevel { surface, .. } = &request
+            && smithay::wayland::compositor::get_role(surface)
+                != Some(smithay::wayland::shell::xdg::XDG_TOPLEVEL_ROLE)
+        {
+            resource.post_error(
+                zxdg_exporter_v2::Error::InvalidSurface,
+                "only an xdg_toplevel can be exported",
+            );
+            return;
+        }
+        <XdgForeignState as Dispatch<ZxdgExporterV2, (), Self>>::request(
+            state, client, resource, request, data, dh, data_init,
+        );
+    }
+}
+
 delegate_xdg_dialog!(Limen);
-delegate_xdg_foreign!(Limen);
+// smithay's `delegate_xdg_foreign!`, with the exporter above.
+smithay::reexports::wayland_server::delegate_global_dispatch!(Limen: [ZxdgExporterV2: ()] => XdgForeignState);
+smithay::reexports::wayland_server::delegate_global_dispatch!(Limen: [ZxdgImporterV2: ()] => XdgForeignState);
+smithay::reexports::wayland_server::delegate_dispatch!(Limen: [ZxdgImporterV2: ()] => XdgForeignState);
+smithay::reexports::wayland_server::delegate_dispatch!(Limen: [ZxdgExportedV2: XdgExportedUserData] => XdgForeignState);
+smithay::reexports::wayland_server::delegate_dispatch!(Limen: [ZxdgImportedV2: XdgImportedUserData] => XdgForeignState);
 delegate_xdg_system_bell!(Limen);
