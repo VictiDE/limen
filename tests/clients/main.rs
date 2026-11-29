@@ -20,6 +20,7 @@ mod client;
 mod cursor;
 mod popup;
 mod seat;
+mod shell;
 mod surface;
 
 /// B, G, R, A of an opaque `rrggbb`.

@@ -11,7 +11,7 @@ use smithay::{
 
 use super::{
     keyboard_ext::KeyboardGlobals, pointer_ext::PointerGlobals, selection::SelectionGlobals,
-    surface::SurfaceGlobals,
+    shell_ext::ShellGlobals, surface::SurfaceGlobals,
 };
 use crate::{
     Limen,
@@ -53,6 +53,7 @@ pub struct ClientProtocols {
     pub pointer: PointerGlobals,
     pub keyboard: KeyboardGlobals,
     pub security: smithay::wayland::security_context::SecurityContextState,
+    pub shell: ShellGlobals,
     /// The serials of the latest presses (buttons and keys), which popup
     /// grabs and other requests "in response to user input" must name.
     pub press_serials: std::collections::VecDeque<smithay::utils::Serial>,
@@ -88,6 +89,7 @@ impl ClientProtocols {
             pointer: PointerGlobals::new(dh),
             keyboard: KeyboardGlobals::new(dh),
             security: super::security::new_global(dh),
+            shell: ShellGlobals::new(dh),
         }
     }
 }

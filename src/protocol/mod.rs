@@ -18,6 +18,7 @@
 //! - [`keyboard_ext`]: text input, input method, virtual keyboard, shortcut
 //!   inhibitors
 //! - [`security`]: security contexts and the predicate for privileged globals
+//! - [`shell_ext`]: dialogs, toplevel icons, xdg-foreign, the system bell
 //!
 //! The seat lives in `input::seat`.
 
@@ -29,6 +30,7 @@ pub mod pointer_ext;
 mod popup;
 pub mod security;
 pub mod selection;
+pub mod shell_ext;
 pub mod surface;
 pub mod dmabuf;
 mod layer;

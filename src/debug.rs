@@ -310,6 +310,9 @@ impl Limen {
                     ),
                     "allow_tearing": crate::protocol::surface::presentation_hints(node.wl_surface())
                         .allow_tearing,
+                    "modal": crate::protocol::shell_ext::window_extras(node.wl_surface()).modal,
+                    "icon": crate::protocol::shell_ext::window_extras(node.wl_surface()).icon_name,
+                    "parent": node.toplevel().parent().and_then(|p| self.scene.node_for_surface(&p)).map(|id| id.0),
                     "decorations": node.decorations.iter().map(|d| json!({
                         "offset": [d.offset.x, d.offset.y],
                         "above": d.above,
@@ -392,6 +395,7 @@ impl Limen {
             },
             "pointer": self.input.pointer,
             "cursor": self.clients.cursor.describe(),
+            "bells": self.clients.shell.bells,
             "stacking": stacking.iter().map(|id| id.0).collect::<Vec<_>>(),
             "windows": windows,
             "shells": shells,
