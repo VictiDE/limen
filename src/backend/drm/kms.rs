@@ -107,6 +107,8 @@ pub struct ConnectorInfo {
     /// The CRTC that drives it now (another compositor's choice).
     pub current_crtc: Option<crtc::Handle>,
     pub size_mm: Option<(u32, u32)>,
+    /// Make, model and serial number from the monitor's EDID, if it has one.
+    pub identity: Option<super::edid::Identity>,
 }
 
 impl ConnectorInfo {
@@ -167,6 +169,11 @@ pub fn read_state(card: &Card, probe: bool) -> anyhow::Result<KmsState> {
             .get_connector(handle, probe)
             .with_context(|| format!("reading connector {}", raw(handle)))?;
         read_props(&mut props, raw(handle), card.get_properties(handle)?);
+        let identity = props
+            .value(raw(handle), "EDID")
+            .filter(|b| *b != 0)
+            .and_then(|b| card.get_property_blob(b).ok())
+            .and_then(|bytes| super::edid::parse(&bytes));
         let mut possible = Vec::new();
         for &enc in info.encoders() {
             if let Ok(e) = card.get_encoder(enc) {
@@ -189,6 +196,7 @@ pub fn read_state(card: &Card, probe: bool) -> anyhow::Result<KmsState> {
             possible_crtcs: possible,
             current_crtc,
             size_mm: info.size(),
+            identity,
         });
     }
 
@@ -463,6 +471,7 @@ mod tests {
             possible_crtcs: vec![h(40), h(41)],
             current_crtc: current.map(h),
             size_mm: None,
+            identity: None,
         }
     }
 

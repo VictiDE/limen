@@ -11,7 +11,9 @@ use limen::render::capture::RgbaImage;
 
 use crate::{
     harness::software_gpu,
-    pictures::{panels_scene, stripes_scene_with_client_args},
+    pictures::{
+        check_fractional_regions_and_region_opacity, panels_scene, stripes_scene_with_client_args,
+    },
 };
 
 fn skip(test: &str) -> bool {
@@ -79,4 +81,14 @@ fn glass_panels_on_dmabufs_match_shm() {
         worst <= 1,
         "glass panels on dmabufs differ from shm by up to {worst}"
     );
+}
+
+/// Fractional region shapes and region opacity on a transparent dmabuf
+/// surface over a dmabuf backdrop: the same exact mixes as with shm.
+#[test]
+fn fractional_regions_and_region_opacity_on_dmabufs() {
+    if skip("fractional_regions_and_region_opacity_on_dmabufs") {
+        return;
+    }
+    check_fractional_regions_and_region_opacity("glass-dmabuf-fixed-opacity", &["--dmabuf"]);
 }

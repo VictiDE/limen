@@ -157,23 +157,44 @@ impl Limen {
         }
     }
 
-    /// Keeps a popup inside the output, relative to its parent's window
-    /// geometry.
-    fn unconstrain_popup(&self, popup: &PopupSurface) {
+    /// Keeps a popup inside the output, relative to its root: a window's
+    /// geometry, or the origin of a decoration or shell surface of the
+    /// window manager (`get_popup`). A popup without a parent yet is placed
+    /// when it gets one.
+    pub(crate) fn unconstrain_popup(&self, popup: &PopupSurface) {
         let kind = PopupKind::Xdg(popup.clone());
         let Ok(root) = find_popup_root_surface(&kind) else {
             return;
         };
-        let Some(node) = self
+        let origin = if let Some(node) = self
             .scene
             .node_for_surface(&root)
             .and_then(|id| self.scene.node(id))
-        else {
+        {
+            node.geometry().loc
+        } else if let Some((window, decoration)) = self.scene.decoration_for_surface(&root) {
+            let Some(node) = self.scene.node(window) else {
+                return;
+            };
+            let offset = node
+                .decorations
+                .iter()
+                .find(|d| d.id == decoration)
+                .map_or_else(Default::default, |d| d.offset);
+            node.geometry().loc + offset
+        } else if let Some(shell) = self
+            .scene
+            .shell_for_surface(&root)
+            .and_then(|id| self.scene.shell(id))
+        {
+            let [x, y] = shell.props.position.value();
+            (x.round() as i32, y.round() as i32).into()
+        } else {
             return;
         };
         let mut target = self.scene.output_area;
         target.loc -= get_popup_toplevel_coords(&kind);
-        target.loc -= node.geometry().loc;
+        target.loc -= origin;
         popup.with_pending_state(|state| {
             state.geometry = state.positioner.get_unconstrained_geometry(target);
         });
