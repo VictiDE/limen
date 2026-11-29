@@ -53,7 +53,10 @@ signal-hook = "0.3"
 limen-protocols = { path = "../limen-protocols", features = ["client"] }
 
 [dev-dependencies]
-rustix = { version = "1", features = ["process"] }
+rustix = { version = "1", features = ["process", "pipe"] }
+# The robustness tests (tests/robust) compare the renderer's GPU objects
+# and memory before and after a client.
+wgpu = { version = "30.0.2", default-features = false, features = ["counters"] }
 # The client protocol tests (tests/clients): input method, virtual keyboard.
 wayland-protocols-misc = { version = "0.3", features = ["client"] }
 # The in-test window manager speaks the protocol from the client side.

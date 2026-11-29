@@ -1,0 +1,1089 @@
+# Generated from the protocol XML (wayland, wayland-protocols 0.32.13, -wlr 0.3.12,
+# -misc 0.3.12, limen-protocols); one line per protocol (P), interface (I name version),
+# request (R) or event (E): name since destructor args (name:type[:interface][:?][:=enum]),
+# enum (N name bitfield value:name...). Types: i u f s o n a h(fd).
+P wayland
+I wl_display 1
+R sync 1 0 callback:n:wl_callback
+R get_registry 1 0 registry:n:wl_registry
+E error 1 0 object_id:o code:u message:s
+E delete_id 1 0 id:u
+N error 0 0:invalid_object 1:invalid_method 2:no_memory 3:implementation
+I wl_registry 1
+R bind 1 0 name:u id:n
+E global 1 0 name:u interface:s version:u
+E global_remove 1 0 name:u
+I wl_callback 1
+E done 1 1 callback_data:u
+I wl_compositor 7
+R create_surface 1 0 id:n:wl_surface
+R create_region 1 0 id:n:wl_region
+R release 7 1
+I wl_shm_pool 3
+R create_buffer 1 0 id:n:wl_buffer offset:i width:i height:i stride:i format:u:=wl_shm.format
+R destroy 1 1
+R resize 1 0 size:i
+N error 0 0:invalid_format 1:invalid_stride
+I wl_shm 3
+R create_pool 1 0 id:n:wl_shm_pool fd:h size:i
+R release 2 1
+E format 1 0 format:u:=format
+N error 0 0:invalid_format 1:invalid_stride 2:invalid_fd
+N format 0 0:argb8888 1:xrgb8888 538982467:c8 943867730:rgb332 944916290:bgr233 842093144:xrgb4444 842089048:xbgr4444 842094674:rgbx4444 842094658:bgrx4444 842093121:argb4444 842089025:abgr4444 842088786:rgba4444 842088770:bgra4444 892424792:xrgb1555 892420696:xbgr1555 892426322:rgbx5551 892426306:bgrx5551 892424769:argb1555 892420673:abgr1555 892420434:rgba5551 892420418:bgra5551 909199186:rgb565 909199170:bgr565 875710290:rgb888 875710274:bgr888 875709016:xbgr8888 875714642:rgbx8888 875714626:bgrx8888 875708993:abgr8888 875708754:rgba8888 875708738:bgra8888 808669784:xrgb2101010 808665688:xbgr2101010 808671314:rgbx1010102 808671298:bgrx1010102 808669761:argb2101010 808665665:abgr2101010 808665426:rgba1010102 808665410:bgra1010102 1448695129:yuyv 1431918169:yvyu 1498831189:uyvy 1498765654:vyuy 1448433985:ayuv 842094158:nv12 825382478:nv21 909203022:nv16 825644622:nv61 961959257:yuv410 961893977:yvu410 825316697:yuv411 825316953:yvu411 842093913:yuv420 842094169:yvu420 909202777:yuv422 909203033:yvu422 875713881:yuv444 875714137:yvu444 538982482:r8 540422482:r16 943212370:rg88 943215175:gr88 842221394:rg1616 842224199:gr1616 1211388504:xrgb16161616f 1211384408:xbgr16161616f 1211388481:argb16161616f 1211384385:abgr16161616f 1448434008:xyuv8888 875713878:vuy888 808670550:vuy101010 808530521:y210 842084953:y212 909193817:y216 808531033:y410 842085465:y412 909194329:y416 808670808:xvyu2101010 909334104:xvyu12_16161616 942954072:xvyu16161616 810299481:y0l0 810299480:x0l0 843853913:y0l2 843853912:x0l2 942691673:yuv420_8bit 808539481:yuv420_10bit 943805016:xrgb8888_a8 943800920:xbgr8888_a8 943806546:rgbx8888_a8 943806530:bgrx8888_a8 943798354:rgb888_a8 943798338:bgr888_a8 943797586:rgb565_a8 943797570:bgr565_a8 875714126:nv24 842290766:nv42 808530512:p210 808530000:p010 842084432:p012 909193296:p016 808534593:axbxgxrx106106106106 892425806:nv15 808531025:q410 825242705:q401 942953048:xrgb16161616 942948952:xbgr16161616 942953025:argb16161616 942948929:abgr16161616 538980675:c1 538980931:c2 538981443:c4 538980676:d1 538980932:d2 538981444:d4 538982468:d8 538980690:r1 538980946:r2 538981458:r4 540029266:r10 540160338:r12 1498764865:avuy8888 1498764888:xvuy8888 808661072:p030 942950226:rgb161616 942950210:bgr161616 1210064978:r16f 1210077767:gr1616f 1213351746:bgr161616f 1176510546:r32f 1176523335:gr3232f 1179797314:bgr323232f 1178092097:abgr32323232f 808605262:nv20 808670798:nv30 808530003:s010 808530515:s210 808531027:s410 842084435:s012 842084947:s212 842085459:s412 909193299:s016 909193811:s216 909194323:s416 808671576:xvuy2101010 808661584:p230 808662100:t430 1497715271:y8 876695641:xyyy2101010
+I wl_buffer 1
+R destroy 1 1
+E release 1 0
+I wl_data_offer 4
+R accept 1 0 serial:u mime_type:s:?
+R receive 1 0 mime_type:s fd:h
+R destroy 1 1
+R finish 3 0
+R set_actions 3 0 dnd_actions:u:=wl_data_device_manager.dnd_action preferred_action:u:=wl_data_device_manager.dnd_action
+E offer 1 0 mime_type:s
+E source_actions 3 0 source_actions:u:=wl_data_device_manager.dnd_action
+E action 3 0 dnd_action:u:=wl_data_device_manager.dnd_action
+N error 0 0:invalid_finish 1:invalid_action_mask 2:invalid_action 3:invalid_offer
+I wl_data_source 4
+R offer 1 0 mime_type:s
+R destroy 1 1
+R set_actions 3 0 dnd_actions:u:=wl_data_device_manager.dnd_action
+E target 1 0 mime_type:s:?
+E send 1 0 mime_type:s fd:h
+E cancelled 1 0
+E dnd_drop_performed 3 0
+E dnd_finished 3 0
+E action 3 0 dnd_action:u:=wl_data_device_manager.dnd_action
+N error 0 0:invalid_action_mask 1:invalid_source
+I wl_data_device 4
+R start_drag 1 0 source:o:wl_data_source:? origin:o:wl_surface icon:o:wl_surface:? serial:u
+R set_selection 1 0 source:o:wl_data_source:? serial:u
+R release 2 1
+E data_offer 1 0 id:n:wl_data_offer
+E enter 1 0 serial:u surface:o:wl_surface x:f y:f id:o:wl_data_offer:?
+E leave 1 0
+E motion 1 0 time:u x:f y:f
+E drop 1 0
+E selection 1 0 id:o:wl_data_offer:?
+N error 0 0:role 1:used_source
+I wl_data_device_manager 4
+R create_data_source 1 0 id:n:wl_data_source
+R get_data_device 1 0 id:n:wl_data_device seat:o:wl_seat
+R release 4 1
+N dnd_action 1 0:none 1:copy 2:move 4:ask
+I wl_shell 1
+R get_shell_surface 1 0 id:n:wl_shell_surface surface:o:wl_surface
+N error 0 0:role
+I wl_shell_surface 1
+R pong 1 0 serial:u
+R move 1 0 seat:o:wl_seat serial:u
+R resize 1 0 seat:o:wl_seat serial:u edges:u:=resize
+R set_toplevel 1 0
+R set_transient 1 0 parent:o:wl_surface x:i y:i flags:u:=transient
+R set_fullscreen 1 0 method:u:=fullscreen_method framerate:u output:o:wl_output:?
+R set_popup 1 0 seat:o:wl_seat serial:u parent:o:wl_surface x:i y:i flags:u:=transient
+R set_maximized 1 0 output:o:wl_output:?
+R set_title 1 0 title:s
+R set_class 1 0 class_:s
+E ping 1 0 serial:u
+E configure 1 0 edges:u:=resize width:i height:i
+E popup_done 1 0
+N resize 1 0:none 1:top 2:bottom 4:left 5:top_left 6:bottom_left 8:right 9:top_right 10:bottom_right
+N transient 1 1:inactive
+N fullscreen_method 0 0:default 1:scale 2:driver 3:fill
+I wl_surface 7
+R destroy 1 1
+R attach 1 0 buffer:o:wl_buffer:? x:i y:i
+R damage 1 0 x:i y:i width:i height:i
+R frame 1 0 callback:n:wl_callback
+R set_opaque_region 1 0 region:o:wl_region:?
+R set_input_region 1 0 region:o:wl_region:?
+R commit 1 0
+R set_buffer_transform 2 0 transform:i:=wl_output.transform
+R set_buffer_scale 3 0 scale:i
+R damage_buffer 4 0 x:i y:i width:i height:i
+R offset 5 0 x:i y:i
+R get_release 7 0 callback:n:wl_callback
+E enter 1 0 output:o:wl_output
+E leave 1 0 output:o:wl_output
+E preferred_buffer_scale 6 0 factor:i
+E preferred_buffer_transform 6 0 transform:u:=wl_output.transform
+N error 0 0:invalid_scale 1:invalid_transform 2:invalid_size 3:invalid_offset 4:defunct_role_object 5:no_buffer
+I wl_seat 11
+R get_pointer 1 0 id:n:wl_pointer
+R get_keyboard 1 0 id:n:wl_keyboard
+R get_touch 1 0 id:n:wl_touch
+R release 5 1
+E capabilities 1 0 capabilities:u:=capability
+E name 2 0 name:s
+N capability 1 1:pointer 2:keyboard 4:touch
+N error 0 0:missing_capability
+I wl_pointer 11
+R set_cursor 1 0 serial:u surface:o:wl_surface:? hotspot_x:i hotspot_y:i
+R release 3 1
+E enter 1 0 serial:u surface:o:wl_surface surface_x:f surface_y:f
+E leave 1 0 serial:u surface:o:wl_surface
+E motion 1 0 time:u surface_x:f surface_y:f
+E button 1 0 serial:u time:u button:u state:u:=button_state
+E axis 1 0 time:u axis:u:=axis value:f
+E frame 5 0
+E axis_source 5 0 axis_source:u:=axis_source
+E axis_stop 5 0 time:u axis:u:=axis
+E axis_discrete 5 0 axis:u:=axis discrete:i
+E axis_value120 8 0 axis:u:=axis value120:i
+E axis_relative_direction 9 0 axis:u:=axis direction:u:=axis_relative_direction
+E warp 11 0 surface_x:f surface_y:f
+N error 0 0:role
+N button_state 0 0:released 1:pressed
+N axis 0 0:vertical_scroll 1:horizontal_scroll
+N axis_source 0 0:wheel 1:finger 2:continuous 3:wheel_tilt
+N axis_relative_direction 0 0:identical 1:inverted
+I wl_keyboard 11
+R release 3 1
+E keymap 1 0 format:u:=keymap_format fd:h size:u
+E enter 1 0 serial:u surface:o:wl_surface keys:a
+E leave 1 0 serial:u surface:o:wl_surface
+E key 1 0 serial:u time:u key:u state:u:=key_state
+E modifiers 1 0 serial:u mods_depressed:u mods_latched:u mods_locked:u group:u
+E repeat_info 4 0 rate:i delay:i
+N keymap_format 0 0:no_keymap 1:xkb_v1
+N key_state 0 0:released 1:pressed 2:repeated
+I wl_touch 11
+R release 3 1
+E down 1 0 serial:u time:u surface:o:wl_surface id:i x:f y:f
+E up 1 0 serial:u time:u id:i
+E motion 1 0 time:u id:i x:f y:f
+E frame 1 0
+E cancel 1 0
+E shape 6 0 id:i major:f minor:f
+E orientation 6 0 id:i orientation:f
+I wl_output 4
+R release 3 1
+E geometry 1 0 x:i y:i physical_width:i physical_height:i subpixel:i:=subpixel make:s model:s transform:i:=transform
+E mode 1 0 flags:u:=mode width:i height:i refresh:i
+E done 2 0
+E scale 2 0 factor:i
+E name 4 0 name:s
+E description 4 0 description:s
+N subpixel 0 0:unknown 1:none 2:horizontal_rgb 3:horizontal_bgr 4:vertical_rgb 5:vertical_bgr
+N transform 0 0:normal 1:90 2:180 3:270 4:flipped 5:flipped_90 6:flipped_180 7:flipped_270
+N mode 1 1:current 2:preferred
+I wl_region 7
+R destroy 1 1
+R add 1 0 x:i y:i width:i height:i
+R subtract 1 0 x:i y:i width:i height:i
+I wl_subcompositor 1
+R destroy 1 1
+R get_subsurface 1 0 id:n:wl_subsurface surface:o:wl_surface parent:o:wl_surface
+N error 0 0:bad_surface 1:bad_parent
+I wl_subsurface 1
+R destroy 1 1
+R set_position 1 0 x:i y:i
+R place_above 1 0 sibling:o:wl_surface
+R place_below 1 0 sibling:o:wl_surface
+R set_sync 1 0
+R set_desync 1 0
+N error 0 0:bad_surface
+I wl_fixes 2
+R destroy 1 1
+R destroy_registry 1 0 registry:o:wl_registry
+R ack_global_remove 2 0 registry:o:wl_registry name:u
+N error 0 0:invalid_ack_remove
+P linux_dmabuf_v1
+I zwp_linux_dmabuf_v1 6
+R destroy 1 1
+R create_params 1 0 params_id:n:zwp_linux_buffer_params_v1
+R get_default_feedback 4 0 id:n:zwp_linux_dmabuf_feedback_v1
+R get_surface_feedback 4 0 id:n:zwp_linux_dmabuf_feedback_v1 surface:o:wl_surface
+E format 1 0 format:u
+E modifier 3 0 format:u modifier_hi:u modifier_lo:u
+I zwp_linux_buffer_params_v1 6
+R destroy 1 1
+R add 1 0 fd:h plane_idx:u offset:u stride:u modifier_hi:u modifier_lo:u
+R create 1 0 width:i height:i format:u flags:u:=flags
+R create_immed 2 0 buffer_id:n:wl_buffer width:i height:i format:u flags:u:=flags
+R set_sampling_device 6 0 device:a
+E created 1 0 buffer:n:wl_buffer
+E failed 1 0
+N error 0 0:already_used 1:plane_idx 2:plane_set 3:incomplete 4:invalid_format 5:invalid_dimensions 6:out_of_bounds 7:invalid_wl_buffer 8:invalid_dev_t_size
+N flags 1 1:y_invert 2:interlaced 4:bottom_first
+I zwp_linux_dmabuf_feedback_v1 6
+R destroy 1 1
+E done 1 0
+E format_table 1 0 fd:h size:u
+E main_device 1 0 device:a
+E tranche_done 1 0
+E tranche_target_device 1 0 device:a
+E tranche_formats 1 0 indices:a
+E tranche_flags 1 0 flags:u:=tranche_flags
+N tranche_flags 1 1:scanout 2:sampling
+P presentation_time
+I wp_presentation 2
+R destroy 1 1
+R feedback 1 0 surface:o:wl_surface callback:n:wp_presentation_feedback
+E clock_id 1 0 clk_id:u
+N error 0 0:invalid_timestamp 1:invalid_flag
+I wp_presentation_feedback 2
+E sync_output 1 0 output:o:wl_output
+E presented 1 1 tv_sec_hi:u tv_sec_lo:u tv_nsec:u refresh:u seq_hi:u seq_lo:u flags:u:=kind
+E discarded 1 1
+N kind 1 1:vsync 2:hw_clock 4:hw_completion 8:zero_copy
+P viewporter
+I wp_viewporter 1
+R destroy 1 1
+R get_viewport 1 0 id:n:wp_viewport surface:o:wl_surface
+N error 0 0:viewport_exists
+I wp_viewport 1
+R destroy 1 1
+R set_source 1 0 x:f y:f width:f height:f
+R set_destination 1 0 width:i height:i
+N error 0 0:bad_value 1:bad_size 2:out_of_buffer 3:no_surface
+P xdg_shell
+I xdg_wm_base 7
+R destroy 1 1
+R create_positioner 1 0 id:n:xdg_positioner
+R get_xdg_surface 1 0 id:n:xdg_surface surface:o:wl_surface
+R pong 1 0 serial:u
+E ping 1 0 serial:u
+N error 0 0:role 1:defunct_surfaces 2:not_the_topmost_popup 3:invalid_popup_parent 4:invalid_surface_state 5:invalid_positioner 6:unresponsive
+I xdg_positioner 7
+R destroy 1 1
+R set_size 1 0 width:i height:i
+R set_anchor_rect 1 0 x:i y:i width:i height:i
+R set_anchor 1 0 anchor:u:=anchor
+R set_gravity 1 0 gravity:u:=gravity
+R set_constraint_adjustment 1 0 constraint_adjustment:u:=constraint_adjustment
+R set_offset 1 0 x:i y:i
+R set_reactive 3 0
+R set_parent_size 3 0 parent_width:i parent_height:i
+R set_parent_configure 3 0 serial:u
+N error 0 0:invalid_input
+N anchor 0 0:none 1:top 2:bottom 3:left 4:right 5:top_left 6:bottom_left 7:top_right 8:bottom_right
+N gravity 0 0:none 1:top 2:bottom 3:left 4:right 5:top_left 6:bottom_left 7:top_right 8:bottom_right
+N constraint_adjustment 1 0:none 1:slide_x 2:slide_y 4:flip_x 8:flip_y 16:resize_x 32:resize_y
+I xdg_surface 7
+R destroy 1 1
+R get_toplevel 1 0 id:n:xdg_toplevel
+R get_popup 1 0 id:n:xdg_popup parent:o:xdg_surface:? positioner:o:xdg_positioner
+R set_window_geometry 1 0 x:i y:i width:i height:i
+R ack_configure 1 0 serial:u
+E configure 1 0 serial:u
+N error 0 1:not_constructed 2:already_constructed 3:unconfigured_buffer 4:invalid_serial 5:invalid_size 6:defunct_role_object
+I xdg_toplevel 7
+R destroy 1 1
+R set_parent 1 0 parent:o:xdg_toplevel:?
+R set_title 1 0 title:s
+R set_app_id 1 0 app_id:s
+R show_window_menu 1 0 seat:o:wl_seat serial:u x:i y:i
+R move 1 0 seat:o:wl_seat serial:u
+R resize 1 0 seat:o:wl_seat serial:u edges:u:=resize_edge
+R set_max_size 1 0 width:i height:i
+R set_min_size 1 0 width:i height:i
+R set_maximized 1 0
+R unset_maximized 1 0
+R set_fullscreen 1 0 output:o:wl_output:?
+R unset_fullscreen 1 0
+R set_minimized 1 0
+E configure 1 0 width:i height:i states:a
+E close 1 0
+E configure_bounds 4 0 width:i height:i
+E wm_capabilities 5 0 capabilities:a
+N error 0 0:invalid_resize_edge 1:invalid_parent 2:invalid_size
+N resize_edge 0 0:none 1:top 2:bottom 4:left 5:top_left 6:bottom_left 8:right 9:top_right 10:bottom_right
+N state 0 1:maximized 2:fullscreen 3:resizing 4:activated 5:tiled_left 6:tiled_right 7:tiled_top 8:tiled_bottom 9:suspended 10:constrained_left 11:constrained_right 12:constrained_top 13:constrained_bottom
+N wm_capabilities 0 1:window_menu 2:maximize 3:fullscreen 4:minimize
+I xdg_popup 7
+R destroy 1 1
+R grab 1 0 seat:o:wl_seat serial:u
+R reposition 3 0 positioner:o:xdg_positioner token:u
+E configure 1 0 x:i y:i width:i height:i
+E popup_done 1 0
+E repositioned 3 0 token:u
+N error 0 0:invalid_grab
+P tablet_v2
+I zwp_tablet_manager_v2 2
+R get_tablet_seat 1 0 tablet_seat:n:zwp_tablet_seat_v2 seat:o:wl_seat
+R destroy 1 1
+I zwp_tablet_seat_v2 2
+R destroy 1 1
+E tablet_added 1 0 id:n:zwp_tablet_v2
+E tool_added 1 0 id:n:zwp_tablet_tool_v2
+E pad_added 1 0 id:n:zwp_tablet_pad_v2
+I zwp_tablet_tool_v2 2
+R set_cursor 1 0 serial:u surface:o:wl_surface:? hotspot_x:i hotspot_y:i
+R destroy 1 1
+E type 1 0 tool_type:u:=type
+E hardware_serial 1 0 hardware_serial_hi:u hardware_serial_lo:u
+E hardware_id_wacom 1 0 hardware_id_hi:u hardware_id_lo:u
+E capability 1 0 capability:u:=capability
+E done 1 0
+E removed 1 0
+E proximity_in 1 0 serial:u tablet:o:zwp_tablet_v2 surface:o:wl_surface
+E proximity_out 1 0
+E down 1 0 serial:u
+E up 1 0
+E motion 1 0 x:f y:f
+E pressure 1 0 pressure:u
+E distance 1 0 distance:u
+E tilt 1 0 tilt_x:f tilt_y:f
+E rotation 1 0 degrees:f
+E slider 1 0 position:i
+E wheel 1 0 degrees:f clicks:i
+E button 1 0 serial:u button:u state:u:=button_state
+E frame 1 0 time:u
+N type 0 320:pen 321:eraser 322:brush 323:pencil 324:airbrush 325:finger 326:mouse 327:lens
+N capability 0 1:tilt 2:pressure 3:distance 4:rotation 5:slider 6:wheel
+N button_state 0 0:released 1:pressed
+N error 0 0:role
+I zwp_tablet_v2 2
+R destroy 1 1
+E name 1 0 name:s
+E id 1 0 vid:u pid:u
+E path 1 0 path:s
+E done 1 0
+E removed 1 0
+E bustype 2 0 bustype:u:=bustype
+N bustype 0 3:usb 5:bluetooth 6:virtual 17:serial 24:i2c
+I zwp_tablet_pad_ring_v2 2
+R set_feedback 1 0 description:s serial:u
+R destroy 1 1
+E source 1 0 source:u:=source
+E angle 1 0 degrees:f
+E stop 1 0
+E frame 1 0 time:u
+N source 0 1:finger
+I zwp_tablet_pad_strip_v2 2
+R set_feedback 1 0 description:s serial:u
+R destroy 1 1
+E source 1 0 source:u:=source
+E position 1 0 position:u
+E stop 1 0
+E frame 1 0 time:u
+N source 0 1:finger
+I zwp_tablet_pad_group_v2 2
+R destroy 1 1
+E buttons 1 0 buttons:a
+E ring 1 0 ring:n:zwp_tablet_pad_ring_v2
+E strip 1 0 strip:n:zwp_tablet_pad_strip_v2
+E modes 1 0 modes:u
+E done 1 0
+E mode_switch 1 0 time:u serial:u mode:u
+E dial 2 0 dial:n:zwp_tablet_pad_dial_v2
+I zwp_tablet_pad_v2 2
+R set_feedback 1 0 button:u description:s serial:u
+R destroy 1 1
+E group 1 0 pad_group:n:zwp_tablet_pad_group_v2
+E path 1 0 path:s
+E buttons 1 0 buttons:u
+E done 1 0
+E button 1 0 time:u button:u state:u:=button_state
+E enter 1 0 serial:u tablet:o:zwp_tablet_v2 surface:o:wl_surface
+E leave 1 0 serial:u surface:o:wl_surface
+E removed 1 0
+N button_state 0 0:released 1:pressed
+I zwp_tablet_pad_dial_v2 2
+R set_feedback 1 0 description:s serial:u
+R destroy 1 1
+E delta 1 0 value120:i
+E frame 1 0 time:u
+P alpha_modifier_v1
+I wp_alpha_modifier_v1 1
+R destroy 1 1
+R get_surface 1 0 id:n:wp_alpha_modifier_surface_v1 surface:o:wl_surface
+N error 0 0:already_constructed
+I wp_alpha_modifier_surface_v1 1
+R destroy 1 1
+R set_multiplier 1 0 factor:u
+N error 0 0:no_surface
+P content_type_v1
+I wp_content_type_manager_v1 1
+R destroy 1 1
+R get_surface_content_type 1 0 id:n:wp_content_type_v1 surface:o:wl_surface
+N error 0 0:already_constructed
+I wp_content_type_v1 1
+R destroy 1 1
+R set_content_type 1 0 content_type:u:=type
+N type 0 0:none 1:photo 2:video 3:game
+P cursor_shape_v1
+I wp_cursor_shape_manager_v1 2
+R destroy 1 1
+R get_pointer 1 0 cursor_shape_device:n:wp_cursor_shape_device_v1 pointer:o:wl_pointer
+R get_tablet_tool_v2 1 0 cursor_shape_device:n:wp_cursor_shape_device_v1 tablet_tool:o:zwp_tablet_tool_v2
+I wp_cursor_shape_device_v1 2
+R destroy 1 1
+R set_shape 1 0 serial:u shape:u:=shape
+N shape 0 1:default 2:context_menu 3:help 4:pointer 5:progress 6:wait 7:cell 8:crosshair 9:text 10:vertical_text 11:alias 12:copy 13:move 14:no_drop 15:not_allowed 16:grab 17:grabbing 18:e_resize 19:n_resize 20:ne_resize 21:nw_resize 22:s_resize 23:se_resize 24:sw_resize 25:w_resize 26:ew_resize 27:ns_resize 28:nesw_resize 29:nwse_resize 30:col_resize 31:row_resize 32:all_scroll 33:zoom_in 34:zoom_out 35:dnd_ask 36:all_resize
+N error 0 1:invalid_shape
+P ext_background_effect_v1
+I ext_background_effect_manager_v1 1
+R destroy 1 1
+R get_background_effect 1 0 id:n:ext_background_effect_surface_v1 surface:o:wl_surface
+E capabilities 1 0 flags:u:=capability
+N error 0 0:background_effect_exists
+N capability 1 1:blur
+I ext_background_effect_surface_v1 1
+R destroy 1 1
+R set_blur_region 1 0 region:o:wl_region:?
+N error 0 0:surface_destroyed
+P ext_data_control_v1
+I ext_data_control_manager_v1 1
+R create_data_source 1 0 id:n:ext_data_control_source_v1
+R get_data_device 1 0 id:n:ext_data_control_device_v1 seat:o:wl_seat
+R destroy 1 1
+I ext_data_control_device_v1 1
+R set_selection 1 0 source:o:ext_data_control_source_v1:?
+R destroy 1 1
+R set_primary_selection 1 0 source:o:ext_data_control_source_v1:?
+E data_offer 1 0 id:n:ext_data_control_offer_v1
+E selection 1 0 id:o:ext_data_control_offer_v1:?
+E finished 1 0
+E primary_selection 1 0 id:o:ext_data_control_offer_v1:?
+N error 0 1:used_source
+I ext_data_control_source_v1 1
+R offer 1 0 mime_type:s
+R destroy 1 1
+E send 1 0 mime_type:s fd:h
+E cancelled 1 0
+N error 0 1:invalid_offer
+I ext_data_control_offer_v1 1
+R receive 1 0 mime_type:s fd:h
+R destroy 1 1
+E offer 1 0 mime_type:s
+P ext_foreign_toplevel_list_v1
+I ext_foreign_toplevel_list_v1 1
+R stop 1 0
+R destroy 1 1
+E toplevel 1 0 toplevel:n:ext_foreign_toplevel_handle_v1
+E finished 1 0
+I ext_foreign_toplevel_handle_v1 1
+R destroy 1 1
+E closed 1 0
+E done 1 0
+E title 1 0 title:s
+E app_id 1 0 app_id:s
+E identifier 1 0 identifier:s
+P ext_idle_notify_v1
+I ext_idle_notifier_v1 2
+R destroy 1 1
+R get_idle_notification 1 0 id:n:ext_idle_notification_v1 timeout:u seat:o:wl_seat
+R get_input_idle_notification 2 0 id:n:ext_idle_notification_v1 timeout:u seat:o:wl_seat
+I ext_idle_notification_v1 2
+R destroy 1 1
+E idled 1 0
+E resumed 1 0
+P ext_image_capture_source_v1
+I ext_image_capture_source_v1 1
+R destroy 1 1
+I ext_output_image_capture_source_manager_v1 1
+R create_source 1 0 source:n:ext_image_capture_source_v1 output:o:wl_output
+R destroy 1 1
+I ext_foreign_toplevel_image_capture_source_manager_v1 1
+R create_source 1 0 source:n:ext_image_capture_source_v1 toplevel_handle:o:ext_foreign_toplevel_handle_v1
+R destroy 1 1
+P ext_image_copy_capture_v1
+I ext_image_copy_capture_manager_v1 1
+R create_session 1 0 session:n:ext_image_copy_capture_session_v1 source:o:ext_image_capture_source_v1 options:u:=options
+R create_pointer_cursor_session 1 0 session:n:ext_image_copy_capture_cursor_session_v1 source:o:ext_image_capture_source_v1 pointer:o:wl_pointer
+R destroy 1 1
+N error 0 1:invalid_option
+N options 1 1:paint_cursors
+I ext_image_copy_capture_session_v1 1
+R create_frame 1 0 frame:n:ext_image_copy_capture_frame_v1
+R destroy 1 1
+E buffer_size 1 0 width:u height:u
+E shm_format 1 0 format:u:=wl_shm.format
+E dmabuf_device 1 0 device:a
+E dmabuf_format 1 0 format:u modifiers:a
+E done 1 0
+E stopped 1 0
+N error 0 1:duplicate_frame
+I ext_image_copy_capture_frame_v1 1
+R destroy 1 1
+R attach_buffer 1 0 buffer:o:wl_buffer
+R damage_buffer 1 0 x:i y:i width:i height:i
+R capture 1 0
+E transform 1 0 transform:u:=wl_output.transform
+E damage 1 0 x:i y:i width:i height:i
+E presentation_time 1 0 tv_sec_hi:u tv_sec_lo:u tv_nsec:u
+E ready 1 0
+E failed 1 0 reason:u:=failure_reason
+N error 0 1:no_buffer 2:invalid_buffer_damage 3:already_captured
+N failure_reason 0 0:unknown 1:buffer_constraints 2:stopped
+I ext_image_copy_capture_cursor_session_v1 1
+R destroy 1 1
+R get_capture_session 1 0 session:n:ext_image_copy_capture_session_v1
+E enter 1 0
+E leave 1 0
+E position 1 0 x:i y:i
+E hotspot 1 0 x:i y:i
+N error 0 1:duplicate_session
+P ext_session_lock_v1
+I ext_session_lock_manager_v1 1
+R destroy 1 1
+R lock 1 0 id:n:ext_session_lock_v1
+I ext_session_lock_v1 1
+R destroy 1 1
+R get_lock_surface 1 0 id:n:ext_session_lock_surface_v1 surface:o:wl_surface output:o:wl_output
+R unlock_and_destroy 1 1
+E locked 1 0
+E finished 1 0
+N error 0 0:invalid_destroy 1:invalid_unlock 2:role 3:duplicate_output 4:already_constructed
+I ext_session_lock_surface_v1 1
+R destroy 1 1
+R ack_configure 1 0 serial:u
+E configure 1 0 serial:u width:u height:u
+N error 0 0:commit_before_first_ack 1:null_buffer 2:dimensions_mismatch 3:invalid_serial
+P fractional_scale_v1
+I wp_fractional_scale_manager_v1 1
+R destroy 1 1
+R get_fractional_scale 1 0 id:n:wp_fractional_scale_v1 surface:o:wl_surface
+N error 0 0:fractional_scale_exists
+I wp_fractional_scale_v1 1
+R destroy 1 1
+E preferred_scale 1 0 scale:u
+P linux_drm_syncobj_v1
+I wp_linux_drm_syncobj_manager_v1 1
+R destroy 1 1
+R get_surface 1 0 id:n:wp_linux_drm_syncobj_surface_v1 surface:o:wl_surface
+R import_timeline 1 0 id:n:wp_linux_drm_syncobj_timeline_v1 fd:h
+N error 0 0:surface_exists 1:invalid_timeline
+I wp_linux_drm_syncobj_timeline_v1 1
+R destroy 1 1
+I wp_linux_drm_syncobj_surface_v1 1
+R destroy 1 1
+R set_acquire_point 1 0 timeline:o:wp_linux_drm_syncobj_timeline_v1 point_hi:u point_lo:u
+R set_release_point 1 0 timeline:o:wp_linux_drm_syncobj_timeline_v1 point_hi:u point_lo:u
+N error 0 1:no_surface 2:unsupported_buffer 3:no_buffer 4:no_acquire_point 5:no_release_point 6:conflicting_points
+P security_context_v1
+I wp_security_context_manager_v1 1
+R destroy 1 1
+R create_listener 1 0 id:n:wp_security_context_v1 listen_fd:h close_fd:h
+N error 0 1:invalid_listen_fd 2:nested
+I wp_security_context_v1 1
+R destroy 1 1
+R set_sandbox_engine 1 0 name:s
+R set_app_id 1 0 app_id:s
+R set_instance_id 1 0 instance_id:s
+R commit 1 0
+N error 0 1:already_used 2:already_set 3:invalid_metadata
+P single_pixel_buffer_v1
+I wp_single_pixel_buffer_manager_v1 1
+R destroy 1 1
+R create_u32_rgba_buffer 1 0 id:n:wl_buffer r:u g:u b:u a:u
+P tearing_control_v1
+I wp_tearing_control_manager_v1 1
+R destroy 1 1
+R get_tearing_control 1 0 id:n:wp_tearing_control_v1 surface:o:wl_surface
+N error 0 0:tearing_control_exists
+I wp_tearing_control_v1 1
+R set_presentation_hint 1 0 hint:u:=presentation_hint
+R destroy 1 1
+N presentation_hint 0 0:vsync 1:async
+P xdg_activation_v1
+I xdg_activation_v1 1
+R destroy 1 1
+R get_activation_token 1 0 id:n:xdg_activation_token_v1
+R activate 1 0 token:s surface:o:wl_surface
+I xdg_activation_token_v1 1
+R set_serial 1 0 serial:u seat:o:wl_seat
+R set_app_id 1 0 app_id:s
+R set_surface 1 0 surface:o:wl_surface
+R commit 1 0
+R destroy 1 1
+E done 1 0 token:s
+N error 0 0:already_used
+P xdg_dialog_v1
+I xdg_wm_dialog_v1 1
+R destroy 1 1
+R get_xdg_dialog 1 0 id:n:xdg_dialog_v1 toplevel:o:xdg_toplevel
+N error 0 0:already_used
+I xdg_dialog_v1 1
+R destroy 1 1
+R set_modal 1 0
+R unset_modal 1 0
+P xdg_system_bell_v1
+I xdg_system_bell_v1 1
+R destroy 1 1
+R ring 1 0 surface:o:wl_surface:?
+P xdg_toplevel_icon_v1
+I xdg_toplevel_icon_manager_v1 1
+R destroy 1 1
+R create_icon 1 0 id:n:xdg_toplevel_icon_v1
+R set_icon 1 0 toplevel:o:xdg_toplevel icon:o:xdg_toplevel_icon_v1:?
+E icon_size 1 0 size:i
+E done 1 0
+I xdg_toplevel_icon_v1 1
+R destroy 1 1
+R set_name 1 0 icon_name:s
+R add_buffer 1 0 buffer:o:wl_buffer scale:i
+N error 0 1:invalid_buffer 2:immutable 3:no_buffer
+P idle_inhibit_unstable_v1
+I zwp_idle_inhibit_manager_v1 1
+R destroy 1 1
+R create_inhibitor 1 0 id:n:zwp_idle_inhibitor_v1 surface:o:wl_surface
+I zwp_idle_inhibitor_v1 1
+R destroy 1 1
+P keyboard_shortcuts_inhibit_unstable_v1
+I zwp_keyboard_shortcuts_inhibit_manager_v1 1
+R destroy 1 1
+R inhibit_shortcuts 1 0 id:n:zwp_keyboard_shortcuts_inhibitor_v1 surface:o:wl_surface seat:o:wl_seat
+N error 0 0:already_inhibited
+I zwp_keyboard_shortcuts_inhibitor_v1 1
+R destroy 1 1
+E active 1 0
+E inactive 1 0
+P pointer_constraints_unstable_v1
+I zwp_pointer_constraints_v1 1
+R destroy 1 1
+R lock_pointer 1 0 id:n:zwp_locked_pointer_v1 surface:o:wl_surface pointer:o:wl_pointer region:o:wl_region:? lifetime:u:=lifetime
+R confine_pointer 1 0 id:n:zwp_confined_pointer_v1 surface:o:wl_surface pointer:o:wl_pointer region:o:wl_region:? lifetime:u:=lifetime
+N error 0 1:already_constrained
+N lifetime 0 1:oneshot 2:persistent
+I zwp_locked_pointer_v1 1
+R destroy 1 1
+R set_cursor_position_hint 1 0 surface_x:f surface_y:f
+R set_region 1 0 region:o:wl_region:?
+E locked 1 0
+E unlocked 1 0
+I zwp_confined_pointer_v1 1
+R destroy 1 1
+R set_region 1 0 region:o:wl_region:?
+E confined 1 0
+E unconfined 1 0
+P pointer_gestures_unstable_v1
+I zwp_pointer_gestures_v1 3
+R get_swipe_gesture 1 0 id:n:zwp_pointer_gesture_swipe_v1 pointer:o:wl_pointer
+R get_pinch_gesture 1 0 id:n:zwp_pointer_gesture_pinch_v1 pointer:o:wl_pointer
+R release 2 1
+R get_hold_gesture 3 0 id:n:zwp_pointer_gesture_hold_v1 pointer:o:wl_pointer
+I zwp_pointer_gesture_swipe_v1 3
+R destroy 1 1
+E begin 1 0 serial:u time:u surface:o:wl_surface fingers:u
+E update 1 0 time:u dx:f dy:f
+E end 1 0 serial:u time:u cancelled:i
+I zwp_pointer_gesture_pinch_v1 3
+R destroy 1 1
+E begin 1 0 serial:u time:u surface:o:wl_surface fingers:u
+E update 1 0 time:u dx:f dy:f scale:f rotation:f
+E end 1 0 serial:u time:u cancelled:i
+I zwp_pointer_gesture_hold_v1 3
+R destroy 3 1
+E begin 3 0 serial:u time:u surface:o:wl_surface fingers:u
+E end 3 0 serial:u time:u cancelled:i
+P wp_primary_selection_unstable_v1
+I zwp_primary_selection_device_manager_v1 1
+R create_source 1 0 id:n:zwp_primary_selection_source_v1
+R get_device 1 0 id:n:zwp_primary_selection_device_v1 seat:o:wl_seat
+R destroy 1 1
+I zwp_primary_selection_device_v1 1
+R set_selection 1 0 source:o:zwp_primary_selection_source_v1:? serial:u
+R destroy 1 1
+E data_offer 1 0 offer:n:zwp_primary_selection_offer_v1
+E selection 1 0 id:o:zwp_primary_selection_offer_v1:?
+I zwp_primary_selection_offer_v1 1
+R receive 1 0 mime_type:s fd:h
+R destroy 1 1
+E offer 1 0 mime_type:s
+I zwp_primary_selection_source_v1 1
+R offer 1 0 mime_type:s
+R destroy 1 1
+E send 1 0 mime_type:s fd:h
+E cancelled 1 0
+P relative_pointer_unstable_v1
+I zwp_relative_pointer_manager_v1 1
+R destroy 1 1
+R get_relative_pointer 1 0 id:n:zwp_relative_pointer_v1 pointer:o:wl_pointer
+I zwp_relative_pointer_v1 1
+R destroy 1 1
+E relative_motion 1 0 utime_hi:u utime_lo:u dx:f dy:f dx_unaccel:f dy_unaccel:f
+P text_input_unstable_v3
+I zwp_text_input_v3 2
+R destroy 1 1
+R enable 1 0
+R disable 1 0
+R set_surrounding_text 1 0 text:s cursor:i anchor:i
+R set_text_change_cause 1 0 cause:u:=change_cause
+R set_content_type 1 0 hint:u:=content_hint purpose:u:=content_purpose
+R set_cursor_rectangle 1 0 x:i y:i width:i height:i
+R commit 1 0
+R set_available_actions 2 0 available_actions:a
+R show_input_panel 2 0
+R hide_input_panel 2 0
+E enter 1 0 surface:o:wl_surface
+E leave 1 0 surface:o:wl_surface
+E preedit_string 1 0 text:s:? cursor_begin:i cursor_end:i
+E commit_string 1 0 text:s:?
+E delete_surrounding_text 1 0 before_length:u after_length:u
+E done 1 0 serial:u
+E action 2 0 action:u:=action serial:u
+E language 2 0 language:s
+E preedit_hint 2 0 start:u end:u hint:u:=preedit_hint
+N change_cause 0 0:input_method 1:other
+N content_hint 1 0:none 1:completion 2:spellcheck 4:auto_capitalization 8:lowercase 16:uppercase 32:titlecase 64:hidden_text 128:sensitive_data 256:latin 512:multiline 1024:on_screen_input_provided 2048:no_emoji 4096:preedit_shown
+N content_purpose 0 0:normal 1:alpha 2:digits 3:number 4:phone 5:url 6:email 7:name 8:password 9:pin 10:date 11:time 12:datetime 13:terminal
+N error 0 0:invalid_action
+N action 0 0:none 1:submit
+N preedit_hint 0 1:whole 2:selection 3:prediction 4:prefix 5:suffix 6:spelling_error 7:compose_error
+I zwp_text_input_manager_v3 2
+R destroy 1 1
+R get_text_input 1 0 id:n:zwp_text_input_v3 seat:o:wl_seat
+P xdg_decoration_unstable_v1
+I zxdg_decoration_manager_v1 2
+R destroy 1 1
+R get_toplevel_decoration 1 0 id:n:zxdg_toplevel_decoration_v1 toplevel:o:xdg_toplevel
+I zxdg_toplevel_decoration_v1 2
+R destroy 1 1
+R set_mode 1 0 mode:u:=mode
+R unset_mode 1 0
+E configure 1 0 mode:u:=mode
+N error 0 0:unconfigured_buffer 1:already_constructed 2:orphaned 3:invalid_mode
+N mode 0 1:client_side 2:server_side
+P xdg_foreign_unstable_v2
+I zxdg_exporter_v2 1
+R destroy 1 1
+R export_toplevel 1 0 id:n:zxdg_exported_v2 surface:o:wl_surface
+N error 0 0:invalid_surface
+I zxdg_importer_v2 1
+R destroy 1 1
+R import_toplevel 1 0 id:n:zxdg_imported_v2 handle:s
+I zxdg_exported_v2 1
+R destroy 1 1
+E handle 1 0 handle:s
+I zxdg_imported_v2 1
+R destroy 1 1
+R set_parent_of 1 0 surface:o:wl_surface
+E destroyed 1 0
+N error 0 0:invalid_surface
+P xdg_output_unstable_v1
+I zxdg_output_manager_v1 3
+R destroy 1 1
+R get_xdg_output 1 0 id:n:zxdg_output_v1 output:o:wl_output
+I zxdg_output_v1 3
+R destroy 1 1
+E logical_position 1 0 x:i y:i
+E logical_size 1 0 width:i height:i
+E done 1 0
+E name 2 0 name:s
+E description 2 0 description:s
+P input_method_unstable_v2
+I zwp_input_method_v2 1
+R commit_string 1 0 text:s
+R set_preedit_string 1 0 text:s cursor_begin:i cursor_end:i
+R delete_surrounding_text 1 0 before_length:u after_length:u
+R commit 1 0 serial:u
+R get_input_popup_surface 1 0 id:n:zwp_input_popup_surface_v2 surface:o:wl_surface
+R grab_keyboard 1 0 keyboard:n:zwp_input_method_keyboard_grab_v2
+R destroy 1 1
+E activate 1 0
+E deactivate 1 0
+E surrounding_text 1 0 text:s cursor:u anchor:u
+E text_change_cause 1 0 cause:u:=zwp_text_input_v3.change_cause
+E content_type 1 0 hint:u:=zwp_text_input_v3.content_hint purpose:u:=zwp_text_input_v3.content_purpose
+E done 1 0
+E unavailable 1 0
+I zwp_input_popup_surface_v2 1
+R destroy 1 1
+E text_input_rectangle 1 0 x:i y:i width:i height:i
+I zwp_input_method_keyboard_grab_v2 1
+R release 1 1
+E keymap 1 0 format:u:=wl_keyboard.keymap_format fd:h size:u
+E key 1 0 serial:u time:u key:u state:u:=wl_keyboard.key_state
+E modifiers 1 0 serial:u mods_depressed:u mods_latched:u mods_locked:u group:u
+E repeat_info 1 0 rate:i delay:i
+I zwp_input_method_manager_v2 1
+R get_input_method 1 0 seat:o:wl_seat input_method:n:zwp_input_method_v2
+R destroy 1 1
+P virtual_keyboard_unstable_v1
+I zwp_virtual_keyboard_v1 1
+R keymap 1 0 format:u fd:h size:u
+R key 1 0 time:u key:u state:u
+R modifiers 1 0 mods_depressed:u mods_latched:u mods_locked:u group:u
+R destroy 1 1
+N error 0 0:no_keymap
+I zwp_virtual_keyboard_manager_v1 1
+R create_virtual_keyboard 1 0 seat:o:wl_seat id:n:zwp_virtual_keyboard_v1
+N error 0 0:unauthorized
+P wlr_data_control_unstable_v1
+I zwlr_data_control_manager_v1 2
+R create_data_source 1 0 id:n:zwlr_data_control_source_v1
+R get_data_device 1 0 id:n:zwlr_data_control_device_v1 seat:o:wl_seat
+R destroy 1 1
+I zwlr_data_control_device_v1 2
+R set_selection 1 0 source:o:zwlr_data_control_source_v1:?
+R destroy 1 1
+R set_primary_selection 2 0 source:o:zwlr_data_control_source_v1:?
+E data_offer 1 0 id:n:zwlr_data_control_offer_v1
+E selection 1 0 id:o:zwlr_data_control_offer_v1:?
+E finished 1 0
+E primary_selection 2 0 id:o:zwlr_data_control_offer_v1:?
+N error 0 1:used_source
+I zwlr_data_control_source_v1 1
+R offer 1 0 mime_type:s
+R destroy 1 1
+E send 1 0 mime_type:s fd:h
+E cancelled 1 0
+N error 0 1:invalid_offer
+I zwlr_data_control_offer_v1 1
+R receive 1 0 mime_type:s fd:h
+R destroy 1 1
+E offer 1 0 mime_type:s
+P wlr_layer_shell_unstable_v1
+I zwlr_layer_shell_v1 5
+R get_layer_surface 1 0 id:n:zwlr_layer_surface_v1 surface:o:wl_surface output:o:wl_output:? layer:u:=layer namespace:s
+R destroy 3 1
+N error 0 0:role 1:invalid_layer 2:already_constructed
+N layer 0 0:background 1:bottom 2:top 3:overlay
+I zwlr_layer_surface_v1 5
+R set_size 1 0 width:u height:u
+R set_anchor 1 0 anchor:u:=anchor
+R set_exclusive_zone 1 0 zone:i
+R set_margin 1 0 top:i right:i bottom:i left:i
+R set_keyboard_interactivity 1 0 keyboard_interactivity:u:=keyboard_interactivity
+R get_popup 1 0 popup:o:xdg_popup
+R ack_configure 1 0 serial:u
+R destroy 1 1
+R set_layer 2 0 layer:u:=zwlr_layer_shell_v1.layer
+R set_exclusive_edge 5 0 edge:u:=anchor
+E configure 1 0 serial:u width:u height:u
+E closed 1 0
+N keyboard_interactivity 0 0:none 1:exclusive 2:on_demand
+N error 0 0:invalid_surface_state 1:invalid_size 2:invalid_anchor 3:invalid_keyboard_interactivity 4:invalid_exclusive_edge
+N anchor 1 1:top 2:bottom 4:left 8:right
+P wlr_output_management_unstable_v1
+I zwlr_output_manager_v1 4
+R create_configuration 1 0 id:n:zwlr_output_configuration_v1 serial:u
+R stop 1 0
+E head 1 0 head:n:zwlr_output_head_v1
+E done 1 0 serial:u
+E finished 1 1
+I zwlr_output_head_v1 4
+R release 3 1
+E name 1 0 name:s
+E description 1 0 description:s
+E physical_size 1 0 width:i height:i
+E mode 1 0 mode:n:zwlr_output_mode_v1
+E enabled 1 0 enabled:i
+E current_mode 1 0 mode:o:zwlr_output_mode_v1
+E position 1 0 x:i y:i
+E transform 1 0 transform:i:=wl_output.transform
+E scale 1 0 scale:f
+E finished 1 0
+E make 2 0 make:s
+E model 2 0 model:s
+E serial_number 2 0 serial_number:s
+E adaptive_sync 4 0 state:u:=adaptive_sync_state
+N adaptive_sync_state 0 0:disabled 1:enabled
+I zwlr_output_mode_v1 3
+R release 3 1
+E size 1 0 width:i height:i
+E refresh 1 0 refresh:i
+E preferred 1 0
+E finished 1 0
+I zwlr_output_configuration_v1 4
+R enable_head 1 0 id:n:zwlr_output_configuration_head_v1 head:o:zwlr_output_head_v1
+R disable_head 1 0 head:o:zwlr_output_head_v1
+R apply 1 0
+R test 1 0
+R destroy 1 1
+E succeeded 1 0
+E failed 1 0
+E cancelled 1 0
+N error 0 1:already_configured_head 2:unconfigured_head 3:already_used
+I zwlr_output_configuration_head_v1 4
+R set_mode 1 0 mode:o:zwlr_output_mode_v1
+R set_custom_mode 1 0 width:i height:i refresh:i
+R set_position 1 0 x:i y:i
+R set_transform 1 0 transform:i:=wl_output.transform
+R set_scale 1 0 scale:f
+R set_adaptive_sync 4 0 state:u:=zwlr_output_head_v1.adaptive_sync_state
+N error 0 1:already_set 2:invalid_mode 3:invalid_custom_mode 4:invalid_transform 5:invalid_scale 6:invalid_adaptive_sync_state
+P wlr_screencopy_unstable_v1
+I zwlr_screencopy_manager_v1 3
+R capture_output 1 0 frame:n:zwlr_screencopy_frame_v1 overlay_cursor:i output:o:wl_output
+R capture_output_region 1 0 frame:n:zwlr_screencopy_frame_v1 overlay_cursor:i output:o:wl_output x:i y:i width:i height:i
+R destroy 1 1
+I zwlr_screencopy_frame_v1 3
+R copy 1 0 buffer:o:wl_buffer
+R destroy 1 1
+R copy_with_damage 2 0 buffer:o:wl_buffer
+E buffer 1 0 format:u:=wl_shm.format width:u height:u stride:u
+E flags 1 0 flags:u:=flags
+E ready 1 0 tv_sec_hi:u tv_sec_lo:u tv_nsec:u
+E failed 1 0
+E damage 2 0 x:u y:u width:u height:u
+E linux_dmabuf 3 0 format:u width:u height:u
+E buffer_done 3 0
+N error 0 0:already_used 1:invalid_buffer
+N flags 1 1:y_invert
+P limen_window_management_v1
+I limen_window_manager_v1 1
+R stop 1 0
+R destroy 1 1
+R update_finish 1 0
+R update_dirty 1 0
+R get_shell_surface 1 0 id:n:limen_shell_surface_v1 surface:o:wl_surface
+R exit_session 1 0
+E finished 1 0
+E update_start 1 0
+E window 1 0 id:n:limen_window_v1
+E output 1 0 id:n:limen_output_v1
+E seat 1 0 id:n:limen_seat_v1
+E layer 1 0 id:n:limen_layer_v1
+E session_locked 1 0
+E session_unlocked 1 0
+E bell 1 0 window:o:limen_window_v1:?
+N error 0 0:already_bound 1:sequence_order 2:role 3:unresponsive
+I limen_window_v1 1
+R destroy 1 1
+R set_decoration_mode 1 0 mode:u:=decoration_mode
+R close 1 0
+R propose_size 1 0 width:i height:i
+R set_states 1 0 states:u:=states
+R get_node 1 0 id:n:limen_node_v1
+R get_decoration 1 0 id:n:limen_decoration_v1 surface:o:wl_surface placement:u:=limen_decoration_v1.placement
+R set_tag 1 0 tag:s
+R get_view 1 0 id:n:limen_view_v1
+E closed 1 0
+E identifier 1 0 identifier:s
+E app_id 1 0 app_id:s:?
+E title 1 0 title:s:?
+E parent 1 0 parent:o:limen_window_v1:?
+E size_hints 1 0 min_width:i min_height:i max_width:i max_height:i
+E dimensions 1 0 width:i height:i
+E decoration_hint 1 0 hint:u:=decoration_hint
+E current_node 1 0 x:i y:i width:i height:i scale:f opacity:f shown:u
+E current_clip 1 0 x:i y:i width:i height:i radius_top_left:f radius_top_right:f radius_bottom_right:f radius_bottom_left:f
+E move_requested 1 0 seat:o:limen_seat_v1 x:f y:f
+E resize_requested 1 0 seat:o:limen_seat_v1 edges:u:=edges x:f y:f
+E maximize_requested 1 0
+E unmaximize_requested 1 0
+E fullscreen_requested 1 0 output:o:limen_output_v1:?
+E exit_fullscreen_requested 1 0
+E minimize_requested 1 0
+E activation_requested 1 0 seat:o:limen_seat_v1:?
+E urgent 1 0 urgent:u
+E modal 1 0 modal:u
+E icon 1 0 name:s:?
+E icon_image 1 0 fd:h size:u scale:i
+E tag 1 0 tag:s
+N error 0 0:node_exists 1:invalid_size 2:invalid_tag
+N decoration_hint 0 0:only_client 1:prefers_client 2:prefers_server 3:no_preference
+N decoration_mode 0 0:client 1:server
+N states 1 0:none 1:maximized 2:fullscreen 4:resizing 8:tiled_left 16:tiled_right 32:tiled_top 64:tiled_bottom
+N edges 1 0:none 1:top 2:bottom 4:left 8:right
+I limen_node_v1 1
+R destroy 1 1
+R set_position 1 0 x:i y:i
+R set_size 1 0 width:i height:i
+R set_scale 1 0 scale:f
+R set_opacity 1 0 opacity:f
+R set_clip 1 0 x:i y:i width:i height:i radius_top_left:f radius_top_right:f radius_bottom_right:f radius_bottom_left:f
+R show 1 0
+R hide 1 0
+R place_top 1 0
+R place_bottom 1 0
+R place_above 1 0 other:o:limen_node_v1
+R place_below 1 0 other:o:limen_node_v1
+R set_motion_spring 1 0 properties:u:=property stiffness:f damping_ratio:f
+R set_motion_timed 1 0 properties:u:=property duration:u x1:f y1:f x2:f y2:f
+R set_motion_instant 1 0 properties:u:=property
+R begin_direct 1 0
+R set_direct_position 1 0 x:f y:f
+R end_direct 1 0 velocity_x:f velocity_y:f
+E direct_started 1 0 x:f y:f
+N error 0 0:invalid_size 1:invalid_scale 2:invalid_opacity 3:invalid_clip 4:invalid_motion 5:direct_state
+N property 1 1:position 2:size 4:scale 8:opacity 16:clip
+I limen_decoration_v1 1
+R destroy 1 1
+R set_offset 1 0 x:i y:i
+R get_popup 1 0 popup:o:xdg_popup
+R sync_next_commit 1 0
+N error 0 0:no_commit 1:invalid_popup
+N placement 0 0:below 1:above
+I limen_shell_surface_v1 1
+R destroy 1 1
+R get_node 1 0 id:n:limen_node_v1
+R get_popup 1 0 popup:o:xdg_popup
+R sync_next_commit 1 0
+N error 0 0:node_exists 1:no_commit 2:invalid_popup
+I limen_view_v1 1
+R destroy 1 1
+R get_node 1 0 id:n:limen_node_v1
+N error 0 0:node_exists
+I limen_output_v1 1
+R destroy 1 1
+E removed 1 0
+E wl_output 1 0 name:u
+E name 1 0 name:s
+E identity 1 0 make:s:? model:s:? serial_number:s:?
+E geometry 1 0 x:i y:i width:i height:i
+E scale 1 0 scale:f
+E usable_area 1 0 x:i y:i width:i height:i
+I limen_layer_v1 1
+R destroy 1 1
+R set_position 1 0 x:i y:i
+R clear_position 1 0
+R show 1 0
+R hide 1 0
+E closed 1 0
+E namespace 1 0 namespace:s
+E output 1 0 output:o:limen_output_v1
+E layer 1 0 layer:u:=layer
+E keyboard_interactivity 1 0 interactivity:u:=keyboard_interactivity
+E geometry 1 0 x:i y:i width:i height:i
+N layer 0 0:background 1:bottom 2:top 3:overlay
+N keyboard_interactivity 0 0:none 1:exclusive 2:on_demand
+I limen_seat_v1 1
+R destroy 1 1
+R focus_window 1 0 window:o:limen_window_v1
+R focus_shell_surface 1 0 shell_surface:o:limen_shell_surface_v1
+R focus_layer 1 0 layer:o:limen_layer_v1
+R clear_focus 1 0
+R set_pointer_tracking 1 0 mode:u:=pointer_tracking
+R get_key_binding 1 0 id:n:limen_key_binding_v1 keysym:u modifiers:u:=modifiers
+R get_pointer_binding 1 0 id:n:limen_pointer_binding_v1 button:u modifiers:u:=modifiers
+R start_pointer_op 1 0
+R end_pointer_op 1 0
+E removed 1 0
+E wl_seat 1 0 name:u
+E focused_window 1 0 window:o:limen_window_v1:?
+E pointer_position 1 0 x:f y:f
+E pointer_window 1 0 window:o:limen_window_v1:?
+E window_interaction 1 0 window:o:limen_window_v1
+E shell_surface_interaction 1 0 shell_surface:o:limen_shell_surface_v1
+E pointer_op_started 1 0 x:f y:f
+E pointer_op_motion 1 0 dx:f dy:f
+E pointer_op_release 1 0 velocity_x:f velocity_y:f
+N modifiers 1 0:none 1:shift 4:ctrl 8:mod1 32:mod3 64:mod4 128:mod5
+N pointer_tracking 0 0:none 1:windows
+I limen_key_binding_v1 1
+R destroy 1 1
+R enable 1 0
+R disable 1 0
+E pressed 1 0
+E released 1 0
+I limen_pointer_binding_v1 1
+R destroy 1 1
+R enable 1 0
+R disable 1 0
+E pressed 1 0 window:o:limen_window_v1:? x:f y:f
+E released 1 0
+P limen_materials_v1
+I limen_material_manager_v1 1
+R destroy 1 1
+R get_surface_materials 1 0 id:n:limen_surface_materials_v1 surface:o:wl_surface
+E contrast 1 0 contrast:u:=contrast fill_red:u fill_green:u fill_blue:u
+N error 0 0:already_exists
+N contrast 0 0:normal 1:high
+I limen_surface_materials_v1 1
+R destroy 1 1
+R get_region 1 0 id:n:limen_material_region_v1
+I limen_material_region_v1 1
+R destroy 1 1
+R set_rounded_rect 1 0 x:f y:f width:f height:f radius_top_left:f radius_top_right:f radius_bottom_right:f radius_bottom_left:f
+R set_opacity 1 0 opacity:f
+R set_blur 1 0 radius:f
+R set_refraction 1 0 depth:f width:f
+R set_frost 1 0 amount:f
+R set_tint 1 0 red:u green:u blue:u alpha:u amount:f
+R set_rim_light 1 0 intensity:f width:f
+N error 0 0:invalid_shape 1:invalid_value
