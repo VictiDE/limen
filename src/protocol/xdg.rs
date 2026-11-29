@@ -7,16 +7,22 @@ use smithay::{
     reexports::{
         wayland_protocols::xdg::{
             decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode,
-            shell::server::xdg_toplevel,
+            shell::server::{
+                xdg_toplevel,
+                xdg_wm_base::{self, XdgWmBase},
+            },
         },
-        wayland_server::protocol::{wl_output, wl_seat},
+        wayland_server::{
+            DisplayHandle, Resource,
+            protocol::{wl_output, wl_seat, wl_surface::WlSurface},
+        },
     },
     utils::Serial,
     wayland::{
-        compositor::add_pre_commit_hook,
+        compositor::{add_pre_commit_hook, get_role, with_states},
         shell::xdg::{
-            PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
-            decoration::XdgDecorationHandler,
+            PopupSurface, PositionerState, ToplevelSurface, XDG_POPUP_ROLE, XDG_TOPLEVEL_ROLE,
+            XdgPopupSurfaceData, XdgShellHandler, XdgShellState, decoration::XdgDecorationHandler,
         },
     },
 };
@@ -126,6 +132,18 @@ impl XdgShellHandler for Limen {
     }
 
     fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
+        // smithay takes any xdg_surface as the parent, also the popup's own
+        // or one without a role yet (which may become a popup of this one):
+        // walking up such a chain to the root never ends.
+        if let Err(why) = popup_parent_problem(&surface) {
+            post_on_wm_base(
+                &self.display_handle,
+                surface.wl_surface(),
+                xdg_wm_base::Error::InvalidPopupParent,
+                why,
+            );
+            return;
+        }
         surface.with_pending_state(|state| {
             state.geometry = positioner.get_geometry();
             state.positioner = positioner;
@@ -200,6 +218,76 @@ impl Limen {
         if toplevel.is_initial_configure_sent() {
             toplevel.send_pending_configure();
         }
+    }
+}
+
+/// The deepest chain of popups: far more than any menu has.
+pub const MAX_POPUP_DEPTH: usize = 64;
+
+/// Why a popup's parent cannot be one: the popup itself, a surface that is
+/// no toplevel or popup (yet), or a chain of parents that loops or does not
+/// end within [`MAX_POPUP_DEPTH`]. A parent's role is fixed once it has
+/// one, so with this rule the parents of popups always lead to a root.
+fn popup_parent_problem(popup: &PopupSurface) -> Result<(), &'static str> {
+    let Some(parent) = popup.get_parent_surface() else {
+        return Ok(());
+    };
+    if &parent == popup.wl_surface() {
+        return Err("a popup cannot be its own parent");
+    }
+    let mut at = parent;
+    for _ in 0..MAX_POPUP_DEPTH {
+        match get_role(&at) {
+            Some(XDG_TOPLEVEL_ROLE) => return Ok(()),
+            Some(XDG_POPUP_ROLE) => {}
+            _ => return Err("the parent of a popup must be a toplevel or a popup"),
+        }
+        let next = with_states(&at, |states| {
+            states
+                .data_map
+                .get::<XdgPopupSurfaceData>()
+                .and_then(|d| d.lock().unwrap().parent.clone())
+        });
+        match next {
+            None => return Ok(()),
+            Some(next) if &next == popup.wl_surface() => {
+                return Err("the parents of the popup form a loop");
+            }
+            Some(next) => at = next,
+        }
+    }
+    Err("popups nested too deep")
+}
+
+/// Posts an `xdg_wm_base` error for the client of `surface` (smithay keeps
+/// which xdg_wm_base an xdg_surface came from to itself; any of the
+/// client's will do: the error ends the client).
+fn post_on_wm_base(
+    dh: &DisplayHandle,
+    surface: &WlSurface,
+    error: xdg_wm_base::Error,
+    message: &str,
+) {
+    let Some(client) = surface.client() else {
+        return;
+    };
+    let mut found = None;
+    let _ = dh.backend_handle().with_all_objects_for(client.id(), |id| {
+        if found.is_none() && id.interface().name == "xdg_wm_base" {
+            found = Some(id);
+        }
+    });
+    match found.and_then(|id| XdgWmBase::from_id(dh, id).ok()) {
+        Some(wm_base) => wm_base.post_error(error, message.to_string()),
+        None => client.kill(
+            dh,
+            smithay::reexports::wayland_server::backend::protocol::ProtocolError {
+                code: error as u32,
+                object_id: 1,
+                object_interface: "wl_display".into(),
+                message: message.into(),
+            },
+        ),
     }
 }
 

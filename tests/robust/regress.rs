@@ -155,3 +155,71 @@ fn virtual_keyboard_keymap_shorter_than_its_size() {
         assert!(!f.dead(), "a real keymap: {:?}", f.error);
     }
 }
+
+fn positioner(f: &mut Fuzzer) -> u32 {
+    let wm = f.global("xdg_wm_base").unwrap();
+    let p = f.req(wm, "create_positioner", vec![new()]).unwrap();
+    f.req(p, "set_size", vec![I(10), I(10)]);
+    f.req(p, "set_anchor_rect", vec![I(0), I(0), I(1), I(1)]);
+    p
+}
+
+/// A popup whose parent is its own xdg_surface, or one with no role that
+/// then becomes a popup of it: smithay takes the parent as it comes, and
+/// walking up to the root (limen places every new popup against its root's
+/// output) never ends: the compositor hangs. Each must be
+/// `xdg_wm_base.invalid_popup_parent` instead.
+#[test]
+fn popups_whose_parents_lead_nowhere() {
+    let cases: [&str; 3] = ["itself", "a loop of two", "a parent without a role"];
+    for case in cases {
+        let (mut c, mut f) = start("regress-popup-parent");
+        let wm = f.global("xdg_wm_base").unwrap();
+        let a = f.surface().unwrap();
+        let xa = f.req(wm, "get_xdg_surface", vec![new(), O(a)]).unwrap();
+        let p = positioner(&mut f);
+        match case {
+            "itself" => {
+                f.req(xa, "get_popup", vec![new(), O(xa), O(p)]);
+            }
+            "a loop of two" => {
+                let b = f.surface().unwrap();
+                let xb = f.req(wm, "get_xdg_surface", vec![new(), O(b)]).unwrap();
+                f.req(xa, "get_popup", vec![new(), O(xb), O(p)]);
+                f.req(xb, "get_popup", vec![new(), O(xa), O(p)]);
+            }
+            _ => {
+                let b = f.surface().unwrap();
+                let xb = f.req(wm, "get_xdg_surface", vec![new(), O(b)]).unwrap();
+                f.req(xa, "get_popup", vec![new(), O(xb), O(p)]);
+            }
+        }
+        f.req(a, "commit", vec![]);
+        sync(&mut c, &mut f);
+        let error = f
+            .error
+            .clone()
+            .unwrap_or_else(|| panic!("{case}: no error"));
+        assert_eq!(
+            (error.interface.as_str(), error.name),
+            ("xdg_wm_base", Some("invalid_popup_parent")),
+            "{case}: {error:?}"
+        );
+        c.settle();
+    }
+    // Nested popups of a toplevel are fine.
+    let (mut c, mut f) = start("regress-popup-parent-ok");
+    let wm = f.global("xdg_wm_base").unwrap();
+    let (_, top, _) = mapped_toplevel(&mut c, &mut f, 200, 200);
+    let mut parent = top;
+    for _ in 0..5 {
+        let s = f.surface().unwrap();
+        let x = f.req(wm, "get_xdg_surface", vec![new(), O(s)]).unwrap();
+        let p = positioner(&mut f);
+        f.req(x, "get_popup", vec![new(), O(parent), O(p)]);
+        f.req(s, "commit", vec![]);
+        parent = x;
+    }
+    sync(&mut c, &mut f);
+    assert!(f.error.is_none(), "{:?}", f.error);
+}
