@@ -91,12 +91,14 @@ fn draw_into(c: &mut Compositor, image: &ScanoutImage) {
     let background = c.state.background.to_linear();
     let target = RenderTarget {
         view: &image.view,
+        texture: Some(&image.texture),
         format: image.format.wgpu,
         size: image.dmabuf.size,
         encoding: OutputEncoding {
             transfer: Transfer::Srgb,
             swap_rb: image.format.swap_rb,
         },
+        age: 0,
     };
     let mut state = OutputRenderState::default();
     let outcome = render_frame(

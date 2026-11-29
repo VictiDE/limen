@@ -723,10 +723,11 @@ impl NestedBackend {
             .as_ref()
             .map(Presenter::format)
             .unwrap_or(present::SHM_FORMAT);
-        if o.frame
+        let fresh = o
+            .frame
             .as_ref()
-            .is_none_or(|(t, _)| (t.width(), t.height()) != size || t.format() != format)
-        {
+            .is_none_or(|(t, _)| (t.width(), t.height()) != size || t.format() != format);
+        if fresh {
             let texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("nested frame"),
                 size: wgpu::Extent3d {
@@ -748,9 +749,13 @@ impl NestedBackend {
         Some((
             RenderTarget {
                 view,
+                texture: Some(texture),
                 format: texture.format(),
                 size,
                 encoding: OutputEncoding::default(),
+                // The frame texture holds the last frame, unless it was
+                // just made.
+                age: if fresh { 0 } else { 1 },
             },
             &mut o.render_state,
         ))

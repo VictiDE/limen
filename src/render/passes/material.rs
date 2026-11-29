@@ -51,8 +51,8 @@ use bytemuck::{Pod, Zeroable};
 use smithay::wayland::compositor::SurfaceData;
 
 use super::{
-    backdrop::{Capture, MAX_SIGMA, Pyramid, highest_step, ladder_steps_between},
-    compose::{Quad, QuadClip},
+    backdrop::{Capture, MAX_SIGMA, Pyramid, capture_margin, highest_step, ladder_steps_between},
+    compose::{Quad, QuadClip, Scissors},
 };
 use crate::{
     protocol::materials::{
@@ -61,6 +61,7 @@ use crate::{
     render::{
         Renderer, WORKING_FORMAT,
         color::{LinearRgba, srgb_to_linear},
+        damage::{Changes, Rect, Region, SurfaceKey},
         profile::FrameStats,
     },
 };
@@ -460,8 +461,12 @@ pub enum PlanStep {
 pub struct LayerPlan {
     pub steps: Vec<PlanStep>,
     pub captures: Vec<Capture>,
+    /// For each capture, the quad it is taken right below.
+    pub capture_points: Vec<usize>,
     /// Every glass region, in drawing order.
     pub regions: Vec<GlassRegion>,
+    /// For each region, the capture it reads (none in high contrast).
+    pub region_capture: Vec<Option<usize>>,
 }
 
 /// Plans a frame: where the compose pass pauses for glass, and which
@@ -523,6 +528,7 @@ pub fn plan_layers(
                         area: sample,
                         steps,
                     });
+                    plan.capture_points.push(i);
                     let c = plan.captures.len() - 1;
                     plan.steps.push(PlanStep::Capture(c));
                     current = Some(c);
@@ -533,6 +539,10 @@ pub fn plan_layers(
 
         let start = plan.regions.len() as u32;
         plan.regions.extend(regions.iter().cloned());
+        plan.region_capture.extend(std::iter::repeat_n(
+            current.filter(|_| !high_contrast),
+            regions.len(),
+        ));
         plan.steps
             .push(PlanStep::Glass(start..plan.regions.len() as u32));
         for r in regions.iter() {
@@ -613,6 +623,20 @@ pub struct MaterialStats {
 pub struct GlassOutputState {
     pyramid: Option<Pyramid>,
     bind_group: Option<wgpu::BindGroup>,
+    /// The last frame's lone capture, if the pyramid still holds it.
+    persisted: Option<Persisted>,
+}
+
+impl GlassOutputState {
+    /// The capture the last frame left in the pyramid.
+    pub fn persisted(&self) -> Option<&Persisted> {
+        self.persisted.as_ref()
+    }
+
+    /// Forgets it: the next capture is taken again.
+    pub fn forget_capture(&mut self) {
+        self.persisted = None;
+    }
 }
 
 /// Pipelines, layouts and buffers of the material pass; one per renderer.
@@ -789,6 +813,8 @@ impl MaterialPass {
             .write_buffer(self.instances.as_ref().unwrap(), 0, bytes);
     }
 
+    /// Records the regions `range` (as uploaded), each inside its scissor
+    /// rectangles; returns how many were drawn anywhere.
     #[allow(clippy::too_many_arguments)]
     fn draw(
         &self,
@@ -798,17 +824,12 @@ impl MaterialPass {
         fill: bool,
         range: Range<u32>,
         regions: &[GlassRegion],
+        scissors: &Scissors,
         stats: &mut FrameStats,
-    ) {
-        stats.pass();
-        let pixels: u64 = regions[range.start as usize..range.end as usize]
-            .iter()
-            .map(|r| {
-                let [x0, y0, x1, y1] = r.bounds;
-                ((x1 - x0).max(0.0).ceil() * (y1 - y0).max(0.0).ceil()) as u64
-            })
-            .sum();
-        stats.draw(pixels);
+    ) -> u64 {
+        if range.clone().all(|g| scissors.of(g as usize).is_empty()) {
+            return 0;
+        }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("material"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -822,6 +843,7 @@ impl MaterialPass {
             })],
             ..Default::default()
         });
+        stats.pass();
         pass.set_pipeline(if fill {
             &self.fill_pipeline
         } else {
@@ -829,7 +851,21 @@ impl MaterialPass {
         });
         pass.set_bind_group(0, group, &[]);
         pass.set_vertex_buffer(0, self.instances.as_ref().unwrap().slice(..));
-        pass.draw(0..4, range);
+        let mut drawn = 0;
+        for g in range {
+            let rects = scissors.of(g as usize);
+            if rects.is_empty() {
+                continue;
+            }
+            drawn += 1;
+            let bounds = Rect::around_bounds(regions[g as usize].bounds);
+            for r in rects {
+                pass.set_scissor_rect(r.x0 as u32, r.y0 as u32, r.width(), r.height());
+                pass.draw(0..4, g..g + 1);
+                stats.draw(bounds.intersect(r).map_or(0, |b| b.area()));
+            }
+        }
+        drawn
     }
 }
 
@@ -848,9 +884,276 @@ pub struct Working<'a> {
     pub size: (u32, u32),
 }
 
-/// Records the composition of one frame: the background, every surface and
-/// the glass under the surfaces that have it. Without any glass this is the
-/// compose pass alone.
+/// What makes a quad hide what is below it: the rectangles where it is
+/// drawn fully opaque (opacity 1, alpha 1, no clip edge), in whole pixels.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Cover {
+    pub rects: [Rect; 2],
+}
+
+impl Cover {
+    pub fn iter(&self) -> impl Iterator<Item = &Rect> {
+        self.rects.iter().filter(|r| !r.is_empty())
+    }
+}
+
+/// A capture of the last frame that the next one may use again: the
+/// pyramid still holds its ladder, exact wherever its regions sample.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Persisted {
+    pub capture: Capture,
+    /// The sample area of each region that read it.
+    pub samples: Vec<[f32; 4]>,
+    /// The surface it was taken below, and its index in that frame.
+    pub point: SurfaceKey,
+    pub point_index: usize,
+}
+
+/// What happens to a capture in a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureMode {
+    /// Nothing that is drawn reads it.
+    Unneeded,
+    /// The last frame's ladder is still exact: drawn from as it is.
+    Persisted,
+    /// Taken again.
+    Take,
+}
+
+/// What changed, for [`plan_repaint`].
+#[derive(Debug, Clone, Copy)]
+pub enum Repainting<'a> {
+    /// Everything (a first frame, a new size, a reset).
+    Full,
+    /// These changes; `points` are the surfaces of this frame and
+    /// `matched` pairs this frame's surfaces with the last frame's (this,
+    /// last).
+    Partial {
+        changes: &'a Changes,
+        matched: &'a [(usize, usize)],
+    },
+}
+
+/// Which pixels a frame paints, and how: worked out before anything is
+/// recorded.
+#[derive(Debug, Default)]
+pub struct Repaint {
+    /// Every pixel repainted (working image), disjoint rectangles.
+    pub region: Region,
+    pub modes: Vec<CaptureMode>,
+    /// Where each quad is drawn (nowhere if it is hidden or not repainted).
+    pub quads: Scissors,
+    /// Where each glass region of the plan is drawn.
+    pub glass: Scissors,
+    /// Where the background is filled in.
+    pub fill: Vec<Rect>,
+    /// What the glass state keeps for the next frame.
+    pub persisted: Option<Persisted>,
+}
+
+/// The pixels a frame repaints, the captures it takes, and where each quad,
+/// region and the background are drawn.
+///
+/// The repainted region starts as what changed. Glass spreads it, until
+/// nothing more is added: a capture whose regions read anything repainted
+/// (within their sample areas grown by the capture's margin, which bounds
+/// every pass of the ladder) is taken again, so the area it copies is
+/// repainted too: it must hold, at the capture, exactly what is behind the
+/// glass. The one exception is a lone capture whose ladder the last frame
+/// left in the pyramid: if nothing changed behind its glass (below the
+/// surface it is taken under, within its copy area) and its regions sample
+/// the same areas, the regions are drawn from it as it is.
+///
+/// Then, from the top down: a quad, region or background pixel is drawn
+/// only where it is repainted and not hidden by an opaque quad above it
+/// that is drawn before anything reads it (a capture reads its copy area,
+/// so a capture taken in between makes what is under it visible again). A
+/// capture none of whose regions is drawn is not taken.
+///
+/// So every repainted pixel gets what a full repaint gives it, exactly.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_repaint(
+    repaint: &mut Repaint,
+    plan: &LayerPlan,
+    dsts: &[[f32; 4]],
+    covers: &[Cover],
+    keys: &[&SurfaceKey],
+    size: (u32, u32),
+    damage: Repainting<'_>,
+    last: Option<&Persisted>,
+) {
+    let screen = Rect::of_size(size);
+    repaint.region = match damage {
+        Repainting::Full => Region::from_rect(screen),
+        Repainting::Partial { changes, .. } => changes.region.clipped(&screen),
+    };
+    repaint.modes.clear();
+    repaint
+        .modes
+        .resize(plan.captures.len(), CaptureMode::Unneeded);
+    repaint.persisted = None;
+
+    // The regions of each capture.
+    let regions_of = |c: usize| {
+        plan.region_capture
+            .iter()
+            .enumerate()
+            .filter(move |(_, rc)| **rc == Some(c))
+            .map(|(g, _)| g)
+    };
+    let copy_rect = |c: usize| plan.captures[c].copy_rect(size);
+
+    // A lone capture the last frame left.
+    let mut keep_last = false;
+    if let (Repainting::Partial { changes, matched }, Some(last), [capture]) =
+        (damage, last, plan.captures.as_slice())
+    {
+        let point = plan.capture_points[0];
+        let samples: Vec<[f32; 4]> = regions_of(0)
+            .map(|g| plan.regions[g].sample_area())
+            .collect();
+        let same = last.capture == *capture
+            && last.samples == samples
+            && keys.get(point) == Some(&&last.point)
+            // Nothing crossed the surface it is taken below.
+            && matched
+                .iter()
+                .all(|&(new, old)| (new < point) == (old < last.point_index));
+        if same {
+            let copy = copy_rect(0);
+            let behind_changed = changes.surfaces.iter().any(|ch| {
+                let below = ch.new.is_some_and(|n| n < point)
+                    || ch.old.is_some_and(|o| o < last.point_index);
+                below && ch.region.intersects(&copy)
+            });
+            if !behind_changed {
+                keep_last = true;
+                repaint.modes[0] = CaptureMode::Persisted;
+            }
+        }
+    }
+
+    // Spread through the glass.
+    loop {
+        let mut grew = false;
+        for c in 0..plan.captures.len() {
+            if repaint.modes[c] != CaptureMode::Unneeded {
+                continue;
+            }
+            let margin = capture_margin(plan.captures[c].steps);
+            let reads = regions_of(c).any(|g| {
+                let reach = Rect::around_bounds(grow(plan.regions[g].sample_area(), margin));
+                repaint.region.intersects(&reach)
+            });
+            if reads {
+                repaint.modes[c] = CaptureMode::Take;
+                repaint.region.add(copy_rect(c));
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+
+    // From the top down: what is hidden, what is read.
+    let rects: Vec<Rect> = repaint.region.rects().to_vec();
+    repaint.quads.reset(dsts.len());
+    repaint.glass.reset(plan.regions.len());
+    let mut cover = Region::new();
+    let mut needed = vec![false; plan.captures.len()];
+    let mut pieces = Vec::new();
+    let mut visible = |area: Rect, cover: &Region, out: &mut Vec<Rect>| {
+        for r in &rects {
+            let Some(x) = area.intersect(r) else {
+                continue;
+            };
+            pieces.clear();
+            cover.subtract_from(&x, &mut pieces);
+            if !pieces.is_empty() {
+                out.push(pieces.iter().fold(Rect::default(), |b, p| b.union(p)));
+            }
+        }
+    };
+    let mut scratch = Vec::new();
+    for step in plan.steps.iter().rev() {
+        match step {
+            PlanStep::Compose(range) => {
+                for q in range.clone().rev() {
+                    scratch.clear();
+                    visible(Rect::around(dsts[q]), &cover, &mut scratch);
+                    repaint.quads.set(q, scratch.drain(..));
+                    // Never merged into bounding boxes: a cover must not
+                    // grow beyond what is opaque. Bounded instead (less
+                    // cover only draws more).
+                    for c in covers[q].iter() {
+                        if cover.rects().len() < 64 && repaint.region.intersects(c) {
+                            cover.add_exact(*c);
+                        }
+                    }
+                }
+            }
+            PlanStep::Glass(range) => {
+                for g in range.clone().rev() {
+                    let g = g as usize;
+                    scratch.clear();
+                    visible(
+                        Rect::around_bounds(plan.regions[g].bounds),
+                        &cover,
+                        &mut scratch,
+                    );
+                    if !scratch.is_empty()
+                        && let Some(c) = plan.region_capture[g]
+                    {
+                        needed[c] = true;
+                    }
+                    repaint.glass.set(g, scratch.drain(..));
+                }
+            }
+            PlanStep::Capture(c) => {
+                if !needed[*c] {
+                    repaint.modes[*c] = CaptureMode::Unneeded;
+                } else if repaint.modes[*c] == CaptureMode::Take {
+                    cover.subtract(&copy_rect(*c));
+                }
+            }
+        }
+    }
+    repaint.fill.clear();
+    for r in repaint.region.rects() {
+        pieces.clear();
+        cover.subtract_from(r, &mut pieces);
+        if !pieces.is_empty() {
+            repaint
+                .fill
+                .push(pieces.iter().fold(Rect::default(), |b, p| b.union(p)));
+        }
+    }
+
+    // What the next frame may use again: a lone capture, taken now or
+    // kept, or still exact because nothing changed behind it.
+    if let [capture] = plan.captures.as_slice() {
+        let keep = match repaint.modes[0] {
+            CaptureMode::Take => true,
+            CaptureMode::Persisted => true,
+            CaptureMode::Unneeded => keep_last,
+        };
+        if keep && let Some(point) = keys.get(plan.capture_points[0]) {
+            repaint.persisted = Some(Persisted {
+                capture: *capture,
+                samples: regions_of(0)
+                    .map(|g| plan.regions[g].sample_area())
+                    .collect(),
+                point: (*point).clone(),
+                point_index: plan.capture_points[0],
+            });
+        }
+    }
+}
+
+/// Records the composition of one frame as `plan` and `repaint` say: the
+/// background, every surface and the glass under the surfaces that have
+/// it, each only where it is repainted and not hidden.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_layers(
     renderer: &mut Renderer,
@@ -859,26 +1162,13 @@ pub fn encode_layers(
     working: Working<'_>,
     background: LinearRgba,
     quads: &[Quad<'_>],
-    glass: &[&[GlassRegion]],
+    plan: &LayerPlan,
+    repaint: &Repaint,
 ) {
-    if glass.iter().all(|g| g.is_empty()) {
-        renderer.compose.encode(
-            &renderer.gpu,
-            encoder,
-            working.view,
-            working.size,
-            background,
-            quads,
-            &mut renderer.frame_stats,
-        );
-        return;
-    }
     let high_contrast = renderer.material.high_contrast;
-    let areas: Vec<[f32; 4]> = quads.iter().map(|q| q.dst).collect();
-    let plan = plan_layers(&areas, glass, working.size, high_contrast);
-
     let device = &renderer.gpu.device;
-    if !plan.captures.is_empty()
+    let takes = repaint.modes.contains(&CaptureMode::Take);
+    if takes
         && state
             .pyramid
             .as_ref()
@@ -913,37 +1203,47 @@ pub fn encode_layers(
         }));
         state.pyramid = Some(pyramid);
     }
-    let padded = state.pyramid.as_ref().map_or(working.size, |p| p.padded);
-    let globals = Globals {
-        output_size: [working.size.0 as f32, working.size.1 as f32],
-        base_size: [working.size.0 as f32, working.size.1 as f32],
-        pyramid_size: [padded.0 as f32, padded.1 as f32],
-        _pad: [0.0; 2],
-    };
-    renderer.compose.upload(&renderer.gpu, working.size, quads);
     renderer
-        .material
-        .upload(&renderer.gpu, globals, &plan.regions);
+        .compose
+        .upload(&renderer.gpu, working.size, background, quads);
+    if !plan.regions.is_empty() {
+        let padded = state.pyramid.as_ref().map_or(working.size, |p| p.padded);
+        let globals = Globals {
+            output_size: [working.size.0 as f32, working.size.1 as f32],
+            base_size: [working.size.0 as f32, working.size.1 as f32],
+            pyramid_size: [padded.0 as f32, padded.1 as f32],
+            _pad: [0.0; 2],
+        };
+        renderer
+            .material
+            .upload(&renderer.gpu, globals, &plan.regions);
+    }
 
-    let mut cleared = false;
+    let mut filled = false;
     let mut stats = renderer.material.stats;
-    stats.frames += 1;
+    if !plan.regions.is_empty() {
+        stats.frames += 1;
+    }
     for step in &plan.steps {
         match step {
             PlanStep::Compose(range) => {
-                let clear = (!cleared).then_some(background);
-                cleared = true;
+                let fill: &[Rect] = if filled { &[] } else { &repaint.fill };
+                filled = true;
                 renderer.compose.draw(
                     encoder,
                     working.view,
                     working.size,
-                    clear,
+                    fill,
                     range.clone(),
                     quads,
+                    &repaint.quads,
                     &mut renderer.frame_stats,
                 );
             }
             PlanStep::Capture(c) => {
+                if repaint.modes[*c] != CaptureMode::Take {
+                    continue;
+                }
                 let pyramid = state.pyramid.as_ref().expect("allocated above");
                 stats.captures += 1;
                 stats.blur_passes += u64::from(renderer.backdrop.encode_capture(
@@ -955,34 +1255,33 @@ pub fn encode_layers(
                 ));
             }
             PlanStep::Glass(range) => {
-                let count = u64::from(range.end - range.start);
-                if high_contrast {
-                    stats.fills += count;
-                    renderer.material.draw(
-                        encoder,
-                        working.view,
-                        &renderer.material.fill_group,
-                        true,
-                        range.clone(),
-                        &plan.regions,
-                        &mut renderer.frame_stats,
-                    );
+                let (fill, group) = if high_contrast {
+                    (true, &renderer.material.fill_group)
                 } else if let Some(group) = &state.bind_group {
-                    stats.glass_regions += count;
-                    renderer.material.draw(
-                        encoder,
-                        working.view,
-                        group,
-                        false,
-                        range.clone(),
-                        &plan.regions,
-                        &mut renderer.frame_stats,
-                    );
+                    (false, group)
+                } else {
+                    continue;
+                };
+                let drawn = renderer.material.draw(
+                    encoder,
+                    working.view,
+                    group,
+                    fill,
+                    range.clone(),
+                    &plan.regions,
+                    &repaint.glass,
+                    &mut renderer.frame_stats,
+                );
+                if high_contrast {
+                    stats.fills += drawn;
+                } else {
+                    stats.glass_regions += drawn;
                 }
             }
         }
     }
     renderer.material.stats = stats;
+    state.persisted = repaint.persisted.clone();
 }
 
 #[cfg(test)]

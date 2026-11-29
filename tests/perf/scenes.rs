@@ -332,7 +332,7 @@ impl Scene {
         change: Change,
     ) -> Self {
         let mut c = Compositor::start_with(name, |o| {
-            o.outputs = limen::output::spec::parse_list(outputs).expect("output specs");
+            o.outputs = limen::output::spec::parse_list(&with_refresh(outputs)).expect("output specs");
             o.manual_clock = true;
             configure(o);
         });
@@ -455,6 +455,27 @@ impl Scene {
         self.change();
         self.advance();
     }
+}
+
+/// The outputs' refresh rate, `LIMEN_BENCH_HZ` (1000 by default): how often a
+/// scene may draw. Measured frames follow each other as fast as the outputs
+/// take them, so a high rate keeps the GPU busy and its clock steady.
+fn with_refresh(outputs: &str) -> String {
+    let hz: u32 = std::env::var("LIMEN_BENCH_HZ")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1000);
+    outputs
+        .split(',')
+        .map(|spec| {
+            if spec.contains(":hz=") {
+                spec.to_string()
+            } else {
+                format!("{spec}:hz={hz}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// The output's logical size for a `WxH` spec at scale 1.
@@ -768,20 +789,27 @@ pub fn overview(name: &str, outputs: &str) -> Scene {
 
 /// Two outputs side by side, each with its wallpaper and glass bar; the
 /// terminal's cursor blinks on the first.
-pub fn two_outputs(name: &str) -> Scene {
-    let outputs = "2560x1440+0+0,1920x1080+2560+0";
-    let one = (2560, 1440);
-    let two = (1920, 1080);
-    let term = (160, BAR + 10, 1440 / CELL.0 * CELL.0, 864 / CELL.1 * CELL.1);
+pub fn two_outputs(name: &str, one: (i32, i32), two: (i32, i32)) -> Scene {
+    let outputs = format!("{}x{}+0+0,{}x{}+{}+0", one.0, one.1, two.0, two.1, one.0);
+    let outputs = outputs.as_str();
+    let x2 = one.0;
+    let term = (
+        one.0 / 16,
+        BAR + 10,
+        (one.0 * 9 / 16) / CELL.0 * CELL.0,
+        (one.1 * 6 / 10) / CELL.1 * CELL.1,
+    );
     let cursor = (2, 0);
     let rect = (cursor.0 * CELL.0, cursor.1 * CELL.1, CELL.0, CELL.1);
     let setup: Setup = Box::new(move |wm, qh, o| {
         let wp = buffer(wm, qh, one, true, wallpaper(one));
         panel(wm, qh, o, "wallpaper1", (0, 0), one, vec![wp], &[], true);
         let wp = buffer(wm, qh, two, true, wallpaper(two));
-        panel(wm, qh, o, "wallpaper2", (2560, 0), two, vec![wp], &[], true);
-        document_panel(wm, qh, o, "doc1", (1200, 300, 1000, 800), 1, true);
-        document_panel(wm, qh, o, "doc2", (2700, 200, 1200, 700), 2, true);
+        panel(wm, qh, o, "wallpaper2", (x2, 0), two, vec![wp], &[], true);
+        let doc1 = (one.0 / 2, one.1 / 5, one.0 * 4 / 10, one.1 / 2);
+        document_panel(wm, qh, o, "doc1", doc1, 1, true);
+        let doc2 = (x2 + two.0 / 10, two.1 / 6, two.0 * 6 / 10, two.1 * 6 / 10);
+        document_panel(wm, qh, o, "doc2", doc2, 2, true);
         let tsize = (term.2, term.3);
         let a = buffer(wm, qh, tsize, true, terminal(None));
         let b = buffer(wm, qh, tsize, true, terminal(Some(cursor)));
@@ -814,7 +842,7 @@ pub fn two_outputs(name: &str) -> Scene {
             qh,
             o,
             "bar2",
-            (2560, 0),
+            (x2, 0),
             (two.0, BAR),
             vec![bar],
             &[bar_glass(two.0)],

@@ -869,40 +869,27 @@ impl DrmBackend {
         }
     }
 
-    /// The cursor moved from `from` to `to` (global logical coordinates):
-    /// the outputs that showed it or show it now draw their next frame in
-    /// full.
-    fn cursor_moved(&mut self, from: [f64; 2], to: [f64; 2]) {
-        for o in &mut self.outputs {
-            let area = crate::output::logical_area(&o.output);
-            if [from, to]
-                .iter()
-                .any(|p| crate::output::contains(area, (p[0], p[1]).into()))
-            {
-                o.render_state.reset_damage();
-            }
-        }
-    }
-
     pub fn frame_parts(
         &mut self,
         output: &Output,
     ) -> Option<(RenderTarget<'_>, &mut OutputRenderState)> {
         let o = self.outputs.iter_mut().find(|o| &o.output == output)?;
-        let drawing = o
-            .surface
-            .as_ref()
-            .and_then(|s| s.drawing.map(|d| &s.swapchain.buffer(d).image));
-        if let Some(image) = drawing {
+        let drawing = o.surface.as_ref().and_then(|s| {
+            s.drawing
+                .map(|d| (&s.swapchain.buffer(d).image, s.swapchain.age(d)))
+        });
+        if let Some((image, age)) = drawing {
             return Some((
                 RenderTarget {
                     view: &image.view,
+                    texture: Some(&image.texture),
                     format: image.format.wgpu,
                     size: image.dmabuf.size,
                     encoding: OutputEncoding {
                         transfer: Transfer::Srgb,
                         swap_rb: image.format.swap_rb,
                     },
+                    age: age.min(u64::from(u32::MAX)) as u32,
                 },
                 &mut o.render_state,
             ));
@@ -939,9 +926,11 @@ impl DrmBackend {
         Some((
             RenderTarget {
                 view,
+                texture: Some(texture),
                 format: texture.format(),
                 size,
                 encoding: OutputEncoding::default(),
+                age: 0,
             },
             &mut o.render_state,
         ))
@@ -2135,7 +2124,8 @@ fn input_event(state: &mut Limen, event: RawInput<LibinputInputBackend>) {
             // The seat moves the pointer (relative motion for clients,
             // pointer constraints: `protocol::pointer_ext`) and keeps it
             // in the layout.
-            let before = state.input.pointer;
+            // The cursor is a quad of the frame: where it was and where it
+            // is are damage like any surface's.
             state.inject(InputEvent::PointerRelative {
                 dx,
                 dy,
@@ -2143,10 +2133,7 @@ fn input_event(state: &mut Limen, event: RawInput<LibinputInputBackend>) {
                 dy_unaccel,
             });
             let pointer = state.input.pointer;
-            with_drm(state, |b| {
-                b.pointer = pointer;
-                b.cursor_moved(before, pointer);
-            });
+            with_drm(state, |b| b.pointer = pointer);
         }
         Translated::TouchAt { down, slot, x, y } => {
             // A touch screen is the primary output.
@@ -2164,10 +2151,8 @@ fn input_event(state: &mut Limen, event: RawInput<LibinputInputBackend>) {
             let at =
                 input::move_pointer([area.0 + x * area.2, area.1 + y * area.3], (0.0, 0.0), area);
             let inside = state.scene.nearest_in_layout((at[0], at[1]).into());
-            let before = state.input.pointer;
             let pos = with_drm(state, |b| {
                 b.pointer = [inside.x, inside.y];
-                b.cursor_moved(before, b.pointer);
                 b.pointer
             });
             if let Some([x, y]) = pos {

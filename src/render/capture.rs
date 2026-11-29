@@ -119,7 +119,8 @@ pub fn read_rgba_texture(gpu: &GpuDevice, texture: &wgpu::Texture) -> anyhow::Re
     })
 }
 
-/// The rows of a texture with 4-byte texels, as copied out of the GPU.
+/// The rows of a texture with 4- or 8-byte texels, as copied out of the
+/// GPU.
 #[derive(Debug, Clone)]
 pub struct TextureRows {
     pub data: Vec<u8>,
@@ -127,16 +128,18 @@ pub struct TextureRows {
     pub stride: usize,
 }
 
-/// Copies a texture with 4-byte texels (`COPY_SRC` usage) into memory.
-/// Blocks until the GPU is done, at most [`GPU_WAIT`]; fails after that.
+/// Copies a texture with 4- or 8-byte texels (`COPY_SRC` usage) into
+/// memory. Blocks until the GPU is done, at most [`GPU_WAIT`]; fails after
+/// that.
 pub fn read_texture_rows(gpu: &GpuDevice, texture: &wgpu::Texture) -> anyhow::Result<TextureRows> {
+    let texel = texture.format().block_copy_size(None);
     anyhow::ensure!(
-        texture.format().block_copy_size(None) == Some(4),
+        matches!(texel, Some(4 | 8)),
         "cannot read back a {:?} texture",
         texture.format()
     );
     let (width, height) = (texture.width(), texture.height());
-    let row_bytes = width * 4;
+    let row_bytes = width * texel.unwrap();
     let padded_row =
         row_bytes.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
 

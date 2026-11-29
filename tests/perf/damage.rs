@@ -1,0 +1,124 @@
+//! The benchmark's scenes, small, with the damage check on: every frame is
+//! also rendered in full and compared byte for byte (`render::verify`), and
+//! what a frame repaints is measured against a full repaint.
+
+use limen::render::profile::FrameStats;
+
+use crate::scenes::{self, Change, Scene};
+
+/// Runs `frames` frames of the scene with the damage check on; returns the
+/// work of those frames.
+fn checked(scene: &mut Scene, frames: u32) -> FrameStats {
+    scene.c.state.renderer.verify_damage = true;
+    let verified = scene.c.state.renderer.verified_frames;
+    let rendered = scene.c.state.stats.rendered;
+    let before = scene.c.state.renderer.stats();
+    for _ in 0..frames {
+        scene.frame();
+    }
+    let stats = scene.c.state.renderer.stats().since(&before);
+    let rendered = scene.c.state.stats.rendered - rendered;
+    assert_eq!(
+        scene.c.state.renderer.verified_frames - verified,
+        rendered,
+        "every rendered frame was checked"
+    );
+    if !matches!(scene.change, Change::None) {
+        // A spring's retarget may take a frame to reach the scene.
+        assert!(
+            rendered + 2 >= u64::from(frames),
+            "{rendered} frames rendered"
+        );
+    }
+    stats
+}
+
+/// What one frame of the scene costs when painted in full.
+fn full_frame(scene: &mut Scene) -> FrameStats {
+    scene.c.state.renderer.verify_damage = false;
+    scene.c.state.backend.reset_damage();
+    let before = scene.c.state.renderer.stats();
+    scene.frame();
+    scene.c.state.renderer.stats().since(&before)
+}
+
+const SIZE: &str = "1280x720";
+
+#[test]
+fn a_blinking_cursor_repaints_its_cell() {
+    let mut scene = scenes::desktop("damage-blink", SIZE, false, true);
+    let full = full_frame(&mut scene);
+    let stats = checked(&mut scene, 8);
+    // Each frame: the cell (and a texel of filtering around it), not the
+    // output.
+    let per_frame = stats.pixels / stats.frames.max(1);
+    assert!(
+        per_frame * 100 < full.pixels,
+        "{per_frame} pixels a frame, {} in full",
+        full.pixels
+    );
+}
+
+#[test]
+fn a_blinking_cursor_under_a_glass_bar() {
+    let mut scene = scenes::desktop("damage-blink-bar", SIZE, true, true);
+    let full = full_frame(&mut scene);
+    let stats = checked(&mut scene, 8);
+    // The cell is within reach of the bar's blur: the bar's capture is
+    // taken again (its copy area repainted), the rest of the output not.
+    let per_frame = stats.pixels / stats.frames.max(1);
+    assert!(
+        per_frame < full.pixels,
+        "{per_frame} pixels a frame, {} in full",
+        full.pixels
+    );
+}
+
+#[test]
+fn a_window_moving_under_a_spring() {
+    let mut scene = scenes::spring("damage-spring", SIZE);
+    checked(&mut scene, 30);
+}
+
+#[test]
+fn a_video_like_surface() {
+    let mut scene = scenes::video("damage-video", SIZE);
+    checked(&mut scene, 6);
+}
+
+#[test]
+fn windows_with_glass_frames() {
+    let mut scene = scenes::glass_frames("damage-frames", SIZE);
+    checked(&mut scene, 30);
+}
+
+#[test]
+fn an_overview_of_views() {
+    let mut scene = scenes::overview("damage-overview", SIZE);
+    checked(&mut scene, 30);
+}
+
+#[test]
+fn two_outputs_one_of_them_changing() {
+    let mut scene = scenes::two_outputs("damage-two", (1280, 720), (960, 540));
+    let unchanged = scene.c.state.stats.unchanged;
+    checked(&mut scene, 8);
+    // The second output found nothing to do every time.
+    assert!(scene.c.state.stats.unchanged - unchanged >= 8);
+}
+
+#[test]
+fn an_idle_desktop_renders_nothing() {
+    let mut scene = scenes::desktop("damage-idle", SIZE, true, false);
+    let rendered = scene.c.state.stats.rendered;
+    let before = scene.c.state.renderer.stats();
+    for output in scene.c.state.backend.outputs() {
+        scene.c.state.output_due(&output);
+    }
+    scene.c.run_for(std::time::Duration::from_millis(300));
+    assert_eq!(scene.c.state.stats.rendered, rendered);
+    assert_eq!(
+        scene.c.state.renderer.stats().since(&before),
+        FrameStats::default()
+    );
+}
