@@ -44,11 +44,21 @@
 //!
 //! # Without a window manager
 //!
-//! Before any window manager has placed a window, windows are not shown
-//! (unless `--fallback-placement`). When the window manager goes away,
-//! windows keep their place, stacking and focus, everything held is
-//! released, and a window manager that binds later is told the whole state
-//! in its first update.
+//! New windows that appear while no window manager is bound are handled by
+//! limen's fallback policy, which is not to show them until a window
+//! manager places them (or, with `--fallback-placement`, to put them into
+//! columns). When the window manager goes away, windows keep their place,
+//! stacking and focus, everything held is released, and a window manager
+//! that binds later is told the whole state in its first update: windows in
+//! stacking order, what is kept of each placed window's node
+//! (`current_node`, `current_clip`) and the focused window
+//! (`focused_window`).
+//!
+//! # Objects the window manager destroys early
+//!
+//! A window, output, seat or layer object the window manager destroys
+//! before limen said it is gone is not announced again to that window
+//! manager: its entry stays, marked closed, until the thing itself is gone.
 
 mod objects;
 
@@ -89,9 +99,9 @@ use smithay::{
 
 use crate::{
     Limen,
-    input::{keyboard::KeyBindingSpec, pointer::PointerBindingSpec},
+    input::{FocusTarget, keyboard::KeyBindingSpec, pointer::PointerBindingSpec},
     scene::{
-        NodeId,
+        NodeId, Placement,
         transaction::{Applied, Transaction},
     },
     state::ClientState,
@@ -148,6 +158,7 @@ pub(crate) struct WindowReport {
     size_hints: [i32; 4],
     dimensions: Option<(i32, i32)>,
     decoration_hint: u32,
+    urgent: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -168,8 +179,22 @@ pub(crate) struct WindowEntry {
     id: NodeId,
     object: LimenWindowV1,
     reported: Option<WindowReport>,
+    /// `closed` was sent, or the window manager destroyed the object first;
+    /// either way nothing more is sent and requests are ignored.
     closed: bool,
     node: Option<LimenNodeV1>,
+}
+
+/// What a previous window manager (or the fallback placement) left of a
+/// placed window's node: told to a new window manager with the window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CurrentNode {
+    position: [i32; 2],
+    size: [i32; 2],
+    scale: f64,
+    opacity: f64,
+    shown: bool,
+    clip: Option<[f64; 8]>,
 }
 
 pub(crate) struct LayerEntry {
@@ -206,7 +231,8 @@ pub(crate) struct PointerBinding {
 pub(crate) enum OneShot {
     KeyPressed(u64),
     KeyReleased(u64),
-    PointerPressed(u64),
+    /// A pointer binding, the window under the pointer and where it was.
+    PointerPressed(u64, Option<NodeId>, [f64; 2]),
     PointerReleased(u64),
     DirectStarted(NodeId, [f64; 2]),
     WindowRequest(NodeId, WindowRequest),
@@ -225,6 +251,8 @@ pub enum WindowRequest {
     Fullscreen,
     ExitFullscreen,
     Minimize,
+    /// With a token limen accepted (xdg-activation).
+    Activate,
 }
 
 /// A surface whose next commit is applied with the current update.
@@ -267,6 +295,11 @@ pub struct WmSession {
     syncs: Vec<SyncRequest>,
     unresponsive_timer: Option<RegistrationToken>,
     next_binding: u64,
+    /// `set_pointer_tracking(windows)` is in effect.
+    pointer_tracking: bool,
+    /// The window last reported with `pointer_window` (`None`: nothing
+    /// reported since tracking was switched on).
+    reported_pointer_window: Option<Option<NodeId>>,
 }
 
 impl WmSession {
@@ -416,6 +449,8 @@ impl GlobalDispatch<LimenWindowManagerV1, ()> for Limen {
             syncs: Vec::new(),
             unresponsive_timer: None,
             next_binding: 1,
+            pointer_tracking: false,
+            reported_pointer_window: None,
         });
     }
 
@@ -814,8 +849,13 @@ impl Limen {
         self.wm_queue(OneShot::KeyReleased(id));
     }
 
-    pub(crate) fn wm_pointer_binding_pressed(&mut self, id: u64) {
-        self.wm_queue(OneShot::PointerPressed(id));
+    pub(crate) fn wm_pointer_binding_pressed(
+        &mut self,
+        id: u64,
+        window: Option<NodeId>,
+        at: [f64; 2],
+    ) {
+        self.wm_queue(OneShot::PointerPressed(id, window, at));
     }
 
     pub(crate) fn wm_pointer_binding_released(&mut self, id: u64) {
@@ -999,6 +1039,32 @@ impl Limen {
         if let Some(active) = applied.pointer_op {
             self.set_pointer_op(active);
         }
+        if let Some(on) = applied.pointer_tracking
+            && let Some(session) = &mut self.wm.session
+            && session.pointer_tracking != on
+        {
+            session.pointer_tracking = on;
+            // Switched on: the window under the pointer is reported anew.
+            session.reported_pointer_window = None;
+        }
+    }
+
+    /// The window under the pointer as the window manager may be told it:
+    /// one it has a live object for. `None` while tracking is off or a
+    /// pointer operation runs (nothing to report then).
+    fn trackable_pointer_window(&self) -> Option<Option<NodeId>> {
+        let session = self.wm.session.as_ref()?;
+        // While locked the pointer is the lock's: nothing is reported.
+        if !session.pointer_tracking
+            || self.input.pointer_op.is_some()
+            || self.scene.lock.is_locked()
+        {
+            return None;
+        }
+        let window = self
+            .window_under_pointer()
+            .filter(|id| session.window(*id).is_some_and(|w| !w.closed));
+        Some(window)
     }
 
     // Reporting.
@@ -1021,6 +1087,7 @@ impl Limen {
             size_hints: [min.w, min.h, max.w, max.h],
             dimensions: node.latest_size.map(|s| (s.w, s.h)),
             decoration_hint: node.decoration_hint,
+            urgent: node.urgent,
         })
     }
 
@@ -1052,13 +1119,50 @@ impl Limen {
         })
     }
 
-    /// Windows the window manager may be told about.
+    /// Windows the window manager may be told about, in the order they are
+    /// announced: placed windows in stacking order, bottom to top, then the
+    /// windows never placed, in the order they appeared.
     fn announceable_windows(&self) -> Vec<NodeId> {
-        self.scene
+        let stacking = self.scene.stacking();
+        let mut windows: Vec<(bool, usize, NodeId)> = self
+            .scene
             .toplevels()
-            .filter(|n| n.initial_commit && n.toplevel().alive())
-            .map(|n| n.id)
-            .collect()
+            .enumerate()
+            .filter(|(_, n)| n.initial_commit && n.toplevel().alive())
+            .map(|(created, n)| {
+                let placed = n.placement != Placement::None;
+                let order = if placed {
+                    stacking
+                        .iter()
+                        .position(|s| *s == n.id)
+                        .unwrap_or(usize::MAX)
+                } else {
+                    created
+                };
+                (!placed, order, n.id)
+            })
+            .collect();
+        windows.sort();
+        windows.into_iter().map(|(_, _, id)| id).collect()
+    }
+
+    /// What is kept of a placed window's node, for a window manager that
+    /// takes it over; `None` for a window never placed.
+    fn current_node(&self, id: NodeId) -> Option<CurrentNode> {
+        let node = self.scene.node(id)?;
+        if node.placement == Placement::None {
+            return None;
+        }
+        let props = &node.props;
+        let [x, y] = props.position.target();
+        Some(CurrentNode {
+            position: [x.round() as i32, y.round() as i32],
+            size: props.explicit_size,
+            scale: props.scale.target()[0],
+            opacity: props.opacity.target()[0],
+            shown: !props.hidden,
+            clip: props.clip_enabled.then(|| props.clip.target()),
+        })
     }
 
     fn announceable_layers(&self) -> Vec<NodeId> {
@@ -1074,11 +1178,18 @@ impl Limen {
         let Some(session) = &self.wm.session else {
             return false;
         };
-        if session
-            .output
-            .as_ref()
-            .is_none_or(|(_, r)| r.as_ref() != Some(&self.output_report()))
-            || session.seat.is_none()
+        if let Some(window) = self.trackable_pointer_window()
+            && session.reported_pointer_window != Some(window)
+        {
+            return true;
+        }
+        let output_changed = !session.output_destroyed
+            && session
+                .output
+                .as_ref()
+                .is_none_or(|(_, r)| r.as_ref() != Some(&self.output_report()));
+        if output_changed
+            || (session.seat.is_none() && !session.seat_destroyed)
             || self.wm_lock_report_due()
         {
             return true;
@@ -1115,18 +1226,30 @@ impl Limen {
         let dh = self.display_handle.clone();
         let output_report = self.output_report();
         let output_global = self.backend.output_global().and_then(global_name);
+        let output_name = self.backend.output().name();
+        let [output_make, output_model, output_serial] = self.backend.output_identity();
         let seat_global = self.seat.global().as_ref().and_then(global_name);
         let windows = self.announceable_windows();
-        let window_reports: Vec<(NodeId, Option<WindowReport>, String)> = windows
-            .iter()
-            .map(|id| {
-                (
-                    *id,
-                    self.window_report(*id),
-                    self.scene.node(*id).unwrap().identifier.clone(),
-                )
-            })
-            .collect();
+        let window_reports: Vec<(NodeId, Option<WindowReport>, String, Option<CurrentNode>)> =
+            windows
+                .iter()
+                .map(|id| {
+                    (
+                        *id,
+                        self.window_report(*id),
+                        self.scene.node(*id).unwrap().identifier.clone(),
+                        self.current_node(*id),
+                    )
+                })
+                .collect();
+        let focused = match self.input.wm_focus {
+            FocusTarget::Window(id) => Some(id),
+            _ => None,
+        };
+        let under_pointer = self.window_under_pointer();
+        // Paused during a pointer operation, and while locked (the pointer
+        // is the lock's).
+        let tracking_paused = self.input.pointer_op.is_some() || self.scene.lock.is_locked();
         let layers = self.announceable_layers();
         let layer_reports: Vec<(NodeId, Option<LayerReport>, String)> = layers
             .iter()
@@ -1177,6 +1300,8 @@ impl Limen {
             if let Some(name) = output_global {
                 object.wl_output(name);
             }
+            object.name(output_name);
+            object.identity(output_make, output_model, output_serial);
             session.output = Some((object, None));
         }
         let (output_destroyed, seat_destroyed) = (session.output_destroyed, session.seat_destroyed);
@@ -1200,7 +1325,8 @@ impl Limen {
             *reported = Some(output_report);
         }
 
-        // Seat.
+        // Seat. A new one is told the focused window after the windows.
+        let mut new_seat = None;
         if session.seat.is_none()
             && !session.seat_destroyed
             && let Ok(object) = client.create_resource::<LimenSeatV1, objects::ObjectData, Limen>(
@@ -1213,6 +1339,7 @@ impl Limen {
             if let Some(name) = seat_global {
                 object.wl_seat(name);
             }
+            new_seat = Some(object.clone());
             session.seat = Some(object);
         }
         if let Some(seat) = session.seat.as_ref().filter(|_| !seat_destroyed) {
@@ -1225,15 +1352,18 @@ impl Limen {
         }
 
         // Windows: closed ones, then new ones and changes. Entries of
-        // windows that are gone and that the window manager can no longer
-        // hear about are dropped.
+        // windows the window manager destroyed early are dropped once the
+        // window is gone too.
         for entry in session.windows.iter_mut().filter(|w| !w.closed) {
             if !windows.contains(&entry.id) {
                 entry.object.closed();
                 entry.closed = true;
             }
         }
-        for (id, report, identifier) in &window_reports {
+        session
+            .windows
+            .retain(|w| !w.closed || w.object.is_alive() || windows.contains(&w.id));
+        for (id, report, identifier, current) in &window_reports {
             if report.is_none() {
                 continue;
             }
@@ -1249,6 +1379,23 @@ impl Limen {
                 };
                 manager.window(&object);
                 object.identifier(identifier.clone());
+                if let Some(c) = current {
+                    let [x, y] = c.position;
+                    let [w, h] = c.size;
+                    object.current_node(x, y, w, h, c.scale, c.opacity, u32::from(c.shown));
+                    if let Some([cx, cy, cw, ch, r0, r1, r2, r3]) = c.clip {
+                        object.current_clip(
+                            cx.round() as i32,
+                            cy.round() as i32,
+                            cw.round() as i32,
+                            ch.round() as i32,
+                            r0,
+                            r1,
+                            r2,
+                            r3,
+                        );
+                    }
+                }
                 session.windows.push(WindowEntry {
                     id: *id,
                     object,
@@ -1266,7 +1413,7 @@ impl Limen {
             .filter(|w| !w.closed)
             .map(|w| (w.id, w.object.clone()))
             .collect();
-        for (id, report, _) in &window_reports {
+        for (id, report, _, _) in &window_reports {
             let Some(report) = report else { continue };
             let Some(entry) = session.window_mut(*id).filter(|w| !w.closed) else {
                 continue;
@@ -1305,7 +1452,35 @@ impl Limen {
                     _ => DecorationHint::OnlyClient,
                 });
             }
+            if old.urgent != report.urgent {
+                object.urgent(u32::from(report.urgent));
+            }
             entry.reported = Some(report.clone());
+        }
+
+        // A new seat learns the focused window, now that windows exist.
+        if let Some(seat) = new_seat {
+            let window = focused
+                .and_then(|id| session.window(id))
+                .filter(|w| !w.closed)
+                .map(|w| w.object.clone());
+            seat.focused_window(window.as_ref());
+        }
+
+        // The window under the pointer, while it is tracked: after the
+        // windows, so a new one has its object.
+        if session.pointer_tracking && !tracking_paused {
+            let window = under_pointer
+                .and_then(|id| session.window(id))
+                .filter(|w| !w.closed)
+                .map(|w| (w.id, w.object.clone()));
+            let id = window.as_ref().map(|(id, _)| *id);
+            if session.reported_pointer_window != Some(id) {
+                if let Some(seat) = session.seat.as_ref().filter(|_| !seat_destroyed) {
+                    seat.pointer_window(window.as_ref().map(|(_, o)| o));
+                }
+                session.reported_pointer_window = Some(id);
+            }
         }
 
         // Layers.
@@ -1315,7 +1490,11 @@ impl Limen {
                 entry.closed = true;
             }
         }
-        let output_object = session.output.as_ref().map(|(o, _)| o.clone());
+        let output_object = session
+            .output
+            .as_ref()
+            .filter(|_| !output_destroyed)
+            .map(|(o, _)| o.clone());
         for (id, report, namespace) in &layer_reports {
             let Some(report) = report else { continue };
             if !session.layers.iter().any(|l| l.id == *id) {
@@ -1385,9 +1564,13 @@ impl Limen {
                         b.object.released();
                     }
                 }
-                OneShot::PointerPressed(id) => {
+                OneShot::PointerPressed(id, window, [x, y]) => {
+                    let window = window
+                        .and_then(|w| session.window(w))
+                        .filter(|w| !w.closed)
+                        .map(|w| w.object.clone());
                     if let Some(b) = session.pointer_bindings.iter().find(|b| b.id == id) {
-                        b.object.pressed();
+                        b.object.pressed(window.as_ref(), x, y);
                     }
                 }
                 OneShot::PointerReleased(id) => {
@@ -1433,6 +1616,9 @@ impl Limen {
                         }
                         WindowRequest::ExitFullscreen => object.exit_fullscreen_requested(),
                         WindowRequest::Minimize => object.minimize_requested(),
+                        WindowRequest::Activate => object.activation_requested(
+                            session.seat.as_ref().filter(|_| !session.seat_destroyed),
+                        ),
                     }
                 }
                 OneShot::WindowInteraction(id) => {

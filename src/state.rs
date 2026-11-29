@@ -36,6 +36,7 @@ use smithay::{
             xdg::{XdgShellState, decoration::XdgDecorationState},
         },
         shm::ShmState,
+        xdg_activation::XdgActivationState,
     },
 };
 
@@ -203,6 +204,7 @@ pub struct Limen {
     pub seat: Seat<Limen>,
     pub popups: PopupManager,
     pub layer_shell_state: WlrLayerShellState,
+    pub activation_state: XdgActivationState,
     pub wm: WmState,
     /// `ext-session-lock-v1` (`protocol::lock`); the scene's side is
     /// `scene.lock`.
@@ -343,6 +345,7 @@ impl Limen {
         let xdg_decoration_state = XdgDecorationState::new::<Self>(&dh);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&dh);
         let layer_shell_state = WlrLayerShellState::new::<Self>(&dh);
+        let activation_state = XdgActivationState::new::<Self>(&dh);
         let wm = WmState::new(&dh, options.hold_timeouts);
         let presentation_state = PresentationState::new::<Self>(&dh, clock.id() as u32);
         let mut seat_state = SeatState::new();
@@ -380,6 +383,7 @@ impl Limen {
             dmabuf: DmabufGlobals::default(),
             retire_timer: None,
             layer_shell_state,
+            activation_state,
             wm,
             session_lock,
             idle,

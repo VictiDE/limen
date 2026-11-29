@@ -220,6 +220,9 @@ pub struct ToplevelNode {
     /// Who draws decorations, as the window manager last said
     /// (`limen_window_v1.decoration_mode`).
     pub decoration_mode: Option<u32>,
+    /// The window asks for attention: it asked to be activated without a
+    /// token limen accepts, and has not had keyboard focus since.
+    pub urgent: bool,
     /// Decorations, in creation order.
     pub decorations: Vec<Decoration>,
 }
