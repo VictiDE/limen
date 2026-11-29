@@ -55,6 +55,8 @@ No `*Srgb` swapchain format is used while a plain one exists, so the hardware ne
 
 Present mode: Mailbox, else Immediate, else FIFO. limen paces itself on the host's frame callbacks, so presenting never needs to wait for the host and the event loop never blocks in the driver.
 
+Waits for the GPU are bounded (`GPU_WAIT`, 10 s): the shm path's copy and its map callback; acquiring a swapchain image (wgpu's one-second timeout, then a retry). Making the swapchain again (a new size, an outdated or lost swapchain) and dropping it make wgpu-hal call `vkDeviceWaitIdle`, which has no bound, so limen waits for the GPU itself first: on a timeout it keeps the old swapchain and tries again with the next frame, and at exit it leaks the swapchain. Device creation gives up after 60 s. Submissions and the present hold the device's submission lock (`GpuDevice::submission_lock`).
+
 A third path, dmabufs from exported Vulkan images as the DRM backend allocates them (`drm/alloc.rs`) attached through the host's `zwp_linux_dmabuf_v1`, would avoid the copy of the shm path on a GPU whose WSI is unusable; it was not needed on any driver tried and is not written.
 
 ### Frame clock
