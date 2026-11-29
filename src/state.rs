@@ -708,7 +708,11 @@ impl Limen {
                         nodes,
                     });
                 }
-                tracing::trace!(output = output.name(), surfaces = surfaces.len(), "frame rendered");
+                tracing::trace!(
+                    output = output.name(),
+                    surfaces = surfaces.len(),
+                    "frame rendered"
+                );
                 self.backend
                     .frame_submitted(output, feedback, frame_time, refresh);
                 self.lock_record_frame(output, locked);
@@ -744,13 +748,17 @@ impl Limen {
                 primary_output.clone()
             };
             let send = shown && on.as_ref() == Some(output);
-            node.window.send_frame(output, frame_time, throttle, |_, _| {
-                send.then(|| output.clone())
-            });
+            node.window
+                .send_frame(output, frame_time, throttle, |_, _| {
+                    send.then(|| output.clone())
+                });
         }
         let mut others: Vec<(WlSurface, Option<Output>)> = Vec::new();
         others.extend(self.scene.shells().map(|s| {
-            let on = self.scene.output_for_rect(shell_rect(&self.scene, s)).cloned();
+            let on = self
+                .scene
+                .output_for_rect(shell_rect(&self.scene, s))
+                .cloned();
             (s.surface.clone(), on)
         }));
         others.extend(

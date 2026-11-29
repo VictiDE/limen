@@ -387,7 +387,10 @@ impl HeadlessBackend {
             return Ok(false);
         };
         let (size, refresh_mhz) = match request {
-            ModeRequest::Preferred => (o.spec.size, o.spec.refresh_mhz.unwrap_or(DEFAULT_REFRESH_MHZ)),
+            ModeRequest::Preferred => (
+                o.spec.size,
+                o.spec.refresh_mhz.unwrap_or(DEFAULT_REFRESH_MHZ),
+            ),
             ModeRequest::Size {
                 width,
                 height,
@@ -467,7 +470,11 @@ impl HeadlessBackend {
 
 /// Gives an output its global while it is plugged in and enabled, and
 /// takes it away (with its timer) otherwise.
-fn sync_global(o: &mut HeadlessOutput, display: &DisplayHandle, handle: &LoopHandle<'static, Limen>) {
+fn sync_global(
+    o: &mut HeadlessOutput,
+    display: &DisplayHandle,
+    handle: &LoopHandle<'static, Limen>,
+) {
     let active = o.connected && o.enabled;
     if active && o.global.is_none() {
         o.global = Some(o.output.create_global::<Limen>(display));

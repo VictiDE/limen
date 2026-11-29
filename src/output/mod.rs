@@ -82,7 +82,10 @@ pub fn contains(rect: Rectangle<i32, Logical>, point: Point<f64, Logical>) -> bo
 
 /// The point of `rect` nearest to `point` (inside it: within the last
 /// pixel of each edge).
-pub fn nearest_in(rect: Rectangle<i32, Logical>, point: Point<f64, Logical>) -> Point<f64, Logical> {
+pub fn nearest_in(
+    rect: Rectangle<i32, Logical>,
+    point: Point<f64, Logical>,
+) -> Point<f64, Logical> {
     let clamp = |v: f64, lo: i32, len: i32| {
         v.clamp(
             f64::from(lo),
@@ -169,7 +172,11 @@ pub fn transform_index(t: Transform) -> u32 {
 /// orientation, of `target_size`) comes from in the upright working image:
 /// the inverse of the output transform. This is what the present shader
 /// computes (`present.wgsl`), kept here to be tested.
-pub fn upright_pixel(transform: Transform, target: (u32, u32), target_size: (u32, u32)) -> (u32, u32) {
+pub fn upright_pixel(
+    transform: Transform,
+    target: (u32, u32),
+    target_size: (u32, u32),
+) -> (u32, u32) {
     // Pixel centres, so that the integer result is exact.
     let p: Point<f64, Logical> = (f64::from(target.0) + 0.5, f64::from(target.1) + 0.5).into();
     let area: Size<f64, Logical> = (f64::from(target_size.0), f64::from(target_size.1)).into();
@@ -180,7 +187,11 @@ pub fn upright_pixel(transform: Transform, target: (u32, u32), target_size: (u32
 /// Where the upright pixel `upright` (of an upright frame of
 /// `upright_size`) is in the frame in the mode's orientation: the output
 /// transform applied, as the present pass applies it.
-pub fn frame_pixel(transform: Transform, upright: (u32, u32), upright_size: (u32, u32)) -> (u32, u32) {
+pub fn frame_pixel(
+    transform: Transform,
+    upright: (u32, u32),
+    upright_size: (u32, u32),
+) -> (u32, u32) {
     let p: Point<f64, Logical> = (f64::from(upright.0) + 0.5, f64::from(upright.1) + 0.5).into();
     let area: Size<f64, Logical> = (f64::from(upright_size.0), f64::from(upright_size.1)).into();
     let q = transform.transform_point_in(p, &area);

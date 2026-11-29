@@ -505,7 +505,8 @@ impl Compositor {
     /// The last frame of the output named `name`, in its mode's
     /// orientation.
     pub fn output_frame(&self, name: &str) -> RgbaImage {
-        self.watch.phase("reading an output's frame back from the GPU");
+        self.watch
+            .phase("reading an output's frame back from the GPU");
         let output = self
             .state
             .scene

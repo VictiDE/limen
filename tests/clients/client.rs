@@ -513,7 +513,9 @@ impl Dispatch<WlOutput, ()> for ClientState {
                 state.log.push(format!("output-scale {factor}"));
             }
             wl_output::Event::Name { name } => {
-                state.log.push(format!("output-name {} {name}", pid(output)));
+                state
+                    .log
+                    .push(format!("output-name {} {name}", pid(output)));
             }
             _ => {}
         }

@@ -89,7 +89,10 @@ fn surfaces_enter_and_leave_outputs_as_they_move() {
     assert!(client.state.has(&format!("surface-leave {s} output {two}")));
     assert_eq!(scale(&client), Some(120));
     assert_eq!(
-        client.state.with_prefix(&format!("surface-enter {s} output")).len(),
+        client
+            .state
+            .with_prefix(&format!("surface-enter {s} output"))
+            .len(),
         3,
         "{:?}",
         client.state.log
@@ -110,16 +113,32 @@ fn xdg_output_reports_the_layout() {
         .collect();
     client.roundtrip(&mut c).unwrap();
     let second = pid(&xdg[1]);
-    assert!(client.state.has(&format!("xdg-output {second} position 1280 0")));
-    assert!(client.state.has(&format!("xdg-output {second} size 1280 720")));
-    assert!(client.state.has(&format!("xdg-output {second} name HEADLESS-2")));
+    assert!(
+        client
+            .state
+            .has(&format!("xdg-output {second} position 1280 0"))
+    );
+    assert!(
+        client
+            .state
+            .has(&format!("xdg-output {second} size 1280 720"))
+    );
+    assert!(
+        client
+            .state
+            .has(&format!("xdg-output {second} name HEADLESS-2"))
+    );
     c.state
         .headless_reconfigure("HEADLESS-2", "1920x1080@2+0+720".parse().unwrap())
         .unwrap();
     client.pump_until(&mut c, "the new place", |s, _| {
         s.has(&format!("xdg-output {second} position 0 720"))
     });
-    assert!(client.state.has(&format!("xdg-output {second} size 960 540")));
+    assert!(
+        client
+            .state
+            .has(&format!("xdg-output {second} size 960 540"))
+    );
 }
 
 /// `wl_output` globals go with their output and come with a new one; a
@@ -148,7 +167,11 @@ fn output_globals_come_and_go() {
     client.pump_until(&mut c, "HEADLESS-1's global removed", |st, _| {
         st.has(&format!("global-remove {one_global}"))
     });
-    assert!(client.state.has(&format!("surface-leave {s} output {one_id}")));
+    assert!(
+        client
+            .state
+            .has(&format!("surface-leave {s} output {one_id}"))
+    );
     c.state
         .headless_add_output("800x600:name=HEADLESS-7".parse().unwrap())
         .unwrap();

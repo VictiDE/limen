@@ -59,7 +59,9 @@ impl std::str::FromStr for OutputSpec {
         let mut rest = &head[size_end..];
         if let Some(after) = rest.strip_prefix('@') {
             let end = after.find('+').unwrap_or(after.len());
-            let scale: f64 = after[..end].parse().map_err(|_| bad("the scale is not a number"))?;
+            let scale: f64 = after[..end]
+                .parse()
+                .map_err(|_| bad("the scale is not a number"))?;
             if !(0.25..=8.0).contains(&scale) {
                 return Err(bad("the scale is out of range (0.25 to 8)"));
             }
@@ -71,8 +73,12 @@ impl std::str::FromStr for OutputSpec {
             let (x, y) = after
                 .split_once('+')
                 .ok_or_else(|| bad("a position is +X+Y"))?;
-            let x: i32 = x.parse().map_err(|_| bad("the x position is not a number"))?;
-            let y: i32 = y.parse().map_err(|_| bad("the y position is not a number"))?;
+            let x: i32 = x
+                .parse()
+                .map_err(|_| bad("the x position is not a number"))?;
+            let y: i32 = y
+                .parse()
+                .map_err(|_| bad("the y position is not a number"))?;
             spec.position = Some((x, y));
             rest = "";
         }
@@ -136,17 +142,23 @@ mod tests {
             (s.make.as_deref(), s.model.as_deref(), s.serial.as_deref()),
             (Some("Acme"), Some("Panel"), Some("42"))
         );
-        assert_eq!(
-            "640x480@2".parse::<OutputSpec>().unwrap().scale,
-            Some(2.0)
-        );
+        assert_eq!("640x480@2".parse::<OutputSpec>().unwrap().scale, Some(2.0));
     }
 
     #[test]
     fn rejects_what_is_not_an_output() {
         for bad in [
-            "", "1280", "0x720", "1280x720@", "1280x720@0", "1280x720+5", "1280x720+a+b",
-            "1280x720:hz", "1280x720:hz=0", "1280x720:frob=1", "1280x720:transform=45",
+            "",
+            "1280",
+            "0x720",
+            "1280x720@",
+            "1280x720@0",
+            "1280x720+5",
+            "1280x720+a+b",
+            "1280x720:hz",
+            "1280x720:hz=0",
+            "1280x720:frob=1",
+            "1280x720:transform=45",
             "1280x720 junk",
         ] {
             assert!(parse_list(bad).is_err(), "{bad:?}");

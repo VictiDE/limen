@@ -84,7 +84,9 @@ fn apply(
 #[test]
 fn tools_read_and_change_the_layout() {
     let mut c = Compositor::start_with("output-management", |o| {
-        o.outputs = limen::output::spec::parse_list("1280x720,1920x1080@1.5:make=Acme:model=Wide:serial=7").unwrap();
+        o.outputs =
+            limen::output::spec::parse_list("1280x720,1920x1080@1.5:make=Acme:model=Wide:serial=7")
+                .unwrap();
     });
     let mut client = TestClient::connect(&mut c);
     assert!(client.has_global("zwlr_output_manager_v1"));
@@ -97,7 +99,10 @@ fn tools_read_and_change_the_layout() {
     assert_eq!(two.position, (1280, 0));
     assert_eq!(two.scale, 1.5);
     assert_eq!(two.current, Some((1920, 1080)));
-    assert!(client.state.has(&format!("om-head {} make Acme", pid(two.object.as_ref().unwrap()))));
+    assert!(client.state.has(&format!(
+        "om-head {} make Acme",
+        pid(two.object.as_ref().unwrap())
+    )));
 
     // HEADLESS-2 above HEADLESS-1 (upright 540x800), at scale 2, turned by
     // 90, in a custom mode.
@@ -116,7 +121,10 @@ fn tools_read_and_change_the_layout() {
     let area = |c: &Compositor, name: &str| {
         limen::output::logical_area(c.state.scene.output_named(name).unwrap())
     };
-    assert_eq!(area(&c, "HEADLESS-2"), smithay::utils::Rectangle::new((0, 0).into(), (540, 800).into()));
+    assert_eq!(
+        area(&c, "HEADLESS-2"),
+        smithay::utils::Rectangle::new((0, 0).into(), (540, 800).into())
+    );
     assert_eq!(area(&c, "HEADLESS-1").loc, (0, 800).into());
     wait_done(&mut c, &mut client, s);
     let h = heads(&client);
@@ -131,14 +139,29 @@ fn tools_read_and_change_the_layout() {
         config.enable_head(&o2, qh, ());
     });
     assert_eq!(answer, "succeeded");
-    assert_eq!(c.state.scene.output_named("HEADLESS-1").unwrap().current_scale().fractional_scale(), 1.0);
+    assert_eq!(
+        c.state
+            .scene
+            .output_named("HEADLESS-1")
+            .unwrap()
+            .current_scale()
+            .fractional_scale(),
+        1.0
+    );
 
     // An outdated serial is cancelled; a mode of the other head fails; so
     // does turning everything off.
-    let answer = apply(&mut c, &mut client, &manager, s.wrapping_sub(1), false, |config, qh| {
-        config.enable_head(&o1, qh, ());
-        config.enable_head(&o2, qh, ());
-    });
+    let answer = apply(
+        &mut c,
+        &mut client,
+        &manager,
+        s.wrapping_sub(1),
+        false,
+        |config, qh| {
+            config.enable_head(&o1, qh, ());
+            config.enable_head(&o2, qh, ());
+        },
+    );
     assert_eq!(answer, "cancelled");
     let other_mode = head(&heads(&client), "HEADLESS-2").modes[0].0.clone();
     let answer = apply(&mut c, &mut client, &manager, s, false, |config, qh| {
@@ -171,13 +194,18 @@ fn tools_read_and_change_the_layout() {
 
     // A head plugged in is announced; one unplugged is finished.
     let s = serial(&client);
-    c.state.headless_add_output("800x600".parse().unwrap()).unwrap();
+    c.state
+        .headless_add_output("800x600".parse().unwrap())
+        .unwrap();
     wait_done(&mut c, &mut client, s);
     let three = head(&heads(&client), "HEADLESS-3").object.clone().unwrap();
     let s = serial(&client);
     c.state.headless_remove_output("HEADLESS-3").unwrap();
     wait_done(&mut c, &mut client, s);
-    let gone = heads(&client).into_iter().find(|h| h.object.as_ref() == Some(&three)).unwrap();
+    let gone = heads(&client)
+        .into_iter()
+        .find(|h| h.object.as_ref() == Some(&three))
+        .unwrap();
     assert!(gone.finished);
 }
 
@@ -207,7 +235,11 @@ fn wlr_randr_lists_and_changes_outputs() {
             if let Some(status) = child.try_wait().unwrap() {
                 let out = child.wait_with_output().unwrap();
                 let text = String::from_utf8_lossy(&out.stdout).to_string();
-                assert!(status.success(), "wlr-randr {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+                assert!(
+                    status.success(),
+                    "wlr-randr {args:?}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
                 return text;
             }
             assert!(std::time::Instant::now() < deadline, "wlr-randr hangs");
@@ -220,7 +252,17 @@ fn wlr_randr_lists_and_changes_outputs() {
     assert!(listing.contains("1280x720"));
     assert!(listing.contains("Position: 1280,0"));
     assert!(listing.contains("Scale: 2.0"));
-    run(&mut c, &["--output", "HEADLESS-2", "--pos", "-400,0", "--transform", "180"]);
+    run(
+        &mut c,
+        &[
+            "--output",
+            "HEADLESS-2",
+            "--pos",
+            "-400,0",
+            "--transform",
+            "180",
+        ],
+    );
     let two = c.state.scene.output_named("HEADLESS-2").unwrap();
     assert_eq!(two.current_location(), (-400, 0).into());
     assert_eq!(two.current_transform(), smithay::utils::Transform::_180);
@@ -333,7 +375,9 @@ impl Dispatch<ZwlrOutputConfigurationV1, ()> for ClientState {
             zwlr_output_configuration_v1::Event::Cancelled => "cancelled",
             _ => return,
         };
-        state.log.push(format!("om-config {} {answer}", pid(object)));
+        state
+            .log
+            .push(format!("om-config {} {answer}", pid(object)));
     }
 }
 

@@ -219,11 +219,9 @@ fn render(
     let high_contrast = renderer.material.high_contrast;
     // The upright frame, and the working image around it.
     let upright = {
-        let s = view
-            .transform
-            .transform_size(smithay::utils::Size::<u32, smithay::utils::Logical>::from(
-                target_size,
-            ));
+        let s = view.transform.transform_size(
+            smithay::utils::Size::<u32, smithay::utils::Logical>::from(target_size),
+        );
         (s.w, s.h)
     };
     let size = view.working_size(upright);
@@ -345,7 +343,11 @@ fn render(
     FrameOutcome::Rendered
 }
 
-fn create_working_image(renderer: &Renderer, size: (u32, u32), params: PresentParams) -> WorkingImage {
+fn create_working_image(
+    renderer: &Renderer,
+    size: (u32, u32),
+    params: PresentParams,
+) -> WorkingImage {
     let texture = renderer
         .gpu
         .device
