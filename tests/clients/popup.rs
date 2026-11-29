@@ -301,6 +301,59 @@ fn layer_surfaces_have_popups() {
     assert_pixel(&frame, 900, 140, limen::state::DEFAULT_BACKGROUND.to_array(), 1);
 }
 
+/// A layer surface's input region decides where it takes the pointer: a
+/// transparent overlay over the whole output that takes input only in a
+/// corner lets the pointer and clicks elsewhere through to the window
+/// below.
+#[test]
+fn layer_input_regions_let_clicks_through() {
+    let mut c = Compositor::start_fallback("layer-input-region");
+    let mut client = TestClient::connect(&mut c);
+    let (_seat, _pointer, _keyboard) = client.seat();
+    let window = client.window(&mut c, "below", 0x3060c0);
+    let g = c.window_geometry("below");
+    let shell: ZwlrLayerShellV1 = client.bind(4);
+    let surface = client.surface();
+    let layer = shell.get_layer_surface(&surface, None, Layer::Overlay, "panel".into(), &client.qh, ());
+    layer.set_anchor(LayerAnchor::Top | LayerAnchor::Left | LayerAnchor::Right | LayerAnchor::Bottom);
+    surface.commit();
+    let id = layer.id();
+    client.pump_until(&mut c, "the layer's configure", |s, _| {
+        s.values.contains_key(&format!("layer-configure {}", id.protocol_id()))
+    });
+    let serial: u32 = client.state.values[&format!("layer-configure {}", id.protocol_id())]
+        .parse()
+        .unwrap();
+    layer.ack_configure(serial);
+    let buffer = client.buffer(1280, 720, |_, _| [0, 0, 0, 0]);
+    surface.set_input_region(Some(&client.region(&[(1080, 0, 200, 200)])));
+    surface.attach(Some(&buffer), 0, 0);
+    surface.commit();
+    client.roundtrip(&mut c).unwrap();
+    c.settle();
+
+    // Over the window, outside the panel's region: the window.
+    let (x, y) = (g.loc.x + 40, g.loc.y + 30);
+    c.state.pointer_to(f64::from(x), f64::from(y));
+    c.state.button(BTN_LEFT, true);
+    c.state.button(BTN_LEFT, false);
+    client.roundtrip(&mut c).unwrap();
+    assert!(
+        client.state.has(&format!("pointer-enter {} 40 30", pid(&window.surface)))
+            && client.state.has("button 272 released"),
+        "the panel took the click: {:?}",
+        client.state.log
+    );
+    // In the region: the panel.
+    c.state.pointer_to(1100.0, 50.0);
+    client.roundtrip(&mut c).unwrap();
+    assert!(
+        client.state.has(&format!("pointer-enter {} 1100 50", pid(&surface))),
+        "{:?}",
+        client.state.log
+    );
+}
+
 impl Dispatch<ZwlrLayerSurfaceV1, ()> for ClientState {
     fn event(
         state: &mut Self,
