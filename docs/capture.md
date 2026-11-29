@@ -40,7 +40,7 @@ A session's first frame comes at once (at the output's next frame). Every later 
 
 A `capture` request asks the backend for a frame; the frame that serves it is the output's next one (`Limen::output_due` calls `capture::frame_rendered` right after `render_frame`, while the working image is current). So nothing is rendered for a capture that the output does not render anyway, except a captured window's own image.
 
-Damage: a session's first frame carries the whole buffer; later ones what changed since the session's last frame (the output frames' damage from a history of the last 32 output frames, in the buffer's pixels; all of it when the history does not reach back that far or a frame failed), a window capture its own window's damage, and with a painted cursor where the arrow was and is. `damage_buffer` from the client is accepted and checked; every capture still redraws the whole buffer, which covers it.
+Damage: a session's first frame carries the whole buffer; later ones what changed since the session's last frame (the output frames' damage from a history of the last 32 output frames, in the buffer's pixels; all of it when the history does not reach back that far or a frame failed), a window capture its own window's damage, and with a painted cursor where it was and is. `damage_buffer` from the client is accepted and checked; every capture still redraws the whole buffer, which covers it.
 
 wlr-screencopy: `copy` takes the next output frame, `copy_with_damage` the next one that differs from what the same client last copied with it (the first one at once, as wlroots does), with the damage since that copy inside the frame's region.
 
@@ -71,12 +71,10 @@ Every capture is its own submission. Its completion is noticed by polling the de
 
 ## Cursors
 
-The screen shows the client's cursor surface or a named shape from the xcursor theme (`src/cursor.rs`, the frame's last quad); the headless backend draws it only when asked. Captures do not follow that yet: they paint limen's built-in arrow (the pass in `backend/drm/cursor.rs`):
+The screen shows the client's cursor surface or a named shape from the xcursor theme (`src/cursor.rs`); the headless backend draws it only when asked. The cursor is not composed into the working image: the present pass lays it over the frame (sampled at each pixel's centre and blended in linear light, as one more composed quad would be). So an output's working image is its frame without the cursor, and captures take it either way, with the same picture as the screen (shape, hotspot, scale), whether the screen draws it or not:
 
-- `paint_cursors` (ext) and `overlay_cursor` (wlr): the arrow is drawn into the captured frame by the DRM backend's cursor pass, at the pointer's position (for a window: where the pointer is over the window, through the window manager's placement). Without them, no cursor, also on DRM, where the screen shows one.
-- Cursor sessions: `enter`, `position` (the hotspot, in the source's buffer pixels) and `hotspot` (the arrow's tip, 0,0) when the arrow's image meets the source, `position` when it moves, `leave` when it no longer meets it. The image session's frames are the arrow (14x20 at scale 1, `ARGB8888`, premultiplied), rasterized on the CPU with the shader's outline; it never changes, so after the first frame none is due.
-
-Captures taking the screen's cursor (the client's surface or the theme's shape) is still to do. The DRM backend's `cursor.wgsl` did not compile with the current WGSL rules (a reserved word, `target`, as a field name, and a comparison read as a template list); capture's tests found that, and it is fixed.
+- `paint_cursors` (ext) and `overlay_cursor` (wlr): the present pass that converts the frame into the client's buffer lays the screen's cursor over it, at the same place and in the same orientation as on the screen (an output capture of a headless output that draws the cursor equals its screenshot byte for byte, cursor included). For a window: where the pointer is over the window, through the window manager's placement, at the window's capture scale (the cursor itself is not scaled with the window). Without them, no cursor; until this branch the DRM backend's frames had the cursor in them, so captures there showed it whether asked or not.
+- Cursor sessions: `enter`, `position` (the pointer, in the source's buffer pixels), `hotspot` (the picture's, sent again when a new shape moves it) when the picture meets the source, `position` when it moves, `leave` when it no longer meets it or the cursor is hidden. The image session's frames are the screen's picture as `ARGB8888` (premultiplied), made on the CPU: the theme's image, resampled where the source's scale asks for another size, or the client's cursor surface read from its `wl_shm` buffer at its logical size times the scale. A new picture (another shape, a new client buffer) makes the next frame due and, if its size differs, sends new constraints (the waiting frame fails with `buffer_constraints`). A client cursor surface in a dmabuf is handed out as the theme's default arrow; its subsurfaces are not drawn, on the screen either.
 
 ## Privacy and the session lock
 
@@ -101,7 +99,7 @@ Being captured is visible inside limen: `Limen::capture_counts()` counts live se
 - a window captured alone: its pixels where another window covers it on screen, its popup cut at its edge, its own size; a second window the same;
 - glass on a window captured alone shows the background colour, not the red window behind it on screen;
 - damage: no frame of an unchanged scene, a frame after a change; a window frame is not due when another window moves, and is when the window draws;
-- cursors: painted only when asked (the arrow where the pointer is, everything else equal to the screenshot), a painted cursor that moves makes a frame due, cursor sessions on the output and on a window (`enter`, `position`, `hotspot`, `leave`) and the cursor image;
+- cursors: painted only when asked, and then the screen's (an output capture with the cursor equal to the screenshot of an output that draws it, byte for byte; without it, the window under it; a window capture with the cursor equal to the screen's pixels there), a painted cursor that moves makes a frame due, cursor sessions on the output and on a window (`enter`, `position`, the theme's `hotspot`, `leave`) and the cursor image (the theme's, as the screen draws it; no new frame while it stays);
 - clients that go away with frames waiting or in flight, a captured window that goes away (`stopped`, the toplevel closed), and capture going on after;
 - 16 sessions from two clients on the output and on windows at once, every frame right, the counts and the debug state;
 - buffers that do not fit (`buffer_constraints`), new constraints when a window resizes, `duplicate_frame`;
@@ -109,7 +107,7 @@ Being captured is visible inside limen: `Limen::capture_counts()` counts live se
 - two outputs, the second at scale 2 and turned by 90: each output's capture equals its own frame, with its transform; an output unplugged stops its session;
 - the toplevel list follows the scene;
 - grim (if installed): its picture of the output is the screenshot, and of a window (`-T` with the toplevel's identifier) the window alone;
-- wf-recorder (if installed; wlr-screencopy with `copy_with_damage` and the cursor painted in) records raw `bgr0` frames: the first is the screen when it started, a later one the screen after a change, the arrow where the pointer is;
+- wf-recorder (if installed; wlr-screencopy with `copy_with_damage` and the cursor painted in) records raw `bgr0` frames: the first is the screen when it started, a later one the screen after a change, the cursor painted where the pointer is;
 - on a GPU (`LIMEN_TEST_GPU=hardware`; skipped with a reason on lavapipe): the output captured into dmabufs of every offered format the test allocator can make, read back by importing them into a second Vulkan device, equal to the screenshot (byte for byte with an sRGB view; on the RTX 4060 all of them, 10-bit ones included); a buffer used for ten frames is imported once; a window into a dmabuf equals the window into shm; wlr-screencopy into a dmabuf; while locked, the output into a dmabuf through both protocols shows only the lock, a window into a dmabuf is black.
 
 `LIMEN_CAPTURE_PICTURES=DIR` copies the glass pictures there.
@@ -117,6 +115,5 @@ Being captured is visible inside limen: `Limen::capture_counts()` counts live se
 ## Not yet
 
 - Copying only the damaged part into a client's shm buffer (the client's `damage_buffer` plus limen's damage would allow it; the whole buffer is written).
-- The screen's cursor (client surface or theme shape) in captures, instead of the built-in arrow.
 - A notification to the window manager when the counts change, for the shell's indicator.
 - Capturing a window together with its decorations, as an option.
