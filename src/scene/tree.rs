@@ -550,6 +550,21 @@ impl Scene {
                 owner,
             );
         }
+        // Popups of the window manager's decorations (`get_popup`), above
+        // everything of the window, relative to their decoration.
+        for d in &node.decorations {
+            for (popup, popup_offset) in PopupManager::popups_for_surface(&d.surface) {
+                let popup_origin = d.offset + popup_offset - popup.geometry().loc;
+                push_surface_tree(
+                    out,
+                    popup.wl_surface(),
+                    popup_origin,
+                    &transform,
+                    None,
+                    decoration,
+                );
+            }
+        }
     }
 
     fn push_layers(&self, out: &mut Vec<SceneSurface>, layer: Layer) {
@@ -602,6 +617,18 @@ impl Scene {
                     clip,
                     owner,
                 );
+                // Its popups (`get_popup`), above it, not clipped.
+                for (popup, popup_offset) in PopupManager::popups_for_surface(&shell.surface) {
+                    let popup_origin = popup_offset - popup.geometry().loc;
+                    push_surface_tree(
+                        &mut out,
+                        popup.wl_surface(),
+                        popup_origin,
+                        &transform,
+                        None,
+                        owner,
+                    );
+                }
             }
         }
         self.push_layers(&mut out, Layer::Top);

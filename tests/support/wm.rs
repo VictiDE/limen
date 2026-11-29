@@ -53,6 +53,12 @@ use wayland_client::{
         wl_surface::WlSurface,
     },
 };
+use wayland_protocols::xdg::shell::client::{
+    xdg_popup::{self, XdgPopup},
+    xdg_positioner::{self, XdgPositioner},
+    xdg_surface::{self, XdgSurface},
+    xdg_wm_base::{self, XdgWmBase},
+};
 
 pub use limen_node_v1::Property;
 
@@ -137,6 +143,12 @@ pub struct WmState {
     pub compositor: Option<WlCompositor>,
     pub shm: Option<WlShm>,
     pub materials: Option<LimenMaterialManagerV1>,
+    pub wm_base: Option<XdgWmBase>,
+    /// Popups waiting for their first configure, with the buffer they
+    /// commit then.
+    pub popups_pending: Vec<(XdgSurface, WlSurface, WlBuffer)>,
+    /// Every `xdg_popup.configure`: x, y, width, height.
+    pub popup_configures: Vec<(i32, i32, i32, i32)>,
     pub windows: Vec<WmWindow>,
     pub outputs: Vec<WmOutput>,
     pub seats: Vec<WmSeat>,
@@ -200,6 +212,9 @@ impl TestWm {
                 compositor: None,
                 shm: None,
                 materials: None,
+                wm_base: None,
+                popups_pending: Vec::new(),
+                popup_configures: Vec::new(),
                 windows: Vec::new(),
                 outputs: Vec::new(),
                 seats: Vec::new(),
@@ -246,6 +261,7 @@ impl TestWm {
         let compositor = find("wl_compositor");
         let shm = find("wl_shm");
         let materials = find("limen_material_manager_v1");
+        let wm_base = find("xdg_wm_base");
         if let Some((name, _)) = manager {
             state.manager = Some(state.registry.bind(name, 1, &qh, ()));
         }
@@ -257,6 +273,9 @@ impl TestWm {
         }
         if let Some((name, _)) = materials {
             state.materials = Some(state.registry.bind(name, 1, &qh, ()));
+        }
+        if let Some((name, _)) = wm_base {
+            state.wm_base = Some(state.registry.bind(name, 1, &qh, ()));
         }
     }
 
@@ -407,6 +426,37 @@ impl WmState {
         let buffer = pool.create_buffer(0, w, h, stride, format, qh, Tag);
         pool.destroy();
         buffer
+    }
+
+    /// An xdg_popup of `size` in one opaque colour, made without a parent:
+    /// `parent` gives it one (a decoration's or shell surface's
+    /// `get_popup`). Placed below-right of the anchor point `anchor` (an
+    /// anchor rectangle of 1x1 there) in the parent's coordinates. It is
+    /// committed at once and gets its buffer with its first configure.
+    #[allow(dead_code, reason = "used by the popup tests only")]
+    pub fn popup(
+        &mut self,
+        qh: &QueueHandle<WmState>,
+        size: (i32, i32),
+        anchor: (i32, i32),
+        rgb: [u8; 3],
+        parent: impl FnOnce(&XdgPopup),
+    ) -> XdgPopup {
+        let wm_base = self.wm_base.as_ref().expect("limen has no xdg_wm_base");
+        let surface = self.compositor.as_ref().unwrap().create_surface(qh, Tag);
+        let xdg_surface = wm_base.get_xdg_surface(&surface, qh, Tag);
+        let positioner = wm_base.create_positioner(qh, ());
+        positioner.set_size(size.0, size.1);
+        positioner.set_anchor_rect(anchor.0, anchor.1, 1, 1);
+        positioner.set_anchor(xdg_positioner::Anchor::TopLeft);
+        positioner.set_gravity(xdg_positioner::Gravity::BottomRight);
+        let popup = xdg_surface.get_popup(None, &positioner, qh, Tag);
+        positioner.destroy();
+        parent(&popup);
+        surface.commit();
+        let buffer = self.solid_buffer(qh, size, rgb);
+        self.popups_pending.push((xdg_surface, surface, buffer));
+        popup
     }
 
     /// Gives `surface` a material object with one region per `glass`, bottom
@@ -943,3 +993,66 @@ impl Dispatch<LimenDecorationV1, Tag> for WmState {
     ) {
     }
 }
+
+impl Dispatch<XdgWmBase, ()> for WmState {
+    fn event(
+        _: &mut Self,
+        wm_base: &XdgWmBase,
+        event: xdg_wm_base::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            wm_base.pong(serial);
+        }
+    }
+}
+
+impl Dispatch<XdgSurface, Tag> for WmState {
+    fn event(
+        state: &mut Self,
+        xdg_surface: &XdgSurface,
+        event: xdg_surface::Event,
+        _: &Tag,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            xdg_surface.ack_configure(serial);
+            if let Some(index) = state
+                .popups_pending
+                .iter()
+                .position(|(x, _, _)| x == xdg_surface)
+            {
+                let (_, surface, buffer) = state.popups_pending.remove(index);
+                surface.attach(Some(&buffer), 0, 0);
+                surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+                surface.commit();
+            }
+        }
+    }
+}
+
+impl Dispatch<XdgPopup, Tag> for WmState {
+    fn event(
+        state: &mut Self,
+        _: &XdgPopup,
+        event: xdg_popup::Event,
+        _: &Tag,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_popup::Event::Configure {
+            x,
+            y,
+            width,
+            height,
+        } = event
+        {
+            state.popup_configures.push((x, y, width, height));
+        }
+    }
+}
+
+wayland_client::delegate_noop!(WmState: ignore XdgPositioner);

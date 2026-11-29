@@ -21,12 +21,14 @@ use limen_protocols::window_management::server::{
 };
 use smithay::{
     backend::renderer::utils::with_renderer_surface_state,
+    reexports::wayland_protocols::xdg::shell::server::xdg_popup::XdgPopup,
     reexports::wayland_server::{
         Client, DataInit, Dispatch, DisplayHandle, New, Resource, WEnum, backend::ClientId,
         protocol::wl_surface::WlSurface,
     },
-    wayland::compositor::{
-        SurfaceAttributes, add_pre_commit_hook, get_role, give_role, with_states,
+    wayland::{
+        compositor::{SurfaceAttributes, add_pre_commit_hook, get_role, give_role, with_states},
+        shell::xdg::XdgPopupSurfaceData,
     },
 };
 
@@ -107,6 +109,35 @@ where
 }
 
 impl Limen {
+    /// `get_popup` of a decoration or shell surface: `parent` becomes the
+    /// parent of the xdg_popup, which was made without one. False if it has
+    /// a parent already (a protocol error); an unknown popup is ignored.
+    fn wm_parent_popup(&mut self, popup: &XdgPopup, parent: &WlSurface) -> bool {
+        let Some(surface) = self.xdg_shell_state.get_popup(popup) else {
+            return true;
+        };
+        let had_parent = with_states(surface.wl_surface(), |states| {
+            let mut attributes = states
+                .data_map
+                .get::<XdgPopupSurfaceData>()
+                .expect("an xdg_popup's surface has popup data")
+                .lock()
+                .unwrap();
+            if attributes.parent.is_some() {
+                return true;
+            }
+            attributes.parent = Some(parent.clone());
+            false
+        });
+        if had_parent {
+            return false;
+        }
+        // Placed again now that its parent is known; the popup manager
+        // tracks it from its first commit.
+        self.unconstrain_popup(&surface);
+        true
+    }
+
     fn wm_manager(&self, session: u64) -> Option<LimenWindowManagerV1> {
         self.wm.current(session).map(|s| s.manager.clone())
     }
@@ -534,6 +565,16 @@ impl Dispatch<LimenDecorationV1, DecorationData> for Limen {
         if matches!(request, Request::Destroy) || !state.wm_window_live(data.session, data.window) {
             return;
         }
+        // Any time, not update state.
+        if let Request::GetPopup { popup } = &request {
+            if !state.wm_parent_popup(popup, &data.surface) {
+                decoration.post_error(
+                    limen_decoration_v1::Error::InvalidPopup,
+                    "the xdg_popup already has a parent",
+                );
+            }
+            return;
+        }
         if !state.wm_check_update(data.session) {
             return;
         }
@@ -609,6 +650,22 @@ impl Dispatch<LimenShellSurfaceV1, ObjectData> for Limen {
                 }
                 entry.node = Some(node);
                 state.wm_push(session, Op::NodeCreated(id));
+            }
+            Request::GetPopup { popup } => {
+                let Some(surface) = state
+                    .scene
+                    .shell(id)
+                    .filter(|_| live)
+                    .map(|s| s.surface.clone())
+                else {
+                    return;
+                };
+                if !state.wm_parent_popup(&popup, &surface) {
+                    shell.post_error(
+                        limen_shell_surface_v1::Error::InvalidPopup,
+                        "the xdg_popup already has a parent",
+                    );
+                }
             }
             Request::SyncNextCommit => {
                 if !live || !state.wm_check_update(session) {

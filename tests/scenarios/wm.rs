@@ -1345,3 +1345,114 @@ fn activation_requests_and_urgency_reach_the_window_manager() {
         c.wm(wm).state.window("green").urgent == Some(0)
     });
 }
+
+/// `get_popup`: an xdg_popup made without a parent gets a shell surface or
+/// a decoration as its parent; it is drawn with that node, placed relative
+/// to that surface, and moves with it. A popup that has a parent already
+/// is an error.
+#[test]
+fn window_manager_surfaces_have_popups() {
+    const MAGENTA: [u8; 3] = [255, 0, 255];
+    let mut c = Compositor::start("wm-popups");
+    let wm = c.connect_wm();
+    let made = Rc::new(Cell::new(false));
+    let shell_node = Rc::new(RefCell::new(None));
+    let keep = Rc::new(RefCell::new(Vec::new()));
+    let (policy_made, policy_node, policy_keep) = (made.clone(), shell_node.clone(), keep.clone());
+    c.wm(wm).state.policy = Some(Box::new(move |wm, qh| {
+        wm.place("red", qh, (100, 100, 300, 200));
+        let Some(index) = wm.window_index("red") else {
+            return;
+        };
+        if policy_made.replace(true) {
+            return;
+        }
+        // A shell surface at (500, 400) with a popup at its (10, 100).
+        let (surface, buffer) = wm.solid_surface(qh, (200, 100), YELLOW);
+        let shell = wm.manager().get_shell_surface(&surface, qh, Tag);
+        let node = shell.get_node(qh, Tag);
+        node.set_position(500, 400);
+        node.set_motion_instant(Property::all());
+        surface.attach(Some(&buffer), 0, 0);
+        surface.damage_buffer(0, 0, 200, 100);
+        surface.commit();
+        let popup = wm.popup(qh, (80, 60), (10, 100), GREEN, |p| shell.get_popup(p));
+        // A decoration of red, 20 px around it, with a popup at its
+        // top-right corner.
+        let (deco_surface, deco_buffer) = wm.solid_surface(qh, (340, 240), BLUE);
+        let decoration = wm.windows[index].object.get_decoration(
+            &deco_surface,
+            limen_decoration_v1::Placement::Below,
+            qh,
+            Tag,
+        );
+        decoration.set_offset(-20, -20);
+        deco_surface.attach(Some(&deco_buffer), 0, 0);
+        deco_surface.damage_buffer(0, 0, 340, 240);
+        deco_surface.commit();
+        let deco_popup = wm.popup(qh, (50, 40), (340, 0), MAGENTA, |p| decoration.get_popup(p));
+        *policy_node.borrow_mut() = Some(node);
+        policy_keep.borrow_mut().push((
+            surface,
+            shell,
+            popup,
+            deco_surface,
+            decoration,
+            deco_popup,
+        ));
+    }));
+    c.spawn_client(&["--window", "red=ff0000"]);
+    c.wait_for_windows(&["red"]);
+    c.run_until("both popups configured and drawn", |c| {
+        c.wm(wm).state.popup_configures.len() == 2 && c.wm(wm).state.popups_pending.is_empty()
+    });
+    c.settle();
+    // Relative to their parents: the shell's popup at (500 + 10, 400 + 100),
+    // the decoration's at (100 - 20 + 340, 100 - 20).
+    let mut configures = c.wm(wm).state.popup_configures.clone();
+    configures.sort();
+    assert_eq!(configures, [(10, 100, 80, 60), (340, 0, 50, 40)]);
+    let frame = c.frame();
+    c.save(&frame, "popups");
+    assert_pixel(&frame, 550, 530, GREEN, 1);
+    assert_pixel(&frame, 440, 100, MAGENTA, 1);
+    assert_pixel(&frame, 550, 450, YELLOW, 1);
+
+    // The shell surface moves; its popup goes with it.
+    c.wm(wm).state.policy = Some(Box::new(move |_, _| {
+        if let Some(node) = shell_node.borrow().as_ref() {
+            node.set_position(700, 400);
+        }
+    }));
+    c.wm(wm).request_update();
+    c.run_until("the shell surface to move", |c| {
+        c.state
+            .scene
+            .shells()
+            .any(|s| s.props.position.value() == [700.0, 400.0])
+    });
+    c.settle();
+    let frame = c.frame();
+    assert_pixel(&frame, 750, 530, GREEN, 1);
+    assert_pixel(&frame, 550, 530, bg(), 1);
+
+    // A popup that already has a parent cannot get another.
+    assert!(c.wm(wm).conn.protocol_error().is_none());
+    let shell = keep.borrow()[0].1.clone();
+    let qh = c.wm(wm).qh();
+    c.wm(wm).state.popup(&qh, (10, 10), (0, 0), GREEN, |p| {
+        shell.get_popup(p);
+        shell.get_popup(p);
+    });
+    let _ = c.wm(wm).queue.flush();
+    c.run_until("the protocol error", |c| {
+        c.wm(wm).conn.protocol_error().is_some()
+    });
+    let error = c.wm(wm).conn.protocol_error().unwrap();
+    assert_eq!(error.object_interface, "limen_shell_surface_v1");
+    assert_eq!(
+        error.code,
+        limen_protocols::window_management::client::limen_shell_surface_v1::Error::InvalidPopup
+            as u32
+    );
+}
