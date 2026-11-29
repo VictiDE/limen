@@ -847,6 +847,10 @@ impl DrmBackend {
                     "commits": o.commits,
                     "flips": o.flipped_commit,
                     "missed_vblanks": o.clock.missed,
+                    "late_frames_missed": o.budget.missed,
+                    "render_budget_us": o.budget.budget().map(|b| b.as_micros() as u64),
+                    "cursor_plane": o.cursor.as_ref().map(|c| c.plane),
+                    "direct_scanout": !o.direct.is_empty(),
                     "failures": o.machine.failures,
                     "needs_modeset": o.machine.needs_modeset,
                 })
