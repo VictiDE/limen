@@ -31,8 +31,7 @@ fn time_frames(compositor: &mut Compositor) -> (f64, f64) {
                 .state
                 .renderer
                 .gpu
-                .device
-                .poll(wgpu::PollType::wait_indefinitely())
+                .wait_idle(limen::render::device::GPU_WAIT)
                 .expect("waiting for the GPU");
         }
         cpu

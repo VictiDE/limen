@@ -5,7 +5,7 @@ use std::{fs::File, io::BufWriter, path::Path};
 
 use anyhow::Context;
 
-use super::GpuDevice;
+use super::{GpuDevice, device::GPU_WAIT};
 
 /// An 8-bit RGBA image, rows top to bottom, no padding. Colour values are
 /// sRGB-encoded, alpha is straight.
@@ -68,7 +68,7 @@ impl RgbaImage {
 }
 
 /// Copies an `Rgba8Unorm` or `Rgba8UnormSrgb` texture into memory. Blocks
-/// until the GPU is done.
+/// until the GPU is done, at most [`GPU_WAIT`]; fails after that.
 pub fn read_rgba_texture(gpu: &GpuDevice, texture: &wgpu::Texture) -> anyhow::Result<RgbaImage> {
     anyhow::ensure!(
         matches!(
@@ -121,11 +121,10 @@ pub fn read_rgba_texture(gpu: &GpuDevice, texture: &wgpu::Texture) -> anyhow::Re
     buffer.map_async(wgpu::MapMode::Read, .., move |result| {
         let _ = sender.send(result);
     });
-    gpu.device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .context("waiting for the GPU")?;
+    // Waiting for the copy also runs the map callback.
+    gpu.wait_idle(GPU_WAIT).context("reading a frame back")?;
     receiver
-        .recv()
+        .try_recv()
         .context("the readback callback did not run")?
         .context("mapping the readback buffer")?;
 

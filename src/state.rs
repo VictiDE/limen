@@ -222,7 +222,7 @@ impl Limen {
 
         let (gpu, backend) = match options.backend {
             BackendKind::Headless => {
-                let gpu = GpuDevice::new_headless(options.software_gpu)?;
+                let gpu = GpuDevice::new_headless_bounded(options.software_gpu)?;
                 let backend = HeadlessBackend::new(
                     &gpu,
                     &dh,
