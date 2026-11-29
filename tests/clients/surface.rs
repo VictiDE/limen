@@ -550,3 +550,108 @@ delegate_noop!(ClientState: ignore WpContentTypeManagerV1);
 delegate_noop!(ClientState: ignore WpContentTypeV1);
 delegate_noop!(ClientState: ignore WpTearingControlManagerV1);
 delegate_noop!(ClientState: ignore WpTearingControlV1);
+
+/// A window covered everywhere by an opaque one gets frame callbacks about
+/// once a second, as a hidden window does, while the one in front gets one
+/// per frame; uncovered, it gets one per frame again.
+#[test]
+fn a_covered_window_gets_throttled_frame_callbacks() {
+    use crate::client::FrameCallback;
+    use std::time::{Duration, Instant};
+    let mut c = Compositor::start("occluded-frames");
+    let wm = c.connect_wm();
+    let front_at = std::rc::Rc::new(std::cell::Cell::new((40, 40)));
+    let at = front_at.clone();
+    c.wm(wm).state.policy = Some(Box::new(move |wm, qh| {
+        wm.place("back", qh, (100, 100, 300, 200));
+        let (x, y) = at.get();
+        wm.place("front", qh, (x, y, 600, 400));
+        if let Some(i) = wm.window_index("front") {
+            wm.node(i, qh).place_top();
+        }
+    }));
+    let mut client = TestClient::connect(&mut c);
+    // Outputs bound, so that the surfaces hear which they are on.
+    let _outputs = client.bind_outputs();
+    let back = client.window(&mut c, "back", 0x3060c0);
+    let front = client.window(&mut c, "front", 0x30c060);
+    // Front says it is opaque (its buffers have an alpha channel).
+    let opaque = client.region(&[(0, 0, 600, 400)]);
+    front.surface.set_opaque_region(Some(&opaque));
+    front.surface.commit();
+    c.settle();
+
+    // Both ask for a frame callback whenever the last one came; front with
+    // a new buffer each time, so that frames keep coming.
+    let count = |client: &mut TestClient, c: &mut Compositor, duration: Duration| {
+        let done = |client: &TestClient, name: &str| {
+            client
+                .state
+                .log
+                .iter()
+                .filter(|l| **l == format!("frame {name}"))
+                .count()
+        };
+        let before = [done(client, "back"), done(client, "front")];
+        let mut asked = before;
+        let deadline = Instant::now() + duration;
+        while Instant::now() < deadline {
+            for (i, (window, name)) in [(&back, "back"), (&front, "front")].into_iter().enumerate()
+            {
+                if done(client, name) < asked[i] {
+                    continue;
+                }
+                window
+                    .surface
+                    .frame(&client.qh, FrameCallback(name.to_string()));
+                if name == "front" {
+                    let buffer = client.solid(600, 400, 0x30c060);
+                    window.surface.attach(Some(&buffer), 0, 0);
+                    window.surface.damage_buffer(0, 0, 600, 400);
+                }
+                window.surface.commit();
+                asked[i] += 1;
+            }
+            client.pump(c).unwrap();
+            c.dispatch(Duration::from_millis(2));
+            client.pump(c).unwrap();
+        }
+        (
+            done(client, "back") - before[0],
+            done(client, "front") - before[1],
+        )
+    };
+
+    let (back_frames, front_frames) = count(&mut client, &mut c, Duration::from_millis(2500));
+    assert!(
+        front_frames >= 20,
+        "the front window drew {front_frames} frames"
+    );
+    assert!(
+        back_frames <= 4,
+        "the covered window got {back_frames} frame callbacks in 2.5 s"
+    );
+    // It is still on the output: entered, never left.
+    let surface_id = pid(&back.surface);
+    let log = &client.state.log;
+    assert!(
+        log.contains(&format!("surface-enter {surface_id}")),
+        "{log:?}"
+    );
+    assert!(
+        !log.contains(&format!("surface-leave {surface_id}")),
+        "{log:?}"
+    );
+
+    // Front moves away from it: frames again.
+    front_at.set((500, 300));
+    c.wm(wm).request_update();
+    c.run_until("front moved", |c| {
+        c.window_geometry("front").loc == (500, 300).into()
+    });
+    let (back_frames, front_frames) = count(&mut client, &mut c, Duration::from_millis(1000));
+    assert!(
+        back_frames >= 10,
+        "the uncovered window got {back_frames} frame callbacks ({front_frames} for front)"
+    );
+}

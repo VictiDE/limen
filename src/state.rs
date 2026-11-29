@@ -686,9 +686,10 @@ impl Limen {
         let view = self.frame_view(output);
         let reach = frame_reach(output, &view);
         self.scene.sample_time = (sample > now).then_some(sample);
-        let mut surfaces: Vec<SceneSurface> = self
-            .scene
-            .visible_surfaces()
+        let everything = self.scene.visible_surfaces();
+        // Windows nothing of is seen get frame callbacks as hidden ones do.
+        let occluded = crate::scene::occlusion::occluded_windows(&everything);
+        let mut surfaces: Vec<SceneSurface> = everything
             .into_iter()
             .filter(|s| crate::output::overlap(s.dst, reach) > 0.0)
             .collect();
@@ -885,16 +886,17 @@ impl Limen {
 
         // Frame callbacks, from the output that shows most of a surface:
         // visible windows every frame of it, hidden ones (not mapped or not
-        // placed yet, or behind the lock) at most about once a second,
+        // placed yet, behind the lock, or covered by opaque surfaces
+        // everywhere, `scene::occlusion`) at most about once a second,
         // unless a capture or a view (`limen_view_v1`) shows them (not while
         // locked: a window's capture is black then).
         let throttle = Some(Duration::from_millis(995));
         let primary_output = self.scene.primary_output().cloned();
         for node in self.scene.toplevels() {
-            let shown = (node.is_visible()
-                || self.capture.is_captured(node.id)
-                || self.scene.has_visible_view(node.id))
-                && !locked;
+            let seen = node.is_visible() && !occluded.contains(&node.id);
+            let shown =
+                (seen || self.capture.is_captured(node.id) || self.scene.has_visible_view(node.id))
+                    && !locked;
             let on = if node.is_visible() {
                 self.scene
                     .output_for_rect(node_rect(&self.scene, node))
