@@ -20,7 +20,7 @@ use smithay::{
             wl_region::{self, WlRegion},
             wl_shm::{self, WlShm},
             wl_shm_pool::{self, WlShmPool},
-            wl_subcompositor::WlSubcompositor,
+            wl_subcompositor::{self, WlSubcompositor},
             wl_subsurface::WlSubsurface,
             wl_surface::{self, WlSurface},
         },
@@ -29,8 +29,8 @@ use smithay::{
         buffer::BufferHandler,
         compositor::{
             CompositorClientState, CompositorHandler, CompositorState, Damage, RegionUserData,
-            SubsurfaceUserData, SurfaceAttributes, SurfaceUserData, get_parent, is_sync_subsurface,
-            with_states,
+            SubsurfaceUserData, SurfaceAttributes, SurfaceUserData, get_children, get_parent,
+            is_sync_subsurface, with_states,
         },
         shm::{ShmBufferUserData, ShmHandler, ShmPoolUserData, ShmState},
     },
@@ -504,6 +504,62 @@ impl Dispatch<WlBuffer, ShmBufferUserData> for Limen {
     }
 }
 
+/// How deep a surface's subsurfaces may nest. smithay walks the tree on
+/// every commit of a member (recursively), so a deep chain costs every
+/// commit its depth: a client nesting thousands of subsurfaces stalled the
+/// compositor for minutes. A `get_subsurface` that would nest deeper ends
+/// the client (`wl_display.no_memory`).
+pub const MAX_SUBSURFACE_DEPTH: usize = 32;
+
+/// How many levels of subsurfaces hang below `surface` (0 for none),
+/// counted up to `limit`.
+fn subtree_height(surface: &WlSurface, limit: usize) -> usize {
+    let mut height = 0;
+    let mut level = vec![surface.clone()];
+    while !level.is_empty() && height <= limit {
+        level = level.iter().flat_map(get_children).collect();
+        if !level.is_empty() {
+            height += 1;
+        }
+    }
+    height
+}
+
+impl Dispatch<WlSubcompositor, ()> for Limen {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        resource: &WlSubcompositor,
+        request: wl_subcompositor::Request,
+        data: &(),
+        dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let wl_subcompositor::Request::GetSubsurface {
+            surface, parent, ..
+        } = &request
+        {
+            let mut above = 1;
+            let mut at = parent.clone();
+            while let Some(p) = get_parent(&at) {
+                above += 1;
+                at = p;
+                if above > MAX_SUBSURFACE_DEPTH {
+                    break;
+                }
+            }
+            if above + subtree_height(surface, MAX_SUBSURFACE_DEPTH) > MAX_SUBSURFACE_DEPTH {
+                let what = format!("subsurfaces nested more than {MAX_SUBSURFACE_DEPTH} deep");
+                limits::exceeded(dh, client, &what);
+                return;
+            }
+        }
+        <CompositorState as Dispatch<WlSubcompositor, (), Self>>::request(
+            state, client, resource, request, data, dh, data_init,
+        );
+    }
+}
+
 // smithay's `delegate_shm!`, with the dispatch above.
 delegate_global_dispatch!(Limen: [WlShm: ()] => ShmState);
 
@@ -512,7 +568,6 @@ delegate_global_dispatch!(Limen: [WlCompositor: ()] => CompositorState);
 delegate_global_dispatch!(Limen: [WlSubcompositor: ()] => CompositorState);
 delegate_dispatch!(Limen: [WlCompositor: ()] => CompositorState);
 delegate_dispatch!(Limen: [WlCallback: ()] => CompositorState);
-delegate_dispatch!(Limen: [WlSubcompositor: ()] => CompositorState);
 delegate_dispatch!(Limen: [WlSubsurface: SubsurfaceUserData] => CompositorState);
 
 #[cfg(test)]

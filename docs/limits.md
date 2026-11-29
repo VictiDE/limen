@@ -20,6 +20,7 @@ Where the protocol has no way to refuse, a client that goes beyond a limit is di
 | images per toplevel icon | 16 | further images are ignored |
 | virtual keyboard keymap | 1 MiB | the keymap is ignored (as smithay ignores invalid ones) |
 | popup nesting | 64 popups deep | `xdg_wm_base.invalid_popup_parent` |
+| subsurface nesting | 32 levels | `wl_display.no_memory` |
 | configures a toplevel leaves unacked | 64 | requests that ask for one (maximize, fullscreen and their opposites) get none |
 | events queued for the window manager during an update (bells, move, maximize, bindings) | 4096 | further ones are dropped |
 
