@@ -304,42 +304,34 @@ impl Region {
 
     /// Whether every pixel of `r` is in the region.
     pub fn covers(&self, r: &Rect) -> bool {
-        if r.is_empty() {
-            return true;
-        }
-        let mut left = vec![*r];
-        for e in &self.rects {
-            if left.is_empty() {
-                break;
-            }
-            let mut next = Vec::with_capacity(left.len() + 3);
-            for p in &left {
-                p.subtract_into(e, &mut next);
-            }
-            left = next;
-        }
+        let mut left = Vec::new();
+        self.subtract_from(r, &mut left);
         left.is_empty()
     }
 
     /// `r` minus the region, pushed onto `out` as disjoint pieces.
     pub fn subtract_from(&self, r: &Rect, out: &mut Vec<Rect>) {
-        let start = out.len();
         if r.is_empty() {
             return;
         }
-        out.push(*r);
+        let mut left = Vec::with_capacity(8);
+        left.push(*r);
+        let mut next = Vec::with_capacity(8);
         for e in &self.rects {
-            if out.len() == start {
-                return;
-            }
-            if !out[start..].iter().any(|p| p.overlaps(e)) {
+            // Every piece lies inside `r`.
+            if !e.overlaps(r) || !left.iter().any(|p| p.overlaps(e)) {
                 continue;
             }
-            let pieces: Vec<Rect> = out.drain(start..).collect();
-            for p in &pieces {
-                p.subtract_into(e, out);
+            next.clear();
+            for p in &left {
+                p.subtract_into(e, &mut next);
+            }
+            std::mem::swap(&mut left, &mut next);
+            if left.is_empty() {
+                return;
             }
         }
+        out.extend(left);
     }
 
     /// The region minus `r`.
