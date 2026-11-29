@@ -2036,6 +2036,7 @@ impl DrmBackend {
         o.idle_scheduled = false;
         if let Some(surface) = o.surface.take() {
             self.disable_pipe(&surface);
+            self.release_direct(i);
             if flip_pending && self.session_active {
                 // The blocking commit waited for that flip: its event is
                 // queued now. Taken here, it cannot be mistaken for the
@@ -2408,11 +2409,22 @@ impl DrmBackend {
                 Err(e) => tracing::warn!(output = self.outputs[i].name, "power off: {e}"),
             }
         }
+        self.release_direct(i);
         let o = &mut self.outputs[i];
         if let Some(s) = o.surface.as_mut() {
             s.swapchain.reset_states();
         }
         o.machine.powered_off();
+    }
+
+    /// The client buffers output `i` scanned out directly go back to their
+    /// clients, and their framebuffers go (the pipe was turned off): kept
+    /// until a later flip before, which never comes for a pipe turned off,
+    /// and leaked with the output on an unplug.
+    fn release_direct(&mut self, i: usize) {
+        for (_, fb, _buffer) in std::mem::take(&mut self.outputs[i].direct) {
+            kms::remove_framebuffer(&self.card, fb);
+        }
     }
 
     /// After each commit of output `i`: if its page-flip event never comes
