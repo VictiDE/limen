@@ -3,12 +3,14 @@
 
 use std::collections::HashMap;
 
+use crate::render::{OutputEncoding, Transfer};
+
 #[derive(Debug)]
 pub struct PresentPass {
     shader: wgpu::ShaderModule,
     pub layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
-    pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    pipelines: HashMap<(wgpu::TextureFormat, OutputEncoding), wgpu::RenderPipeline>,
 }
 
 impl PresentPass {
@@ -56,10 +58,13 @@ impl PresentPass {
         &mut self,
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
+        encoding: OutputEncoding,
     ) -> &wgpu::RenderPipeline {
-        self.pipelines.entry(format).or_insert_with(|| {
+        self.pipelines.entry((format, encoding)).or_insert_with(|| {
+            let Transfer::Srgb = encoding.transfer;
             let encode_srgb = if format.is_srgb() { 0.0 } else { 1.0 };
-            let constants = [("ENCODE_SRGB", encode_srgb)];
+            let swap_rb = if encoding.swap_rb { 1.0 } else { 0.0 };
+            let constants = [("ENCODE_SRGB", encode_srgb), ("SWAP_RB", swap_rb)];
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("present"),
                 layout: Some(&self.pipeline_layout),
@@ -99,8 +104,9 @@ impl PresentPass {
         input: &wgpu::BindGroup,
         target: &wgpu::TextureView,
         format: wgpu::TextureFormat,
+        encoding: OutputEncoding,
     ) {
-        let pipeline = self.pipeline(device, format);
+        let pipeline = self.pipeline(device, format, encoding);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("present"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {

@@ -135,6 +135,7 @@ pub fn render_frame(
         &working.present_input,
         target.view,
         target.format,
+        target.encoding,
     );
 
     // Client dmabufs come from the client's driver before the frame and go

@@ -3,7 +3,9 @@
 //! The device is opened through wgpu-hal (`open_with_callback`) so that limen
 //! can enable Vulkan extensions wgpu does not ask for itself:
 //! `VK_EXT_queue_family_foreign`, for handing client dmabufs back and forth
-//! between the client's driver and ours (see `render::dmabuf`). The DRM nodes
+//! between the client's driver and ours (see `render::dmabuf`), and
+//! `VK_KHR_external_semaphore_fd`, for the sync files the DRM backend hands
+//! KMS (see `backend::drm::sync`). The DRM nodes
 //! of the device come from `VK_EXT_physical_device_drm`; a device without
 //! them (lavapipe) cannot take part in dmabuf sharing.
 //!
@@ -38,6 +40,12 @@ pub struct DrmNodes {
 }
 
 impl DrmNodes {
+    /// Whether `dev` (an `st_rdev`) is one of these nodes.
+    pub fn contains(&self, dev: libc::dev_t) -> bool {
+        let ids = (libc::major(dev) as u32, libc::minor(dev) as u32);
+        self.primary == Some(ids) || self.render == Some(ids)
+    }
+
     /// The render node, as a device number (`dev_t`).
     pub fn render_dev(&self) -> Option<libc::dev_t> {
         self.render
@@ -54,7 +62,10 @@ impl DrmNodes {
 }
 
 /// Extensions limen enables when the device supports them.
-const OPTIONAL_EXTENSIONS: &[&CStr] = &[ash::ext::queue_family_foreign::NAME];
+const OPTIONAL_EXTENSIONS: &[&CStr] = &[
+    ash::ext::queue_family_foreign::NAME,
+    ash::khr::external_semaphore_fd::NAME,
+];
 
 impl GpuDevice {
     /// Creates a device without any surface. `software` asks for a CPU
@@ -78,6 +89,12 @@ impl GpuDevice {
                 "no Vulkan adapter found"
             }
         })?;
+        Self::from_adapter(instance, adapter)
+    }
+
+    /// Opens a device on `adapter` (the DRM backend picks the adapter that
+    /// drives its card).
+    pub fn from_adapter(instance: wgpu::Instance, adapter: wgpu::Adapter) -> anyhow::Result<Self> {
         let info = adapter.get_info();
         tracing::info!(
             adapter = %info.name,
@@ -89,7 +106,8 @@ impl GpuDevice {
 
         let descriptor = wgpu::DeviceDescriptor {
             label: Some("limen"),
-            required_features: wgpu::Features::empty(),
+            // dmabuf import (`texture_from_dmabuf_fd`), where the driver has it.
+            required_features: adapter.features() & wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF,
             required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
             ..Default::default()
         };
@@ -183,6 +201,19 @@ fn open_device(
     let (device, queue) = unsafe { adapter.create_device_from_hal(open, descriptor) }
         .context("creating the GPU device")?;
     Ok((device, queue, DeviceExtras { drm, foreign }))
+}
+
+/// The DRM nodes of an adapter, if its driver names them.
+pub fn adapter_drm_nodes(adapter: &wgpu::Adapter) -> Option<DrmNodes> {
+    // SAFETY: only queries are made through the hal adapter.
+    let hal_adapter = unsafe { adapter.as_hal::<Vulkan>() }?;
+    if !hal_adapter
+        .physical_device_capabilities()
+        .supports_extension(ash::ext::physical_device_drm::NAME)
+    {
+        return None;
+    }
+    drm_nodes(&hal_adapter)
 }
 
 /// Reads `VkPhysicalDeviceDrmPropertiesEXT`.

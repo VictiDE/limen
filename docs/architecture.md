@@ -35,7 +35,7 @@ limen/
     config.rs          reads its part of the settings, applies changes live
     backend/
   · mod.rs             the backend enum: output, frame scheduling, frame targets
-      drm.rs           real session: connectors, modes, page flips, VRR
+  ·   drm/             real session: libseat, KMS (atomic), scan-out images, page flips, libinput (docs/drm.md)
       nested.rs        a window inside another compositor (development)
   · headless.rs        paints into an offscreen texture (tests)
     render/
@@ -264,15 +264,14 @@ While a lock is held, the scene for every output contains only lock surfaces. If
 
 ## Output to DRM with wgpu
 
-wgpu's swapchain targets a window system, not DRM. The planned path: allocate the output images ourselves, wrap them as wgpu textures through wgpu-hal, render into them, and give them to KMS as framebuffers. This is the main technical unknown and the first thing the first milestone tests on NVIDIA.
+wgpu's swapchain targets a window system, not DRM. limen allocates the output images itself, wraps them as wgpu textures through wgpu-hal, renders into them with the normal pipeline, and gives them to KMS as framebuffers. The details, what was proven on the RTX 4060 without a display, and the first-run procedure are in [drm.md](drm.md). In short:
 
-What wgpu 30 offers for it (read from the wgpu-hal source):
-
-- Device: create it with `hal::vulkan::Adapter::open_with_callback` (extra device extensions, e.g. `VK_KHR_external_semaphore_fd`) and `wgpu::Adapter::create_device_from_hal`; pick the physical device whose `VK_EXT_physical_device_drm` node matches the KMS device. `GpuDevice` already opens the device this way (for `VK_EXT_queue_family_foreign`, see Client buffers); further extensions go into its `OPTIONAL_EXTENSIONS`, and `GpuDevice::drm` has the nodes.
-- GBM-allocated images: `gbm_bo_create_with_modifiers2` with the plane's `IN_FORMATS` modifiers, then `hal::vulkan::Device::texture_from_dmabuf_fd` (needs `Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF`; single memory plane only) and `wgpu::Device::create_texture_from_hal`.
-- Vulkan-allocated images: create the `VkImage` ourselves (`DRM_FORMAT_MODIFIER_EXT` tiling with a modifier list, exportable dmabuf memory), export with `vkGetMemoryFdKHR`, read the modifier and plane layout back, wrap with `hal::vulkan::Device::texture_from_raw`. No GBM needed.
-- Sync: a CPU wait on the submission before the atomic commit works first; the proper path is a binary semaphore exported as a sync file (`hal::vulkan::Queue::add_signal_semaphore`, `vkGetSemaphoreFdKHR`) used as the plane's `IN_FENCE_FD`.
-- wgpu's own `drm` feature (`SurfaceTargetUnsafe::Drm`, `VK_EXT_acquire_drm_display`) presents through Vulkan's display swapchain. It hands the CRTC to the driver (no atomic commits of our own, no VRR control, no direct scanout), so it is only a quick experiment, not the path.
+- Device: `GpuDevice::from_adapter` on the adapter whose `VK_EXT_physical_device_drm` node is the card; `VK_KHR_external_semaphore_fd` is one of `OPTIONAL_EXTENSIONS`.
+- Images: a `VkImage` with `DRM_FORMAT_MODIFIER_EXT` tiling and the modifiers both the primary plane (`IN_FORMATS`) and Vulkan support, dedicated exportable memory, exported with `vkGetMemoryFdKHR`, modifier and plane layout read back, wrapped with `hal::vulkan::Device::texture_from_raw` and `create_texture_from_hal`. Fallback: GBM buffers imported with `texture_from_dmabuf_fd`. Three per output.
+- Ownership: after a frame the image is released to `VK_QUEUE_FAMILY_FOREIGN_EXT` in `GENERAL`, before the next frame it is acquired back, as for client dmabufs.
+- Sync: a binary `SYNC_FD` semaphore added to the frame's last submission (`hal::vulkan::Queue::add_signal_semaphore`), exported with `vkGetSemaphoreFdKHR`, is the plane's `IN_FENCE_FD`; without it limen waits for the GPU before the commit.
+- KMS: atomic only, one primary plane per CRTC, a `TEST_ONLY` ladder before the first modeset; page-flip events drive the frame clock and presentation feedback.
+- wgpu's own `drm` feature (`SurfaceTargetUnsafe::Drm`, `VK_EXT_acquire_drm_display`) hands the CRTC to the Vulkan driver (no atomic commits of our own, no VRR control, no direct scanout) and is not used.
 
 ## Tests
 
@@ -284,6 +283,7 @@ What wgpu 30 offers for it (read from the wgpu-hal source):
 - The `materials` test target drives `limen_materials_v1` and `ext-background-effect-v1` from a client inside the test (requests, then the compositor's loop, then a `wl_display.sync`), and checks the glass over a test backdrop of black and white stripes and colour blocks: blur in linear light and close to the requested Gaussian, untouched pixels outside, rounded corners, tint, refraction near the edge only, high contrast without a capture, glass following what moves behind it, and no frame for an unchanged scene. Its `wm` tests do the same with the test window manager, which gives its own surfaces glass: a glass bar over a window moving with a spring (stepped with the manual clock), a glass frame decoration following its window, node opacity, clip, box fitting, scale and hide/show applied to glass, glass on glass between a top layer and a decoration, and region changes held together with a held buffer. Showcase pictures for people go to `target/showcase/` (`glass.png`: panels of every material; `desktop.png`: a glass bar over two windows placed by a window manager, one with a glass frame); the ignored `bench` test measures frame cost.
 - Tests drive the `limen` binary itself (arguments, SIGTERM, the screenshot on exit, the debug socket).
 - The debug socket (`src/debug.rs`, `--debug-socket NAME`) is how scenarios outside the process look at limen: `state` returns the scene as JSON (node boxes as drawn, targets, focus, layers, usable area, whether everything has settled), `screenshot` and `dump` write the last frame as PNG, `key`, `pointer` and `button` inject input through the same path as a device. `victi-session/tests/scenarios` runs the whole session on it.
+- The `scanout` scenarios prove the DRM backend's GPU side without a display: the headless scene drawn again into exported scan-out images (8 and 10 bits, red/blue swapped too) and into GBM images, read back by importing the dmabuf into a second Vulkan device, equals the headless frame; frames round a swapchain with ownership transfers; a sync file from a wgpu submission signals; the dmabuf imports into the DRM driver, and becomes a framebuffer where the card node may be opened. `--backend drm` itself is never started by a test (from a console login it would take the screen).
 - Lock scenarios: the lock client dying, an output removed while locked.
 - Hardware-only checks (direct scanout, VRR, sleep, hot-plug) are run by hand on a test machine.
 
@@ -291,13 +291,13 @@ What wgpu 30 offers for it (read from the wgpu-hal source):
 
 DRM backend on NVIDIA, shm and dmabuf import, the compose and present passes, one output, keyboard and pointer, `xdg-shell`, `layer-shell`, a minimal `limen_window_management_v1`, one material (blur with rounding and tint), the headless backend and one scenario test.
 
-Done so far: the headless backend, shm and dmabuf import (with explicit sync), compose and present, `xdg-shell`, `layer-shell`, `limen_window_management_v1` with motion, input from tests, materials (`limen_materials_v1`, `ext-background-effect-v1`, the backdrop and material passes). Left: DRM, libinput.
+Done so far: the headless backend, shm and dmabuf import (with explicit sync), compose and present, `xdg-shell`, `layer-shell`, `limen_window_management_v1` with motion, input from tests, materials (`limen_materials_v1`, `ext-background-effect-v1`, the backdrop and material passes), the DRM backend with libinput (its GPU side proven on NVIDIA without a display, see [drm.md](drm.md)). Left: the first run on the display.
 
 ## Open
 
 - One thread, or a render thread per output.
 - Whether to implement smithay's renderer traits on top of the wgpu renderer to reuse its helpers, or stay fully separate. For now separate: the protocol side already gets what it needs without them (`on_commit_buffer_handler` keeps buffers, damage and the surface view; `desktop::Window` and `PopupManager` give geometry, popups, frame callbacks and presentation feedback). The traits would buy smithay's damage tracker and element rendering, which assume one texture per surface drawn straight to the output, not a linear working image with passes and materials. Revisit if direct scanout or screencopy helpers turn out to need them.
-- The exact path for wgpu output to DRM (GBM-allocated or Vulkan-allocated images).
+- Vulkan- or GBM-allocated scan-out images by default on NVIDIA: Vulkan now, GBM as the fallback; the first run on the display decides (see [drm.md](drm.md)).
 - Direct scanout: in which milestone. Explicit sync is there (see Client buffers); its GPU-side waits are not.
 - Per-surface dmabuf feedback: a scan-out tranche for a fullscreen surface once direct scanout exists (`DmabufHandler::new_surface_feedback`, `SurfaceDmabufFeedbackState`).
 - Node opacity is multiplied into each surface of the node (and each region of its glass), so overlapping surfaces of one node (a decoration under a translucent window) fade unlike a flattened picture would: a fading window over its glass frame lets the frame show through where the flattened node would not. Drawing a node into its own image first would fix that at the cost of one image per fading node; its glass would then be drawn into that image from a capture of what is behind the node.

@@ -1,5 +1,6 @@
 //! The `limen` binary: arguments, the headless backend end to end, and the
-//! backends that do not exist yet.
+//! backend that does not exist yet. (`--backend drm` is never started here:
+//! run from a console login it would take over the screen.)
 
 use std::{
     process::Command,
@@ -28,18 +29,16 @@ fn limen_command(runtime_dir: &RuntimeDir) -> Command {
 #[test]
 fn unimplemented_backends_fail_clearly() {
     let runtime_dir = RuntimeDir::new("cli-backends");
-    for backend in ["drm", "nested"] {
-        let output = limen_command(&runtime_dir)
-            .args(["--backend", backend])
-            .output()
-            .expect("running limen");
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(!output.status.success(), "--backend {backend} succeeded");
-        assert!(
-            stderr.contains(&format!("the {backend} backend is not implemented yet")),
-            "unexpected error for {backend}: {stderr}"
-        );
-    }
+    let output = limen_command(&runtime_dir)
+        .args(["--backend", "nested"])
+        .output()
+        .expect("running limen");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "--backend nested succeeded");
+    assert!(
+        stderr.contains("the nested backend is not implemented yet"),
+        "unexpected error: {stderr}"
+    );
 }
 
 #[test]
