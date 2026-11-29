@@ -40,9 +40,9 @@ A session's first frame comes at once (at the output's next frame). Every later 
 
 A `capture` request asks the backend for a frame; the frame that serves it is the output's next one (`Limen::output_due` calls `capture::frame_rendered` right after `render_frame`, while the working image is current). So nothing is rendered for a capture that the output does not render anyway, except a captured window's own image.
 
-Damage is reported as the whole buffer: limen's damage is all or nothing for now. When it becomes per region, captures report the same regions. `damage_buffer` from the client is accepted and checked; every capture redraws the whole buffer, which covers it.
+Damage: a session's first frame carries the whole buffer; later ones what changed since the session's last frame (the output frames' damage from a history of the last 32 output frames, in the buffer's pixels; all of it when the history does not reach back that far or a frame failed), a window capture its own window's damage, and with a painted cursor where the arrow was and is. `damage_buffer` from the client is accepted and checked; every capture still redraws the whole buffer, which covers it.
 
-wlr-screencopy: `copy` takes the next output frame, `copy_with_damage` the next one that differs from what the same client last copied with it (the first one at once, as wlroots does).
+wlr-screencopy: `copy` takes the next output frame, `copy_with_damage` the next one that differs from what the same client last copied with it (the first one at once, as wlroots does), with the damage since that copy inside the frame's region.
 
 Presentation time is when limen made the frame (`CLOCK_MONOTONIC`); on DRM the scan-out happens at the following vblank.
 
@@ -116,7 +116,7 @@ Being captured is visible inside limen: `Limen::capture_counts()` counts live se
 
 ## Not yet
 
-- Per-region damage (with limen's damage tracker).
+- Copying only the damaged part into a client's shm buffer (the client's `damage_buffer` plus limen's damage would allow it; the whole buffer is written).
 - The screen's cursor (client surface or theme shape) in captures, instead of the built-in arrow.
 - A notification to the window manager when the counts change, for the shell's indicator.
 - Capturing a window together with its decorations, as an option.
