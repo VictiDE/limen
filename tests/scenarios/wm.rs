@@ -1283,7 +1283,9 @@ fn interrupted_moves_come_to_rest() {
     c.wm(wm).request_update();
     c.run_until("the move to start", |c| c.state.scene.is_moving());
     c.client(client).terminate();
-    c.run_until("the windows to go", |c| c.state.scene.toplevels().count() == 0);
+    c.run_until("the windows to go", |c| {
+        c.state.scene.toplevels().count() == 0
+    });
     assert_rests(&mut c, "the client went mid-motion");
     c.disconnect_wm(wm);
     c.run_until("the window manager to go", |c| !c.state.wm.is_bound());
@@ -1301,7 +1303,10 @@ fn interrupted_moves_come_to_rest() {
     c.run_for(Duration::from_millis(50));
     c.disconnect_wm(wm);
     c.run_until("the window manager to go", |c| !c.state.wm.is_bound());
-    assert!(c.state.input.pointer_op.is_none(), "the drag outlived its window manager");
+    assert!(
+        c.state.input.pointer_op.is_none(),
+        "the drag outlived its window manager"
+    );
     c.state.button(BTN_LEFT, false);
     c.state.key(KEY_LEFTMETA, false);
     assert_rests(&mut c, "the window manager went mid-drag");

@@ -773,7 +773,7 @@ fn a_viewported_window_is_reported_at_its_surface_size() {
     let viewport = viewporter.get_viewport(&window.surface, &client.qh, ());
     // Draws each configured size at 1.25 into a buffer, shown at the
     // configured size.
-    let mut draw = |client: &mut TestClient, c: &mut Compositor| {
+    let draw = |client: &mut TestClient, c: &mut Compositor| {
         let (w, h) = client.configured_size(&window.toplevel);
         let (w, h) = if w > 0 && h > 0 { (w, h) } else { (400, 300) };
         let buffer = client.solid(
@@ -804,6 +804,10 @@ fn a_viewported_window_is_reported_at_its_surface_size() {
             Some((400, 300)),
             "round {round}: the window manager was told another size"
         );
-        assert_eq!(c.window_geometry("x11").size, (400, 300).into(), "round {round}");
+        assert_eq!(
+            c.window_geometry("x11").size,
+            (400, 300).into(),
+            "round {round}"
+        );
     }
 }

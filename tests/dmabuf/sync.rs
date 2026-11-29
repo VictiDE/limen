@@ -342,3 +342,122 @@ fn commits_queued_behind_an_unsignalled_acquire_point_are_limited() {
         .roundtrip(&mut compositor)
         .expect("another client goes on");
 }
+
+/// fds of this process (the compositor's and the in-test clients') whose
+/// link starts with `prefix` (`/dmabuf:`, `anon_inode:syncobj_file`).
+fn fds_of_kind(prefix: &str) -> usize {
+    std::fs::read_dir("/proc/self/fd")
+        .expect("reading /proc/self/fd")
+        .filter_map(Result::ok)
+        .filter_map(|e| std::fs::read_link(e.path()).ok())
+        .filter(|l| l.to_string_lossy().starts_with(prefix))
+        .count()
+}
+
+/// Found in a soak run (the GPU side of the robustness oracle "after a client
+/// goes, the compositor holds nothing of it"): at the soak's limen, every
+/// GTK 4 window left one dmabuf and one syncobj timeline in the compositor
+/// after its client had gone (37 dmabufs and 33 timelines after 60 zenity
+/// windows). Here a client with explicit sync shows two buffers, leaves a
+/// third commit waiting for an acquire point that never comes, and goes
+/// without destroying anything, three times: no dmabuf, timeline, import
+/// or retired buffer of it stays.
+#[test]
+fn a_client_that_goes_leaves_no_dmabuf_or_timeline_behind() {
+    const NAME: &str = "a_client_that_goes_leaves_no_dmabuf_or_timeline_behind";
+    let _turn = gpu_turn();
+    let mut compositor = Compositor::start_fallback("dmabuf-client-goes");
+    if skip_without_dmabuf(&compositor, NAME) {
+        return;
+    }
+    if !compositor.state.explicit_sync_available() {
+        crate::support::skip::gpu(NAME, "no syncobj eventfd on this device");
+        return;
+    }
+    let node = RenderNode(
+        File::options()
+            .read(true)
+            .write(true)
+            .open(&importer(&compositor).support.render_node)
+            .expect("opening the render node"),
+    );
+    let allocator =
+        GpuAllocator::with_gpu(crate::harness::second_gpu()).expect("a GPU that exports dmabufs");
+    compositor.run_for(Duration::from_millis(50));
+    let dmabufs_at_start = fds_of_kind("/dmabuf:");
+    let timelines_at_start = fds_of_kind("anon_inode:syncobj_file");
+    for round in 0..3 {
+        let mut client = DmabufClient::connect(&mut compositor);
+        let dmabuf = client.dmabuf(&mut compositor);
+        let manager: WpLinuxDrmSyncobjManagerV1 = client.bind(1);
+        let app_id = format!("goes-{round}");
+        let window = client.toplevel(&mut compositor, &app_id);
+        let syncobj_surface = manager.get_surface(&window.surface, &client.qh, ());
+        let acquire = Timeline::new(&node, &manager, &client);
+        let release = Timeline::new(&node, &manager, &client);
+        let size = (window.size.0 as u32, window.size.1 as u32);
+        let buffers: Vec<_> = [[255, 0, 0], [0, 0, 255]]
+            .into_iter()
+            .map(|rgb| {
+                let mut b = allocator
+                    .allocate(Fourcc::Xrgb8888, &client.offered(Fourcc::Xrgb8888), size)
+                    .unwrap();
+                allocator.write(&mut b, &solid_bgra(size, rgb)).unwrap();
+                let wl = client.create_immed(&dmabuf, &b);
+                (b, wl)
+            })
+            .collect();
+        let qh = client.qh.clone();
+        let commit = |point: u64, buffer: &wayland_client::protocol::wl_buffer::WlBuffer| {
+            syncobj_surface.set_acquire_point(&acquire.object, (point >> 32) as u32, point as u32);
+            syncobj_surface.set_release_point(&release.object, (point >> 32) as u32, point as u32);
+            window.show(buffer, &qh);
+        };
+        acquire.signal(&node, 1);
+        commit(1, &buffers[0].1);
+        client
+            .roundtrip(&mut compositor)
+            .expect("no protocol error");
+        compositor.wait_for_windows(&[&app_id]);
+        acquire.signal(&node, 2);
+        commit(2, &buffers[1].1);
+        client
+            .roundtrip(&mut compositor)
+            .expect("no protocol error");
+        compositor.settle();
+        // Waits for good.
+        commit(3, &buffers[0].1);
+        client
+            .roundtrip(&mut compositor)
+            .expect("no protocol error");
+        compositor.run_for(Duration::from_millis(50));
+        // Gone without a word: the socket closes.
+        drop(syncobj_surface);
+        drop(window);
+        drop(client);
+        drop(buffers);
+        drop((acquire, release));
+        compositor.run_until("the window to go", |c| {
+            c.state.scene.toplevels().count() == 0
+        });
+        compositor.run_until("retired buffers to go", |c| {
+            c.state.renderer.retirement.waiting() == 0
+        });
+        compositor.run_for(Duration::from_millis(100));
+    }
+    assert_eq!(
+        importer(&compositor).cached(),
+        0,
+        "imports of gone clients' dmabufs are kept"
+    );
+    assert_eq!(
+        fds_of_kind("/dmabuf:"),
+        dmabufs_at_start,
+        "dmabufs of gone clients are still open"
+    );
+    assert_eq!(
+        fds_of_kind("anon_inode:syncobj_file"),
+        timelines_at_start,
+        "syncobj timelines of gone clients are still open"
+    );
+}
