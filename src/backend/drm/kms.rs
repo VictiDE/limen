@@ -170,6 +170,25 @@ fn raw<H: ResourceHandle>(h: H) -> ObjectId {
 
 /// Reads connectors, CRTCs, planes and all their properties. `probe`
 /// forces connectors to re-detect (slow; done at start and on hotplug).
+/// Why the KMS state is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reading {
+    /// At start: nothing is known yet.
+    Start,
+    /// A udev change of the card, or a resume after a VT switch.
+    Rescan,
+}
+
+/// Whether connectors are force-probed for `reading`. At start
+/// they are; on a udev change the kernel has just probed them (that is what
+/// the change says), and on a resume the changes made while away came as
+/// udev changes too (connectors without hot-plug detection are polled by
+/// the kernel). A forced probe of every connector (EDID reads over DDC)
+/// blocks the loop for hundreds of milliseconds.
+pub fn probe_on(reading: Reading) -> bool {
+    reading == Reading::Start
+}
+
 pub fn read_state(card: &Card, probe: bool) -> anyhow::Result<KmsState> {
     let res = card
         .resource_handles()

@@ -183,6 +183,66 @@ pub struct CursorFrame {
     pub position: (i32, i32),
 }
 
+/// The cursor plane's two images: which one is shown and what it holds,
+/// and a picture being drawn into the other one that the GPU has not
+/// finished yet (the loop used to wait for the GPU at every
+/// change of the cursor's picture, a frame at 240 Hz). While a drawing is
+/// in flight the plane goes on showing the current image (at the new
+/// position) and nothing more is drawn; once the GPU is done the other
+/// image is shown, and a picture that changed meanwhile is drawn then.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CursorImages<P> {
+    /// The image shown (or to be shown with the next commit).
+    pub current: usize,
+    /// What the current image holds.
+    pub drawn: Option<P>,
+    /// What the other image is being drawn with.
+    in_flight: Option<P>,
+}
+
+impl<P> Default for CursorImages<P> {
+    fn default() -> Self {
+        Self {
+            current: 0,
+            drawn: None,
+            in_flight: None,
+        }
+    }
+}
+
+impl<P: PartialEq> CursorImages<P> {
+    /// The image to draw into.
+    pub fn next(&self) -> usize {
+        1 - self.current
+    }
+
+    /// Whether `picture` is to be drawn now: not while a drawing is in
+    /// flight, nor when the current image holds it.
+    pub fn needs_draw(&self, picture: &P) -> bool {
+        self.in_flight.is_none() && self.drawn.as_ref() != Some(picture)
+    }
+
+    /// `picture` was drawn into [`Self::next`] and submitted.
+    pub fn drawing(&mut self, picture: P) {
+        self.in_flight = Some(picture);
+    }
+
+    pub fn in_flight(&self) -> bool {
+        self.in_flight.is_some()
+    }
+
+    /// The GPU finished the drawing in flight: that image is shown from
+    /// the next commit on. False if none was in flight.
+    pub fn finished(&mut self) -> bool {
+        let Some(picture) = self.in_flight.take() else {
+            return false;
+        };
+        self.current = self.next();
+        self.drawn = Some(picture);
+        true
+    }
+}
+
 /// Where the cursor image goes: its hotspot at `pointer` (frame pixels).
 pub fn cursor_position(pointer: [f64; 2], hotspot: (i32, i32)) -> (i32, i32) {
     (
@@ -279,6 +339,31 @@ pub fn build_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A new cursor picture never waits for the GPU on the loop; the
+    /// plane keeps the old image until the drawing is done, and a picture
+    /// that changed meanwhile is drawn after.
+    #[test]
+    fn a_cursor_picture_is_swapped_in_once_the_gpu_drew_it() {
+        let mut images = CursorImages::default();
+        assert!(images.needs_draw(&"arrow"));
+        images.drawing("arrow");
+        assert!(images.in_flight());
+        assert_eq!(images.current, 0, "shown before it is drawn");
+        assert!(!images.needs_draw(&"arrow"));
+        assert!(!images.needs_draw(&"busy"), "drawn into while in flight");
+        assert!(images.finished());
+        assert_eq!((images.current, images.drawn), (1, Some("arrow")));
+        assert!(!images.finished());
+        assert!(!images.needs_draw(&"arrow"));
+        // The picture changed while the arrow was drawn: drawn now, into
+        // the image no longer shown.
+        assert!(images.needs_draw(&"busy"));
+        assert_eq!(images.next(), 0);
+        images.drawing("busy");
+        assert!(images.finished());
+        assert_eq!((images.current, images.drawn), (0, Some("busy")));
+    }
 
     const SIZE: (u32, u32) = (2560, 1440);
     const XR24: u32 = u32::from_le_bytes(*b"XR24");
