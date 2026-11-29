@@ -1,6 +1,7 @@
 //! Reading frames back: screenshots for tests now, screencopy and the portal
 //! later (those will hand out GPU images instead of copying through memory).
 
+use std::os::unix::fs::OpenOptionsExt;
 use std::{
     fs::File,
     io::BufWriter,
@@ -37,7 +38,7 @@ impl RgbaImage {
     pub fn save_png(&self, path: &Path) -> anyhow::Result<()> {
         static SAVES: AtomicU64 = AtomicU64::new(0);
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+            private_dir(dir)?;
         }
         let mut partial = path.as_os_str().to_owned();
         partial.push(format!(
@@ -57,7 +58,14 @@ impl RgbaImage {
     }
 
     fn write_png(&self, path: &Path) -> anyhow::Result<()> {
-        let file = File::create(path).with_context(|| format!("creating {}", path.display()))?;
+        // Screen contents: readable by the user only, and a new file (no
+        // symlink followed), whatever the umask.
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .with_context(|| format!("creating {}", path.display()))?;
         let mut encoder = png::Encoder::new(BufWriter::new(file), self.width, self.height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
@@ -204,4 +212,29 @@ pub fn read_texture_rows(gpu: &GpuDevice, texture: &wgpu::Texture) -> anyhow::Re
         data,
         stride: padded_row as usize,
     })
+}
+
+/// Makes `dir` (and its parents) where it is missing, mode 0700 for those
+/// made here.
+pub fn private_dir(dir: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .with_context(|| format!("creating {}", dir.display()))
+}
+
+/// Writes `contents` to a new file `path`, mode 0600.
+pub fn write_private(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write;
+    let _ = std::fs::remove_file(path);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("creating {}", path.display()))?;
+    file.write_all(contents)?;
+    Ok(())
 }

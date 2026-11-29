@@ -60,7 +60,7 @@ Milestone 1: the window-manager protocol, motion, layer-shell and materials, hea
 
 ```
 limen --backend headless --socket limen-0 --size 1280x720 --fallback-placement \
-      --screenshot-on-exit /tmp/limen.png
+      --screenshot-on-exit "$XDG_RUNTIME_DIR/limen.png"
 WAYLAND_DISPLAY=limen-0 stub-client --window red=ff0000 --window blue=0000ff
 WAYLAND_DISPLAY=limen-0 stub-client --layer bar=00ff00 --layer-anchor top,left,right \
       --layer-size 0x32 --layer-exclusive 32

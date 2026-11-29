@@ -100,6 +100,11 @@ fn headless_binary_serves_clients() {
         "the socket was not removed"
     );
 
+    // Screen contents are the user's alone.
+    let mode = std::os::unix::fs::PermissionsExt::mode(
+        &std::fs::metadata(&screenshot).unwrap().permissions(),
+    );
+    assert_eq!(mode & 0o777, 0o600, "the screenshot is {mode:o}");
     let image = RgbaImage::load_png(&screenshot).expect("loading the screenshot");
     keep_for_inspection(&image, "cli-run-screenshot");
     assert_eq!((image.width, image.height), (640, 480));
