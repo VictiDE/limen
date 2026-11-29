@@ -23,6 +23,7 @@ mod client;
 mod config;
 mod cursor;
 mod lock;
+mod output_management;
 mod outputs;
 mod popup;
 mod seat;

@@ -243,6 +243,8 @@ pub struct Limen {
     /// The dmabuf and explicit-sync globals; empty when the GPU cannot
     /// import dmabufs.
     pub dmabuf: DmabufGlobals,
+    /// `wlr-output-management` (`protocol::output_management`).
+    pub output_management: crate::protocol::output_management::OutputManagementState,
     /// Screen capture: its globals, sessions and copies (`crate::capture`).
     pub capture: crate::capture::CaptureState,
     /// Polls the GPU while client buffers wait for it (see
@@ -416,6 +418,7 @@ impl Limen {
             matches!(backend, Backend::Drm(_)),
         );
 
+        let display_handle_for_globals = dh.clone();
         let mut state = Self {
             display_handle: dh,
             loop_handle,
@@ -438,6 +441,9 @@ impl Limen {
             dmabuf_state: DmabufState::new(),
             dmabuf: DmabufGlobals::default(),
             capture,
+            output_management: crate::protocol::output_management::OutputManagementState::new(
+                &display_handle_for_globals,
+            ),
             retire_timer: None,
             clients,
             layer_shell_state,
@@ -492,6 +498,7 @@ impl Limen {
         self.wm_maybe_start_update();
         self.release_retired_buffers();
         self.capture_after_dispatch();
+        self.output_management_refresh();
         if let Err(err) = self.display_handle.flush_clients() {
             tracing::warn!("flushing clients: {err}");
         }
