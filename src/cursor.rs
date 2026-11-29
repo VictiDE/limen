@@ -219,9 +219,12 @@ impl CursorState {
                 .map(|a| a.lock().unwrap().hotspot)
                 .unwrap_or_default()
         });
+        // The hotspot is the client's number (`wl_pointer.set_cursor`), any
+        // i32: kept within reach of the screen, so that nothing overflows.
+        let limit = crate::protocol::compositor::COORDINATE_LIMIT;
         let origin = Point::from((
-            pointer[0].floor() as i32 - hotspot.x,
-            pointer[1].floor() as i32 - hotspot.y,
+            pointer[0].floor() as i32 - hotspot.x.clamp(-limit, limit),
+            pointer[1].floor() as i32 - hotspot.y.clamp(-limit, limit),
         ));
         Some((surface.clone(), origin))
     }
