@@ -212,6 +212,11 @@ fn debug_socket_reports_the_scene_and_takes_input() {
     assert!(debug(&["key", "48", "press"]).0);
     assert!(debug(&["key", "48", "release"]).0);
     assert!(!debug(&["key", "48", "sideways"]).0);
+    // The wheel.
+    assert!(debug(&["axis", "vertical", "15"]).0);
+    assert!(debug(&["axis", "horizontal", "-30", "v120", "-240"]).0);
+    assert!(!debug(&["axis", "diagonal", "15"]).0);
+    assert!(!debug(&["axis", "vertical", "15", "v120"]).0);
 
     let (ok, reply) = debug(&["frobnicate"]);
     assert!(!ok);
