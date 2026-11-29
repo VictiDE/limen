@@ -17,11 +17,11 @@ The code is `src/capture/` (`mod.rs`: state, when frames are due, delivery, poli
 
 ## What a capture shows
 
-**An output** is the frame limen composed for it. The working image of that frame (linear light, `Rgba16Float`) is converted into the client's buffer by the present pass, the same pass and pipeline that make the output's own image. A capture of the headless output therefore equals its screenshot byte for byte (shm, and dmabuf through sRGB views; see below). The frame is in the output's buffer orientation and its `transform` event says the output's transform (always normal for now: limen has no output transforms yet). The buffer size is the output mode's size in pixels.
+**An output** is the frame limen composed for it; every output of the layout is a source of its own (`ext_output_image_capture_source_manager_v1` from its `wl_output`, wlr-screencopy with that `wl_output`). The working image of that frame (linear light, `Rgba16Float`, composed upright with a margin towards neighbouring outputs, see the architecture's Outputs) is converted into the client's buffer by the present pass, the same pass and pipeline, with the same transform and the same cut-out, that make the output's own image. A capture of a headless output therefore equals its screenshot byte for byte (shm, and dmabuf through sRGB views; see below). The frame is in the output's buffer orientation (the mode's, turned by the output's transform as the scan-out is) and the frame's `transform` event says the output's transform. The buffer size is the output mode's size in pixels; a new mode sends new constraints. An output that leaves the layout (unplugged, disabled) stops its sessions (`stopped`, a waiting frame fails with `stopped`), its cursor sessions get `leave`, and its waiting wlr-screencopy frames fail.
 
 **A window** is its surface, subsurfaces and popups drawn alone (`Scene::window_alone`):
 
-- at the window geometry's origin, in a buffer of the window geometry's size times the output's scale; popups are cut at that edge;
+- at the window geometry's origin, in a buffer of the window geometry's size times the window's scale (the highest scale of the outputs it is on, as the window is asked to draw; the primary output's for a window not shown); popups are cut at that edge; its frames are made with the frames of the output that shows most of it;
 - without the window manager's placement (position, box fitting, scale, opacity, clip): the window as its client drew it;
 - without decorations: those are the window manager's surfaces, not the application's;
 - over the background colour, in a working image of the capture's own, with the normal passes, then converted by the present pass like an output.
@@ -106,6 +106,7 @@ Being captured is visible inside limen: `Limen::capture_counts()` counts live se
 - 16 sessions from two clients on the output and on windows at once, every frame right, the counts and the debug state;
 - buffers that do not fit (`buffer_constraints`), new constraints when a window resizes, `duplicate_frame`;
 - the session locked by a real lock client (`tests/lock/client.rs`): a capture on the GPU when the lock request is handled fails and never touches its buffer, the window's capture is black (no session pixel), a window that changes while locked gives no new frame, and after the unlock the window is back; an output captured while locked shows only the lock surface (`ext-image-copy-capture` in `XRGB8888` and `ARGB8888`, `wlr-screencopy` whole, a region and with damage), and the session again after the unlock;
+- two outputs, the second at scale 2 and turned by 90: each output's capture equals its own frame, with its transform; an output unplugged stops its session;
 - the toplevel list follows the scene;
 - grim (if installed): its picture of the output is the screenshot, and of a window (`-T` with the toplevel's identifier) the window alone;
 - wf-recorder (if installed; wlr-screencopy with `copy_with_damage` and the cursor painted in) records raw `bgr0` frames: the first is the screen when it started, a later one the screen after a change, the arrow where the pointer is;
@@ -116,7 +117,6 @@ Being captured is visible inside limen: `Limen::capture_counts()` counts live se
 ## Not yet
 
 - Per-region damage (with limen's damage tracker).
-- Output transforms and fractional scales (captures report the output's transform; windows use the integer scale).
 - Client cursor surfaces (with the cursor plane).
 - `wp-security-context-v1`, so sandboxed clients do not see the capture globals.
 - A notification to the window manager when the counts change, for the shell's indicator.
