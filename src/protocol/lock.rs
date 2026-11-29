@@ -201,10 +201,9 @@ impl Limen {
         if lock.pending.is_none() || !lock.current.as_ref().is_some_and(|l| l.is_alive()) {
             return;
         }
-        let covered = !self.backend.output_visible()
-            || lock
-                .first_lock_frame
-                .is_some_and(|n| self.backend.frames_presented() >= n);
+        let covered = lock
+            .first_lock_frame
+            .is_some_and(|n| self.backend.frame_shown(n));
         if covered && let Some(locker) = lock.pending.take() {
             locker.lock();
             lock.confirmed = true;
