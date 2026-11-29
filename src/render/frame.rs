@@ -105,6 +105,11 @@ pub fn render_frame_scaled(
         .iter()
         .filter_map(|surface| prepare_surface(&importer, surface, scale, high_contrast))
         .collect();
+    if let Some(max) = renderer.max_blur_sigma {
+        for glass in prepared.iter_mut().flat_map(|p| p.drawn.glass.iter_mut()) {
+            glass.sigma = glass.sigma.min(max * glass.scale);
+        }
+    }
     if let Some(cursor) = cursor {
         prepared.push(cursor_quad(cursor, scale));
     }

@@ -392,6 +392,11 @@ impl Limen {
             evaluated_generation: 0,
         };
         state.create_dmabuf_globals(options.explicit_sync);
+        if let Some(dir) = options.clients.config.dir.clone() {
+            let config = crate::config::load(&dir);
+            state.apply_config(&config);
+            state.watch_config(dir);
+        }
         if let Some(xwayland) = options.clients.xwayland.clone()
             && let Err(err) = state.start_xwayland(xwayland)
         {

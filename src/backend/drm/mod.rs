@@ -174,6 +174,11 @@ pub struct DrmBackend {
     device: wgpu::Device,
     queue: wgpu::Queue,
     libinput: libinput::Libinput,
+    /// The settings' `[input]`, applied to every device
+    /// (`apply_input_settings`).
+    input_settings: victi_config::InputConfig,
+    /// The input devices, to configure again when the settings change.
+    input_devices: Vec<libinput::Device>,
     output: Output,
     output_global: GlobalId,
     kms: KmsState,
@@ -341,6 +346,8 @@ impl DrmBackend {
             queue: gpu.queue.clone(),
             ctx,
             libinput: libinput.clone(),
+            input_settings: victi_config::InputConfig::default(),
+            input_devices: Vec::new(),
             output,
             output_global,
             kms,
@@ -1308,12 +1315,51 @@ impl DrmBackend {
     }
 }
 
+impl DrmBackend {
+    /// New `[input]` settings: every device is configured again.
+    pub fn apply_input_settings(&mut self, settings: &victi_config::InputConfig) {
+        self.input_settings = settings.clone();
+        let config = self.options.input;
+        self.input_devices.retain(|d| d.is_initialized_and_available());
+        for device in &mut self.input_devices {
+            input::configure_device(device, config, settings);
+        }
+    }
+}
+
+trait DeviceAlive {
+    fn is_initialized_and_available(&self) -> bool;
+}
+
+impl DeviceAlive for libinput::Device {
+    fn is_initialized_and_available(&self) -> bool {
+        // A removed device has no udev device any more.
+        unsafe { self.udev_device() }.is_some()
+    }
+}
+
 fn input_event(state: &mut Limen, event: RawInput<LibinputInputBackend>) {
     if let RawInput::DeviceAdded { device } = &event {
-        let config = with_drm(state, |b| b.options.input).unwrap_or_default();
-        input::configure_device(&mut device.clone(), config);
+        with_drm(state, |b| {
+            let mut device = device.clone();
+            input::configure_device(&mut device, b.options.input, &b.input_settings);
+            b.input_devices.push(device);
+        });
         return;
     }
+    if let RawInput::DeviceRemoved { device } = &event {
+        with_drm(state, |b| b.input_devices.retain(|d| d != device));
+        return;
+    }
+    // Scrolling is multiplied by the device's scroll factor.
+    let scroll_factor = match &event {
+        RawInput::PointerAxis { event } => {
+            use smithay::backend::input::Event as _;
+            let device = event.device();
+            with_drm(state, |b| input::scroll_factor(&device, &b.input_settings)).unwrap_or(1.0)
+        }
+        _ => 1.0,
+    };
     let area = state.scene.output_area;
     let area = (
         f64::from(area.loc.x),
@@ -1385,6 +1431,19 @@ fn input_event(state: &mut Limen, event: RawInput<LibinputInputBackend>) {
                 state.mark_changed();
             }
         }
+        Translated::Event(InputEvent::PointerAxis {
+            source,
+            horizontal,
+            vertical,
+            v120,
+            stop,
+        }) => state.inject(InputEvent::PointerAxis {
+            source,
+            horizontal: horizontal * scroll_factor,
+            vertical: vertical * scroll_factor,
+            v120,
+            stop,
+        }),
         Translated::Event(e) => state.inject(e),
         Translated::DeviceAdded | Translated::Other => {}
     }
