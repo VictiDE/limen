@@ -80,7 +80,9 @@ impl XdgShellHandler for Limen {
             });
         }
         self.scene.add_toplevel(Window::new_wayland_window(surface));
-        self.windows_changed();
+        // Placed before its initial configure, or at the end of the
+        // dispatch.
+        self.windows_changed_later();
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
@@ -90,7 +92,7 @@ impl XdgShellHandler for Limen {
                 self.input.wm_focus = crate::input::FocusTarget::None;
             }
             self.refresh_keyboard_focus();
-            self.windows_changed();
+            self.windows_changed_later();
             self.mark_changed();
         }
     }

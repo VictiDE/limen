@@ -143,6 +143,9 @@ impl Limen {
         let toplevel = node.toplevel().clone();
         if !toplevel.is_initial_configure_sent() {
             node.initial_commit = true;
+            // Its place (the fallback placement), if it is still to be
+            // worked out.
+            self.arrange_fallback();
             // With a window manager, the initial configure waits for the
             // update that announces the window.
             if !self.hold_initial_configure(id) {
