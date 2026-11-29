@@ -10,10 +10,12 @@
 //! - [`outputs`]: the outputs of the layout and where things are on them.
 //! - [`lock`]: the session lock; while locked only lock surfaces are drawn.
 //! - [`capture`]: a window's surfaces drawn alone, for screen capture.
+//! - [`occlusion`]: windows covered everywhere by opaque surfaces.
 
 pub mod capture;
 pub mod lock;
 pub mod node;
+pub mod occlusion;
 pub mod outputs;
 pub mod placement;
 pub mod transaction;
