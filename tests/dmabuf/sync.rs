@@ -300,7 +300,9 @@ fn commits_queued_behind_an_unsignalled_acquire_point_are_limited() {
         .write(&mut gpu_buffer, &solid_bgra(size, [0, 200, 0]))
         .unwrap();
     let buffer = client.create_immed(&dmabuf, &gpu_buffer);
-    client.roundtrip(&mut compositor).expect("no protocol error");
+    client
+        .roundtrip(&mut compositor)
+        .expect("no protocol error");
     // Up to the limit (the first commit waits; the rest queue behind it).
     let commit = |point: u32| {
         syncobj_surface.set_acquire_point(&acquire.object, 0, point);
@@ -318,7 +320,10 @@ fn commits_queued_behind_an_unsignalled_acquire_point_are_limited() {
     for point in 0..4 {
         commit(max as u32 + 1 + point);
     }
-    assert!(client.roundtrip(&mut compositor).is_err(), "still connected");
+    assert!(
+        client.roundtrip(&mut compositor).is_err(),
+        "still connected"
+    );
     let protocol = client.protocol_error().expect("a protocol error");
     assert_eq!(
         (protocol.object_interface.as_str(), protocol.code),
@@ -336,5 +341,7 @@ fn commits_queued_behind_an_unsignalled_acquire_point_are_limited() {
     // Another client goes on as before.
     let mut other = DmabufClient::connect(&mut compositor);
     let _ = other.toplevel(&mut compositor, "other");
-    other.roundtrip(&mut compositor).expect("another client goes on");
+    other
+        .roundtrip(&mut compositor)
+        .expect("another client goes on");
 }

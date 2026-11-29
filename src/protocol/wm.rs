@@ -1532,9 +1532,7 @@ impl Limen {
             .wm
             .holds
             .iter()
-            .filter(|h| {
-                h.deferred || (h.update.is_some_and(|u| u <= update) && !h.is_ready())
-            })
+            .filter(|h| h.deferred || (h.update.is_some_and(|u| u <= update) && !h.is_ready()))
             .filter_map(|h| h.window)
             .collect();
         windows.sort_unstable();

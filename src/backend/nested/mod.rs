@@ -723,7 +723,12 @@ impl NestedBackend {
         let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN));
         let adapter = {
             let presentable: Vec<&wgpu::Surface<'_>> = surfaces.iter().flatten().collect();
-            choose_adapter(&adapters, &presentable, self.host.main_device, self.software)
+            choose_adapter(
+                &adapters,
+                &presentable,
+                self.host.main_device,
+                self.software,
+            )
         }
         .context("no Vulkan adapter for a new device")?;
         let adapter_name = adapter.get_info().name;

@@ -805,7 +805,6 @@ impl Limen {
         self.mark_changed();
     }
 
-
     /// `output` is due a frame: advance motion, render it if anything it
     /// shows changed, then answer frame callbacks of what is on it. Called
     /// by the backend, per output.

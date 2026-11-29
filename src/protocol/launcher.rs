@@ -294,14 +294,14 @@ impl Limen {
         let Some(token) = l.token else {
             return PostAction::Remove;
         };
-        let timer = self
-            .loop_handle
-            .insert_source(Timer::from_duration(wait), move |_, _, state| {
-                if let Err(e) = state.loop_handle.enable(&token) {
-                    tracing::error!("cannot read the launcher channel again: {e}");
-                }
-                TimeoutAction::Drop
-            });
+        let timer =
+            self.loop_handle
+                .insert_source(Timer::from_duration(wait), move |_, _, state| {
+                    if let Err(e) = state.loop_handle.enable(&token) {
+                        tracing::error!("cannot read the launcher channel again: {e}");
+                    }
+                    TimeoutAction::Drop
+                });
         match timer {
             Ok(_) => PostAction::Disable,
             Err(e) => {

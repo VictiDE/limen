@@ -294,11 +294,11 @@ fn release_held_commits(dh: &DisplayHandle, surface: &WlSurface, client: Option<
     }
     if let Some(client) = client {
         limits::with_id(dh, client, |counts| {
-            let _ = counts.held_commits.try_update(
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-                |n| Some(n.saturating_sub(held)),
-            );
+            let _ = counts
+                .held_commits
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                    Some(n.saturating_sub(held))
+                });
         });
     }
 }
