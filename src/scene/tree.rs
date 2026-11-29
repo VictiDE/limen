@@ -766,6 +766,22 @@ impl Scene {
         moving
     }
 
+    /// Ends every motion under way, on its target.
+    pub fn finish_motions(&mut self) {
+        for window in &mut self.windows {
+            window.props.finish_motions();
+        }
+        for shell in &mut self.shells {
+            shell.props.finish_motions();
+        }
+        for view in &mut self.views {
+            view.props.finish_motions();
+        }
+        for group in &mut self.groups {
+            group.props.finish_motions();
+        }
+    }
+
     /// Whether any visible node is moving.
     pub fn is_moving(&self) -> bool {
         self.windows.iter().any(|w| w.props.is_moving())

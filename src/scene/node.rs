@@ -150,6 +150,11 @@ impl NodeProps {
     /// Hides the node; motions under way jump to their targets.
     pub fn hide(&mut self) {
         self.hidden = true;
+        self.finish_motions();
+    }
+
+    /// Motions under way jump to their targets.
+    pub fn finish_motions(&mut self) {
         if !self.direct {
             self.position.finish();
         }
