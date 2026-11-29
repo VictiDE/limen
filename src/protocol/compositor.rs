@@ -434,6 +434,14 @@ impl Dispatch<WlShmPool, ShmPoolUserData> for Limen {
         dh: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
+        // smithay posts the error for a size of zero or less, then goes
+        // on and unwraps it as a `NonZeroUsize` (a panic).
+        if let wl_shm_pool::Request::Resize { size } = request
+            && size <= 0
+        {
+            resource.post_error(wl_shm::Error::InvalidFd, "invalid wl_shm_pool size");
+            return;
+        }
         if let wl_shm_pool::Request::CreateBuffer { .. } = request
             && let Some(counts) = limits::of(client)
             && !limits::take(
