@@ -107,6 +107,21 @@ impl NodeProps {
         moving.iter().any(|m| *m)
     }
 
+    /// The properties as their motion has them at `time` (later than the
+    /// last advance), or as they are now for `None` or when nothing moves.
+    /// Springs and timed curves are solved in closed form, so sampling a
+    /// time ahead equals advancing to it.
+    pub fn at(&self, time: Option<Duration>) -> std::borrow::Cow<'_, NodeProps> {
+        match time {
+            Some(time) if self.is_moving() => {
+                let mut sampled = self.clone();
+                sampled.advance(time);
+                std::borrow::Cow::Owned(sampled)
+            }
+            _ => std::borrow::Cow::Borrowed(self),
+        }
+    }
+
     pub fn is_moving(&self) -> bool {
         (!self.direct && self.position.is_moving())
             || self.size.is_moving()
@@ -316,6 +331,10 @@ pub struct ViewNode {
 pub struct LayerNode {
     pub id: NodeId,
     pub surface: LayerSurface,
+    /// The output it is on (the one the client asked for, else the
+    /// primary output when it was made); it moves to another output only
+    /// when its own goes away.
+    pub output: smithay::output::Output,
     /// Where the window manager put it instead of the arrangement.
     pub position_override: Option<Point<i32, Logical>>,
     /// Hidden by the window manager.

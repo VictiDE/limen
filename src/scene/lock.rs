@@ -89,13 +89,31 @@ impl SceneLock {
             .map(|e| &e.surface)
     }
 
-    /// The surface that has the keyboard while locked: the lock surface of
-    /// `output` once it shows a buffer, else none.
-    pub fn keyboard_target(&self, output: &Output) -> Option<WlSurface> {
+    /// The surface that has the keyboard while locked: a lock surface of
+    /// one of `outputs` that shows a buffer: the one that has it now
+    /// (`current`) while it can keep it, else the one of `preferred` (the
+    /// output under the pointer), else the first; none before any shows a
+    /// buffer.
+    pub fn keyboard_target(
+        &self,
+        outputs: &[Output],
+        preferred: Option<&Output>,
+        current: Option<&WlSurface>,
+    ) -> Option<WlSurface> {
         if !self.locked {
             return None;
         }
-        let surface = self.surface_for(output)?.wl_surface();
-        (super::tree::surface_size(surface).w > 0).then(|| surface.clone())
+        let drawn = |output: &Output| {
+            let surface = self.surface_for(output)?.wl_surface();
+            (super::tree::surface_size(surface).w > 0).then(|| surface.clone())
+        };
+        let candidates: Vec<WlSurface> = outputs.iter().filter_map(drawn).collect();
+        if let Some(current) = current.filter(|c| candidates.contains(c)) {
+            return Some(current.clone());
+        }
+        preferred
+            .filter(|p| outputs.contains(p))
+            .and_then(drawn)
+            .or_else(|| candidates.into_iter().next())
     }
 }

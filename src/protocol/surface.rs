@@ -10,10 +10,18 @@
 //! - Output scale is a real fractional value. Surfaces get the scale as
 //!   `wp_fractional_scale_v1.preferred_scale` (in 120ths) and, for
 //!   `wl_surface` version 6, the integer `preferred_buffer_scale` (the scale
-//!   rounded up) and `preferred_buffer_transform`; every surface of the scene
-//!   gets `wl_surface.enter` for the output. These go out when a surface is
-//!   created, when a fractional-scale object is made, and after every frame
-//!   (only changes are sent).
+//!   rounded up) and `preferred_buffer_transform`. A drawn surface gets
+//!   `wl_surface.enter` for every output that shows part of it and `leave`
+//!   for the others; its preferred scale is the highest scale among them
+//!   (so it is sharp everywhere; an output of lower scale shrinks it) and
+//!   its preferred transform that of the output showing most of it. A
+//!   surface not drawn (not mapped yet, hidden) is told the scale and
+//!   transform of the output it would be on: where its node's target is,
+//!   its layer's output, else the primary output; it gets `enter` for that
+//!   output once, before its first buffer, and keeps its outputs while
+//!   hidden. These go out when a surface is created, when a
+//!   fractional-scale object is made, and after every frame (only changes
+//!   are sent).
 //! - Single-pixel buffers are imported as 1x1 textures (`render::import`).
 //! - The alpha modifier multiplies the surface's opacity in the compose pass
 //!   (the surface alone, not its subsurfaces).
@@ -106,10 +114,191 @@ pub fn enter_output_tree(root: &WlSurface, output: &Output) {
         |_, _, _| TraversalAction::DoChildren(()),
         |surface, states, _| {
             output.enter(surface);
+            mark_told(states);
             send_output_state(surface, states, output);
         },
         |_, _, _| true,
     );
+}
+
+/// `wl_surface.leave` of `output` for every surface of a tree.
+pub fn leave_output_tree(root: &WlSurface, output: &Output) {
+    with_surface_tree_downward(
+        root,
+        (),
+        |_, _, _| TraversalAction::DoChildren(()),
+        |surface, _, _| output.leave(surface),
+        |_, _, _| true,
+    );
+}
+
+/// Every surface of a tree is on `on` (the output showing most of it
+/// first) and on no other of `all`.
+pub fn set_tree_outputs(root: &WlSurface, on: &[Output], all: &[Output]) {
+    with_surface_tree_downward(
+        root,
+        (),
+        |_, _, _| TraversalAction::DoChildren(()),
+        |surface, states, _| set_surface_outputs(surface, states, on, all),
+        |_, _, _| true,
+    );
+}
+
+/// `enter` for each of `on`, `leave` for the rest of `all`, and the
+/// preferred scale and transform from `on` (see the module
+/// documentation). Nothing changes for an empty `on`, except leaving.
+pub fn set_surface_outputs(surface: &WlSurface, states: &SurfaceData, on: &[Output], all: &[Output]) {
+    for output in all {
+        if on.contains(output) {
+            output.enter(surface);
+        } else {
+            output.leave(surface);
+        }
+    }
+    let Some(first) = on.first() else {
+        return;
+    };
+    mark_told(states);
+    let scale = on
+        .iter()
+        .map(|o| o.current_scale().fractional_scale())
+        .fold(f64::MIN, f64::max);
+    send_surface_state(
+        surface,
+        states,
+        scale.ceil().max(1.0) as i32,
+        first.current_transform(),
+    );
+    with_fractional_scale(states, |fs| fs.set_preferred_scale(scale));
+}
+
+/// Set once a surface has been told about an output.
+#[derive(Debug, Default)]
+struct OutputsTold(std::sync::atomic::AtomicBool);
+
+fn mark_told(states: &SurfaceData) {
+    states
+        .data_map
+        .insert_if_missing_threadsafe(OutputsTold::default);
+    if let Some(t) = states.data_map.get::<OutputsTold>() {
+        t.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn was_told(states: &SurfaceData) -> bool {
+    states
+        .data_map
+        .get::<OutputsTold>()
+        .is_some_and(|t| t.0.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+impl Limen {
+    /// Tells every surface of the scene which outputs it is on and the
+    /// scale and transform to draw at (see the module documentation).
+    /// Called after every frame and when outputs change; only changes go
+    /// out.
+    pub(crate) fn send_output_state_to_surfaces(&mut self) {
+        use std::collections::HashMap;
+        use smithay::reexports::wayland_server::backend::ObjectId;
+        let all = self.scene.outputs().to_vec();
+        if all.is_empty() {
+            return;
+        }
+        // Drawn surfaces: where they are drawn, with how much of each.
+        let mut drawn: HashMap<ObjectId, (WlSurface, Vec<(Output, f64)>)> = HashMap::new();
+        for s in self.scene.visible_surfaces() {
+            let entry = drawn
+                .entry(s.surface.id())
+                .or_insert_with(|| (s.surface.clone(), Vec::new()));
+            for output in &all {
+                let a = crate::output::overlap(s.dst, crate::output::logical_area(output));
+                if a <= 0.0 {
+                    continue;
+                }
+                match entry.1.iter_mut().find(|(o, _)| o == output) {
+                    Some((_, total)) => *total += a,
+                    None => entry.1.push((output.clone(), a)),
+                }
+            }
+        }
+        for (surface, mut on) in drawn.values().cloned() {
+            on.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let on: Vec<Output> = on.into_iter().map(|(o, _)| o).collect();
+            with_states(&surface, |states| {
+                set_surface_outputs(&surface, states, &on, &all)
+            });
+        }
+        // The rest: the output each would be on.
+        for (root, expected) in self.expected_outputs() {
+            with_surface_tree_downward(
+                &root,
+                (),
+                |_, _, _| TraversalAction::DoChildren(()),
+                |surface, states, _| {
+                    if drawn.contains_key(&surface.id()) {
+                        return;
+                    }
+                    if !was_told(states) {
+                        expected.enter(surface);
+                        mark_told(states);
+                    }
+                    send_output_state(surface, states, &expected);
+                },
+                |_, _, _| true,
+            );
+        }
+    }
+
+    /// Every root surface of the scene and the output it would be on if it
+    /// were drawn now.
+    fn expected_outputs(&self) -> Vec<(WlSurface, Output)> {
+        use smithay::desktop::PopupManager;
+        let Some(primary) = self.scene.primary_output().cloned() else {
+            return Vec::new();
+        };
+        let at_target = |props: &crate::scene::NodeProps, content| -> Output {
+            if !props.position.is_initialized() {
+                return primary.clone();
+            }
+            let [x, y] = props.position.target();
+            let [w, h] = props.box_target(content);
+            let scale = props.scale.target()[0];
+            self.scene
+                .output_for_rect([x, y, w * scale, h * scale])
+                .cloned()
+                .unwrap_or_else(|| primary.clone())
+        };
+        let mut out = Vec::new();
+        for node in self.scene.toplevels() {
+            let output = match node.placement {
+                crate::scene::Placement::None => primary.clone(),
+                _ => at_target(&node.props, node.committed_size()),
+            };
+            out.push((node.wl_surface().clone(), output.clone()));
+            for (popup, _) in PopupManager::popups_for_surface(node.wl_surface()) {
+                out.push((popup.wl_surface().clone(), output.clone()));
+            }
+            for d in &node.decorations {
+                out.push((d.surface.clone(), output.clone()));
+            }
+        }
+        for shell in self.scene.shells() {
+            let content = crate::scene::tree::surface_size(&shell.surface);
+            out.push((shell.surface.clone(), at_target(&shell.props, content)));
+        }
+        for layer in self.scene.layers() {
+            out.push((layer.surface.wl_surface().clone(), layer.output.clone()));
+            for (popup, _) in PopupManager::popups_for_surface(layer.surface.wl_surface()) {
+                out.push((popup.wl_surface().clone(), layer.output.clone()));
+            }
+        }
+        for entry in self.scene.lock.entries() {
+            if entry.surface.alive() {
+                out.push((entry.surface.wl_surface().clone(), entry.output.clone()));
+            }
+        }
+        out
+    }
 }
 
 /// `wl_subsurface.set_position` takes effect when the parent's state is
@@ -183,11 +372,16 @@ pub fn content_type_name(content_type: wp_content_type_v1::Type) -> &'static str
 }
 
 impl FractionalScaleHandler for Limen {
+    /// The scale of the primary output for now; the surface is told its own
+    /// output's after the next frame.
     fn new_fractional_scale(&mut self, surface: WlSurface) {
-        let output = self.backend.output().clone();
+        let Some(output) = self.scene.primary_output().cloned() else {
+            return;
+        };
         with_states(&surface, |states| {
             send_output_state(&surface, states, &output)
         });
+        self.send_output_state_to_surfaces();
     }
 }
 

@@ -1,6 +1,10 @@
 //! wlr-layer-shell: bars, wallpapers, overlays.
 //!
-//! Layer surfaces are arranged on their output by the layer-shell rules
+//! A layer surface is on the output its client asks for, else on the
+//! primary output; when that output leaves the layout the surface is closed
+//! (`closed`), so the client can make a new one for an output there is
+//! (`output::management`). Layer surfaces are arranged on their output by
+//! the layer-shell rules
 //! (anchors, margins, exclusive zones) through smithay's `LayerMap`, which
 //! also gives the usable area left for windows. The window manager is told
 //! about each one through `limen_layer_v1` and may override its position or
@@ -26,18 +30,25 @@ impl WlrLayerShellHandler for Limen {
     fn new_layer_surface(
         &mut self,
         surface: WlrLayerSurface,
-        _output: Option<WlOutput>,
+        wl_output: Option<WlOutput>,
         _layer: Layer,
         namespace: String,
     ) {
-        // There is one output; every layer surface goes there.
+        let asked = wl_output
+            .as_ref()
+            .and_then(smithay::output::Output::from_resource)
+            .filter(|o| self.scene.has_output(o));
+        let Some(output) = asked.or_else(|| self.scene.primary_output().cloned()) else {
+            tracing::debug!(namespace, "a layer surface with no output to go on: closed");
+            surface.send_close();
+            return;
+        };
         let layer = LayerSurface::new(surface, namespace);
-        let output = self.backend.output().clone();
         if let Err(err) = layer_map_for_output(&output).map_layer(&layer) {
             tracing::warn!("cannot map a layer surface: {err}");
             return;
         }
-        self.scene.add_layer(layer);
+        self.scene.add_layer(layer, output);
     }
 
     /// `get_popup`: the popup was tracked when it was created; now that it
@@ -55,8 +66,7 @@ impl WlrLayerShellHandler for Limen {
             return;
         };
         if let Some(layer) = self.scene.remove_layer(id) {
-            let output = self.backend.output().clone();
-            layer_map_for_output(&output).unmap_layer(&layer.surface);
+            layer_map_for_output(&layer.output).unmap_layer(&layer.surface);
         }
         self.refresh_keyboard_focus();
         self.mark_changed();
@@ -70,8 +80,10 @@ impl Limen {
         let Some(id) = self.scene.layer_for_surface(surface) else {
             return false;
         };
-        let output = self.backend.output().clone();
-        layer_map_for_output(&output).arrange();
+        let output = self.scene.layer(id).map(|l| l.output.clone());
+        if let Some(output) = output {
+            layer_map_for_output(&output).arrange();
+        }
         let has_buffer = crate::scene::tree::surface_size(surface).w > 0;
         let layer = self.scene.layer_mut(id).unwrap();
         layer.mapped = has_buffer;

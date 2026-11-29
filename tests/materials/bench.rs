@@ -23,9 +23,10 @@ fn time_frames(compositor: &mut Compositor) -> (f64, f64) {
     let mut run = |n: u32| {
         let mut cpu = 0.0;
         for _ in 0..n {
-            compositor.state.backend.frame_parts().1.reset_damage();
+            compositor.state.backend.reset_damage();
+            let output = compositor.state.backend.output();
             let start = Instant::now();
-            compositor.state.output_due();
+            compositor.state.output_due(&output);
             cpu += start.elapsed().as_secs_f64();
             compositor
                 .state

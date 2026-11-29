@@ -1,6 +1,6 @@
 //! Backends: where frames go, and when an output is due a new one.
 //!
-//! - headless: an offscreen texture and a timer (tests);
+//! - headless: offscreen textures and a timer per output (tests);
 //! - drm: a real session; scan-out images that wgpu renders into, page
 //!   flips drive [`Limen::output_due`](crate::Limen::output_due). See
 //!   `drm/mod.rs` and `docs/drm.md`;
@@ -19,7 +19,7 @@ use calloop::LoopHandle;
 use smithay::{
     desktop::utils::OutputPresentationFeedback,
     output::Output,
-    reexports::wayland_server::backend::GlobalId,
+    reexports::wayland_server::{DisplayHandle, backend::GlobalId},
     utils::{Monotonic, Time},
     wayland::presentation::Refresh,
 };
@@ -82,7 +82,34 @@ impl fmt::Display for BackendKind {
     }
 }
 
+/// What a backend pins of an output's settings: the command line's
+/// values, which win over `limen.toml` (as other flags do).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct OutputPins {
+    pub mode: Option<ModeRequest>,
+    pub scale: Option<f64>,
+    pub transform: Option<smithay::utils::Transform>,
+    pub position: Option<(i32, i32)>,
+}
+
+/// A mode to set on an output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModeRequest {
+    /// What the monitor prefers (headless: the spec's size).
+    Preferred,
+    /// A size, at the given refresh rate (millihertz) or the fastest one.
+    Size {
+        width: u32,
+        height: u32,
+        refresh_mhz: Option<u32>,
+    },
+}
+
 /// The running backend.
+///
+/// Every backend drives a list of outputs ([`Backend::outputs`]); most
+/// methods are per output. The compositor's side of the outputs (the
+/// layout, what is on them) is `crate::output` and `crate::scene::outputs`.
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)] // one per compositor, never moved around
 pub enum Backend {
@@ -92,37 +119,135 @@ pub enum Backend {
 }
 
 impl Backend {
-    /// The output this backend drives. Every backend has one output for now.
-    pub fn output(&self) -> &Output {
+    /// Every output the backend has (connected, enabled or not), in its
+    /// order: the order of the layout.
+    pub fn outputs(&self) -> Vec<Output> {
         match self {
-            Self::Headless(b) => b.output(),
-            Self::Drm(b) => b.output(),
-            Self::Nested(b) => b.output(),
+            Self::Headless(b) => b.outputs(),
+            Self::Drm(b) => b.outputs(),
+            Self::Nested(b) => b.outputs(),
         }
     }
 
-    /// The wl_output global of the output.
-    pub fn output_global(&self) -> Option<&GlobalId> {
+    /// The first output. For tests, which run with one output unless they
+    /// make more; panics if there is none.
+    pub fn output(&self) -> Output {
+        self.outputs()
+            .into_iter()
+            .next()
+            .expect("the backend has no output")
+    }
+
+    /// The wl_output global of `output`, while it has one.
+    pub fn output_global(&self, output: &Output) -> Option<GlobalId> {
         match self {
-            Self::Headless(b) => Some(b.output_global()),
-            Self::Drm(b) => Some(b.output_global()),
-            Self::Nested(b) => Some(b.output_global()),
+            Self::Headless(b) => b.output_global(output).cloned(),
+            Self::Drm(b) => b.output_global(output).cloned(),
+            Self::Nested(b) => b.output_global(output).cloned(),
         }
     }
 
     /// The monitor's make, model and serial number, as its EDID says them
     /// (`None` for what it does not say). The connector name is the
     /// output's `name()` (`DP-1`; `HEADLESS-1`, `NESTED-1`). The headless
-    /// and nested outputs report what limen calls them and have no serial
-    /// number; the DRM backend reads the monitor's EDID.
-    pub fn output_identity(&self) -> [Option<String>; 3] {
-        if let Self::Drm(b) = self {
-            let id = b.identity();
+    /// and nested outputs report what limen calls them (a headless spec may
+    /// say otherwise, and give a serial number); the DRM backend reads the
+    /// monitor's EDID.
+    pub fn output_identity(&self, output: &Output) -> [Option<String>; 3] {
+        if let Self::Drm(b) = self
+            && let Some(id) = b.identity(output)
+        {
             return [id.make.clone(), id.model.clone(), id.serial.clone()];
         }
-        let properties = self.output().physical_properties();
+        let properties = output.physical_properties();
         let known = |s: String| (!s.is_empty() && s != "Unknown").then_some(s);
-        [known(properties.make), known(properties.model), None]
+        let serial = match self {
+            Self::Headless(b) => b.serial(output),
+            _ => None,
+        };
+        [known(properties.make), known(properties.model), serial]
+    }
+
+    /// What the command line pins of `output`'s settings.
+    pub fn output_pins(&self, output: &Output) -> OutputPins {
+        match self {
+            Self::Headless(b) => b.pins(output),
+            Self::Drm(b) => b.pins(output),
+            Self::Nested(_) => OutputPins::default(),
+        }
+    }
+
+    /// The modes `output` offers, for `wlr-output-management`.
+    pub fn output_modes(&self, output: &Output) -> Vec<smithay::output::Mode> {
+        match self {
+            Self::Headless(b) => b.modes(output),
+            Self::Drm(b) => b.modes(output),
+            Self::Nested(_) => output.current_mode().into_iter().collect(),
+        }
+    }
+
+    /// Whether `output` takes a mode it does not list (headless: any size).
+    pub fn custom_modes(&self) -> bool {
+        matches!(self, Self::Headless(_))
+    }
+
+    /// Sets `output`'s mode. Returns whether it changed. The nested
+    /// backend's size is the host window's: a request is ignored there.
+    pub fn set_output_mode(
+        &mut self,
+        gpu: &GpuDevice,
+        output: &Output,
+        request: ModeRequest,
+    ) -> anyhow::Result<bool> {
+        match self {
+            Self::Headless(b) => b.set_mode(gpu, output, request),
+            Self::Drm(b) => b.set_mode(output, request),
+            Self::Nested(_) => Ok(false),
+        }
+    }
+
+    /// Turns `output` on or off: its global, its frames (DRM: its CRTC).
+    /// Returns whether anything changed.
+    pub fn set_output_enabled(
+        &mut self,
+        display: &DisplayHandle,
+        handle: &LoopHandle<'static, Limen>,
+        output: &Output,
+        enabled: bool,
+    ) -> bool {
+        match self {
+            Self::Headless(b) => b.set_enabled(display, handle, output, enabled),
+            Self::Drm(b) => b.set_enabled(display, handle, output, enabled),
+            Self::Nested(b) => b.set_enabled(display, output, enabled),
+        }
+    }
+
+    /// Whether `output` is enabled (whether or not it is in the layout yet).
+    pub fn output_enabled(&self, output: &Output) -> bool {
+        match self {
+            Self::Headless(b) => b.is_enabled(output),
+            Self::Drm(b) => b.is_enabled(output),
+            Self::Nested(b) => b.is_enabled(output),
+        }
+    }
+
+    /// Variable refresh rate on `output`: `Some(on)` where the monitor and
+    /// the backend can do it (DRM's `VRR_ENABLED` on a `vrr_capable`
+    /// connector), `None` where it is not possible (a documented no-op on
+    /// the headless and nested backends).
+    pub fn set_output_vrr(&mut self, output: &Output, on: bool) -> Option<bool> {
+        match self {
+            Self::Drm(b) => b.set_vrr(output, on),
+            Self::Headless(_) | Self::Nested(_) => None,
+        }
+    }
+
+    /// Whether `output` can do variable refresh rate.
+    pub fn output_vrr_capable(&self, output: &Output) -> bool {
+        match self {
+            Self::Drm(b) => b.vrr_capable(output),
+            Self::Headless(_) | Self::Nested(_) => false,
+        }
     }
 
     /// Motion time: a duration since an arbitrary start.
@@ -131,6 +256,17 @@ impl Backend {
             Self::Headless(b) => b.now(),
             Self::Drm(b) => b.now(),
             Self::Nested(b) => b.now(),
+        }
+    }
+
+    /// When the frame `output` is about to make will be shown, in motion
+    /// time: the time its motion is sampled at, so each output shows motion
+    /// at its own pace (DRM: the predicted vblank of its CRTC; headless and
+    /// nested: now, they show frames when they are made).
+    pub fn presentation_time(&self, output: &Output) -> Duration {
+        match self {
+            Self::Drm(b) => b.presentation_time(output),
+            _ => self.now(),
         }
     }
 
@@ -150,7 +286,9 @@ impl Backend {
         }
     }
 
-    /// Asks for a frame on the output as soon as the output can take one.
+    /// Asks for a frame on every output as soon as each can take one. An
+    /// output whose damage tracker finds nothing changed on it renders
+    /// nothing.
     pub fn schedule_frame(&mut self, handle: &LoopHandle<'static, Limen>) {
         match self {
             Self::Headless(b) => b.schedule_frame(handle),
@@ -159,7 +297,8 @@ impl Backend {
         }
     }
 
-    /// Whether a frame has been asked for and not produced yet.
+    /// Whether a frame has been asked for and not produced yet, on any
+    /// output.
     pub fn frame_pending(&self) -> bool {
         match self {
             Self::Headless(b) => b.frame_pending(),
@@ -169,37 +308,51 @@ impl Backend {
     }
 
     /// The output's render target and the renderer's per-output state.
-    pub fn frame_parts(&mut self) -> (RenderTarget<'_>, &mut OutputRenderState) {
+    pub fn frame_parts(
+        &mut self,
+        output: &Output,
+    ) -> Option<(RenderTarget<'_>, &mut OutputRenderState)> {
         match self {
-            Self::Headless(b) => b.frame_parts(),
-            Self::Drm(b) => b.frame_parts(),
-            Self::Nested(b) => b.frame_parts(),
+            Self::Headless(b) => b.frame_parts(output),
+            Self::Drm(b) => b.frame_parts(output),
+            Self::Nested(b) => b.frame_parts(output),
         }
     }
 
-    /// Tells the backend a frame was submitted. The backend answers the
-    /// frame's presentation feedback when the frame is shown (headless: at
-    /// once, `time` and `refresh` are used; DRM: at the page flip, with the
-    /// vblank's time).
+    /// Makes the next frame of every output paint in full.
+    pub fn reset_damage(&mut self) {
+        for output in self.outputs() {
+            if let Some((_, state)) = self.frame_parts(&output) {
+                state.reset_damage();
+            }
+        }
+    }
+
+    /// Tells the backend a frame of `output` was submitted. The backend
+    /// answers the frame's presentation feedback when the frame is shown
+    /// (headless: at once, `time` and `refresh` are used; DRM: at the page
+    /// flip, with the vblank's time).
     pub fn frame_submitted(
         &mut self,
+        output: &Output,
         feedback: OutputPresentationFeedback,
         time: Time<Monotonic>,
         refresh: Refresh,
     ) {
         match self {
-            Self::Headless(b) => b.frame_submitted(feedback, time, refresh),
-            Self::Drm(b) => b.frame_submitted(feedback, time, refresh),
-            Self::Nested(b) => b.frame_submitted(feedback, time, refresh),
+            Self::Headless(b) => b.frame_submitted(output, feedback, time, refresh),
+            Self::Drm(b) => b.frame_submitted(output, feedback, time, refresh),
+            Self::Nested(b) => b.frame_submitted(output, feedback, time, refresh),
         }
     }
 
-    /// Reads the last rendered frame back as RGBA pixels.
-    pub fn read_last_frame(&self, gpu: &GpuDevice) -> anyhow::Result<RgbaImage> {
+    /// Reads the last rendered frame of `output` back as RGBA pixels, in
+    /// the mode's orientation.
+    pub fn read_last_frame(&self, gpu: &GpuDevice, output: &Output) -> anyhow::Result<RgbaImage> {
         match self {
-            Self::Headless(b) => b.read_last_frame(gpu),
-            Self::Drm(b) => b.read_last_frame(),
-            Self::Nested(b) => b.read_last_frame(),
+            Self::Headless(b) => b.read_last_frame(gpu, output),
+            Self::Drm(b) => b.read_last_frame(output),
+            Self::Nested(b) => b.read_last_frame(output),
         }
     }
 
@@ -216,44 +369,45 @@ impl Backend {
     pub fn describe(&self) -> serde_json::Value {
         match self {
             Self::Headless(_) => serde_json::json!({ "kind": "headless" }),
-            Self::Drm(_) => serde_json::json!({ "kind": "drm" }),
+            Self::Drm(b) => b.describe(),
             Self::Nested(b) => b.describe(),
         }
     }
 
-    /// Frames handed to the output so far (the number of the last one).
-    pub fn frames_submitted(&self) -> u64 {
+    /// Frames handed to `output` so far (the number of the last one).
+    pub fn frames_submitted(&self, output: &Output) -> u64 {
         match self {
-            Self::Headless(b) => b.frames_submitted(),
-            Self::Drm(b) => b.frames_submitted(),
-            Self::Nested(b) => b.frames_submitted(),
+            Self::Headless(b) => b.frames_submitted(output),
+            Self::Drm(b) => b.frames_submitted(output),
+            Self::Nested(b) => b.frames_submitted(output),
         }
     }
 
-    /// The number of the last frame that is on the screen: shown by a page
-    /// flip (DRM), or at once (headless), or when the host's presentation
-    /// feedback (else its frame callback) says so (nested).
-    pub fn frames_presented(&self) -> u64 {
+    /// The number of the last frame that is on `output`'s screen: shown by
+    /// a page flip (DRM), or at once (headless), or when the host's
+    /// presentation feedback (else its frame callback) says so (nested).
+    pub fn frames_presented(&self, output: &Output) -> u64 {
         match self {
-            Self::Headless(b) => b.frames_submitted(),
-            Self::Drm(b) => b.frames_presented(),
-            Self::Nested(b) => b.frames_presented(),
+            Self::Headless(b) => b.frames_submitted(output),
+            Self::Drm(b) => b.frames_presented(output),
+            Self::Nested(b) => b.frames_presented(output),
         }
     }
 
-    /// Whether the output can show anything at all: connected and driven
+    /// Whether `output` can show anything at all: connected and driven
     /// (headless, DRM), not suspended by the host (nested).
-    pub fn output_visible(&self) -> bool {
+    pub fn output_visible(&self, output: &Output) -> bool {
         match self {
-            Self::Headless(b) => b.connected(),
-            Self::Drm(b) => b.output_visible(),
-            Self::Nested(b) => b.output_visible(),
+            Self::Headless(b) => b.connected(output),
+            Self::Drm(b) => b.output_visible(output),
+            Self::Nested(b) => b.output_visible(output),
         }
     }
 
-    /// Whether frame `n` (or a later one) is on the screen, or is sure to be
-    /// the first thing the output shows when it shows anything again. The
-    /// session lock sends `locked` once the first locked frame is.
+    /// Whether frame `n` (or a later one) of `output` is on the screen, or
+    /// is sure to be the first thing the output shows when it shows
+    /// anything again. The session lock sends `locked` once the first
+    /// locked frame of every output is.
     ///
     /// - headless, DRM: presented; or the output is unplugged (it gets a
     ///   newly drawn frame when it comes back). An output that is merely
@@ -262,20 +416,20 @@ impl Backend {
     ///   the window suspended (the host shows the last committed buffer
     ///   when it shows the window again). A window the host hides without
     ///   saying so waits, like DPMS.
-    pub fn frame_shown(&self, n: u64) -> bool {
+    pub fn frame_shown(&self, output: &Output, n: u64) -> bool {
         match self {
-            Self::Nested(b) => b.frame_shown(n),
-            _ => self.frames_presented() >= n || !self.output_visible(),
+            Self::Nested(b) => b.frame_shown(output, n),
+            _ => self.frames_presented(output) >= n || !self.output_visible(output),
         }
     }
 
-    /// Makes the next frame paint in full and drops what the renderer keeps
-    /// from earlier frames (the glass backdrop images), so nothing drawn
-    /// before can be read by a later frame. The session lock calls it when
-    /// it starts and when it ends.
+    /// Makes the next frame of every output paint in full and drops what
+    /// the renderer keeps from earlier frames (the glass backdrop images),
+    /// so nothing drawn before can be read by a later frame. The session
+    /// lock calls it when it starts and when it ends.
     pub fn forget_frames(&mut self) {
         match self {
-            Self::Headless(b) => b.frame_parts().1.forget(),
+            Self::Headless(b) => b.forget_frames(),
             Self::Drm(b) => b.forget_frames(),
             Self::Nested(b) => b.forget_frames(),
         }

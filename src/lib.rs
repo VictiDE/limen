@@ -11,6 +11,7 @@ pub mod cursor;
 pub mod debug;
 pub mod input;
 pub mod motion;
+pub mod output;
 pub mod protocol;
 pub mod render;
 pub mod scene;

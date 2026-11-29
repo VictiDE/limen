@@ -173,7 +173,8 @@ pub fn clamp_radii(width: f64, height: f64, radii: [f64; 4]) -> [f64; 4] {
     radii.map(|r| (r * factor).max(0.0))
 }
 
-/// Windows, shell surfaces and layer surfaces of the one output.
+/// Windows, shell surfaces and layer surfaces, in one global logical space
+/// that the outputs show parts of.
 #[derive(Debug)]
 pub struct Scene {
     windows: Vec<ToplevelNode>,
@@ -184,15 +185,26 @@ pub struct Scene {
     stacking: Vec<NodeId>,
     next_id: u64,
     next_decoration: u64,
-    output: Output,
-    /// The output's area in the global space.
-    pub output_area: Rectangle<i32, Logical>,
+    /// The outputs of the layout, in the backend's order; the first is the
+    /// primary one (see `scene::outputs`).
+    pub(super) outputs: Vec<Output>,
+    /// When set, nodes are drawn as their motion has them at this time
+    /// instead of as they are now: an output's frame samples motion at its
+    /// own presentation time (`Limen::output_due`). Hit testing and
+    /// everything else use the current values.
+    pub sample_time: Option<Duration>,
     /// The session lock: while locked, only lock surfaces are drawn.
     pub lock: super::lock::SceneLock,
 }
 
+impl Default for Scene {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Scene {
-    pub fn new(output: Output, output_area: Rectangle<i32, Logical>) -> Self {
+    pub fn new() -> Self {
         Self {
             windows: Vec::new(),
             shells: Vec::new(),
@@ -201,8 +213,8 @@ impl Scene {
             stacking: Vec::new(),
             next_id: 1,
             next_decoration: 1,
-            output,
-            output_area,
+            outputs: Vec::new(),
+            sample_time: None,
             lock: super::lock::SceneLock::default(),
         }
     }
@@ -473,11 +485,13 @@ impl Scene {
 
     // Layers.
 
-    pub fn add_layer(&mut self, surface: LayerSurface) -> NodeId {
+    /// Adds a layer surface on `output` (whose layer map it must be in).
+    pub fn add_layer(&mut self, surface: LayerSurface, output: Output) -> NodeId {
         let id = self.take_id();
         self.layers.push(LayerNode {
             id,
             surface,
+            output,
             position_override: None,
             hidden: false,
             configured: false,
@@ -514,7 +528,7 @@ impl Scene {
     /// the window manager's override, and the size it was given (or its
     /// buffer's, once it has one).
     pub fn layer_geometry(&self, layer: &LayerNode) -> Rectangle<i32, Logical> {
-        let map = layer_map_for_output(&self.output);
+        let map = layer_map_for_output(&layer.output);
         let arranged = map
             .layer_geometry(&layer.surface)
             .map(|g| g.loc - layer.surface.bbox().loc)
@@ -522,7 +536,7 @@ impl Scene {
         drop(map);
         let location = layer
             .position_override
-            .unwrap_or(self.output_area.loc + arranged);
+            .unwrap_or(crate::output::logical_area(&layer.output).loc + arranged);
         let mut size = layer
             .surface
             .layer_surface()
@@ -537,10 +551,19 @@ impl Scene {
         Rectangle::new(location, size)
     }
 
-    /// The part of the output not reserved by exclusive zones.
+    /// The part of the primary output not reserved by exclusive zones (see
+    /// [`Scene::usable_area_of`]).
     pub fn usable_area(&self) -> Rectangle<i32, Logical> {
-        let mut zone = layer_map_for_output(&self.output).non_exclusive_zone();
-        zone.loc += self.output_area.loc;
+        self.primary_output()
+            .map(|o| self.usable_area_of(o))
+            .unwrap_or_default()
+    }
+
+    /// The part of `output` not reserved by exclusive zones of its layer
+    /// surfaces, in global coordinates.
+    pub fn usable_area_of(&self, output: &Output) -> Rectangle<i32, Logical> {
+        let mut zone = layer_map_for_output(output).non_exclusive_zone();
+        zone.loc += output.current_location();
         zone
     }
 
@@ -570,6 +593,12 @@ impl Scene {
     }
 
     // Drawing.
+
+    /// A node's properties as this frame draws them (see
+    /// [`Scene::sample_time`]).
+    fn sampled<'a>(&self, props: &'a NodeProps) -> std::borrow::Cow<'a, NodeProps> {
+        props.at(self.sample_time)
+    }
 
     fn transform(props: &NodeProps, content: Size<i32, Logical>) -> NodeTransform {
         let (position, size) = props.current_box(content);
@@ -608,8 +637,9 @@ impl Scene {
 
     fn push_window(&self, out: &mut Vec<SceneSurface>, node: &ToplevelNode) {
         let content = node.committed_size();
-        let transform = Self::transform(&node.props, content);
-        let clip = Self::clip(&node.props, &transform);
+        let props = self.sampled(&node.props);
+        let transform = Self::transform(&props, content);
+        let clip = Self::clip(&props, &transform);
         let owner = Owner::Window(node.id);
         let decoration = Owner::Decoration(node.id);
         for d in node.decorations.iter().filter(|d| !d.above) {
@@ -657,8 +687,9 @@ impl Scene {
             return;
         };
         let content = window.committed_size();
-        let transform = Self::transform(&view.props, content);
-        let clip = Self::clip(&view.props, &transform);
+        let props = self.sampled(&view.props);
+        let transform = Self::transform(&props, content);
+        let clip = Self::clip(&props, &transform);
         let origin = Point::default() - window.window.geometry().loc;
         push_surface_tree(
             out,
@@ -695,12 +726,15 @@ impl Scene {
         }
     }
 
-    /// Every surface to draw, back to front. While the session is locked,
+    /// Every surface to draw, back to front, in global coordinates (an
+    /// output draws those that meet its area). While the session is locked,
     /// only the lock surfaces (see `scene::lock`).
     pub fn visible_surfaces(&self) -> Vec<SceneSurface> {
         let mut out = Vec::new();
         if self.lock.is_locked() {
-            self.push_lock(&mut out);
+            for output in &self.outputs {
+                self.push_lock(&mut out, output);
+            }
             return out;
         }
         self.push_layers(&mut out, Layer::Background);
@@ -718,8 +752,9 @@ impl Scene {
                 && shell.is_visible()
             {
                 let content = surface_size(&shell.surface);
-                let transform = Self::transform(&shell.props, content);
-                let clip = Self::clip(&shell.props, &transform);
+                let props = self.sampled(&shell.props);
+                let transform = Self::transform(&props, content);
+                let clip = Self::clip(&props, &transform);
                 let owner = Owner::Shell(shell.id);
                 push_surface_tree(
                     &mut out,
@@ -748,13 +783,13 @@ impl Scene {
         out
     }
 
-    /// The output's lock surface and its subsurfaces, at the output's origin,
-    /// clipped to the output.
-    fn push_lock(&self, out: &mut Vec<SceneSurface>) {
-        let Some(lock) = self.lock.surface_for(&self.output) else {
+    /// An output's lock surface and its subsurfaces, at the output's
+    /// origin, clipped to the output.
+    fn push_lock(&self, out: &mut Vec<SceneSurface>, output: &Output) {
+        let Some(lock) = self.lock.surface_for(output) else {
             return;
         };
-        let area = self.output_area;
+        let area = crate::output::logical_area(output);
         let clip = SceneClip {
             rect: [
                 f64::from(area.loc.x),
@@ -783,17 +818,17 @@ impl Scene {
                 if !node.is_visible() {
                     continue;
                 }
-                (&node.props, node.committed_size())
+                (self.sampled(&node.props), node.committed_size())
             } else if let Some(view) = self.view(*id) {
                 if !self.view_is_visible(view) {
                     continue;
                 }
-                (&view.props, self.content_size(*id))
+                (self.sampled(&view.props), self.content_size(*id))
             } else if let Some(shell) = self.shell(*id) {
                 if !shell.is_visible() {
                     continue;
                 }
-                (&shell.props, surface_size(&shell.surface))
+                (self.sampled(&shell.props), surface_size(&shell.surface))
             } else {
                 continue;
             };

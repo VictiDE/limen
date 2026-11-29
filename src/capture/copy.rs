@@ -144,7 +144,6 @@ impl Dispatch<ExtImageCopyCaptureManagerV1, ()> for Limen {
 impl Limen {
     /// The buffer size of a source now; `None` if it is gone.
     fn capture_source_size(&self, source: &SourceKind) -> Option<(u32, u32)> {
-        let scale = self.backend.output().current_scale().fractional_scale();
         match source {
             SourceKind::Output(output) => {
                 let mode = output.current_mode()?;
@@ -152,7 +151,7 @@ impl Limen {
             }
             SourceKind::Toplevel(node) => {
                 let (_, logical) = self.scene.window_alone(*node)?;
-                Some(super::buffer_size(logical, scale))
+                Some(super::buffer_size(logical, self.window_scale(*node)))
             }
             SourceKind::Gone => None,
         }
@@ -363,7 +362,11 @@ impl Dispatch<ExtImageCopyCaptureCursorSessionV1, u64> for Limen {
                     session.stopped = true;
                     session.resource.stopped();
                 } else {
-                    let scale = state.backend.output().current_scale().fractional_scale();
+                    let scale = match &session.source {
+                        SourceKind::Output(output) => output.current_scale().fractional_scale(),
+                        SourceKind::Toplevel(node) => state.window_scale(*node),
+                        SourceKind::Gone => 1.0,
+                    };
                     let size = cursor::image_size(scale);
                     send_constraints(&mut session, size, false, &state.capture.gpu);
                 }

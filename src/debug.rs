@@ -11,8 +11,12 @@
 //!
 //! | Request | Reply / effect |
 //! |---|---|
-//! | `state` | the scene: output, usable area, windows (with their decorations and the decorations' popups), shell surfaces, views, layers, focus, window manager, motion, live captures per output and window, the session lock (see [`state`]) |
-//! | `screenshot PATH` | writes the last rendered frame as PNG |
+//! | `state` | the scene: the outputs (name, area, scale, transform, mode, usable area, identity; `output` is the primary one), windows (with their decorations and the decorations' popups), shell surfaces, views, layers (with their output), focus, window manager, motion, live captures per output and window, the session lock (see [`state`]) |
+//! | `screenshot PATH [OUTPUT]` | writes the last rendered frame of the primary output (or of the output named OUTPUT) as PNG, in its mode's orientation |
+//! | `screenshot-layout PATH [SCALE]` | writes the whole layout as one PNG: every output's last frame upright at its place, SCALE pixels per logical pixel (default 1) |
+//! | `output-add SPEC` | headless: plugs in an output (`WIDTHxHEIGHT[@SCALE][+X+Y][:key=value]...`, as `--output`) |
+//! | `output-remove NAME` | headless: unplugs the output |
+//! | `output-set NAME SPEC` | headless: gives the output a new mode, scale, transform or position (its name and identity stay) |
 //! | `dump DIR` | writes `DIR/state.json` and `DIR/frame.png` (the directory is created) |
 //! | `key CODE press\|release` | a key event by Linux code, as from a keyboard |
 //! | `pointer X Y` | moves the pointer to a global position |
@@ -203,6 +207,39 @@ impl Limen {
                 self.read_last_frame()?.save_png(Path::new(path))?;
                 Ok(json!({ "path": path }))
             }
+            ["screenshot", path, name] => {
+                let output = self
+                    .scene
+                    .output_named(name)
+                    .cloned()
+                    .with_context(|| format!("no output named {name}"))?;
+                self.read_output_frame(&output)?.save_png(Path::new(path))?;
+                Ok(json!({ "path": path }))
+            }
+            ["screenshot-layout", path, rest @ ..] => {
+                let scale = match rest {
+                    [] => 1.0,
+                    [s] => number(s)?,
+                    _ => anyhow::bail!("usage: screenshot-layout PATH [SCALE]"),
+                };
+                anyhow::ensure!(scale > 0.0 && scale <= 8.0, "the scale is out of range");
+                self.read_layout_frame(scale)?.save_png(Path::new(path))?;
+                Ok(json!({ "path": path }))
+            }
+            ["output-add", spec] => {
+                let spec = spec.parse().map_err(|e: String| anyhow::anyhow!(e))?;
+                let output = self.headless_add_output(spec)?;
+                Ok(json!({ "name": output.name() }))
+            }
+            ["output-remove", name] => {
+                self.headless_remove_output(name)?;
+                Ok(json!({}))
+            }
+            ["output-set", name, spec] => {
+                let spec = spec.parse().map_err(|e: String| anyhow::anyhow!(e))?;
+                self.headless_reconfigure(name, spec)?;
+                Ok(json!({}))
+            }
             ["dump", dir] => {
                 let dir = Path::new(dir);
                 std::fs::create_dir_all(dir)
@@ -307,9 +344,11 @@ impl Limen {
             }
             [] => anyhow::bail!("empty request"),
             _ => anyhow::bail!(
-                "unknown request {line:?} (state, screenshot PATH, dump DIR, \
+                "unknown request {line:?} (state, screenshot PATH [OUTPUT], \
+                 screenshot-layout PATH [SCALE], dump DIR, \
                  key CODE press|release, pointer X Y, button CODE press|release, \
-                 motion DX DY, scroll DX DY,
+                 motion DX DY, scroll DX DY, axis ..., \
+                 output-add SPEC, output-remove NAME, output-set NAME SPEC, \
                  record-frames, recorded-frames DIR)"
             ),
         }
@@ -326,7 +365,6 @@ impl Limen {
 
     /// The scene as JSON.
     pub fn debug_state(&self) -> Value {
-        let output = self.backend.output();
         let focus_surface = self.input.keyboard_focus.as_ref();
         let has_focus = |surface: &WlSurface| focus_surface == Some(surface);
         let stacking = self.scene.stacking();
@@ -433,6 +471,7 @@ impl Limen {
                         Layer::Overlay => "overlay",
                     },
                     "rect": rect_json(self.scene.layer_geometry(layer)),
+                    "output": layer.output.name(),
                     "mapped": layer.mapped,
                     "hidden": layer.hidden,
                     "exclusive_zone": match cached.exclusive_zone {
@@ -464,12 +503,9 @@ impl Limen {
             "frames": self.stats.rendered,
             "backend": self.backend.describe(),
             "high_contrast": self.high_contrast(),
-            "output": {
-                "name": output.name(),
-                "rect": rect_json(self.scene.output_area),
-                "scale": output.current_scale().fractional_scale(),
-                "usable_area": rect_json(self.scene.usable_area()),
-            },
+            "output": self.scene.primary_output().map(|o| self.output_json(o)),
+            "outputs": self.scene.outputs().iter().map(|o| self.output_json(o)).collect::<Vec<_>>(),
+            "layout": rect_json(self.scene.layout_bounds()),
             "wm": {
                 "bound": self.wm.is_bound(),
                 "in_update": self.wm.in_update(),
@@ -490,6 +526,27 @@ impl Limen {
             "layers": layers,
             "lock": self.lock_debug_state(),
             "capture": self.capture_json(),
+        })
+    }
+}
+
+impl Limen {
+    /// One output in the debug state.
+    fn output_json(&self, output: &smithay::output::Output) -> Value {
+        let [make, model, serial] = self.backend.output_identity(output);
+        let mode = output.current_mode();
+        json!({
+            "name": output.name(),
+            "rect": rect_json(crate::output::logical_area(output)),
+            "scale": output.current_scale().fractional_scale(),
+            "transform": crate::output::transform_name(output.current_transform()),
+            "mode": mode.map(|m| json!([m.size.w, m.size.h, m.refresh])),
+            "usable_area": rect_json(self.scene.usable_area_of(output)),
+            "primary": self.scene.primary_output() == Some(output),
+            "make": make,
+            "model": model,
+            "serial": serial,
+            "frames": self.backend.frames_submitted(output),
         })
     }
 }

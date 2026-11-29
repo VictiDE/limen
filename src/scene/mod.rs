@@ -1,4 +1,4 @@
-//! The scene: what is shown on the output, in which order and where.
+//! The scene: what is shown on the outputs, in which order and where.
 //!
 //! - [`node`]: windows, shell surfaces and layer surfaces, and the animated
 //!   placement properties of a node.
@@ -7,12 +7,14 @@
 //!   frame.
 //! - [`placement`]: the fallback column layout, used only with
 //!   `--fallback-placement` while no window manager has placed a window.
+//! - [`outputs`]: the outputs of the layout and where things are on them.
 //! - [`lock`]: the session lock; while locked only lock surfaces are drawn.
 //! - [`capture`]: a window's surfaces drawn alone, for screen capture.
 
 pub mod capture;
 pub mod lock;
 pub mod node;
+pub mod outputs;
 pub mod placement;
 pub mod transaction;
 pub mod tree;

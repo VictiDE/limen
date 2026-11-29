@@ -64,6 +64,8 @@ pub struct ClientProtocols {
     pub xwayland: Option<crate::xwayland::Satellite>,
     /// Settings the command line gave, which the file does not change.
     pub config_pinned: crate::config::Pinned,
+    /// `--scale`: every output's scale when pinned.
+    pub default_scale: f64,
     pub config_watch: Option<crate::config::ConfigWatch>,
     /// The client hooks last heard of a keyboard focus.
     pub focus_seen: bool,
@@ -106,6 +108,7 @@ impl ClientProtocols {
             shell: ShellGlobals::new(dh),
             xwayland: None,
             config_pinned: options.config.pinned,
+            default_scale: options.scale,
             config_watch: None,
         }
     }
@@ -145,20 +148,29 @@ impl Limen {
         roots
     }
 
-    /// Adds what the frame draws over the scene (the cursor's surface) to
-    /// `surfaces`, and returns the named cursor's quad, if the cursor is
-    /// drawn.
+    /// Adds what `output`'s frame draws over the scene (a drag icon, the
+    /// cursor's surface) to `surfaces`, where it meets the output, and
+    /// returns the named cursor's quad, if the cursor is drawn there. Each
+    /// output draws the cursor at its own scale, also while it straddles a
+    /// seam.
     pub(crate) fn frame_overlays(
         &mut self,
         surfaces: &mut Vec<SceneSurface>,
+        output: &Output,
         scale: f64,
-    ) -> Option<CursorDraw> {
+    ) -> Vec<CursorDraw> {
+        let area = crate::output::logical_area(output);
+        let meets = |s: &SceneSurface| crate::output::overlap(s.dst, area) > 0.0;
         // The drag icon, drawn with or without a cursor.
         if let Some((icon, origin)) = self.dnd_icon() {
-            surfaces.extend(plain_surface_tree(&icon, origin, Owner::Cursor));
+            surfaces.extend(
+                plain_surface_tree(&icon, origin, Owner::Cursor)
+                    .into_iter()
+                    .filter(meets),
+            );
         }
         if !self.clients.cursor.draw {
-            return None;
+            return Vec::new();
         }
         let pointer = self.input.pointer;
         // While locked a cursor surface is drawn only if it is the lock
@@ -175,33 +187,44 @@ impl Limen {
                     .is_some_and(|f| f.id().same_client_as(&surface.id()))
         });
         if let Some((surface, origin)) = surface.filter(|_| allowed) {
-            surfaces.extend(plain_surface_tree(&surface, origin, Owner::Cursor));
-            return None;
+            surfaces.extend(
+                plain_surface_tree(&surface, origin, Owner::Cursor)
+                    .into_iter()
+                    .filter(meets),
+            );
+            return Vec::new();
         }
         self.clients
             .cursor
             .draw_named(&self.renderer, pointer, scale)
+            .filter(|c| crate::output::overlap(c.dst, area) > 0.0)
+            .into_iter()
+            .collect()
     }
 
-    /// After a frame: tells every surface which output it is on and at what
-    /// scale, and answers the frame callbacks of the cursor surface.
+    /// After a frame of `output`: answers the frame callbacks of what is
+    /// drawn over the scene there (the cursor surface, the drag icon) and of
+    /// layer surfaces' popups on it, and tells the cursor surface which
+    /// output it is on.
     pub(crate) fn frame_done_clients(&mut self, output: &Output, time: Time<Monotonic>) {
-        for root in self.scene_roots() {
-            super::surface::enter_output_tree(&root, output);
-        }
+        let pointer_output = self
+            .scene
+            .output_at((self.input.pointer[0], self.input.pointer[1]).into())
+            .cloned();
+        let here = pointer_output.as_ref() == Some(output);
         // Popups of layer surfaces (windows' popups get theirs with the
         // window).
         let layer_popups: Vec<WlSurface> = self
             .scene
             .layers()
+            .filter(|l| &l.output == output)
             .flat_map(|l| {
                 smithay::desktop::PopupManager::popups_for_surface(l.surface.wl_surface())
                     .map(|(p, _)| p.wl_surface().clone())
                     .collect::<Vec<_>>()
             })
             .collect();
-        let dnd_icon = self.dnd_icon().map(|(icon, _)| icon);
-        for popup in layer_popups.into_iter().chain(dnd_icon) {
+        for popup in layer_popups {
             smithay::desktop::utils::send_frames_surface_tree(
                 &popup,
                 output,
@@ -210,8 +233,13 @@ impl Limen {
                 |_, _| Some(output.clone()),
             );
         }
-        if let Some((surface, _)) = self.clients.cursor.surface(self.input.pointer) {
-            super::surface::enter_output_tree(&surface, output);
+        if !here {
+            return;
+        }
+        let dnd_icon = self.dnd_icon().map(|(icon, _)| icon);
+        let cursor = self.clients.cursor.surface(self.input.pointer).map(|(s, _)| s);
+        for surface in dnd_icon.into_iter().chain(cursor) {
+            super::surface::set_tree_outputs(&surface, &[output.clone()], self.scene.outputs());
             smithay::desktop::utils::send_frames_surface_tree(
                 &surface,
                 output,

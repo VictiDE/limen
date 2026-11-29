@@ -1,0 +1,331 @@
+//! What each output is set to, and the layout, whatever changes them.
+//!
+//! An output's settings (mode, scale, transform, position, enabled, VRR)
+//! come from, first to last:
+//!
+//! 1. `wlr-output-management` (a tool such as `wlr-randr`, `kanshi` or
+//!    `wdisplays` changed it while limen runs): kept until `limen.toml`'s
+//!    `[[output]]` entries change;
+//! 2. the command line: a headless spec's scale, transform and position,
+//!    `--scale` (every headless output), `--drm-mode` (the driven
+//!    connectors);
+//! 3. `limen.toml`: the first `[[output]]` whose name, make, model and
+//!    serial match;
+//! 4. the defaults: the preferred mode, scale 1, upright, placed after the
+//!    others, enabled, no VRR.
+//!
+//! [`Limen::outputs_changed`] applies them to every output the backend has
+//! and lays the outputs out again (`layout::arrange`): a backend calls it
+//! when outputs come or go (hotplug, a new mode), the settings code when
+//! `limen.toml` changes, the output-management protocol when a client
+//! applies a configuration. What then follows from an output joining,
+//! leaving or changing is [`Limen::output_joined`], [`Limen::output_left`]
+//! and the per-frame work that tells surfaces where they are
+//! (`protocol::surface`).
+
+use std::collections::HashMap;
+
+use smithay::{
+    output::Output,
+    utils::{Point, Transform},
+};
+use victi_config::OutputConfig;
+
+use super::layout::{self, LayoutItem};
+use crate::{Limen, backend::ModeRequest};
+
+/// A setting changed from outside limen's files (`wlr-output-management`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OutputOverride {
+    pub enabled: Option<bool>,
+    pub mode: Option<ModeRequest>,
+    pub scale: Option<f64>,
+    pub transform: Option<Transform>,
+    pub position: Option<(i32, i32)>,
+    pub vrr: Option<bool>,
+}
+
+/// Everything an output is set to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutputSettings {
+    pub enabled: bool,
+    pub mode: ModeRequest,
+    pub scale: f64,
+    pub transform: Transform,
+    pub position: Option<(i32, i32)>,
+    pub vrr: bool,
+}
+
+/// The compositor's state of outputs beyond the scene's list.
+#[derive(Debug, Default)]
+pub struct OutputsState {
+    /// The `[[output]]` entries of the last `limen.toml` applied.
+    pub config: Vec<OutputConfig>,
+    /// `wlr-output-management` changes, by output name.
+    pub overrides: HashMap<String, OutputOverride>,
+    /// The generation of changes each output's last frame looked at, by
+    /// output (see `Limen::frame_done`).
+    pub(crate) evaluated: Vec<(Output, u64)>,
+    /// Bumped whenever an output's settings or the layout change; the
+    /// output-management protocol sends a new state for it.
+    pub serial: u64,
+    /// Each output of the layout as last laid out: area, scale and
+    /// transform, to notice what a backend changed by itself (a nested
+    /// window resized by its host, a new mode after hotplug).
+    pub(crate) laid_out: Vec<(Output, smithay::utils::Rectangle<i32, smithay::utils::Logical>, f64, Transform)>,
+}
+
+impl OutputsState {
+    pub(crate) fn evaluated(&self, output: &Output) -> u64 {
+        self.evaluated
+            .iter()
+            .find(|(o, _)| o == output)
+            .map_or(0, |(_, g)| *g)
+    }
+
+    pub(crate) fn set_evaluated(&mut self, output: &Output, generation: u64) {
+        match self.evaluated.iter_mut().find(|(o, _)| o == output) {
+            Some(entry) => entry.1 = generation,
+            None => self.evaluated.push((output.clone(), generation)),
+        }
+    }
+}
+
+/// The `[[output]]` entry for an output with this name and identity.
+pub fn config_for<'a>(
+    entries: &'a [OutputConfig],
+    name: &str,
+    identity: &[Option<String>; 3],
+) -> Option<&'a OutputConfig> {
+    let [make, model, serial] = identity;
+    entries.iter().find(|o| {
+        o.matches(
+            name,
+            make.as_deref().unwrap_or(""),
+            model.as_deref().unwrap_or(""),
+            serial.as_deref().unwrap_or(""),
+        )
+    })
+}
+
+/// The mode a `[[output]] mode` asks for.
+pub fn mode_from_config(mode: &victi_config::OutputMode) -> ModeRequest {
+    ModeRequest::Size {
+        width: mode.width,
+        height: mode.height,
+        refresh_mhz: mode.refresh.map(|hz| (hz * 1000.0).round() as u32),
+    }
+}
+
+impl Limen {
+    /// What `output` is set to (see the module documentation).
+    pub fn output_settings(&self, output: &Output) -> OutputSettings {
+        let name = output.name();
+        let identity = self.backend.output_identity(output);
+        let config = config_for(&self.outputs.config, &name, &identity);
+        let pins = self.backend.output_pins(output);
+        let over = self.outputs.overrides.get(&name).cloned().unwrap_or_default();
+        let scale_pinned = self.clients.config_pinned.scale;
+        OutputSettings {
+            enabled: over
+                .enabled
+                .unwrap_or_else(|| config.is_none_or(|c| c.enabled)),
+            mode: over
+                .mode
+                .or(pins.mode)
+                .or_else(|| config.and_then(|c| c.mode.as_ref()).map(mode_from_config))
+                .unwrap_or(ModeRequest::Preferred),
+            scale: over
+                .scale
+                .or(pins.scale)
+                .or_else(|| {
+                    // `--scale` without a backend pin (DRM, nested): every
+                    // output.
+                    scale_pinned.then_some(self.clients.default_scale)
+                })
+                .or_else(|| config.map(|c| c.scale))
+                .unwrap_or(1.0),
+            transform: over
+                .transform
+                .or(pins.transform)
+                .or_else(|| config.map(|c| super::transform_from_config(c.transform)))
+                .unwrap_or(Transform::Normal),
+            position: over
+                .position
+                .or(pins.position)
+                .or_else(|| config.and_then(|c| c.position.map(|p| (p.x, p.y)))),
+            vrr: over.vrr.unwrap_or_else(|| {
+                config.is_some_and(|c| matches!(c.vrr, victi_config::Vrr::On))
+            }),
+        }
+    }
+
+    /// Applies every output's settings and lays the outputs out again:
+    /// outputs that came or went, new modes, scales, transforms, positions.
+    pub fn outputs_changed(&mut self) {
+        let gpu = std::sync::Arc::clone(&self.renderer.gpu);
+        let outputs = self.backend.outputs();
+        let mut changed = false;
+        for output in &outputs {
+            let settings = self.output_settings(output);
+            if settings.enabled {
+                match self.backend.set_output_mode(&gpu, output, settings.mode) {
+                    Ok(c) => changed |= c,
+                    Err(err) => tracing::warn!(output = output.name(), "mode: {err:#}"),
+                }
+                let scale = output.current_scale().fractional_scale();
+                if (scale - settings.scale).abs() > 1e-9 {
+                    crate::protocol::clients::set_output_scale(output, settings.scale);
+                    changed = true;
+                }
+                if output.current_transform() != settings.transform {
+                    output.change_current_state(None, Some(settings.transform), None, None);
+                    changed = true;
+                }
+                // A no-op where the output cannot do it.
+                self.backend.set_output_vrr(output, settings.vrr);
+            }
+            changed |= self.backend.set_output_enabled(
+                &self.display_handle,
+                &self.loop_handle,
+                output,
+                settings.enabled,
+            );
+        }
+
+        // The scene's list: the enabled outputs, in the backend's order.
+        let wanted: Vec<Output> = outputs
+            .iter()
+            .filter(|o| self.backend.output_enabled(o))
+            .cloned()
+            .collect();
+        let gone: Vec<Output> = self
+            .scene
+            .outputs()
+            .iter()
+            .filter(|o| !wanted.contains(o))
+            .cloned()
+            .collect();
+        for output in &gone {
+            self.output_left(output);
+            changed = true;
+        }
+        let mut joined = Vec::new();
+        for (index, output) in wanted.iter().enumerate() {
+            if !self.scene.has_output(output) {
+                self.scene.add_output(output.clone(), index);
+                joined.push(output.clone());
+                changed = true;
+            }
+        }
+        changed |= self.relayout();
+        for output in &joined {
+            self.output_joined(output);
+        }
+        let laid_out: Vec<_> = self
+            .scene
+            .outputs()
+            .iter()
+            .map(|o| {
+                (
+                    o.clone(),
+                    super::logical_area(o),
+                    o.current_scale().fractional_scale(),
+                    o.current_transform(),
+                )
+            })
+            .collect();
+        if laid_out != self.outputs.laid_out {
+            self.outputs.laid_out = laid_out;
+            changed = true;
+        }
+        if changed {
+            self.outputs.serial += 1;
+            self.output_geometry_changed();
+        }
+    }
+
+    /// Puts the scene's outputs where the layout says. Returns whether any
+    /// moved.
+    pub fn relayout(&mut self) -> bool {
+        let outputs = self.scene.outputs().to_vec();
+        let items: Vec<LayoutItem> = outputs
+            .iter()
+            .map(|o| LayoutItem {
+                name: o.name(),
+                size: super::logical_size(o),
+                position: self.output_settings(o).position.map(Point::from),
+            })
+            .collect();
+        let positions = layout::arrange(&items);
+        let mut moved = false;
+        for (output, position) in outputs.iter().zip(positions) {
+            if output.current_location() != position {
+                output.change_current_state(None, None, None, Some(position));
+                moved = true;
+            }
+        }
+        moved
+    }
+
+    /// An output joined the layout (plugged in, enabled).
+    fn output_joined(&mut self, output: &Output) {
+        tracing::info!(
+            output = output.name(),
+            area = ?super::logical_area(output),
+            scale = output.current_scale().fractional_scale(),
+            transform = super::transform_name(output.current_transform()),
+            "output added"
+        );
+        self.lock_output_added(output);
+        self.mark_changed();
+    }
+
+    /// An output left the layout (unplugged, disabled): its layer surfaces
+    /// are closed (as wlr-layer-shell says: the shell makes new ones for
+    /// the outputs there are), its surfaces leave it, its captures stop,
+    /// and the pointer stays inside the layout. The window manager hears
+    /// `removed` and moves the windows that were on it; without one, the
+    /// fallback placement lays them out again.
+    fn output_left(&mut self, output: &Output) {
+        tracing::info!(output = output.name(), "output removed");
+        self.scene.remove_output(output);
+        self.outputs.evaluated.retain(|(o, _)| o != output);
+        let layers: Vec<_> = self
+            .scene
+            .layers()
+            .filter(|l| &l.output == output)
+            .map(|l| l.id)
+            .collect();
+        for id in layers {
+            if let Some(layer) = self.scene.remove_layer(id) {
+                smithay::desktop::layer_map_for_output(output).unmap_layer(&layer.surface);
+                layer.surface.layer_surface().send_close();
+            }
+        }
+        for root in self.scene_roots() {
+            crate::protocol::surface::leave_output_tree(&root, output);
+        }
+        self.capture_output_removed(output);
+        self.refresh_keyboard_focus();
+    }
+
+    /// After outputs moved, came, went or changed size: the layer maps,
+    /// what surfaces are told, the fallback placement, the pointer.
+    fn output_geometry_changed(&mut self) {
+        for output in self.scene.outputs().to_vec() {
+            smithay::desktop::layer_map_for_output(&output).arrange();
+        }
+        self.send_output_state_to_surfaces();
+        let pointer = self.input.pointer;
+        let inside = self
+            .scene
+            .nearest_in_layout((pointer[0], pointer[1]).into());
+        if [inside.x, inside.y] != pointer {
+            self.input.pointer = [inside.x, inside.y];
+            self.update_pointer_focus();
+        }
+        self.windows_changed();
+        self.mark_changed();
+    }
+}

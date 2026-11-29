@@ -198,8 +198,8 @@ fn fractional_scale_draws_pixel_exact() {
     });
     assert_eq!(
         (
-            c.state.scene.output_area.size.w,
-            c.state.scene.output_area.size.h
+            c.state.scene.output_area().size.w,
+            c.state.scene.output_area().size.h
         ),
         (853, 480),
         "1280x720 at 1.5 is 853x480 logical"
