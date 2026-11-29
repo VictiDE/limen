@@ -13,6 +13,14 @@
 //! frame) and the compositor renders that output, if its damage tracker
 //! finds that anything it shows changed.
 //!
+//! An output paints into one image, which always holds its last frame
+//! (buffer age 1), unless a swapchain is simulated
+//! (`LIMEN_TEST_SWAPCHAIN=3`, [`Limen::headless_swapchain`]): then frames go
+//! round that many images as the DRM backend's scan-out images do, each
+//! into the one drawn longest ago, with real buffer ages, so that partial
+//! presents of older images are drawn, and with `LIMEN_VERIFY_DAMAGE`
+//! checked against a full repaint, without a display.
+//!
 //! Motion time comes from [`HeadlessClock`]: real time, or a manual clock
 //! that only tests move ([`Limen::advance_clock`]), so that a scenario can
 //! step an animation frame by frame and get the same pictures every run.
@@ -55,6 +63,46 @@ pub const HEADLESS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm
 
 /// The refresh rate of a headless output without one in its spec.
 pub const DEFAULT_REFRESH_MHZ: u32 = 60_000;
+
+/// The images of a simulated swapchain from `LIMEN_TEST_SWAPCHAIN` (1, no
+/// swapchain, if unset; at most 4).
+pub fn swapchain_from_env() -> usize {
+    std::env::var("LIMEN_TEST_SWAPCHAIN")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(1)
+        .clamp(1, 4)
+}
+
+/// A simulated swapchain: the output's images, which one is shown, which
+/// one is being drawn.
+#[derive(Debug)]
+struct Ring {
+    images: Vec<(wgpu::Texture, wgpu::TextureView)>,
+    chain: crate::backend::drm::swapchain::Swapchain<()>,
+    shown: Option<usize>,
+    drawing: Option<usize>,
+    /// Test hook: the next present fails, as a DRM commit can.
+    fail_next: bool,
+    /// Test hook: the next frame is drawn into an image outside the
+    /// swapchain, never shown (the DRM backend's off-screen fallback).
+    offscreen_next: bool,
+    offscreen: Option<(wgpu::Texture, wgpu::TextureView)>,
+}
+
+impl Ring {
+    fn new(gpu: &GpuDevice, size: (u32, u32), images: usize) -> Self {
+        Self {
+            images: (0..images).map(|_| output_target(gpu, size)).collect(),
+            chain: crate::backend::drm::swapchain::Swapchain::new(vec![(); images]),
+            shown: None,
+            drawing: None,
+            fail_next: false,
+            offscreen_next: false,
+            offscreen: None,
+        }
+    }
+}
 
 /// Where motion time comes from.
 #[derive(Debug, Clone, Copy)]
@@ -123,6 +171,8 @@ struct HeadlessOutput {
     /// `[[output]] enabled` or `wlr-output-management`: a disabled output
     /// has no global and makes no frames either, but is still a head.
     enabled: bool,
+    /// A simulated swapchain, when there is one (see the module docs).
+    ring: Option<Ring>,
 }
 
 #[derive(Debug)]
@@ -133,6 +183,8 @@ pub struct HeadlessBackend {
     next_number: u32,
     /// `--scale`: the scale of outputs whose spec has none.
     default_scale: Option<f64>,
+    /// Images per output (1: no simulated swapchain).
+    swapchain: usize,
 }
 
 impl HeadlessBackend {
@@ -152,6 +204,7 @@ impl HeadlessBackend {
             },
             next_number: 1,
             default_scale,
+            swapchain: swapchain_from_env(),
         };
         for spec in specs {
             backend.add(gpu, spec.clone())?;
@@ -208,6 +261,7 @@ impl HeadlessBackend {
         }
         output.set_preferred(mode);
         let (target, target_view) = output_target(gpu, spec.size);
+        let ring = (self.swapchain > 1).then(|| Ring::new(gpu, spec.size, self.swapchain));
         self.outputs.push(HeadlessOutput {
             output: output.clone(),
             global: None,
@@ -222,6 +276,7 @@ impl HeadlessBackend {
             sequence: 0,
             connected: true,
             enabled: true,
+            ring,
         });
         Ok(output)
     }
@@ -329,6 +384,42 @@ impl HeadlessBackend {
         output: &Output,
     ) -> Option<(RenderTarget<'_>, &mut OutputRenderState)> {
         let o = self.outputs.iter_mut().find(|o| &o.output == output)?;
+        if let Some(ring) = &mut o.ring {
+            // A frame that drew nothing gave its image back unused.
+            if let Some(slot) = ring.drawing.take() {
+                ring.chain.release(slot);
+            }
+            if std::mem::take(&mut ring.offscreen_next) {
+                let (texture, view) = ring.offscreen.as_ref()?;
+                return Some((
+                    RenderTarget {
+                        view,
+                        texture: Some(texture),
+                        format: HEADLESS_FORMAT,
+                        size: o.size,
+                        encoding: OutputEncoding::default(),
+                        age: 0,
+                        chained: false,
+                    },
+                    &mut o.render_state,
+                ));
+            }
+            let slot = ring.chain.acquire()?;
+            ring.drawing = Some(slot);
+            let (texture, view) = &ring.images[slot];
+            return Some((
+                RenderTarget {
+                    view,
+                    texture: Some(texture),
+                    format: HEADLESS_FORMAT,
+                    size: o.size,
+                    encoding: OutputEncoding::default(),
+                    age: ring.chain.age(slot).min(u64::from(u32::MAX)) as u32,
+                    chained: true,
+                },
+                &mut o.render_state,
+            ));
+        }
         Some((
             RenderTarget {
                 view: &o.target_view,
@@ -338,9 +429,42 @@ impl HeadlessBackend {
                 encoding: OutputEncoding::default(),
                 // One image, which holds the last frame.
                 age: 1,
+                chained: true,
             },
             &mut o.render_state,
         ))
+    }
+
+    /// Simulates a swapchain of `images` images on every output from now
+    /// on (1: none); see the module documentation. Their ages start at 0.
+    pub fn set_swapchain(&mut self, gpu: &GpuDevice, images: usize) {
+        self.swapchain = images.clamp(1, 4);
+        for o in &mut self.outputs {
+            o.ring = (self.swapchain > 1).then(|| Ring::new(gpu, o.size, self.swapchain));
+        }
+    }
+
+    /// Test hook: the next frame of `output` is drawn into an image outside
+    /// its swapchain and not shown, as the DRM backend's off-screen
+    /// fallback. Only with a simulated swapchain.
+    pub fn draw_next_offscreen(&mut self, gpu: &GpuDevice, output: &Output) {
+        if let Some(o) = self.get_mut(output) {
+            let size = o.size;
+            if let Some(ring) = o.ring.as_mut() {
+                ring.offscreen_next = true;
+                ring.offscreen = Some(output_target(gpu, size));
+            }
+        }
+    }
+
+    /// Test hook: the next frame of `output` is not shown, as a failed DRM
+    /// commit: its image counts as drawn (the GPU did draw it) but stays
+    /// free, and the next frame paints in full (what the DRM backend does).
+    /// Only with a simulated swapchain.
+    pub fn fail_next_present(&mut self, output: &Output) {
+        if let Some(ring) = self.get_mut(output).and_then(|o| o.ring.as_mut()) {
+            ring.fail_next = true;
+        }
     }
 
     /// The renderer's state of every output (tests reset damage through
@@ -361,6 +485,24 @@ impl HeadlessBackend {
             feedback.discarded();
             return;
         };
+        if o.ring.as_ref().is_some_and(|r| r.drawing.is_none()) {
+            // Drawn off screen (a test hook): not shown.
+            feedback.discarded();
+            return;
+        }
+        if let Some(ring) = &mut o.ring
+            && let Some(slot) = ring.drawing.take()
+        {
+            if std::mem::take(&mut ring.fail_next) {
+                ring.chain.commit_failed(slot);
+                o.render_state.reset_damage();
+                feedback.discarded();
+                return;
+            }
+            ring.chain.queue(slot);
+            ring.chain.flipped();
+            ring.shown = Some(slot);
+        }
         o.sequence += 1;
         feedback.presented(
             time,
@@ -375,7 +517,14 @@ impl HeadlessBackend {
         let o = self
             .get(output)
             .ok_or_else(|| anyhow::anyhow!("no headless output {}", output.name()))?;
-        read_rgba_texture(gpu, &o.target)
+        match o
+            .ring
+            .as_ref()
+            .and_then(|r| r.shown.map(|s| &r.images[s].0))
+        {
+            Some(shown) => read_rgba_texture(gpu, shown),
+            None => read_rgba_texture(gpu, &o.target),
+        }
     }
 
     /// Changes the mode to the asked size (any size is a mode here) and
@@ -414,6 +563,9 @@ impl HeadlessBackend {
             o.target_view = view;
             o.size = size;
             o.render_state.reset_damage();
+            if let Some(ring) = &mut o.ring {
+                *ring = Ring::new(gpu, size, ring.images.len());
+            }
         }
         o.refresh = refresh_interval(refresh_mhz);
         let mode = Mode {
@@ -470,6 +622,9 @@ impl HeadlessBackend {
             o.target = target;
             o.target_view = view;
             o.render_state = OutputRenderState::default();
+            if let Some(ring) = &mut o.ring {
+                *ring = Ring::new(gpu, o.size, ring.images.len());
+            }
         }
     }
 
@@ -578,6 +733,17 @@ fn output_target(gpu: &GpuDevice, size: (u32, u32)) -> (wgpu::Texture, wgpu::Tex
 /// - [`Limen::headless_reconfigure`]: the spec of an output changes (a new
 ///   mode, scale, transform or position), as a user would set it.
 impl Limen {
+    /// Simulates a swapchain of `images` images on every headless output
+    /// (see the module documentation).
+    pub fn headless_swapchain(&mut self, images: usize) {
+        let gpu = std::sync::Arc::clone(&self.renderer.gpu);
+        if let Backend::Headless(b) = &mut self.backend {
+            b.set_swapchain(&gpu, images);
+            b.forget_frames();
+        }
+        self.mark_changed();
+    }
+
     pub fn headless_unplug(&mut self) {
         let Backend::Headless(b) = &mut self.backend else {
             return;

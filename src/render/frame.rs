@@ -77,7 +77,12 @@ pub struct OutputRenderState {
     glass: GlassOutputState,
     /// What the last frames repainted, in the target's orientation, newest
     /// first: a target that holds an older frame gets these repainted too.
+    /// One entry per frame of the output's swapchain.
     history: VecDeque<Region>,
+    /// What frames drawn outside the swapchain repainted
+    /// (`RenderTarget::chained`): the next frame of the swapchain repaints
+    /// it too, and its history entry includes it.
+    carry: Region,
     /// What the last rendered frame repainted, in the target's orientation.
     last_damage: Region,
     /// The repaint plan, kept so that its lists are not allocated anew
@@ -102,6 +107,7 @@ impl OutputRenderState {
         self.damage.reset();
         self.glass = GlassOutputState::default();
         self.history.clear();
+        self.carry.clear();
     }
 
     /// The working image of the last rendered frame (linear light) and the
@@ -679,6 +685,13 @@ fn render_attempt(
         }
     }
     state.repaint = repaint;
+    // A frame of the swapchain also repaints what frames drawn outside it
+    // repainted since its last one.
+    let chained = target.is_none_or(|t| t.chained);
+    if chained && !state.carry.is_empty() {
+        let carried = std::mem::take(&mut state.carry);
+        frame_damage.add_region(&carried);
+    }
     if let Some(target) = target {
         let age = target.age as usize;
         let mut present = frame_damage.clone();
@@ -707,8 +720,12 @@ fn render_attempt(
             renderer.frame_stats.draw(r.area());
         }
     }
-    state.history.push_front(frame_damage.clone());
-    state.history.truncate(HISTORY);
+    if chained {
+        state.history.push_front(frame_damage.clone());
+        state.history.truncate(HISTORY);
+    } else {
+        state.carry.add_region(&frame_damage);
+    }
     state.last_damage = frame_damage;
     if timed && let Some(timer) = renderer.gpu_timer.as_mut() {
         timer.end(&mut encoder);

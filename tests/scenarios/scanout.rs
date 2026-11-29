@@ -100,6 +100,7 @@ fn draw_into(c: &mut Compositor, image: &ScanoutImage) {
             keep_alpha: false,
         },
         age: 0,
+        chained: true,
     };
     let mut state = OutputRenderState::default();
     let outcome = render_frame(

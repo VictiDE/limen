@@ -73,6 +73,9 @@ pub struct Panel {
     _shell: LimenShellSurfaceV1,
 }
 
+/// Requests on the scene's nodes, made in the window manager's next update.
+pub type NodeOp = Box<dyn FnOnce(&HashMap<String, LimenNodeV1>)>;
+
 /// What the window manager made, shared between its policy (which runs in
 /// its updates) and the test.
 #[derive(Default)]
@@ -83,6 +86,8 @@ pub struct Objects {
     pub nodes: HashMap<String, LimenNodeV1>,
     /// Node requests for the next update.
     pub pending: Vec<(String, (i32, i32))>,
+    /// Other requests on the nodes for the next update.
+    pub ops: Vec<NodeOp>,
     pub keep: Vec<Box<dyn Any>>,
 }
 
@@ -352,6 +357,9 @@ impl Scene {
                 if let Some(node) = objects.nodes.get(&name) {
                     node.set_position(x, y);
                 }
+            }
+            for op in std::mem::take(&mut objects.ops) {
+                op(&objects.nodes);
             }
         }));
         let built = objects.clone();
