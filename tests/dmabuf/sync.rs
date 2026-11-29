@@ -303,7 +303,6 @@ fn commits_queued_behind_an_unsignalled_acquire_point_are_limited() {
     client
         .roundtrip(&mut compositor)
         .expect("no protocol error");
-    // Up to the limit (the first commit waits; the rest queue behind it).
     let commit = |point: u32| {
         syncobj_surface.set_acquire_point(&acquire.object, 0, point);
         syncobj_surface.set_release_point(&release.object, 0, point);
@@ -311,14 +310,15 @@ fn commits_queued_behind_an_unsignalled_acquire_point_are_limited() {
         window.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
         window.surface.commit();
     };
-    for point in 1..=max as u32 {
+    // The first waits; `max` more queue behind it.
+    for point in 1..=max as u32 + 1 {
         commit(point);
     }
     client
         .roundtrip(&mut compositor)
         .expect("within the limit: still connected");
     // One more: disconnected.
-    commit(max as u32 + 1);
+    commit(max as u32 + 2);
     let error = client
         .roundtrip(&mut compositor)
         .expect_err("still connected");
