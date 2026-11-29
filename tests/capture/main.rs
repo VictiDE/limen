@@ -1,0 +1,751 @@
+//! Screen capture: `ext-image-copy-capture-v1` (on `ext-image-capture-source-v1`
+//! and `ext-foreign-toplevel-list-v1`) and `wlr-screencopy-unstable-v1`,
+//! against the headless compositor, from a capture client inside the test
+//! (`client.rs`), from real tools (`tools.rs`: grim) and into dmabufs on a
+//! GPU (`dmabuf.rs`, skipped on lavapipe).
+//!
+//! Pictures land in `target/scenarios/`.
+
+// The harness is shared with the scenario tests; not every helper is used
+// here.
+#![allow(dead_code)]
+
+mod client;
+mod dmabuf;
+#[path = "../../tools/stub-client/gpu.rs"]
+mod gpu;
+#[path = "../scenarios/harness.rs"]
+mod harness;
+#[path = "../support/mod.rs"]
+mod support;
+mod tools;
+
+use std::time::Duration;
+
+use client::CaptureClient;
+use harness::Compositor;
+use limen::{
+    backend::TestInput,
+    capture::{CapturePolicy, cursor},
+    render::capture::RgbaImage,
+    state::DEFAULT_BACKGROUND,
+};
+use smithay::utils::{Logical, Rectangle};
+use wayland_client::{Proxy, protocol::wl_shm};
+
+/// The test output: small, so that lavapipe is quick.
+pub const SIZE: (u32, u32) = (320, 240);
+
+/// `wl_shm.format` and `failure_reason` values the tests compare with.
+const XRGB8888: u32 = 1;
+const ARGB8888: u32 = 0;
+const BUFFER_CONSTRAINTS: u32 = 1;
+const STOPPED: u32 = 2;
+
+pub fn start(name: &str) -> Compositor {
+    Compositor::start_with(name, |o| {
+        o.fallback_placement = true;
+        o.size = SIZE;
+    })
+}
+
+/// Red and green windows side by side: red at x 0 to 160, green at 160 to
+/// 320, both the output's height.
+pub fn two_windows(c: &mut Compositor) {
+    c.spawn_client(&["--window", "red=ff0000", "--window", "green=00ff00"]);
+    c.wait_for_windows(&["red", "green"]);
+    move_window(c, "red", rect(0, 0, 160, 240));
+    move_window(c, "green", rect(160, 0, 160, 240));
+    c.wait_for_windows(&["red", "green"]);
+    c.settle();
+}
+
+pub fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Logical> {
+    Rectangle::new((x, y).into(), (w, h).into())
+}
+
+/// The largest difference of any channel, and where.
+pub fn max_difference(a: &RgbaImage, b: &RgbaImage) -> (u8, (u32, u32)) {
+    assert_eq!((a.width, a.height), (b.width, b.height), "sizes differ");
+    let mut worst = (0, (0, 0));
+    for (i, (pa, pb)) in a
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.pixels.as_chunks::<4>().0)
+        .enumerate()
+    {
+        for c in 0..4 {
+            let d = pa[c].abs_diff(pb[c]);
+            if d > worst.0 {
+                let i = i as u32;
+                worst = (d, (i % a.width, i / a.width));
+            }
+        }
+    }
+    worst
+}
+
+#[track_caller]
+fn assert_same(capture: &RgbaImage, screenshot: &RgbaImage, what: &str) {
+    let (d, at) = max_difference(capture, screenshot);
+    assert_eq!(d, 0, "{what}: differs from the screenshot by {d} at {at:?}");
+}
+
+/// Moves a window (and waits until a frame shows it there).
+fn move_window(c: &mut Compositor, app_id: &str, geometry: Rectangle<i32, Logical>) {
+    let id = c.window_id(app_id);
+    c.state.set_window_geometry(id, geometry);
+    c.settle();
+}
+
+fn now_monotonic() -> Duration {
+    let ts = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+}
+
+/// A capture of the output into shm equals the screenshot path, byte for
+/// byte, in both shm formats; the frame carries full damage, the output's
+/// transform and a presentation time on the monotonic clock.
+#[test]
+fn output_capture_equals_the_screenshot() {
+    let mut c = start("capture-output");
+    two_windows(&mut c);
+    let mut client = CaptureClient::connect(&mut c);
+    for interface in [
+        "ext_image_copy_capture_manager_v1",
+        "ext_output_image_capture_source_manager_v1",
+        "ext_foreign_toplevel_image_capture_source_manager_v1",
+        "ext_foreign_toplevel_list_v1",
+        "zwlr_screencopy_manager_v1",
+    ] {
+        assert!(client.has_global(interface), "no {interface}");
+    }
+    let source = client.output_source(&mut c);
+    let session = client.session(&mut c, &source, false);
+    let constraints = client.session_events(&session);
+    assert_eq!(constraints.size, Some(SIZE));
+    assert!(constraints.shm_formats.contains(&XRGB8888));
+    assert!(constraints.shm_formats.contains(&ARGB8888));
+    assert_eq!(
+        constraints.dmabuf_device.is_some(),
+        c.state.capture.dmabuf_targets(),
+        "a dmabuf device exactly when captures can go into dmabufs"
+    );
+
+    let screenshot = c.frame();
+    for format in [wl_shm::Format::Xrgb8888, wl_shm::Format::Argb8888] {
+        // A session's first frame comes at once, later ones after a change:
+        // one session per format.
+        let session = client.session(&mut c, &source, false);
+        let before = now_monotonic();
+        let (image, events) = client.capture_shm(&mut c, &session, format);
+        assert!(events.ready, "{format:?}: {events:?}");
+        assert_eq!(events.transform, Some(0), "normal transform");
+        assert_eq!(events.damage, vec![[0, 0, SIZE.0 as i32, SIZE.1 as i32]]);
+        let time = events.time.expect("a presentation time");
+        assert!(
+            time <= now_monotonic() && time + Duration::from_secs(5) > before,
+            "presentation time {time:?} is not near now ({before:?})"
+        );
+        c.save(&image, &format!("{format:?}").to_lowercase());
+        assert_same(&image, &screenshot, &format!("{format:?}"));
+    }
+    c.save(&screenshot, "screenshot");
+}
+
+/// wlr-screencopy: the whole output and a region, shm, equal to the
+/// screenshot; `copy_with_damage` waits for a change.
+#[test]
+fn wlr_screencopy_equals_the_screenshot() {
+    let mut c = start("capture-wlr");
+    two_windows(&mut c);
+    let mut client = CaptureClient::connect(&mut c);
+    let screenshot = c.frame();
+
+    let frame = client.wlr_frame(&mut c, false, None);
+    let events = client.wlr_events(&frame);
+    assert_eq!(events.buffer, Some((XRGB8888, SIZE.0, SIZE.1, SIZE.0 * 4)));
+    assert_eq!(
+        events.linux_dmabuf.is_some(),
+        c.state.capture.dmabuf_targets()
+    );
+    let buffer = client.shm_buffer(SIZE, wl_shm::Format::Xrgb8888);
+    frame.copy(&buffer.buffer);
+    let events = client.wait_wlr(&mut c, &frame);
+    assert!(events.ready && events.damage.is_empty(), "{events:?}");
+    assert_same(&buffer.read_rgba(), &screenshot, "wlr whole output");
+
+    // A region, in logical coordinates (scale 1 here).
+    let frame = client.wlr_frame(&mut c, false, Some([150, 20, 100, 50]));
+    let events = client.wlr_events(&frame);
+    assert_eq!(events.buffer, Some((XRGB8888, 100, 50, 400)));
+    assert!(events.linux_dmabuf.is_none(), "regions are shm only");
+    let buffer = client.shm_buffer((100, 50), wl_shm::Format::Xrgb8888);
+    frame.copy(&buffer.buffer);
+    assert!(client.wait_wlr(&mut c, &frame).ready);
+    let region = buffer.read_rgba();
+    c.save(&region, "region");
+    let crop = crop(&screenshot, 150, 20, 100, 50);
+    assert_same(&region, &crop, "wlr region");
+
+    // copy_with_damage: the first one at once, the next after a change.
+    let frame = client.wlr_frame(&mut c, false, None);
+    let buffer = client.shm_buffer(SIZE, wl_shm::Format::Xrgb8888);
+    frame.copy_with_damage(&buffer.buffer);
+    assert!(client.wait_wlr(&mut c, &frame).ready);
+    let frame = client.wlr_frame(&mut c, false, None);
+    frame.copy_with_damage(&buffer.buffer);
+    client.pump_for(&mut c, Duration::from_millis(300));
+    assert!(
+        !client.wlr_events(&frame).ready,
+        "a frame without any change"
+    );
+    move_window(&mut c, "green", rect(100, 40, 160, 160));
+    let events = client.wait_wlr(&mut c, &frame);
+    assert!(events.ready);
+    assert_eq!(events.damage, vec![[0, 0, SIZE.0, SIZE.1]]);
+    assert_same(&buffer.read_rgba(), &c.frame(), "wlr after a change");
+}
+
+pub fn crop(image: &RgbaImage, x: u32, y: u32, w: u32, h: u32) -> RgbaImage {
+    let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+    for row in y..y + h {
+        let start = ((row * image.width + x) * 4) as usize;
+        pixels.extend_from_slice(&image.pixels[start..start + (w * 4) as usize]);
+    }
+    RgbaImage {
+        width: w,
+        height: h,
+        pixels,
+    }
+}
+
+/// A window captured alone: its own pixels and its popup, nothing of the
+/// window over it, at its own size.
+#[test]
+fn window_capture_shows_the_window_alone() {
+    let mut c = start("capture-window");
+    c.spawn_client(&[
+        "--window",
+        "red=ff0000",
+        "--popup",
+        "0000ff",
+        "--window",
+        "green=00ff00",
+    ]);
+    c.wait_for_windows(&["red", "green"]);
+    // Green over the right half of red.
+    move_window(&mut c, "red", rect(0, 0, 200, 240));
+    move_window(&mut c, "green", rect(100, 0, 220, 240));
+    c.run_until("the popup", |c| c.state.popups_shown() > 0);
+    c.settle();
+    let screenshot = c.frame();
+    c.save(&screenshot, "screenshot");
+
+    let mut client = CaptureClient::connect(&mut c);
+    let source = client.toplevel_source(&mut c, "red");
+    let toplevel = client.find_toplevel(&mut c, "red");
+    assert!(!toplevel.identifier.is_empty());
+    let session = client.session(&mut c, &source, false);
+    let size = client.session_events(&session).size.unwrap();
+    assert_eq!(size, (200, 240), "the window's size");
+    let (image, events) = client.capture_shm(&mut c, &session, wl_shm::Format::Xrgb8888);
+    assert!(events.ready, "{events:?}");
+    assert_eq!(events.transform, Some(0));
+    c.save(&image, "red-alone");
+    // The popup (120x80 at (40, 200) of the window geometry) is cut at the
+    // window's edge; everything else is red, also where green covers red
+    // on screen.
+    for (x, y, expected) in [
+        (10, 10, [255, 0, 0]),
+        (150, 100, [255, 0, 0]),
+        (159, 239, [0, 0, 255]),
+        (60, 220, [0, 0, 255]),
+        (30, 220, [255, 0, 0]),
+    ] {
+        harness::assert_pixel(&image, x, y, expected, 0);
+    }
+    assert_eq!(
+        screenshot.pixel(150, 100)[..3],
+        [0, 255, 0],
+        "green is on top on screen"
+    );
+
+    let source = client.toplevel_source(&mut c, "green");
+    let session = client.session(&mut c, &source, false);
+    assert_eq!(client.session_events(&session).size, Some((220, 240)));
+    let (image, _) = client.capture_shm(&mut c, &session, wl_shm::Format::Argb8888);
+    assert!(
+        image
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| *p == [0, 255, 0, 255])
+    );
+}
+
+/// Glass on a window captured alone blurs and tints the empty desktop (the
+/// background colour), never what is behind the window on screen.
+#[test]
+fn glass_window_captured_alone_shows_no_backdrop() {
+    let mut c = start("capture-glass");
+    c.spawn_client(&[
+        "--window",
+        "backdrop=ff0000",
+        "--window",
+        "glass=00000000",
+        "--material",
+        "inset=0;radius=16;blur=6;tint=ffffff,0.25;rim=0.6,2",
+    ]);
+    c.wait_for_windows(&["backdrop", "glass"]);
+    move_window(&mut c, "backdrop", rect(0, 0, 320, 240));
+    move_window(&mut c, "glass", rect(60, 40, 200, 160));
+    c.run_for(Duration::from_millis(100));
+    c.settle();
+    let screenshot = c.frame();
+    c.save(&screenshot, "screenshot");
+    // On screen the glass shows red through it.
+    let on_screen = screenshot.pixel(160, 120);
+    assert!(on_screen[0] > on_screen[1] + 60, "{on_screen:?}");
+
+    let mut client = CaptureClient::connect(&mut c);
+    let source = client.toplevel_source(&mut c, "glass");
+    let session = client.session(&mut c, &source, false);
+    assert_eq!(client.session_events(&session).size, Some((200, 160)));
+    let (image, events) = client.capture_shm(&mut c, &session, wl_shm::Format::Xrgb8888);
+    assert!(events.ready);
+    c.save(&image, "glass-alone");
+    let centre = image.pixel(100, 80);
+    let bg = DEFAULT_BACKGROUND.to_array();
+    // The background colour, lightened by the white tint: no red.
+    assert!(
+        centre[0] < centre[2] && centre[0] >= bg[0] && centre[2] >= bg[2],
+        "the glass shows {centre:?}"
+    );
+    copy_to_scratchpad(&c, "capture-glass", &["screenshot", "glass-alone"]);
+}
+
+/// Copies pictures of a test to `$LIMEN_CAPTURE_PICTURES`, if set.
+pub fn copy_to_scratchpad(_c: &Compositor, test: &str, labels: &[&str]) {
+    let Some(dir) = std::env::var_os("LIMEN_CAPTURE_PICTURES") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let _ = std::fs::create_dir_all(&dir);
+    for label in labels {
+        let name = format!("{test}-{label}.png");
+        let _ = std::fs::copy(harness::artifacts_dir().join(&name), dir.join(&name));
+    }
+}
+
+/// No new frame while nothing changes; a frame after a change. A window
+/// capture is not due when only the window's place changed, and is due
+/// when its content did.
+#[test]
+fn frames_come_only_after_a_change() {
+    let mut c = start("capture-damage");
+    two_windows(&mut c);
+    let mut client = CaptureClient::connect(&mut c);
+    let source = client.output_source(&mut c);
+    let session = client.session(&mut c, &source, false);
+    let (first, events) = client.capture_shm(&mut c, &session, wl_shm::Format::Xrgb8888);
+    assert!(events.ready, "the first frame comes at once");
+    assert_same(&first, &c.frame(), "first");
+
+    let buffer = client.shm_buffer(SIZE, wl_shm::Format::Xrgb8888);
+    let frame = client.capture(&session, &buffer.buffer, SIZE);
+    client.pump_for(&mut c, Duration::from_millis(300));
+    assert!(
+        !client.frame_events(&frame).finished(),
+        "a frame of an unchanged scene"
+    );
+    move_window(&mut c, "green", rect(120, 30, 160, 160));
+    let events = client.wait_frame(&mut c, &frame);
+    assert!(events.ready);
+    assert_same(&buffer.read_rgba(), &c.frame(), "after the change");
+    frame.destroy();
+
+    // A window of the test client's own, so its content can change.
+    let mut window = client.window(&mut c, "mine", [0, 0, 255, 255]);
+    // Placed into a column after its first buffer: draw at that size.
+    client.pump_for(&mut c, Duration::from_millis(50));
+    client.paint(&mut c, &mut window, [0, 0, 255, 255]);
+    c.wait_for_windows(&["mine"]);
+    let source = client.toplevel_source(&mut c, "mine");
+    let session = client.session(&mut c, &source, false);
+    let (image, events) = client.capture_shm(&mut c, &session, wl_shm::Format::Xrgb8888);
+    assert!(events.ready);
+    harness::assert_pixel(&image, 5, 5, [255, 0, 0], 0);
+
+    let size = client.session_events(&session).size.unwrap();
+    let buffer = client.shm_buffer(size, wl_shm::Format::Xrgb8888);
+    let frame = client.capture(&session, &buffer.buffer, size);
+    // Moving another window changes the output, not this window.
+    move_window(&mut c, "green", rect(0, 0, 100, 100));
+    client.pump_for(&mut c, Duration::from_millis(300));
+    assert!(
+        !client.frame_events(&frame).finished(),
+        "a window frame although the window did not change"
+    );
+    client.paint(&mut c, &mut window, [0, 255, 0, 255]);
+    let events = client.wait_frame(&mut c, &frame);
+    assert!(events.ready, "{events:?}");
+    harness::assert_pixel(&buffer.read_rgba(), 5, 5, [0, 255, 0], 0);
+}
+
+/// Cursors: painted in only when asked, and as a cursor session of their
+/// own with position, hotspot and the image.
+#[test]
+fn cursor_modes() {
+    let mut c = start("capture-cursor");
+    two_windows(&mut c);
+    c.state.pointer_to(100.0, 100.0);
+    c.settle();
+    let screenshot = c.frame();
+    let mut client = CaptureClient::connect(&mut c);
+    let source = client.output_source(&mut c);
+
+    let plain = client.session(&mut c, &source, false);
+    let (image, _) = client.capture_shm(&mut c, &plain, wl_shm::Format::Xrgb8888);
+    assert_same(&image, &screenshot, "without the cursor");
+
+    let painted = client.session(&mut c, &source, true);
+    let (image, _) = client.capture_shm(&mut c, &painted, wl_shm::Format::Xrgb8888);
+    c.save(&image, "painted");
+    // Inside the arrow's shaft: white; the outline left of it: dark.
+    harness::assert_pixel(&image, 103, 108, [255, 255, 255], 0);
+    // The arrow's left edge: half white fill, half black outline.
+    let edge = image.pixel(100, 108);
+    assert!(edge[0] < 230 && edge[1] > 100, "the edge is grey: {edge:?}");
+    assert_eq!(screenshot.pixel(103, 108)[..3], [255, 0, 0]);
+    // Away from the cursor, the same as the screenshot.
+    assert_same(
+        &crop(&image, 0, 0, 90, 240),
+        &crop(&screenshot, 0, 0, 90, 240),
+        "left",
+    );
+
+    // A painted cursor that moves makes the next frame due.
+    let buffer = client.shm_buffer(SIZE, wl_shm::Format::Xrgb8888);
+    let frame = client.capture(&painted, &buffer.buffer, SIZE);
+    client.pump_for(&mut c, Duration::from_millis(200));
+    assert!(!client.frame_events(&frame).finished());
+    c.state.pointer_to(40.0, 30.0);
+    assert!(client.wait_frame(&mut c, &frame).ready);
+    let moved = buffer.read_rgba();
+    harness::assert_pixel(&moved, 43, 38, [255, 255, 255], 0);
+    harness::assert_pixel(&moved, 103, 108, [255, 0, 0], 0);
+
+    // A cursor session on the output.
+    let cursor_session = client.cursor_session(&mut c, &source);
+    client.pump_until(&mut c, "the cursor's position", |s| {
+        s.cursors[&cursor_session.id()].position.is_some()
+    });
+    let events = client.state.cursors[&cursor_session.id()].clone();
+    assert_eq!(events.log, ["enter", "position 40 30", "hotspot 0 0"]);
+    c.state.pointer_to(150.0, 120.0);
+    client.pump_until(&mut c, "the cursor to move", |s| {
+        s.cursors[&cursor_session.id()].position == Some((150, 120))
+    });
+    // Its image.
+    let image_session = cursor_session.get_capture_session(&client.qh, ());
+    client
+        .state
+        .sessions
+        .insert(image_session.id(), Default::default());
+    client.pump_until(&mut c, "the cursor image constraints", |s| {
+        s.sessions[&image_session.id()].done > 0
+    });
+    let constraints = client.session_events(&image_session);
+    let image_size = cursor::image_size(1.0);
+    assert_eq!(constraints.size, Some(image_size));
+    assert_eq!(constraints.shm_formats, [ARGB8888]);
+    assert!(constraints.dmabuf_device.is_none());
+    let buffer = client.shm_buffer(image_size, wl_shm::Format::Argb8888);
+    let frame = client.capture(&image_session, &buffer.buffer, image_size);
+    assert!(client.wait_frame(&mut c, &frame).ready);
+    assert_eq!(buffer.read_raw(), cursor::arrow_argb(image_size, 1.0));
+
+    // A cursor session on the green window (x 160 to 320): the pointer is
+    // over it, then leaves.
+    c.state.pointer_to(10.0, 50.0);
+    let green = client.toplevel_source(&mut c, "green");
+    let window_cursor = client.cursor_session(&mut c, &green);
+    client.pump_for(&mut c, Duration::from_millis(50));
+    assert!(client.state.cursors[&window_cursor.id()].log.is_empty());
+    c.state.pointer_to(200.0, 50.0);
+    client.pump_until(&mut c, "the cursor over green", |s| {
+        s.cursors[&window_cursor.id()].position.is_some()
+    });
+    assert_eq!(
+        client.state.cursors[&window_cursor.id()].log,
+        ["enter", "position 40 50", "hotspot 0 0"]
+    );
+    c.state.pointer_to(10.0, 50.0);
+    client.pump_until(&mut c, "the cursor to leave green", |s| {
+        !s.cursors[&window_cursor.id()].inside
+    });
+    assert_eq!(
+        client.state.cursors[&window_cursor.id()]
+            .log
+            .last()
+            .unwrap(),
+        "leave"
+    );
+}
+
+/// Clients that go away mid-capture, a captured window that goes away, and
+/// the compositor carrying on.
+#[test]
+fn clients_vanishing_mid_capture() {
+    let mut c = start("capture-vanish");
+    two_windows(&mut c);
+
+    // A frame waiting for a change, then the client is gone.
+    {
+        let mut client = CaptureClient::connect(&mut c);
+        let source = client.output_source(&mut c);
+        let session = client.session(&mut c, &source, false);
+        let _ = client.capture_shm(&mut c, &session, wl_shm::Format::Xrgb8888);
+        let buffer = client.shm_buffer(SIZE, wl_shm::Format::Xrgb8888);
+        let _frame = client.capture(&session, &buffer.buffer, SIZE);
+        client.roundtrip(&mut c);
+        assert_eq!(c.state.capture_counts().outputs.get("HEADLESS-1"), Some(&1));
+    }
+    // A frame asked for and the client gone before it was served or while
+    // the GPU copies it.
+    for wait in [Duration::ZERO, Duration::from_millis(8)] {
+        let mut client = CaptureClient::connect(&mut c);
+        let source = client.output_source(&mut c);
+        let session = client.session(&mut c, &source, true);
+        let buffer = client.shm_buffer(SIZE, wl_shm::Format::Xrgb8888);
+        let _frame = client.capture(&session, &buffer.buffer, SIZE);
+        client.conn.flush().unwrap();
+        c.dispatch(wait);
+        drop(client);
+    }
+    c.run_until("the sessions to go", |c| {
+        c.state.capture_counts().is_empty() && c.state.capture.in_flight() == 0
+    });
+
+    // The captured window goes away: the session stops, its frame fails.
+    let mut client = CaptureClient::connect(&mut c);
+    let source = client.toplevel_source(&mut c, "red");
+    let session = client.session(&mut c, &source, false);
+    let (_, events) = client.capture_shm(&mut c, &session, wl_shm::Format::Xrgb8888);
+    assert!(events.ready);
+    let size = client.session_events(&session).size.unwrap();
+    let buffer = client.shm_buffer(size, wl_shm::Format::Xrgb8888);
+    let frame = client.capture(&session, &buffer.buffer, size);
+    client.roundtrip(&mut c);
+    assert_eq!(c.state.capture_counts().windows.len(), 1);
+    c.client(0).terminate();
+    let events = client.wait_frame(&mut c, &frame);
+    assert_eq!(events.failed, Some(STOPPED));
+    assert!(client.session_events(&session).stopped);
+    let red = client
+        .state
+        .toplevels
+        .iter()
+        .find(|t| t.app_id == "red")
+        .unwrap();
+    assert!(red.closed, "the toplevel list closed it");
+    assert!(c.state.capture_counts().windows.is_empty());
+
+    // Still capturing fine.
+    c.settle();
+    let source = client.output_source(&mut c);
+    let session = client.session(&mut c, &source, false);
+    let (image, events) = client.capture_shm(&mut c, &session, wl_shm::Format::Xrgb8888);
+    assert!(events.ready);
+    assert_same(&image, &c.frame(), "after the others went");
+}
+
+/// Many sessions at once, from two clients, on the output and on windows:
+/// every frame arrives and is right, and the counts say who is captured.
+#[test]
+fn many_sessions() {
+    let mut c = start("capture-many");
+    two_windows(&mut c);
+    let screenshot = c.frame();
+    let mut a = CaptureClient::connect(&mut c);
+    let mut b = CaptureClient::connect(&mut c);
+    let mut sessions = Vec::new();
+    for i in 0..12 {
+        let client = if i % 2 == 0 { &mut a } else { &mut b };
+        let source = client.output_source(&mut c);
+        let session = client.session(&mut c, &source, false);
+        sessions.push((i % 2, session, SIZE, None));
+    }
+    for (i, app_id) in ["red", "green", "red", "green"].iter().enumerate() {
+        let client = if i % 2 == 0 { &mut a } else { &mut b };
+        let source = client.toplevel_source(&mut c, app_id);
+        let session = client.session(&mut c, &source, false);
+        let size = client.session_events(&session).size.unwrap();
+        sessions.push((i % 2, session, size, Some(*app_id)));
+    }
+    let counts = c.state.capture_counts();
+    assert_eq!(counts.outputs.get("HEADLESS-1"), Some(&12));
+    assert_eq!(counts.windows.values().sum::<usize>(), 4);
+    let state = c.state.debug_state();
+    assert_eq!(state["capture"]["outputs"]["HEADLESS-1"], 12);
+    let red = c.window_id("red").0.to_string();
+    assert_eq!(state["capture"]["windows"][&red], 2);
+
+    // All frames at once.
+    let mut frames = Vec::new();
+    for (owner, session, size, app_id) in &sessions {
+        let client = if *owner == 0 { &mut a } else { &mut b };
+        let buffer = client.shm_buffer(*size, wl_shm::Format::Xrgb8888);
+        let frame = client.capture(session, &buffer.buffer, *size);
+        frames.push((*owner, frame, buffer, *app_id));
+    }
+    for (owner, frame, buffer, app_id) in &frames {
+        let (client, other) = if *owner == 0 {
+            (&mut a, &mut b)
+        } else {
+            (&mut b, &mut a)
+        };
+        let id = frame.id();
+        client.pump_until(&mut c, "every frame", |s| s.frames[&id].finished());
+        other.roundtrip(&mut c);
+        assert!(client.frame_events(frame).ready);
+        let image = buffer.read_rgba();
+        match app_id {
+            None => assert_same(&image, &screenshot, "an output session"),
+            Some("red") => harness::assert_pixel(&image, 10, 10, [255, 0, 0], 0),
+            Some(_) => harness::assert_pixel(&image, 10, 10, [0, 255, 0], 0),
+        }
+    }
+
+    for (owner, session, ..) in &sessions {
+        session.destroy();
+        let client = if *owner == 0 { &mut a } else { &mut b };
+        client.roundtrip(&mut c);
+    }
+    assert!(c.state.capture_counts().is_empty());
+}
+
+/// Buffers that do not fit fail with `buffer_constraints`; a window that
+/// changes size sends new constraints.
+#[test]
+fn buffer_constraints() {
+    let mut c = start("capture-constraints");
+    two_windows(&mut c);
+    let mut client = CaptureClient::connect(&mut c);
+    let source = client.output_source(&mut c);
+    let session = client.session(&mut c, &source, false);
+    let buffer = client.shm_buffer((100, 100), wl_shm::Format::Xrgb8888);
+    let frame = client.capture(&session, &buffer.buffer, (100, 100));
+    assert_eq!(
+        client.wait_frame(&mut c, &frame).failed,
+        Some(BUFFER_CONSTRAINTS)
+    );
+    frame.destroy();
+
+    let source = client.toplevel_source(&mut c, "red");
+    let session = client.session(&mut c, &source, false);
+    let before = client.session_events(&session);
+    let red = c.window_geometry("red").size;
+    assert_eq!(before.size, Some((red.w as u32, red.h as u32)));
+    move_window(&mut c, "red", rect(0, 0, 120, 200));
+    client.pump_until(&mut c, "new constraints", |s| {
+        s.sessions[&session.id()].done > before.done
+    });
+    assert_eq!(client.session_events(&session).size, Some((120, 200)));
+    let old_size = (red.w as u32, red.h as u32);
+    let old = client.shm_buffer(old_size, wl_shm::Format::Xrgb8888);
+    let frame = client.capture(&session, &old.buffer, old_size);
+    assert_eq!(
+        client.wait_frame(&mut c, &frame).failed,
+        Some(BUFFER_CONSTRAINTS)
+    );
+    frame.destroy();
+    let (image, events) = client.capture_shm(&mut c, &session, wl_shm::Format::Xrgb8888);
+    assert!(events.ready);
+    assert_eq!((image.width, image.height), (120, 200));
+
+    // Two frames of one session at once is a protocol error.
+    let mut rude = CaptureClient::connect(&mut c);
+    let source = rude.output_source(&mut c);
+    let session = rude.session(&mut c, &source, false);
+    let _a = session.create_frame(&rude.qh, ());
+    let _b = session.create_frame(&rude.qh, ());
+    let err = rude.try_roundtrip(&mut c).expect_err("duplicate_frame");
+    assert!(err.contains("rotocol"), "{err}");
+}
+
+/// While the session is locked (here: the policy forced, until the lock
+/// exists), window captures get no frames; output captures go on. After
+/// the lock the waiting window frame comes.
+#[test]
+fn locked_session_holds_window_captures() {
+    let mut c = start("capture-locked");
+    two_windows(&mut c);
+    let mut client = CaptureClient::connect(&mut c);
+    let window = client.toplevel_source(&mut c, "red");
+    let window_session = client.session(&mut c, &window, false);
+    let output = client.output_source(&mut c);
+    let output_session = client.session(&mut c, &output, false);
+
+    c.state
+        .force_capture_policy(Some(CapturePolicy::LockSurfacesOnly));
+    let size = client.session_events(&window_session).size.unwrap();
+    let buffer = client.shm_buffer(size, wl_shm::Format::Xrgb8888);
+    let frame = client.capture(&window_session, &buffer.buffer, size);
+    let (_, events) = client.capture_shm(&mut c, &output_session, wl_shm::Format::Xrgb8888);
+    assert!(events.ready, "the output capture goes on");
+    client.pump_for(&mut c, Duration::from_millis(300));
+    assert!(
+        !client.frame_events(&frame).finished(),
+        "a window frame while locked"
+    );
+    c.state.force_capture_policy(None);
+    assert!(client.wait_frame(&mut c, &frame).ready);
+    harness::assert_pixel(&buffer.read_rgba(), 10, 10, [255, 0, 0], 0);
+}
+
+/// The toplevel list follows the scene: app ids and titles as the client
+/// sets them, closed when the window goes.
+#[test]
+fn toplevel_list_follows_the_scene() {
+    let mut c = start("capture-toplevels");
+    let mut client = CaptureClient::connect(&mut c);
+    let mut window = client.window(&mut c, "listed", [0, 0, 255, 255]);
+    client.pump_for(&mut c, Duration::from_millis(50));
+    client.paint(&mut c, &mut window, [0, 0, 255, 255]);
+    c.wait_for_windows(&["listed"]);
+    let toplevel = client.find_toplevel(&mut c, "listed");
+    assert_eq!(toplevel.title, "listed title");
+    assert_eq!(
+        Some(toplevel.identifier.clone()),
+        c.state.capture.toplevel_identifier(c.window_id("listed"))
+    );
+    // Unmapped: no longer listed.
+    window.surface.attach(None, 0, 0);
+    window.surface.commit();
+    client.pump_until(&mut c, "the toplevel to close", |s| {
+        s.toplevels.iter().any(|t| t.app_id == "listed" && t.closed)
+    });
+}
+
+trait PopupCount {
+    fn popups_shown(&self) -> usize;
+}
+
+impl PopupCount for limen::Limen {
+    fn popups_shown(&self) -> usize {
+        self.scene
+            .visible_surfaces()
+            .iter()
+            .filter(|s| {
+                smithay::wayland::compositor::with_states(&s.surface, |states| {
+                    states.role == Some("xdg_popup")
+                })
+            })
+            .count()
+    }
+}
