@@ -146,6 +146,9 @@ pub struct ClientState {
     /// Connected through the window manager's socket: may see and bind
     /// `limen_window_manager_v1`.
     pub privileged: bool,
+    /// Connected through a `wp_security_context_v1` listener (a sandbox):
+    /// sees no privileged globals (`protocol::security::is_restricted`).
+    pub security_context: Option<smithay::wayland::security_context::SecurityContext>,
 }
 
 impl ClientData for ClientState {
@@ -155,6 +158,7 @@ impl ClientData for ClientState {
 
     fn disconnected(&self, client_id: ClientId, reason: DisconnectReason) {
         tracing::debug!(?client_id, ?reason, "client disconnected");
+        crate::protocol::selection::note_disconnect();
     }
 }
 
@@ -341,6 +345,7 @@ impl Limen {
         seat.add_keyboard(XkbConfig::default(), 600, 25)
             .context("creating the keyboard (xkb keymap)")?;
         seat.add_pointer();
+        seat.add_touch();
         let materials = MaterialsState::new(&dh, options.high_contrast);
         let clients = crate::protocol::clients::ClientProtocols::new(
             &dh,
@@ -405,6 +410,7 @@ impl Limen {
     /// Call after every dispatch of the event loop.
     pub fn after_dispatch(&mut self) {
         self.popups.cleanup();
+        self.after_dispatch_clients();
         self.wm_maybe_start_update();
         self.release_retired_buffers();
         if let Err(err) = self.display_handle.flush_clients() {

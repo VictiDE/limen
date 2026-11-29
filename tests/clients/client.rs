@@ -69,6 +69,14 @@ pub struct ClientState {
     pub offers: HashMap<ObjectId, Vec<String>>,
     /// Free-form values the protocol modules keep.
     pub values: HashMap<String, String>,
+    /// The latest wl_data_device offer (selection or drag).
+    pub current_offer: Option<wayland_client::protocol::wl_data_offer::WlDataOffer>,
+    /// The current primary selection offer.
+    pub primary_offer: Option<
+        wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1,
+    >,
+    /// The keymap the seat's keyboard sent (fd and size).
+    pub keymap: Option<(OwnedFd, u32)>,
 }
 
 impl ClientState {
@@ -646,8 +654,9 @@ impl Dispatch<WlKeyboard, ()> for ClientState {
             wl_keyboard::Event::RepeatInfo { rate, delay } => {
                 state.log.push(format!("repeat-info {rate} {delay}"))
             }
-            wl_keyboard::Event::Keymap { size, .. } => {
-                state.log.push(format!("keymap {}", size > 0))
+            wl_keyboard::Event::Keymap { size, fd, .. } => {
+                state.log.push(format!("keymap {}", size > 0));
+                state.keymap = Some((fd, size));
             }
             _ => {}
         }

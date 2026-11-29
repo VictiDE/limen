@@ -26,7 +26,10 @@ impl SeatHandler for Limen {
         }
     }
 
-    fn focus_changed(&mut self, _seat: &Seat<Self>, _focused: Option<&WlSurface>) {}
+    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
+        // The selections follow keyboard focus (`protocol::selection`).
+        self.selection_focus_changed(seat, focused);
+    }
 }
 
 delegate_seat!(Limen);

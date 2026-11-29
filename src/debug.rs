@@ -17,6 +17,8 @@
 //! | `key CODE press\|release` | a key event by Linux code, as from a keyboard |
 //! | `pointer X Y` | moves the pointer to a global position |
 //! | `button CODE press\|release` | a pointer button by Linux code (`BTN_LEFT` = 272) |
+//! | `motion DX DY` | moves the pointer by a delta, as a mouse does (relative motion, constraints) |
+//! | `scroll DX DY` | scrolls by DX, DY logical pixels (a finger on a touchpad) |
 //!
 //! Input goes through the same path as a real device's: bindings, the
 //! input hold, focus. `limen debug NAME REQUEST...` sends one request from
@@ -230,10 +232,31 @@ impl Limen {
                 });
                 Ok(json!({}))
             }
+            ["motion", dx, dy] => {
+                let (dx, dy) = (number(dx)?, number(dy)?);
+                self.inject(InputEvent::PointerRelative {
+                    dx,
+                    dy,
+                    dx_unaccel: dx,
+                    dy_unaccel: dy,
+                });
+                Ok(json!({}))
+            }
+            ["scroll", dx, dy] => {
+                self.inject(InputEvent::PointerAxis {
+                    source: smithay::backend::input::AxisSource::Finger,
+                    horizontal: number(dx)?,
+                    vertical: number(dy)?,
+                    v120: (None, None),
+                    stop: false,
+                });
+                Ok(json!({}))
+            }
             [] => anyhow::bail!("empty request"),
             _ => anyhow::bail!(
                 "unknown request {line:?} (state, screenshot PATH, dump DIR, \
-                 key CODE press|release, pointer X Y, button CODE press|release)"
+                 key CODE press|release, pointer X Y, button CODE press|release, \
+                 motion DX DY, scroll DX DY)"
             ),
         }
     }

@@ -11,9 +11,13 @@
 use std::collections::BTreeSet;
 
 use smithay::backend::input::{
-    AbsolutePositionEvent, Axis, AxisSource, ButtonState, InputBackend, InputEvent as Raw,
-    KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
+    AbsolutePositionEvent, Axis, AxisSource, ButtonState, GestureBeginEvent,
+    GestureEndEvent, GesturePinchUpdateEvent, GestureSwipeUpdateEvent, InputBackend,
+    InputEvent as Raw, KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
+    PointerMotionEvent, TouchEvent,
 };
+
+use crate::protocol::pointer_ext::{Gesture, Touch};
 use smithay::reexports::input as libinput;
 
 use crate::input::InputEvent;
@@ -146,10 +150,19 @@ pub enum Translated {
         pressed: bool,
     },
     /// Relative pointer motion in logical pixels (libinput's normalized
-    /// units, accelerated).
+    /// units), accelerated and raw.
     PointerDelta {
         dx: f64,
         dy: f64,
+        dx_unaccel: f64,
+        dy_unaccel: f64,
+    },
+    /// A touch point at a fraction of the output (0..1).
+    TouchAt {
+        down: bool,
+        slot: u32,
+        x: f64,
+        y: f64,
     },
     /// Absolute pointer position as a fraction of the output (0..1).
     PointerAbsolute {
@@ -171,7 +184,54 @@ pub fn translate<B: InputBackend>(event: &Raw<B>) -> Translated {
         Raw::PointerMotion { event } => Translated::PointerDelta {
             dx: event.delta_x(),
             dy: event.delta_y(),
+            dx_unaccel: event.delta_x_unaccel(),
+            dy_unaccel: event.delta_y_unaccel(),
         },
+        Raw::GestureSwipeBegin { event } => gesture(Gesture::SwipeBegin {
+            fingers: event.fingers(),
+        }),
+        Raw::GestureSwipeUpdate { event } => gesture(Gesture::SwipeUpdate {
+            dx: event.delta_x(),
+            dy: event.delta_y(),
+        }),
+        Raw::GestureSwipeEnd { event } => gesture(Gesture::SwipeEnd {
+            cancelled: event.cancelled(),
+        }),
+        Raw::GesturePinchBegin { event } => gesture(Gesture::PinchBegin {
+            fingers: event.fingers(),
+        }),
+        Raw::GesturePinchUpdate { event } => gesture(Gesture::PinchUpdate {
+            dx: event.delta_x(),
+            dy: event.delta_y(),
+            scale: event.scale(),
+            rotation: event.rotation(),
+        }),
+        Raw::GesturePinchEnd { event } => gesture(Gesture::PinchEnd {
+            cancelled: event.cancelled(),
+        }),
+        Raw::GestureHoldBegin { event } => gesture(Gesture::HoldBegin {
+            fingers: event.fingers(),
+        }),
+        Raw::GestureHoldEnd { event } => gesture(Gesture::HoldEnd {
+            cancelled: event.cancelled(),
+        }),
+        Raw::TouchDown { event } => Translated::TouchAt {
+            down: true,
+            slot: touch_slot(event.slot()),
+            x: event.x_transformed(1_000_000) / 1_000_000.0,
+            y: event.y_transformed(1_000_000) / 1_000_000.0,
+        },
+        Raw::TouchMotion { event } => Translated::TouchAt {
+            down: false,
+            slot: touch_slot(event.slot()),
+            x: event.x_transformed(1_000_000) / 1_000_000.0,
+            y: event.y_transformed(1_000_000) / 1_000_000.0,
+        },
+        Raw::TouchUp { event } => Translated::Event(InputEvent::Touch(Touch::Up {
+            slot: touch_slot(event.slot()),
+        })),
+        Raw::TouchFrame { .. } => Translated::Event(InputEvent::Touch(Touch::Frame)),
+        Raw::TouchCancel { .. } => Translated::Event(InputEvent::Touch(Touch::Cancel)),
         Raw::PointerMotionAbsolute { event } => Translated::PointerAbsolute {
             x: event.x_transformed(1_000_000) / 1_000_000.0,
             y: event.y_transformed(1_000_000) / 1_000_000.0,
@@ -205,6 +265,14 @@ pub fn translate<B: InputBackend>(event: &Raw<B>) -> Translated {
         Raw::DeviceAdded { .. } => Translated::DeviceAdded,
         _ => Translated::Other,
     }
+}
+
+fn gesture(g: Gesture) -> Translated {
+    Translated::Event(InputEvent::Gesture(g))
+}
+
+fn touch_slot(slot: smithay::backend::input::TouchSlot) -> u32 {
+    i32::from(slot).max(0) as u32
 }
 
 /// Moves the pointer by a delta, clamped to the output.
