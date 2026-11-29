@@ -853,7 +853,14 @@ impl Limen {
         }
         hold.barrier.signal();
         let dh = self.display_handle.clone();
-        if let Some(data) = hold.client.get_data::<ClientState>() {
+        // A client that went gets nothing applied: its surfaces were
+        // cleaned up, and a commit applied now would put its buffer back
+        // into the state of a surface something may still hold.
+        let alive = dh
+            .backend_handle()
+            .get_client_data(hold.client.id())
+            .is_ok();
+        if alive && let Some(data) = hold.client.get_data::<ClientState>() {
             data.compositor_state.blocker_cleared(self, &dh);
         }
         self.mark_changed();

@@ -296,6 +296,7 @@ impl Limen {
     pub(crate) fn after_dispatch_clients(&mut self) {
         if self.take_disconnects() {
             self.refresh_selections();
+            self.forget_what_went();
         }
         self.clear_selections_set_while_locked();
         // smithay calls `SeatHandler::focus_changed` only for a new focus,
@@ -308,6 +309,35 @@ impl Limen {
         }
         self.clients.focus_seen = self.input.keyboard_focus.is_some();
         self.restore_keyboard_focus_after_grab();
+    }
+
+    /// After a client went: what limen or smithay keeps for a while (an
+    /// activation token, the surface the bell last rang for) must not keep
+    /// the client's surfaces. A surface held after its client went keeps
+    /// its state, and with it a commit the window manager held that
+    /// applied after the surface was cleaned up: its buffer, with the shm
+    /// pool's fd and mapping.
+    fn forget_what_went(&mut self) {
+        let dh = self.display_handle.clone();
+        let alive = |id: &smithay::reexports::wayland_server::backend::ClientId| {
+            dh.backend_handle().get_client_data(id.clone()).is_ok()
+        };
+        self.activation_state.retain_tokens(|_, data| {
+            data.client_id.as_ref().is_none_or(alive)
+                && data
+                    .surface
+                    .as_ref()
+                    .is_none_or(smithay::reexports::wayland_server::Resource::is_alive)
+        });
+        if self
+            .clients
+            .shell
+            .last_bell
+            .as_ref()
+            .is_some_and(|s| !smithay::reexports::wayland_server::Resource::is_alive(s))
+        {
+            self.clients.shell.last_bell = None;
+        }
     }
 
     /// A popup grab gives the keyboard to its popups and, when it ends, to
