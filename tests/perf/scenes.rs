@@ -673,8 +673,33 @@ pub fn spring(name: &str, outputs: &str) -> Scene {
 
 /// A full-screen surface with a new buffer every frame (three, in turn).
 pub fn video(name: &str, outputs: &str) -> Scene {
+    video_over(name, outputs, false)
+}
+
+/// A full-screen surface with a new buffer every frame, over the desktop:
+/// with `desktop`, a wallpaper, a window and the glass bar under it (all
+/// hidden by it).
+pub fn video_over(name: &str, outputs: &str, desktop: bool) -> Scene {
     let size = size_of(outputs);
+    let (w, h) = size;
     let setup: Setup = Box::new(move |wm, qh, o| {
+        if desktop {
+            let wp = buffer(wm, qh, size, true, wallpaper(size));
+            panel(wm, qh, o, "wallpaper", (0, 0), size, vec![wp], &[], true);
+            document_panel(wm, qh, o, "doc1", (w / 4, h / 4, w / 2, h / 2), 1, true);
+            let bar = wm.buffer(qh, (w, BAR), [0, 0, 0, 0]);
+            panel(
+                wm,
+                qh,
+                o,
+                "bar",
+                (0, 0),
+                (w, BAR),
+                vec![bar],
+                &[bar_glass(w)],
+                true,
+            );
+        }
         let buffers = (0..3)
             .map(|i| {
                 let base = wallpaper(size);
@@ -689,7 +714,7 @@ pub fn video(name: &str, outputs: &str) -> Scene {
         outputs,
         |_| {},
         &[],
-        1,
+        if desktop { 4 } else { 1 },
         setup,
         Change::Video {
             panel: "video".into(),

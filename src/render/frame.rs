@@ -398,13 +398,12 @@ fn render(
         &mut repaint,
         &plan,
         &dsts,
-        &no_covers,
+        if reference { &no_covers } else { &covers },
         &keys,
         size,
         repainting,
         state.glass.persisted().filter(|_| !reference),
     );
-    let _ = &covers;
     material::encode_layers(
         renderer,
         &mut state.glass,
