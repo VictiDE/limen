@@ -478,16 +478,14 @@ pub fn add_client_framebuffer(
     } else {
         FbCmd2Flags::empty()
     };
-    match card.add_planar_framebuffer(&planar, flags) {
-        Ok(fb) => Ok(Framebuffer {
-            fb,
-            imported: Some(handle),
-        }),
-        Err(e) => {
-            let _ = card.close_buffer(handle);
-            Err(e)
-        }
-    }
+    let result = card.add_planar_framebuffer(&planar, flags);
+    // The framebuffer holds its own reference to the object: the handle is
+    // closed at once (PRIME_FD_TO_HANDLE gives the same number
+    // for the same buffer imported again, so a handle kept per framebuffer
+    // was closed by the first removal while a newer framebuffer still
+    // named it, and later a stranger's).
+    let _ = card.close_buffer(handle);
+    result.map(|fb| Framebuffer { fb, imported: None })
 }
 
 pub fn remove_framebuffer(card: &Card, fb: Framebuffer) {

@@ -16,6 +16,7 @@ use super::{
         buffer_damage_to_frame,
     },
     dmabuf::{DmabufTexture, Ownership},
+    errors,
     import::{ImportedFrom, Importer, SurfaceTextureSlot},
     passes::{
         compose::{Quad, QuadClip, UvMap},
@@ -24,6 +25,11 @@ use super::{
     },
 };
 use crate::scene::SceneSurface;
+
+/// The buffer contents last refused by the import (`ImportedFrom`), in the
+/// surface's data map: drawn as nothing, not tried again until the client
+/// commits something else.
+type RefusedImport = std::sync::Mutex<Option<super::import::ImportedFrom>>;
 
 /// Which part of the global logical space a frame shows, and how.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -76,7 +82,12 @@ pub struct OutputRenderState {
     glass: GlassOutputState,
     /// What the last frames repainted, in the target's orientation, newest
     /// first: a target that holds an older frame gets these repainted too.
+    /// One entry per frame of the output's swapchain.
     history: VecDeque<Region>,
+    /// What frames drawn outside the swapchain repainted
+    /// (`RenderTarget::chained`): the next frame of the swapchain repaints
+    /// it too, and its history entry includes it.
+    carry: Region,
     /// What the last rendered frame repainted, in the target's orientation.
     last_damage: Region,
     /// The repaint plan, kept so that its lists are not allocated anew
@@ -107,6 +118,7 @@ impl OutputRenderState {
         self.cursor = None;
         self.glass = GlassOutputState::default();
         self.history.clear();
+        self.carry.clear();
     }
 
     /// The working image of the last rendered frame (linear light) and the
@@ -117,6 +129,15 @@ impl OutputRenderState {
         self.working.as_ref().map(|w| LastFrame {
             size: w.params.target_size(),
             present_input: &w.present_input,
+        })
+    }
+
+    /// Whether the last frame drawn showed `surface` (tests).
+    pub fn shows(&self, surface: &ObjectId) -> bool {
+        self.damage.last().is_some_and(|d| {
+            d.surfaces
+                .iter()
+                .any(|s| matches!(&s.key, SurfaceKey::Surface(id, _) if id == surface))
         })
     }
 
@@ -152,6 +173,38 @@ pub enum FrameOutcome {
     Rendered,
     /// Nothing changed since the last frame; the target was not touched.
     Unchanged,
+    /// The GPU rejected every attempt at the frame (`render::errors`):
+    /// nothing was drawn, the target holds what it held, and the next frame
+    /// paints in full. Not to be shown or counted as drawn.
+    Failed,
+}
+
+/// How a frame is drawn again after the GPU rejected it (see
+/// `docs/gpu-errors.md`): in full (a partial repaint's plan may have been
+/// wrong); without the client surfaces that changed since the last frame
+/// that was drawn; without any client surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Attempt {
+    Normal,
+    Full,
+    WithoutChanged,
+    WithoutClients,
+}
+
+/// The pieces of the renderer import needs, borrowed from it.
+fn importer(renderer: &Renderer) -> Importer<'_> {
+    Importer {
+        gpu: &renderer.gpu,
+        layout: &renderer.compose.texture_layout,
+        sampler: &renderer.compose.sampler,
+        dmabuf: renderer.dmabuf.as_ref(),
+        retirement: &renderer.retirement,
+        uploaded: &renderer.uploaded,
+        scratch: &renderer.upload_scratch,
+        quarantine: &renderer.quarantine,
+        import_errors: &renderer.import_errors,
+        invalid_draw: &renderer.invalid_draw,
+    }
 }
 
 /// One surface ready to draw.
@@ -240,6 +293,13 @@ pub fn render_working(
 }
 
 /// `target_size` is the frame's size in the mode's orientation.
+///
+/// Every attempt runs inside an error scope (`render::errors`). A frame the
+/// GPU rejected was never drawn: whatever its encoding touched (the damage
+/// tracker, the history of the target's images, the kept glass capture,
+/// the dmabufs' first acquires) is forgotten, and it is drawn again, each
+/// time with less ([`Attempt`]), so that one bad surface can never freeze
+/// an output. Surfaces left out are not drawn until they commit again.
 #[allow(clippy::too_many_arguments)]
 fn render(
     renderer: &mut Renderer,
@@ -251,15 +311,138 @@ fn render(
     surfaces: &[SceneSurface],
     cursors: &[crate::cursor::CursorDraw],
 ) -> FrameOutcome {
-    let importer = Importer {
-        gpu: &renderer.gpu,
-        layout: &renderer.compose.texture_layout,
-        sampler: &renderer.compose.sampler,
-        dmabuf: renderer.dmabuf.as_ref(),
-        retirement: &renderer.retirement,
-        uploaded: &renderer.uploaded,
-        scratch: &renderer.upload_scratch,
+    let device = renderer.gpu.device.clone();
+    // From the first failure: the client surfaces that changed since the
+    // last frame drawn, and all of them, with their commits.
+    let mut changed: Vec<crate::render::Quarantined> = Vec::new();
+    let mut all: Vec<crate::render::Quarantined> = Vec::new();
+    for attempt in [
+        Attempt::Normal,
+        Attempt::Full,
+        Attempt::WithoutChanged,
+        Attempt::WithoutClients,
+    ] {
+        let excluded: &[crate::render::Quarantined] = match attempt {
+            Attempt::WithoutChanged => &changed,
+            Attempt::WithoutClients => &all,
+            _ => &[],
+        };
+        let scope = errors::Scope::push(&device);
+        let (outcome, first_acquires) = render_attempt(
+            renderer,
+            state,
+            target,
+            target_size,
+            view,
+            background,
+            surfaces,
+            cursors,
+            excluded,
+        );
+        let errors = scope.pop();
+        if errors.is_empty() {
+            if attempt >= Attempt::WithoutChanged {
+                tracing::error!(
+                    left_out = excluded.len(),
+                    "the GPU rejected the frame until surfaces were left out; they are not \
+                     drawn until they commit again"
+                );
+                renderer
+                    .quarantine
+                    .lock()
+                    .unwrap()
+                    .extend(excluded.iter().cloned());
+                let mut hook = renderer.invalid_draw.lock().unwrap();
+                if let Some(crate::render::InvalidDraw::Draw(id)) = hook.as_ref()
+                    && excluded.iter().any(|(e, _)| e == id)
+                {
+                    *hook = None;
+                }
+            }
+            // (Not on a lost device: nothing it was given is done.)
+            if outcome == FrameOutcome::Rendered
+                && renderer.verify_damage
+                && !renderer.reference
+                && !renderer.gpu.is_lost()
+            {
+                check_against_full_repaint(
+                    renderer,
+                    state,
+                    target,
+                    target_size,
+                    view,
+                    background,
+                    surfaces,
+                    cursors,
+                );
+            }
+            return outcome;
+        }
+        // Not drawn: the barriers of the rejected submission never ran.
+        for texture in first_acquires {
+            texture.forget_acquire();
+        }
+        renderer.gpu_errors.rejected_frames += 1;
+        renderer
+            .gpu_errors
+            .record(&format!("frame ({attempt:?} attempt)"), &errors);
+        if attempt == Attempt::Normal {
+            (changed, all) = client_surfaces_since_drawn(state);
+        }
+        state.forget();
+        if renderer.reference {
+            break;
+        }
+    }
+    tracing::error!("the GPU rejected every attempt at a frame; nothing was drawn");
+    FrameOutcome::Failed
+}
+
+/// After a failed frame: the client surfaces of it whose contents differ
+/// from the last frame drawn (or that it did not show), and all of them.
+fn client_surfaces_since_drawn(
+    state: &OutputRenderState,
+) -> (
+    Vec<crate::render::Quarantined>,
+    Vec<crate::render::Quarantined>,
+) {
+    let Some(failed) = state.damage.last() else {
+        return (Vec::new(), Vec::new());
     };
+    let drawn = state.damage.previous();
+    let mut changed = Vec::new();
+    let mut all = Vec::new();
+    for s in &failed.surfaces {
+        let SurfaceKey::Surface(id, _) = &s.key else {
+            continue;
+        };
+        let entry = (id.clone(), s.contents.commit);
+        let before = drawn.and_then(|d| d.surfaces.iter().find(|o| o.key == s.key));
+        if before.is_none_or(|o| o.contents != s.contents) && !changed.contains(&entry) {
+            changed.push(entry.clone());
+        }
+        if !all.contains(&entry) {
+            all.push(entry);
+        }
+    }
+    (changed, all)
+}
+
+/// One attempt at a frame, leaving out the surface commits in `excluded`.
+/// Returns the outcome and the dmabufs whose first acquire it recorded.
+#[allow(clippy::too_many_arguments)]
+fn render_attempt(
+    renderer: &mut Renderer,
+    state: &mut OutputRenderState,
+    target: Option<RenderTarget<'_>>,
+    target_size: (u32, u32),
+    view: FrameView,
+    background: LinearRgba,
+    surfaces: &[SceneSurface],
+    cursors: &[crate::cursor::CursorDraw],
+    excluded: &[crate::render::Quarantined],
+) -> (FrameOutcome, Vec<std::sync::Arc<DmabufTexture>>) {
+    let importer = importer(renderer);
     let high_contrast = renderer.material.high_contrast;
     // The upright frame, and the working image around it.
     let upright = {
@@ -282,6 +465,9 @@ fn render(
         .iter()
         .filter_map(|surface| {
             let id = surface.surface.id();
+            if !excluded.is_empty() && excluded.iter().any(|(e, _)| *e == id) {
+                return None;
+            }
             let n = drawn_before.entry(id.clone()).or_insert(0);
             let key = SurfaceKey::Surface(id, *n);
             *n += 1;
@@ -298,6 +484,19 @@ fn render(
         })
         .collect();
     drop(last);
+    // Imports the GPU refused: those surface commits are not drawn (until
+    // the surface commits again), and the errors count.
+    let refused: Vec<(crate::render::Quarantined, String)> =
+        std::mem::take(&mut *renderer.import_errors.lock().unwrap());
+    for (q, message) in refused {
+        renderer.gpu_errors.total += 1;
+        if renderer.gpu_errors.fatal {
+            panic!("GPU error (LIMEN_GPU_ERRORS_FATAL): {message}");
+        }
+        tracing::warn!(surface = ?q.0, "{message}; the surface is not drawn until it commits again");
+        renderer.gpu_errors.note(message);
+        renderer.quarantine.lock().unwrap().push(q);
+    }
     // Surfaces entirely in the margins matter only to glass that reads
     // them: without glass on the output, they are left out, so changes on
     // the neighbour's side do not repaint this output.
@@ -312,6 +511,27 @@ fn render(
             .any(|p| !p.drawn.glass.is_empty() && inside(&p.drawn.dst))
     {
         prepared.retain(|p| inside(&p.drawn.dst));
+    }
+    // Test hook: a surface whose texture passed its import but whose draw
+    // the GPU rejects.
+    let broken = match renderer.invalid_draw.lock().unwrap().as_ref() {
+        Some(crate::render::InvalidDraw::Draw(id)) => Some(id.clone()),
+        _ => None,
+    };
+    if let Some(broken) = broken {
+        for p in prepared
+            .iter_mut()
+            .filter(|p| matches!(&p.drawn.key, SurfaceKey::Surface(id, _) if *id == broken))
+        {
+            p.bind_group = renderer
+                .gpu
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("invalid draw (test hook)"),
+                    layout: &renderer.compose.texture_layout,
+                    entries: &[],
+                });
+        }
     }
     if let Some(max) = renderer.max_blur_sigma {
         for glass in prepared.iter_mut().flat_map(|p| p.drawn.glass.iter_mut()) {
@@ -347,7 +567,7 @@ fn render(
     });
     let mut damage = state.damage.damage(description, &contents);
     if damage == Damage::None && !cursor_moved {
-        return FrameOutcome::Unchanged;
+        return (FrameOutcome::Unchanged, Vec::new());
     }
 
     if state
@@ -450,6 +670,30 @@ fn render(
             changed.add(Rect::new(r[0], r[1], r[2], r[3]));
         }
     }
+    if renderer
+        .invalid_draw
+        .lock()
+        .unwrap()
+        .take_if(|d| *d == crate::render::InvalidDraw::Scissor)
+        .is_some()
+    {
+        // Test hook: a scissor beyond the working image, which wgpu
+        // rejects (as it did a glass capture's repaint past the output's edge).
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("invalid scissor (test hook)"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &working.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        pass.set_scissor_rect(size.0, 0, 1, 1);
+    }
 
     // What this frame changed in the target's orientation, and what the
     // target needs: that, and what it missed since it was drawn.
@@ -477,6 +721,13 @@ fn render(
         }
     }
     state.repaint = repaint;
+    // A frame of the swapchain also repaints what frames drawn outside it
+    // repainted since its last one.
+    let chained = target.is_none_or(|t| t.chained);
+    if chained && !state.carry.is_empty() {
+        let carried = std::mem::take(&mut state.carry);
+        frame_damage.add_region(&carried);
+    }
     if let Some(target) = target {
         let age = target.age as usize;
         let mut present = frame_damage.clone();
@@ -497,6 +748,7 @@ fn render(
             target.format,
             target.encoding,
             (!full).then_some(present.rects()),
+            target_size,
             cursor.as_ref(),
         );
         renderer.frame_stats.pass();
@@ -505,8 +757,12 @@ fn render(
             renderer.frame_stats.draw(r.area());
         }
     }
-    state.history.push_front(frame_damage.clone());
-    state.history.truncate(HISTORY);
+    if chained {
+        state.history.push_front(frame_damage.clone());
+        state.history.truncate(HISTORY);
+    } else {
+        state.carry.add_region(&frame_damage);
+    }
     state.last_damage = frame_damage;
     state.cursor = cursor_key;
     if timed && let Some(timer) = renderer.gpu_timer.as_mut() {
@@ -521,6 +777,14 @@ fn render(
             dmabufs.push(texture);
         }
     }
+    // Those acquired for the first time now: if the submission is
+    // rejected, their acquire never happened.
+    let first_acquires: Vec<std::sync::Arc<DmabufTexture>> = prepared
+        .iter()
+        .filter_map(|p| p.dmabuf.as_ref())
+        .filter(|t| !t.was_acquired())
+        .cloned()
+        .collect();
     let mut buffers = Vec::with_capacity(3);
     let barriers = renderer.dmabuf.as_ref().filter(|_| !dmabufs.is_empty());
     if let Some(importer) = barriers {
@@ -534,20 +798,7 @@ fn render(
     renderer.retirement.frame_submitted(&renderer.gpu);
     drop(quads);
     drop(prepared);
-
-    if renderer.verify_damage && !renderer.reference {
-        check_against_full_repaint(
-            renderer,
-            state,
-            target,
-            target_size,
-            view,
-            background,
-            surfaces,
-            cursors,
-        );
-    }
-    FrameOutcome::Rendered
+    (FrameOutcome::Rendered, first_acquires)
 }
 
 /// The damage check (`render::verify`): renders the frame again in full
@@ -571,16 +822,22 @@ fn check_against_full_repaint(
     let reference_target = target
         .as_ref()
         .map(|t| super::verify::reference_target(&device, &mut state.shadow_target, t));
-    render(
-        renderer,
-        &mut shadow,
-        reference_target,
-        target_size,
-        view,
-        background,
-        surfaces,
-        cursors,
-    );
+    let (_, errors) = errors::catch(&device, || {
+        render_attempt(
+            renderer,
+            &mut shadow,
+            reference_target,
+            target_size,
+            view,
+            background,
+            surfaces,
+            cursors,
+            &[],
+        )
+    });
+    renderer
+        .gpu_errors
+        .record("the damage check's reference frame", &errors);
     renderer.reference = false;
     (renderer.frame_stats, renderer.material.stats) = saved;
     renderer.verified_frames += 1;
@@ -625,15 +882,7 @@ pub fn scanout_quads(
 )> {
     use crate::backend::drm::planes::ScanoutQuad;
     use smithay::backend::allocator::Buffer as _;
-    let importer = Importer {
-        gpu: &renderer.gpu,
-        layout: &renderer.compose.texture_layout,
-        sampler: &renderer.compose.sampler,
-        dmabuf: renderer.dmabuf.as_ref(),
-        retirement: &renderer.retirement,
-        uploaded: &renderer.uploaded,
-        scratch: &renderer.upload_scratch,
-    };
+    let importer = importer(renderer);
     let offset = [f64::from(view.pad[0]), f64::from(view.pad[1])];
     let local = |dst: [f32; 4]| {
         [
@@ -759,15 +1008,39 @@ fn prepare_surface(
             return None;
         }
         let commit = renderer_state.current_commit();
+        let id = surface.surface.id();
+        {
+            // A commit whose draw the GPU rejected is not drawn; a newer
+            // one of the surface is tried again.
+            let mut quarantine = importer.quarantine.lock().unwrap();
+            quarantine.retain(|(q, c)| *q != id || *c == commit);
+            if quarantine.iter().any(|(q, _)| *q == id) {
+                return None;
+            }
+        }
 
         states
             .data_map
             .insert_if_missing_threadsafe(SurfaceTextureSlot::default);
         let mut slot = states.data_map.get::<SurfaceTextureSlot>()?.lock().unwrap();
+        if slot.as_ref().is_some_and(|t| t.device != importer.gpu.id) {
+            // Made on a device that was lost (`crate::gpu_loss`): the
+            // buffer the surface still holds is imported again, in full.
+            *slot = None;
+        }
         let wanted = ImportedFrom {
             buffer: buffer.id(),
             commit,
         };
+        // A buffer that could not be imported (too large, a bad dmabuf) is
+        // not tried, nor logged, again every frame.
+        states
+            .data_map
+            .insert_if_missing_threadsafe(RefusedImport::default);
+        let refused = states.data_map.get::<RefusedImport>()?;
+        if refused.lock().unwrap().as_ref() == Some(&wanted) {
+            return None;
+        }
         if slot.as_ref().map(|t| &t.source) != Some(&wanted) {
             // What the client damaged since the contents the texture holds.
             let damage: Option<Vec<[i32; 4]>> = slot.as_ref().map(|t| {
@@ -777,10 +1050,56 @@ fn prepare_surface(
                     .map(|r| [r.loc.x, r.loc.y, r.size.w, r.size.h])
                     .collect()
             });
-            match importer.import_buffer(buffer, commit, slot.take(), damage.as_deref()) {
-                Ok(texture) => *slot = Some(texture),
+            let invalid = importer
+                .invalid_draw
+                .lock()
+                .unwrap()
+                .take_if(|d| *d == crate::render::InvalidDraw::Import(id.clone()))
+                .is_some();
+            // In an error scope of its own: a buffer the GPU refuses (too
+            // large, for one) is this surface's failure, not the frame's.
+            let previous = slot.take();
+            let (imported, errors) = errors::catch(&importer.gpu.device, || {
+                if invalid {
+                    // Test hook: what a client's oversized buffer does.
+                    let _ = importer
+                        .gpu
+                        .device
+                        .create_texture(&wgpu::TextureDescriptor {
+                            label: Some("invalid import (test hook)"),
+                            size: wgpu::Extent3d {
+                                width: importer.gpu.device.limits().max_texture_dimension_2d + 1,
+                                height: 1,
+                                depth_or_array_layers: 1,
+                            },
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format: wgpu::TextureFormat::Bgra8Unorm,
+                            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                            view_formats: &[],
+                        });
+                }
+                importer.import_buffer(buffer, commit, previous, damage.as_deref())
+            });
+            match imported {
+                Ok(texture) if errors.is_empty() => *slot = Some(texture),
+                Ok(_) => {
+                    let message = errors
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    importer
+                        .import_errors
+                        .lock()
+                        .unwrap()
+                        .push(((id, commit), format!("importing a buffer: {message}")));
+                    return None;
+                }
                 Err(err) => {
                     tracing::warn!(surface = ?surface.surface.id(), "cannot import buffer: {err}");
+                    *refused.lock().unwrap() = Some(wanted);
                     return None;
                 }
             }
@@ -1104,15 +1423,7 @@ pub fn import_cursor_surface(
         logical_size: [f64::from(size.w), f64::from(size.h)],
         ..scene
     };
-    let importer = Importer {
-        gpu: &renderer.gpu,
-        layout: &renderer.compose.texture_layout,
-        sampler: &renderer.compose.sampler,
-        dmabuf: renderer.dmabuf.as_ref(),
-        retirement: &renderer.retirement,
-        uploaded: &renderer.uploaded,
-        scratch: &renderer.upload_scratch,
-    };
+    let importer = importer(renderer);
     let prepared = prepare_surface(
         &importer,
         &scene,

@@ -76,9 +76,12 @@ fn failed_imports_are_reported() {
         return;
     };
     let buffer = solid(&client, &allocator, (64, 64), RED);
+    client.roundtrip(&mut compositor).expect("still connected");
+    let fds = crate::open_fds();
 
     // A modifier nobody offered (vendor 0xff is not a vendor).
     let params = dmabuf.create_params(&client.qh, ());
+    let first = params.clone();
     let bogus = 0xff00_0000_0000_0001u64;
     params.add(
         buffer.fd.as_fd(),
@@ -123,6 +126,15 @@ fn failed_imports_are_reported() {
     assert_eq!(
         client.state.created.last(),
         Some(&(params.id(), Created::Failed))
+    );
+    // No fd of the failed imports stays open (but the test's memfd).
+    first.destroy();
+    params.destroy();
+    client.roundtrip(&mut compositor).expect("still connected");
+    assert_eq!(
+        crate::open_fds(),
+        fds + 1,
+        "failed imports left fds open in the compositor"
     );
 
     // The real buffer still imports, and shows.
@@ -254,6 +266,41 @@ fn buffer_destroyed_while_shown() {
     assert_eq!(importer(&compositor).cached(), 1);
 }
 
+/// A client destroys a surface right after a frame that drew
+/// its dmabuf was submitted (a popup or tooltip closing). The buffer used
+/// to go with the surface at once, released while the GPU might still
+/// sample it; now it waits like a replaced buffer until the GPU is done.
+/// The GPU is held busy by the retirement's test hook, so the wait is seen.
+#[test]
+fn a_destroyed_surface_keeps_its_buffer_until_the_gpu_is_done() {
+    let _turn = gpu_turn();
+    let Some((mut compositor, mut client, dmabuf, allocator)) = setup("dmabuf-surface-gone") else {
+        return;
+    };
+    let window = client.toplevel(&mut compositor, "gone");
+    let red = solid(&client, &allocator, window.size, RED);
+    let red_buffer = client.create_immed(&dmabuf, &red);
+    window.show(&red_buffer, &client.qh);
+    client.roundtrip(&mut compositor).unwrap();
+    compositor.wait_for_windows(&["gone"]);
+    let retirement = &compositor.state.renderer.retirement;
+    assert_eq!(retirement.waiting(), 0);
+    retirement.hold_for_test(true);
+    window.destroy();
+    client.roundtrip(&mut compositor).unwrap();
+    compositor.run_for(std::time::Duration::from_millis(50));
+    assert_eq!(
+        compositor.state.renderer.retirement.waiting(),
+        1,
+        "the destroyed surface's buffer went without waiting for the GPU"
+    );
+    assert!(!client.state.released.contains(&red_buffer.id()));
+    // The GPU is done: the buffer goes back.
+    compositor.state.renderer.retirement.hold_for_test(false);
+    client.wait_for_release(&mut compositor, &red_buffer);
+    assert_eq!(compositor.state.renderer.retirement.waiting(), 0);
+}
+
 /// A swapchain: two buffers, redrawn and attached in turn a hundred times,
 /// each one only after the compositor released it. Each is imported once,
 /// every commit shows its new contents, every replaced buffer comes back,
@@ -360,4 +407,51 @@ fn y_invert_flips_the_buffer() {
     let x = (g.loc.x + g.size.w / 2) as u32;
     assert_pixel(&frame, x, (g.loc.y + 4) as u32, BLUE, 0);
     assert_pixel(&frame, x, (g.loc.y + g.size.h - 4) as u32, RED, 0);
+}
+
+/// A dmabuf smaller than the image its layout
+/// describes is not imported, whether or not the driver would check. A
+/// 64x64 buffer (on the RTX 4060: 64 KiB, block-linear, stride 256) is
+/// announced 1024x64 with its own stride: smithay's check, the first
+/// plane's `offset + stride * height` against the file, passes; the Vulkan
+/// image needs 256 KiB, and limen compares that with the dmabuf's size
+/// (`lseek`): `failed`. Announced 64x4096 it passes the end of the file,
+/// which smithay refuses (`out_of_bounds`). limen goes on.
+#[test]
+fn a_dmabuf_smaller_than_its_image_fails() {
+    let _turn = gpu_turn();
+    let Some((mut compositor, _client, _dmabuf, allocator)) = setup("dmabuf-too-small") else {
+        return;
+    };
+    for (width, height) in [(1024, 64), (4096, 64), (64, 4096)] {
+        let mut client = DmabufClient::connect(&mut compositor);
+        let dmabuf = client.dmabuf(&mut compositor);
+        let buffer = solid(&client, &allocator, (64, 64), RED);
+        let params = client.params(&dmabuf, &buffer);
+        params.create(
+            width,
+            height,
+            Fourcc::Xrgb8888 as u32,
+            zwp_linux_buffer_params_v1::Flags::empty(),
+        );
+        match client.roundtrip(&mut compositor) {
+            Ok(()) => assert_eq!(
+                client.state.created.last(),
+                Some(&(params.id(), Created::Failed)),
+                "a 64x64 dmabuf announced as {width}x{height} was imported"
+            ),
+            Err(_) => {
+                let protocol = client.protocol_error().expect("a protocol error");
+                assert_eq!(
+                    protocol.code,
+                    zwp_linux_buffer_params_v1::Error::OutOfBounds as u32,
+                    "{width}x{height}: {protocol:?}"
+                );
+            }
+        }
+    }
+    let mut other = DmabufClient::connect(&mut compositor);
+    other
+        .roundtrip(&mut compositor)
+        .expect("a new client works");
 }

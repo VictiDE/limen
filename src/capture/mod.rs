@@ -663,6 +663,10 @@ pub fn frame_rendered(
                     },
                     &surfaces,
                 );
+                if outcome == FrameOutcome::Failed {
+                    // Not drawn: the window's image is not to be copied.
+                    continue;
+                }
                 let cursor = info
                     .window_cursors
                     .iter()
@@ -1315,7 +1319,10 @@ impl Limen {
                 .and_then(|(_, p)| p.as_ref())
                 .map(|p| (p.size, p.hotspot));
             let (position, area) = match &cursor.source {
-                SourceKind::Output(output) => {
+                // While locked an output's cursor session hears no
+                // position either: where the pointer is over the lock (a
+                // PIN pad) is not the capture's.
+                SourceKind::Output(output) if !paused => {
                     let size = output.current_mode().map(|m| m.size).unwrap_or_default();
                     let position = output_buffer_point(output, pointer, scale);
                     (Some(position), (f64::from(size.w), f64::from(size.h)))
@@ -1365,17 +1372,8 @@ impl Limen {
             self.capture.locked = locked;
             self.capture_lock_changed(locked);
         }
-        let finished = self.capture.gpu.poll(&self.renderer.gpu.device);
-        for (tag, result) in finished {
-            match tag {
-                JobTag::Ext { frame, meta } => {
-                    copy::finish_frame(&mut self.capture, frame, meta, result)
-                }
-                JobTag::Wlr { frame, meta } => {
-                    screencopy::finish_frame(&mut self.capture, frame, meta, result)
-                }
-            }
-        }
+        let finished = self.capture.gpu.poll(&self.renderer.gpu);
+        self.capture_finish(finished);
         if self.capture.gpu.in_flight() == 0 || self.capture.poll_timer.is_some() {
             return;
         }
@@ -1391,6 +1389,32 @@ impl Limen {
         match token {
             Ok(token) => self.capture.poll_timer = Some(token),
             Err(err) => tracing::error!("cannot insert the capture poll timer: {err}"),
+        }
+    }
+
+    /// Hands finished (or failed) captures to their clients.
+    fn capture_finish(&mut self, finished: Vec<(JobTag, JobResult)>) {
+        for (tag, result) in finished {
+            match tag {
+                JobTag::Ext { frame, meta } => {
+                    copy::finish_frame(&mut self.capture, frame, meta, result)
+                }
+                JobTag::Wlr { frame, meta } => {
+                    screencopy::finish_frame(&mut self.capture, frame, meta, result)
+                }
+            }
+        }
+    }
+
+    /// The GPU device was replaced (`crate::gpu_loss`): captures in flight
+    /// fail (their clients may retry), and what was made on the old device
+    /// is made again on the new one when next needed.
+    pub(crate) fn capture_device_replaced(&mut self) {
+        let abandoned = self.capture.gpu.abandon();
+        self.capture_finish(abandoned);
+        self.capture.gpu = CaptureGpu::new(&self.renderer);
+        for session in self.capture.sessions.values_mut() {
+            session.window = None;
         }
     }
 }

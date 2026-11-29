@@ -373,6 +373,19 @@ impl Limen {
         pointer.frame(self);
     }
 
+    /// Ends every touch point (the lock begins: a finger held on a
+    /// session window must not go on drawing over the lock, security
+    /// review).
+    pub(crate) fn cancel_touches(&mut self) {
+        if self.clients.pointer.touch_focus.is_empty() {
+            return;
+        }
+        self.clients.pointer.touch_focus.clear();
+        if let Some(handle) = self.seat.get_touch() {
+            handle.cancel(self);
+        }
+    }
+
     /// A touch event.
     pub(crate) fn handle_touch(&mut self, touch: Touch) {
         let Some(handle) = self.seat.get_touch() else {
@@ -387,7 +400,11 @@ impl Limen {
                 };
                 let origin = point - local;
                 let serial = SERIAL_COUNTER.next_serial();
-                self.clients.note_press(serial);
+                if let Some(client) =
+                    smithay::reexports::wayland_server::Resource::client(&surface.surface)
+                {
+                    self.clients.note_press(serial, client.id());
+                }
                 self.clients
                     .pointer
                     .touch_focus

@@ -58,6 +58,9 @@ pub struct SurfaceTexture {
     pub y_inverted: bool,
     /// Which buffer contents this texture holds.
     pub source: ImportedFrom,
+    /// The device it was made on ([`GpuDevice::id`]): after a device loss
+    /// the surface's buffer is imported again on the new one.
+    pub device: u64,
 }
 
 #[derive(Debug)]
@@ -97,6 +100,8 @@ pub struct Retirement {
     /// Highest serial whose GPU work is known to be done.
     completed: Arc<AtomicU64>,
     pending: Mutex<Vec<(u64, SurfaceTexture)>>,
+    /// Test hook: the GPU is taken for busy, nothing is released.
+    held: std::sync::atomic::AtomicBool,
 }
 
 impl Retirement {
@@ -104,7 +109,10 @@ impl Retirement {
     /// texture holds nothing of the client's and goes at once.
     pub fn retire(&self, texture: SurfaceTexture) {
         let submitted = self.submitted.load(Ordering::Relaxed);
-        if texture.held_buffer().is_none() || self.completed.load(Ordering::Relaxed) >= submitted {
+        let held = self.held.load(Ordering::Relaxed);
+        if texture.held_buffer().is_none()
+            || (!held && self.completed.load(Ordering::Relaxed) >= submitted)
+        {
             return;
         }
         self.pending.lock().unwrap().push((submitted, texture));
@@ -122,14 +130,20 @@ impl Retirement {
     }
 
     /// Releases what the GPU is done with. Returns whether anything is
-    /// still waiting.
-    pub fn collect(&self, device: &wgpu::Device) -> bool {
+    /// still waiting. On a lost device everything is released: the GPU
+    /// will never read those buffers again (this poll used to
+    /// panic there).
+    pub fn collect(&self, gpu: &GpuDevice) -> bool {
         let mut pending = self.pending.lock().unwrap();
         if pending.is_empty() {
             return false;
         }
-        if let Err(err) = device.poll(wgpu::PollType::Poll) {
-            tracing::warn!("polling the GPU: {err}");
+        if !gpu.poll() {
+            pending.clear();
+            return false;
+        }
+        if self.held.load(Ordering::Relaxed) {
+            return true;
         }
         let done = self.completed.load(Ordering::Relaxed);
         pending.retain(|(serial, _)| *serial > done);
@@ -140,6 +154,29 @@ impl Retirement {
     pub fn waiting(&self) -> usize {
         self.pending.lock().unwrap().len()
     }
+
+    /// Test hook: while set, the GPU counts as busy with every frame, so a
+    /// test can see what waits for it.
+    pub fn hold_for_test(&self, held: bool) {
+        self.held.store(held, Ordering::Relaxed);
+    }
+}
+
+/// Called when `surface` is destroyed: the client buffer its texture holds
+/// is retired like a replaced one, released when the GPU is done with the
+/// frames that read it (it went with the surface's data, at
+/// once, while a submitted frame might still sample it, and the client may
+/// reuse a released buffer at once).
+pub fn surface_destroyed(surface: &WlSurface, retirement: &Retirement) {
+    let texture = with_states(surface, |states| {
+        states
+            .data_map
+            .get::<SurfaceTextureSlot>()
+            .and_then(|slot| slot.lock().unwrap().take())
+    });
+    if let Some(texture) = texture {
+        retirement.retire(texture);
+    }
 }
 
 /// Called after `surface` committed: if the texture limen keeps for it holds
@@ -148,6 +185,13 @@ impl Retirement {
 /// it back even while the surface is not drawn.
 pub fn surface_committed(surface: &WlSurface, retirement: &Retirement) {
     with_states(surface, |states| {
+        // The renderer state first, then the slot, as `prepare_surface`
+        // takes them (the other order is an AB-BA deadlock as
+        // soon as surfaces are touched from more than one thread).
+        let current = states
+            .data_map
+            .get::<RendererSurfaceStateUserData>()
+            .and_then(|s| s.lock().unwrap().buffer().map(|b| b.id()));
         let Some(slot) = states.data_map.get::<SurfaceTextureSlot>() else {
             return;
         };
@@ -155,10 +199,6 @@ pub fn surface_committed(surface: &WlSurface, retirement: &Retirement) {
         let Some(held) = slot.as_ref().and_then(|t| t.held_buffer()) else {
             return;
         };
-        let current = states
-            .data_map
-            .get::<RendererSurfaceStateUserData>()
-            .and_then(|s| s.lock().unwrap().buffer().map(|b| b.id()));
         if current.as_ref() != Some(&held.id()) {
             retirement.retire(slot.take().unwrap());
         }
@@ -187,6 +227,8 @@ pub enum ImportError {
     ShmFormat(wl_shm::Format),
     #[error("the shm buffer does not fit in its pool")]
     ShmBounds,
+    #[error("the buffer is {0}x{1}, more than the device's textures ({2})")]
+    TooLarge(u32, u32, u32),
     #[error("cannot access the shm buffer: {0}")]
     ShmAccess(#[from] BufferAccessError),
     #[error("dmabufs cannot be imported on this device")]
@@ -207,6 +249,12 @@ pub struct Importer<'a> {
     pub uploaded: &'a AtomicU64,
     /// Memory the shm pixels are copied through, kept between uploads.
     pub scratch: &'a Mutex<Vec<u8>>,
+    /// Surface commits not to draw (their draw made the GPU reject a frame,
+    /// see `render::errors`), and imports that raised a GPU error now.
+    pub quarantine: &'a Mutex<Vec<super::Quarantined>>,
+    pub import_errors: &'a Mutex<Vec<(super::Quarantined, String)>>,
+    /// The test hook `Renderer::inject_invalid_draw`.
+    pub invalid_draw: &'a Mutex<Option<super::InvalidDraw>>,
 }
 
 impl Importer<'_> {
@@ -269,6 +317,7 @@ impl Importer<'_> {
             opaque: texture.opaque,
             y_inverted: texture.y_inverted,
             source,
+            device: self.gpu.id,
             kind: TextureKind::Dmabuf {
                 texture,
                 buffer: buffer.clone(),
@@ -372,6 +421,7 @@ impl Importer<'_> {
             opaque,
             y_inverted: false,
             source,
+            device: self.gpu.id,
         }
     }
 
@@ -392,13 +442,22 @@ impl Importer<'_> {
             other => return Err(ImportError::ShmFormat(other)),
         };
         let size = (data.width.max(0) as u32, data.height.max(0) as u32);
+        // A texture beyond the device's limit is invalid, and wgpu then
+        // refuses every frame that samples it: one client's buffer froze
+        // the whole screen. Such a buffer is not
+        // shown.
+        let max = self.gpu.device.limits().max_texture_dimension_2d;
+        if size.0 > max || size.1 > max {
+            return Err(ImportError::TooLarge(size.0, size.1, max));
+        }
         let reused = match previous {
             Some(SurfaceTexture {
                 kind: TextureKind::Shm(texture),
                 size: previous_size,
                 bind_group,
+                device,
                 ..
-            }) if previous_size == size => Some((texture, bind_group)),
+            }) if previous_size == size && device == self.gpu.id => Some((texture, bind_group)),
             _ => None,
         };
         let whole = [0, 0, size.0 as i32, size.1 as i32];

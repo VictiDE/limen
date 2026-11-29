@@ -223,9 +223,30 @@ fn the_window_manager_hears_modality_icons_and_the_bell() {
     assert!(log.iter().any(|l| l.contains("window Icon {")), "{log:?}");
 }
 
+/// A client of a security context (as Flatpak makes one) that `ordinary`
+/// creates; the returned stream keeps the context open.
+pub fn sandboxed_client(c: &mut Compositor, ordinary: &mut TestClient) -> (TestClient, UnixStream) {
+    let manager: WpSecurityContextManagerV1 = ordinary.bind(1);
+    let path = c.state.socket_path.with_file_name("flatpak-app");
+    let listener = UnixListener::bind(&path).expect("binding the app's socket");
+    let (close_ours, close_theirs) = UnixStream::pair().unwrap();
+    let context = manager.create_listener(listener.as_fd(), close_theirs.as_fd(), &ordinary.qh, ());
+    context.set_sandbox_engine("org.flatpak".into());
+    context.set_app_id("org.example.App".into());
+    context.set_instance_id("1".into());
+    context.commit();
+    ordinary.roundtrip(c).unwrap();
+    drop(OwnedFd::from(close_theirs));
+    (TestClient::connect_to(c, &path), close_ours)
+}
+
 #[test]
 fn security_contexts_hide_privileged_globals() {
-    const PRIVILEGED: [&str; 11] = [
+    const PRIVILEGED: [&str; 13] = [
+        // Sandboxed clients cannot lock.
+        "ext_session_lock_manager_v1",
+        // Nor cover everything, take the keyboard or imitate dialogs.
+        "zwlr_layer_shell_v1",
         "zwlr_output_manager_v1",
         "zwlr_data_control_manager_v1",
         "ext_data_control_manager_v1",
@@ -246,19 +267,7 @@ fn security_contexts_hide_privileged_globals() {
             "an ordinary client lacks {global}"
         );
     }
-    let manager: WpSecurityContextManagerV1 = sandbox.bind(1);
-    let path = c.state.socket_path.with_file_name("flatpak-app");
-    let listener = UnixListener::bind(&path).expect("binding the app's socket");
-    let (close_ours, close_theirs) = UnixStream::pair().unwrap();
-    let context = manager.create_listener(listener.as_fd(), close_theirs.as_fd(), &sandbox.qh, ());
-    context.set_sandbox_engine("org.flatpak".into());
-    context.set_app_id("org.example.App".into());
-    context.set_instance_id("1".into());
-    context.commit();
-    sandbox.roundtrip(&mut c).unwrap();
-    drop(OwnedFd::from(close_theirs));
-
-    let mut app = TestClient::connect_to(&mut c, &path);
+    let (mut app, close_ours) = sandboxed_client(&mut c, &mut sandbox);
     for global in PRIVILEGED {
         assert!(!app.has_global(global), "a sandboxed client sees {global}");
     }
@@ -300,3 +309,84 @@ delegate_noop!(ClientState: ignore ZxdgImportedV2);
 delegate_noop!(ClientState: ignore XdgSystemBellV1);
 delegate_noop!(ClientState: ignore WpSecurityContextManagerV1);
 delegate_noop!(ClientState: ignore WpSecurityContextV1);
+
+/// One process gets at most
+/// `limits::CONNECTIONS_PER_PROCESS` connections at a time; the next is
+/// closed at once, and limen goes on serving the others.
+#[test]
+fn one_process_gets_a_limited_number_of_connections() {
+    let mut c = Compositor::start_fallback("limits-connections");
+    let limit = limen::protocol::limits::CONNECTIONS_PER_PROCESS;
+    let mut clients: Vec<TestClient> = (0..limit).map(|_| TestClient::connect(&mut c)).collect();
+    let extra = UnixStream::connect(&c.state.socket_path).unwrap();
+    c.run_for(std::time::Duration::from_millis(50));
+    extra
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    let mut byte = [0u8; 1];
+    let read = std::io::Read::read(&mut &extra, &mut byte);
+    assert!(
+        matches!(read, Ok(0)),
+        "a connection over the limit was served: {read:?}"
+    );
+    for client in &mut clients {
+        client.roundtrip(&mut c).unwrap();
+    }
+    // One goes, another may come.
+    clients.pop().unwrap().die();
+    c.run_for(std::time::Duration::from_millis(50));
+    let mut again = TestClient::connect(&mut c);
+    again.roundtrip(&mut c).unwrap();
+}
+
+/// A client holds a descriptor in limen per shm pool;
+/// pools and shm buffers together are limited per client. One over the
+/// limit is disconnected; limen goes on.
+#[test]
+fn a_client_gets_a_limited_number_of_shm_objects() {
+    use wayland_client::protocol::wl_shm::{Format, WlShm};
+    let mut c = Compositor::start_fallback("limits-shm");
+    let mut greedy = TestClient::connect(&mut c);
+    let shm: WlShm = greedy.bind(1);
+    let fd: OwnedFd = rustix::fs::memfd_create("limits", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+    rustix::fs::ftruncate(&fd, 4096).unwrap();
+    let pool = shm.create_pool(fd.as_fd(), 4096, &greedy.qh, ());
+    let limit = limen::protocol::limits::SHM_OBJECTS_PER_CLIENT;
+    let mut broke = None;
+    for i in 0..limit + 10 {
+        let _ = pool.create_buffer(0, 1, 1, 4, Format::Argb8888, &greedy.qh, ());
+        if i % 64 == 0 && greedy.roundtrip(&mut c).is_err() {
+            broke = Some(i);
+            break;
+        }
+    }
+    if broke.is_none() && greedy.roundtrip(&mut c).is_err() {
+        broke = Some(limit + 10);
+    }
+    let broke = broke.expect("a client over the shm limit was not disconnected");
+    assert!(
+        broke + 64 >= limit,
+        "disconnected too early, after {broke} buffers"
+    );
+    let mut other = TestClient::connect(&mut c);
+    other.window(&mut c, "still-served", 0x00ff00);
+}
+
+/// A toplevel icon's images are limited (an edge of at
+/// most 512 pixels, a scale of at least 1): an icon over that is a protocol
+/// error, not a heap copy without bound.
+#[test]
+fn icon_images_are_limited() {
+    for (edge, scale) in [(600, 1), (16, 0)] {
+        let mut c = Compositor::start_fallback("shell-icon-limits");
+        let mut client = TestClient::connect(&mut c);
+        let icons: XdgToplevelIconManagerV1 = client.bind(1);
+        let icon = icons.create_icon(&client.qh, ());
+        let buffer = client.solid(edge, edge, 0x00ff00);
+        icon.add_buffer(&buffer, scale);
+        assert!(
+            client.roundtrip(&mut c).is_err(),
+            "an icon image of {edge} pixels at scale {scale} was taken"
+        );
+    }
+}

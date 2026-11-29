@@ -115,6 +115,12 @@ impl CursorState {
         state
     }
 
+    /// Forgets the uploaded images (made on a GPU device that was lost);
+    /// the next frame uploads them again.
+    pub fn forget_uploads(&mut self) {
+        self.images.clear();
+    }
+
     /// Changes theme and size; the next frame loads the images again.
     pub fn set_theme(&mut self, name: &str, size: u32) {
         if self.theme.is_some() && self.theme_name == name && self.size == size {

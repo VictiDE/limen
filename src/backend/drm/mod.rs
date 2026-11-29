@@ -45,6 +45,7 @@ pub mod kms;
 pub mod mode;
 pub mod planes;
 pub mod probe;
+pub mod pump;
 pub mod readback;
 pub mod session;
 pub mod swapchain;
@@ -205,8 +206,8 @@ struct Surface {
     swapchain: Swapchain<Slot>,
     /// The slot being drawn.
     drawing: Option<usize>,
-    /// The plane has `IN_FENCE_FD` and fences work.
-    in_fence: bool,
+    /// Whether commits carry `IN_FENCE_FD` (`pump::Fences`).
+    fences: pump::Fences,
     /// What the driver accepted in a `TEST_ONLY` commit; `None` until
     /// tested (needs master).
     modeset_options: Option<ModesetOptions>,
@@ -263,22 +264,30 @@ struct DrmOutput {
     /// starts the next one late.
     budget: clock::RenderBudget,
     frame_timer: Option<RegistrationToken>,
-    /// The frame being drawn or waiting for its flip: when drawing began
-    /// and the vblank it was drawn for (`CLOCK_MONOTONIC`).
-    drawing: Option<(Duration, Option<Duration>)>,
-    /// When the GPU finished the last submitted frame.
+    /// The frame being drawn or waiting for its flip (`CLOCK_MONOTONIC`).
+    drawing: Option<pump::Drawing>,
+    /// When the GPU finished the last submitted frame, if the queue said
+    /// so before its flip (`on_submitted_work_done`; only a fallback for
+    /// [`Self::frame_fence`]).
     gpu_done: Arc<std::sync::Mutex<Option<Duration>>>,
+    /// The sync file of the frame waiting for its flip: when it signalled
+    /// is when the GPU finished the frame.
+    frame_fence: Option<OwnedFd>,
+    /// When the last commit was made: a flip event stamped before it
+    /// belongs to an earlier commit.
+    last_commit_at: Duration,
+    /// The timer that tries a failed commit again.
+    retry_timer: Option<RegistrationToken>,
     /// The cursor plane, made on first use (`--drm-cursor-plane`).
     cursor: Option<CursorPlane>,
     /// Client buffers scanned out directly, with the commit that showed
     /// each: held until a later commit is on the screen.
     direct: Vec<(u64, Framebuffer, smithay::backend::renderer::utils::Buffer)>,
-    /// Commits made so far; the flip watchdog checks it still waits for
-    /// the same one.
-    commits: u64,
-    /// The commit whose page flip came last (or that the watchdog gave up
-    /// waiting for): the frame on the screen.
-    flipped_commit: u64,
+    /// Which frames are known to be on the screen (`pump::Presentation`).
+    presentation: pump::Presentation,
+    /// Commits of any kind (cursor-only ones too): the flip watchdog checks
+    /// it still waits for the same one.
+    serial: u64,
     flip_watchdog: Option<RegistrationToken>,
 }
 
@@ -338,6 +347,9 @@ pub struct DrmBackend {
     /// (`apply_output_change`).
     outputs_dirty: bool,
     options: DrmOptions,
+    /// Page-flip events are stamped with `CLOCK_MONOTONIC`; if the driver
+    /// says not, the time an event is read is taken instead.
+    monotonic_timestamps: bool,
 }
 
 impl std::fmt::Debug for DrmBackend {
@@ -508,6 +520,7 @@ impl DrmBackend {
             handle: handle.clone(),
             outputs_dirty: false,
             options,
+            monotonic_timestamps: card.has_monotonic_timestamps(),
             card,
             session_active: active,
             session,
@@ -842,7 +855,8 @@ impl DrmBackend {
                     "format": s.map(|s| s.format.fourcc.to_string()),
                     "allocator": s.map(|s| format!("{:?}", s.allocator)),
                     "modifier": s.map(|s| modifier_name(s.swapchain.buffer(0).image.dmabuf.modifier)),
-                    "fences": s.map(|s| s.in_fence),
+                    "fences": s.map(|s| s.fences.use_fence()),
+                    "fence_refusals": s.map(|s| s.fences.refusals),
                     "tested": s.map(|s| s.modeset_options.is_some()),
                     "power": if o.machine.power_on { "on" } else { "off" },
                     "vrr": {
@@ -851,8 +865,9 @@ impl DrmBackend {
                         "enabled": crtc.and_then(|c| self.kms.props.value(c, "VRR_ENABLED")).map(|v| v == 1),
                     },
                     "refresh_interval_us": o.clock.interval().as_micros() as u64,
-                    "commits": o.commits,
-                    "flips": o.flipped_commit,
+                    "commits": o.presentation.commits,
+                    "flips": o.presentation.flipped,
+                    "blanked": o.presentation.blanked,
                     "missed_vblanks": o.clock.missed,
                     "late_frames_missed": o.budget.missed,
                     "render_budget_us": o.budget.budget().map(|b| b.as_micros() as u64),
@@ -911,18 +926,78 @@ impl DrmBackend {
     /// Frames committed to the output so far (see
     /// `Backend::frames_submitted`).
     pub fn frames_submitted(&self, output: &Output) -> u64 {
-        self.get(output).map_or(0, |o| o.commits)
+        self.get(output).map_or(0, |o| o.presentation.commits)
     }
 
-    /// The last committed frame that is on the output's screen.
+    /// The last committed frame a page-flip event showed on the screen
+    /// (the flip watchdog's guesses do not count).
     pub fn frames_presented(&self, output: &Output) -> u64 {
-        self.get(output).map_or(0, |o| o.flipped_commit)
+        self.get(output).map_or(0, |o| o.presentation.flipped)
+    }
+
+    /// Whether frame `n` (or a later one) of `output` is surely on the
+    /// screen, or the screen is surely black (see `Backend::frame_shown`).
+    pub fn frame_shown(&self, output: &Output, n: u64) -> bool {
+        self.get(output).is_none_or(|o| o.presentation.shown(n)) || !self.output_visible(output)
+    }
+
+    /// The last presentation on `output`'s screen: its time
+    /// (`CLOCK_MONOTONIC`) and vblank sequence.
+    pub fn last_presented(&self, output: &Output) -> Option<(Duration, u64)> {
+        self.get(output).and_then(|o| o.clock.last_presented())
     }
 
     /// Whether the output's monitor is connected and driven.
     pub fn output_visible(&self, output: &Output) -> bool {
         self.get(output)
             .is_some_and(|o| o.enabled && o.surface.is_some() && o.machine.connected)
+    }
+
+    /// The GPU device was lost (`crate::gpu_loss`): a new one on the same
+    /// card, a new Vulkan context and sync-file exporter, and every driven
+    /// output built again on it (new scan-out buffers; the next frame of
+    /// each is a modeset). Not proven on a display yet (`docs/drm.md`).
+    pub fn recreate_gpu(&mut self) -> anyhow::Result<Arc<GpuDevice>> {
+        let dev = rdev(&self.card_path)?;
+        let gpu = Arc::new(create_gpu(AdapterChoice::DrmNode(dev))?);
+        let ctx = VulkanCtx::new(&gpu)?;
+        let sync = if self.options.no_fence {
+            None
+        } else {
+            SyncFdExporter::new(&ctx)
+                .inspect_err(|e| tracing::warn!("no sync files on the new device ({e})"))
+                .ok()
+        };
+        // The old exporter waits for its device (bounded) and leaks its
+        // semaphore on a lost one.
+        self.sync = sync;
+        self.ctx = ctx;
+        self.gpu = Arc::clone(&gpu);
+        self.device = gpu.device.clone();
+        for i in 0..self.outputs.len() {
+            if let Some(cursor) = self.outputs[i].cursor.take() {
+                self.free_cursor(cursor);
+            }
+            let o = &mut self.outputs[i];
+            o.fallback = None;
+            o.render_state = OutputRenderState::default();
+            *o.gpu_done.lock().unwrap() = None;
+            o.drawing = None;
+            let Some(crtc) = o.surface.as_ref().map(|s| s.crtc) else {
+                continue;
+            };
+            if let Err(e) = self.drive(i, crtc) {
+                tracing::error!(
+                    output = self.outputs[i].name,
+                    "cannot drive it on the new GPU device: {e:#}"
+                );
+                self.undrive(i);
+                self.outputs[i].waiting = Some(format!("{e:#}"));
+                self.outputs_dirty = true;
+            }
+        }
+        self.wake_all();
+        Ok(gpu)
     }
 
     /// See `Backend::forget_frames`.
@@ -956,10 +1031,12 @@ impl DrmBackend {
         // As late as the frame time allows: the slowest recent frame and a
         // margin before the next vblank (see `clock`).
         let now = clock::monotonic_now();
-        let start = (!draw_at_once && !o.machine.should_power_off())
-            .then(|| o.budget.budget())
-            .flatten()
-            .and_then(|budget| o.clock.render_deadline(now, budget));
+        let start = pump::start_at(
+            &o.clock,
+            &o.budget,
+            now,
+            draw_at_once || o.machine.should_power_off(),
+        );
         if let Some(start) = start {
             let timer = Timer::from_duration(start.saturating_sub(now));
             let token = self.handle.insert_source(timer, move |_, _, state| {
@@ -1041,16 +1118,22 @@ impl DrmBackend {
         let Some(format) = formats::scanout_format(drm_fourcc::DrmFourcc::Argb8888) else {
             return false;
         };
+        let Some(modifier) = self.ctx.cursor_modifier(&format, size) else {
+            tracing::info!(
+                output = self.outputs[i].name,
+                "no cursor plane: this GPU cannot render and export a LINEAR cursor image"
+            );
+            return false;
+        };
         let mut images = Vec::new();
         for _ in 0..2 {
-            let image =
-                match alloc::allocate_vulkan(&self.ctx, size, &format, &[formats::MOD_LINEAR]) {
-                    Ok(image) => image,
-                    Err(e) => {
-                        tracing::warn!("no cursor plane image: {e:#}");
-                        return false;
-                    }
-                };
+            let image = match alloc::allocate_vulkan(&self.ctx, size, &format, &[modifier]) {
+                Ok(image) => image,
+                Err(e) => {
+                    tracing::warn!("no cursor plane image: {e:#}");
+                    return false;
+                }
+            };
             match kms::add_framebuffer(&self.card, &image) {
                 Ok(fb) => images.push(Slot {
                     image,
@@ -1139,6 +1222,7 @@ impl DrmBackend {
                     keep_alpha: true,
                 },
                 age: 0,
+                chained: true,
             },
             &mut c.state,
         ))
@@ -1227,6 +1311,7 @@ impl DrmBackend {
             }
         };
         let flags = AtomicCommitFlags::NONBLOCK | AtomicCommitFlags::PAGE_FLIP_EVENT;
+        let committing = clock::monotonic_now();
         match kms::commit(&self.card, &request, flags) {
             Ok(()) => {
                 self.kms.props.apply(&request);
@@ -1234,7 +1319,10 @@ impl DrmBackend {
                 if let Some(c) = o.cursor.as_mut() {
                     c.committed = c.pending;
                 }
+                // Not a frame: the primary plane keeps what it shows, and
+                // the frame count (what the lock waits for) stays.
                 o.machine.committed();
+                o.last_commit_at = committing;
                 self.arm_flip_watchdog(i);
             }
             Err(e) => tracing::debug!("cursor plane commit: {e}"),
@@ -1314,6 +1402,7 @@ impl DrmBackend {
             return Err(feedback);
         }
         let flags = AtomicCommitFlags::NONBLOCK | AtomicCommitFlags::PAGE_FLIP_EVENT;
+        let committing = clock::monotonic_now();
         if let Err(e) = kms::commit(&self.card, &request, flags) {
             tracing::debug!(output = o.name, "direct scan-out commit: {e}");
             kms::remove_framebuffer(&self.card, fb);
@@ -1329,12 +1418,16 @@ impl DrmBackend {
         // painted in full.
         o.render_state.reset_damage();
         o.machine.committed();
+        o.presentation.committed();
+        o.last_commit_at = committing;
+        // Not a frame drawn: no render time to measure.
+        o.drawing = None;
         if let Some(mut old) = o.feedback.replace(feedback) {
             old.discarded();
         }
         self.arm_flip_watchdog(i);
         let o = &mut self.outputs[i];
-        o.direct.push((o.commits, fb, buffer));
+        o.direct.push((o.presentation.commits, fb, buffer));
         Ok(())
     }
 
@@ -1360,6 +1453,7 @@ impl DrmBackend {
                         keep_alpha: false,
                     },
                     age: age.min(u64::from(u32::MAX)) as u32,
+                    chained: true,
                 },
                 &mut o.render_state,
             ));
@@ -1401,6 +1495,8 @@ impl DrmBackend {
                 size,
                 encoding: OutputEncoding::default(),
                 age: 0,
+                // Never shown: its damage goes to the next scan-out frame.
+                chained: false,
             },
             &mut o.render_state,
         ))
@@ -1430,7 +1526,7 @@ impl DrmBackend {
         // The fence over everything submitted so far. The cursor is the
         // frame's last quad (`crate::cursor`).
         let surface = self.outputs[i].surface.as_ref().unwrap();
-        let use_fence = surface.in_fence;
+        let use_fence = surface.fences.use_fence();
         // The image goes back to KMS in the same submission.
         let slot_state = &surface.swapchain.buffer(slot);
         let release = alloc::ownership_barriers(
@@ -1453,7 +1549,13 @@ impl DrmBackend {
         };
         if fence.is_none() {
             self.wait_gpu(index);
+            // Waited for on the CPU: the GPU is done now.
+            if let Some(d) = self.outputs[i].drawing.as_mut() {
+                d.gpu_done = Some(clock::monotonic_now());
+            }
         }
+        // Kept until the flip: its signal time is the frame's GPU end.
+        self.outputs[i].frame_fence = fence.as_ref().and_then(|f| f.try_clone().ok());
         {
             // When the GPU is done with the frame, for the budget.
             let done = Arc::clone(&self.outputs[i].gpu_done);
@@ -1464,11 +1566,20 @@ impl DrmBackend {
             });
         }
 
+        // Before the commit: a blocking modeset returns after its own
+        // vblank, whose event must not look older than the commit.
+        let committing = clock::monotonic_now();
         match self.commit_frame(i, slot, fence) {
             Ok(()) => {
                 let o = &mut self.outputs[i];
-                o.surface.as_mut().unwrap().swapchain.queue(slot);
+                let surface = o.surface.as_mut().unwrap();
+                surface.swapchain.queue(slot);
+                if surface.fences.committed() {
+                    tracing::info!(output = o.name, "trying IN_FENCE_FD again");
+                }
                 o.machine.committed();
+                o.presentation.committed();
+                o.last_commit_at = committing;
                 if let Some(mut old) = o.feedback.replace(feedback) {
                     old.discarded();
                 }
@@ -1485,8 +1596,80 @@ impl DrmBackend {
                 }
                 o.machine.commit_failed();
                 o.render_state.reset_damage();
+                o.drawing = None;
+                o.frame_fence = None;
                 feedback.discarded();
+                self.commit_failed(i);
             }
+        }
+    }
+
+    /// After a failed commit (or rebuild) of output `i`: the frame is tried
+    /// again after `pump::retry_delay`, for as long as it fails;
+    /// once it failed `session::MAX_FAILURES` times in a row, the pipe
+    /// is turned off meanwhile, so that no stale picture stays on the
+    /// screen.
+    fn commit_failed(&mut self, i: usize) {
+        let o = &mut self.outputs[i];
+        let delay = pump::retry_delay(o.machine.failures, o.clock.interval());
+        if o.machine.failures == session::MAX_FAILURES && self.session_active {
+            self.blank(i);
+        }
+        self.wake_after(i, delay);
+    }
+
+    /// Wakes output `i` after `delay` (ending a failed commit's wait).
+    fn wake_after(&mut self, i: usize, delay: Duration) {
+        let o = &mut self.outputs[i];
+        if let Some(token) = o.retry_timer.take() {
+            self.handle.remove(token);
+        }
+        let connector = o.id();
+        let token = self
+            .handle
+            .insert_source(Timer::from_duration(delay), move |_, _, state| {
+                with_drm(state, |b| {
+                    if let Some(i) = b.index_of(connector) {
+                        b.outputs[i].retry_timer = None;
+                        b.outputs[i].machine.retry_due();
+                        b.wake(i);
+                    }
+                });
+                TimeoutAction::Drop
+            });
+        match token {
+            Ok(token) => self.outputs[i].retry_timer = Some(token),
+            Err(e) => {
+                tracing::error!("cannot insert the retry timer: {e}");
+                self.outputs[i].machine.retry_due();
+            }
+        }
+    }
+
+    /// Turns output `i`'s pipe off (its picture can no longer be changed):
+    /// the screen is black until a commit works again.
+    fn blank(&mut self, i: usize) {
+        let Some(pipe) = self.outputs[i].surface.as_ref().map(Surface::pipe) else {
+            return;
+        };
+        let cursor = self.outputs[i].cursor.as_ref().map(|c| c.plane);
+        let result = build_power_off(&self.kms.props, pipe, cursor)
+            .map_err(anyhow::Error::from)
+            .and_then(|request| {
+                kms::commit(&self.card, &request, AtomicCommitFlags::ALLOW_MODESET)?;
+                Ok(request)
+            });
+        let o = &mut self.outputs[i];
+        match result {
+            Ok(request) => {
+                self.kms.props.apply(&request);
+                o.presentation.blanked = true;
+                if let Some(s) = o.surface.as_mut() {
+                    s.swapchain.reset_states();
+                }
+                tracing::warn!(output = o.name, "turned off while its commits fail");
+            }
+            Err(e) => tracing::error!(output = o.name, "cannot turn it off either: {e:#}"),
         }
     }
 
@@ -1622,19 +1805,17 @@ impl DrmBackend {
                     return Ok(());
                 }
                 Err(e) if frame.in_fence.is_some() => {
-                    tracing::warn!(
-                        output = name,
-                        "modeset with IN_FENCE_FD failed ({e}); without fences from now on"
-                    );
+                    tracing::warn!(output = name, "modeset with IN_FENCE_FD failed ({e})");
                 }
                 Err(e) => return Err(e).context("atomic modeset"),
             }
-            // Without the fence.
+            // Without the fence: if that is taken, the fence was the
+            // trouble, and fences rest a while.
             frame.in_fence = None;
             let request = build(&self.kms.props, &frame)?;
-            self.disable_fences(i);
             self.wait_gpu_idle();
             kms::commit(&self.card, &request, flags).context("atomic modeset")?;
+            self.fence_refused(i);
             self.kms.props.apply(&request);
             self.outputs[i].clock.reset(refresh);
             self.outputs[i].budget.reset();
@@ -1657,16 +1838,22 @@ impl DrmBackend {
                 Ok(())
             }
             Err(e) if frame.in_fence.is_some() => {
-                tracing::warn!(
-                    output = name,
-                    "flip with IN_FENCE_FD failed ({e}); without fences from now on"
-                );
-                self.disable_fences(i);
+                tracing::warn!(output = name, "flip with IN_FENCE_FD failed ({e})");
                 frame.in_fence = None;
                 self.wait_gpu_idle();
-                let request = build_flip(&self.kms.props, pipe, &frame, vrr)?;
+                let mut request = build_flip(&self.kms.props, pipe, &frame, vrr)?;
+                if let Some(c) = &self.outputs[i].cursor {
+                    planes::set_cursor(&mut request, &self.kms.props, pipe, c.plane, c.pending)?;
+                }
                 kms::commit(&self.card, &request, flags).context("atomic page flip")?;
+                // Taken without the fence: fences rest a while (were it
+                // refused with and without it, the fence was not the
+                // trouble, around a VT switch for one).
+                self.fence_refused(i);
                 self.kms.props.apply(&request);
+                if let Some(c) = self.outputs[i].cursor.as_mut() {
+                    c.committed = c.pending;
+                }
                 Ok(())
             }
             Err(e) => Err(e).context("atomic page flip"),
@@ -1679,9 +1866,16 @@ impl DrmBackend {
         }
     }
 
-    fn disable_fences(&mut self, i: usize) {
-        if let Some(s) = self.outputs[i].surface.as_mut() {
-            s.in_fence = false;
+    /// A commit refused with a fence was taken without one.
+    fn fence_refused(&mut self, i: usize) {
+        let o = &mut self.outputs[i];
+        if let Some(s) = o.surface.as_mut() {
+            let commits = s.fences.refused();
+            tracing::warn!(
+                output = o.name,
+                commits,
+                "the commit was taken without IN_FENCE_FD; fences rest for that many commits"
+            );
         }
     }
 
@@ -1759,14 +1953,17 @@ impl DrmBackend {
             frame_timer: None,
             drawing: None,
             gpu_done: Arc::new(std::sync::Mutex::new(None)),
+            frame_fence: None,
+            last_commit_at: Duration::ZERO,
+            retry_timer: None,
             direct: Vec::new(),
             cursor: None,
             render_state: OutputRenderState::default(),
             fallback: None,
             feedback: None,
             idle_scheduled: false,
-            commits: 0,
-            flipped_commit: 0,
+            presentation: pump::Presentation::default(),
+            serial: 0,
             flip_watchdog: None,
         });
         let order: Vec<ObjectId> = self
@@ -1858,10 +2055,13 @@ impl DrmBackend {
     /// buffers; if the session is active, tests the configuration with
     /// `TEST_ONLY` commits. The next frame is a modeset.
     fn drive(&mut self, i: usize, crtc: crtc::Handle) -> anyhow::Result<()> {
+        // The new pipe first: if it cannot be made, the old one stays
+        // (freeing it first left an output with a global and a
+        // place in the layout but no pipe).
+        let surface = self.build_surface(i, crtc)?;
         if let Some(old) = self.outputs[i].surface.take() {
             self.free_surface(old);
         }
-        let surface = self.build_surface(i, crtc)?;
         let o = &mut self.outputs[i];
         tracing::info!(
             output = o.name,
@@ -1871,7 +2071,7 @@ impl DrmBackend {
             format = %surface.format.fourcc,
             allocator = ?surface.allocator,
             modifier = %modifier_name(surface.swapchain.buffer(0).image.dmabuf.modifier),
-            fences = surface.in_fence,
+            fences = surface.fences.use_fence(),
             tested = surface.modeset_options.is_some(),
             "output configured"
         );
@@ -1904,6 +2104,7 @@ impl DrmBackend {
         o.idle_scheduled = false;
         if let Some(surface) = o.surface.take() {
             self.disable_pipe(&surface);
+            self.release_direct(i);
             if flip_pending && self.session_active {
                 // The blocking commit waited for that flip: its event is
                 // queued now. Taken here, it cannot be mistaken for the
@@ -2047,7 +2248,7 @@ impl DrmBackend {
                     allocator,
                     swapchain,
                     drawing: None,
-                    in_fence: fences_possible,
+                    fences: pump::Fences::new(fences_possible),
                     modeset_options: None,
                     adopt,
                 };
@@ -2222,7 +2423,12 @@ impl DrmBackend {
         if !self.session_active {
             return;
         }
-        match build_disable(&self.kms.props, surface.pipe()) {
+        let cursor = self
+            .outputs
+            .iter()
+            .find_map(|o| o.cursor.as_ref().filter(|c| c.crtc == surface.crtc))
+            .map(|c| c.plane);
+        match build_disable(&self.kms.props, surface.pipe(), cursor) {
             Ok(request) => {
                 match kms::commit(&self.card, &request, AtomicCommitFlags::ALLOW_MODESET) {
                     Ok(()) => self.kms.props.apply(&request),
@@ -2252,7 +2458,22 @@ impl DrmBackend {
             .find(SlotState::Queued)
             .or_else(|| surface.swapchain.find(SlotState::OnScreen))
             .context("no frame shown yet")?;
-        let image = &surface.swapchain.buffer(slot).image;
+        let buffer = surface.swapchain.buffer(slot);
+        if buffer.released.replace(false) {
+            // It was handed to KMS after its frame (`VK_QUEUE_FAMILY_FOREIGN`,
+            // `GENERAL`): taken back first, as before a frame draws into it,
+            // so that the copy's layouts are the image's. It
+            // stays ours; the frame that next draws into it hands it over
+            // again.
+            let acquire = alloc::ownership_barriers(
+                &self.ctx,
+                &self.device,
+                &[buffer.image.raw],
+                alloc::Ownership::Acquire,
+            );
+            self.gpu.submit([acquire]);
+        }
+        let image = &buffer.image;
         readback::read_texture(&self.gpu, &image.texture, image.format.swap_rb)
     }
 
@@ -2271,8 +2492,9 @@ impl DrmBackend {
     }
 
     fn power_off(&mut self, i: usize) {
+        let cursor = self.outputs[i].cursor.as_ref().map(|c| c.plane);
         if let Some(pipe) = self.outputs[i].surface.as_ref().map(Surface::pipe) {
-            match build_power_off(&self.kms.props, pipe) {
+            match build_power_off(&self.kms.props, pipe, cursor) {
                 Ok(request) => {
                     match kms::commit(&self.card, &request, AtomicCommitFlags::ALLOW_MODESET) {
                         Ok(()) => self.kms.props.apply(&request),
@@ -2282,6 +2504,7 @@ impl DrmBackend {
                 Err(e) => tracing::warn!(output = self.outputs[i].name, "power off: {e}"),
             }
         }
+        self.release_direct(i);
         let o = &mut self.outputs[i];
         if let Some(s) = o.surface.as_mut() {
             s.swapchain.reset_states();
@@ -2289,13 +2512,23 @@ impl DrmBackend {
         o.machine.powered_off();
     }
 
+    /// The client buffers output `i` scanned out directly go back to their
+    /// clients, and their framebuffers go (the pipe was turned off): kept
+    /// until a later flip before, which never comes for a pipe turned off,
+    /// and leaked with the output on an unplug.
+    fn release_direct(&mut self, i: usize) {
+        for (_, fb, _buffer) in std::mem::take(&mut self.outputs[i].direct) {
+            kms::remove_framebuffer(&self.card, fb);
+        }
+    }
+
     /// After each commit of output `i`: if its page-flip event never comes
     /// (a driver that does not send it for some commits), the output would
     /// wait forever.
     fn arm_flip_watchdog(&mut self, i: usize) {
         let o = &mut self.outputs[i];
-        o.commits += 1;
-        let commit = o.commits;
+        o.serial += 1;
+        let commit = o.serial;
         let connector = o.id();
         if let Some(token) = o.flip_watchdog.take() {
             self.handle.remove(token);
@@ -2309,15 +2542,20 @@ impl DrmBackend {
                     };
                     let o = &mut b.outputs[i];
                     o.flip_watchdog = None;
-                    if o.machine.flip_pending && o.commits == commit {
+                    if o.machine.flip_pending && o.serial == commit {
                         tracing::warn!(
                             output = o.name,
                             "no page-flip event {FLIP_TIMEOUT:?} after a commit; going on without it"
                         );
                         o.machine.flip_done();
-                        o.flipped_commit = commit;
+                        // Taken for shown to go on, but not proof (the lock
+                        // does not count it), and what was on the screen
+                        // may still be: held, not freed.
+                        o.presentation.flip_timed_out();
+                        o.drawing = None;
+                        o.frame_fence = None;
                         if let Some(s) = o.surface.as_mut() {
-                            s.swapchain.flipped();
+                            s.swapchain.flip_timed_out();
                         }
                         if let Some(mut f) = o.feedback.take() {
                             f.discarded();
@@ -2339,6 +2577,13 @@ impl DrmBackend {
 
     /// A page-flip event of `crtc`: the output it drives shows its frame.
     fn flipped(&mut self, crtc: crtc::Handle, frame: u32, time: Duration) {
+        // Not stamped with `CLOCK_MONOTONIC` (the driver says): the time
+        // the event is read stands in.
+        let time = if self.monotonic_timestamps {
+            time
+        } else {
+            clock::monotonic_now()
+        };
         let Some(i) = self
             .outputs
             .iter()
@@ -2348,6 +2593,17 @@ impl DrmBackend {
             return;
         };
         let o = &mut self.outputs[i];
+        if o.machine.flip_pending && time < o.last_commit_at {
+            // The vblank came before the pending commit was made: the late
+            // event of an earlier one, which the watchdog stopped waiting
+            // for. What that showed is on screen now; the
+            // pending commit still waits for its own event.
+            tracing::debug!(crtc = object_id(crtc), "flip event of an earlier commit");
+            if let Some(s) = o.surface.as_mut() {
+                s.swapchain.earlier_flip();
+            }
+            return;
+        }
         if !o.machine.flip_done() {
             tracing::debug!(crtc = object_id(crtc), "flip event ignored");
             return;
@@ -2355,12 +2611,12 @@ impl DrmBackend {
         if let Some(s) = o.surface.as_mut() {
             s.swapchain.flipped();
         }
-        o.flipped_commit = o.commits;
+        o.presentation.flip_event();
         if let Some(token) = o.flip_watchdog.take() {
             self.handle.remove(token);
         }
         // Client buffers no longer on the screen go back to their clients.
-        let on_screen = o.flipped_commit;
+        let on_screen = o.presentation.flipped;
         let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut o.direct)
             .into_iter()
             .partition(|(commit, _, _)| *commit < on_screen);
@@ -2377,24 +2633,39 @@ impl DrmBackend {
                 "frame missed vblanks"
             );
         }
-        // How long the frame took (until the GPU was done; until the flip
-        // if that is not known), and whether it made the vblank it was
-        // drawn for.
-        if let Some((started, aimed)) = o.drawing.take() {
-            let done = o.gpu_done.lock().unwrap().take().unwrap_or(time);
-            o.budget.record(done.saturating_sub(started));
-            let interval = o.clock.interval();
-            match aimed {
-                Some(aimed) if time > aimed + interval / 2 => o.budget.missed(interval),
-                Some(_) => o.budget.made_it(),
-                None => {}
-            }
+        // How long the frame took: from the start of drawing until the GPU
+        // was done (the sync file's signal time; the end of the CPU wait;
+        // what the queue reported), never until the flip; and
+        // whether it made the vblank it was drawn for.
+        let fence = o.frame_fence.take();
+        let reported = o.gpu_done.lock().unwrap().take();
+        if let Some(mut drawing) = o.drawing.take() {
+            let started = drawing.started;
+            drawing.gpu_done = drawing
+                .gpu_done
+                .or_else(|| {
+                    fence
+                        .as_ref()
+                        .and_then(|f| sync::signal_time(std::os::fd::AsFd::as_fd(f)))
+                        // An already signalled stub fence's stamp is older.
+                        .filter(|t| *t >= started)
+                })
+                .or(reported);
+            pump::account_flip(&mut o.budget, o.clock.interval(), drawing, time);
         }
+        let vrr = o
+            .surface
+            .as_ref()
+            .is_some_and(|s| self.kms.props.value(object_id(s.crtc), "VRR_ENABLED") == Some(1));
         if let Some(mut feedback) = o.feedback.take() {
             use wp_presentation_feedback::Kind;
             feedback.presented::<_, Monotonic>(
                 time,
-                Refresh::fixed(o.clock.interval()),
+                if vrr {
+                    Refresh::Variable(o.clock.nominal_interval())
+                } else {
+                    Refresh::fixed(o.clock.interval())
+                },
                 presented.sequence,
                 Kind::Vsync | Kind::HwClock | Kind::HwCompletion,
             );
@@ -2437,6 +2708,7 @@ impl DrmBackend {
                             "cannot drive the output: {e:#}"
                         );
                         self.outputs[i].machine.commit_failed();
+                        self.commit_failed(i);
                         return None;
                     }
                 }
@@ -2444,7 +2716,13 @@ impl DrmBackend {
         }
         let o = &mut self.outputs[i];
         let surface = o.surface.as_mut()?;
-        let slot = surface.swapchain.acquire()?;
+        let Some(slot) = surface.swapchain.acquire() else {
+            // Every image is shown, queued or held: look again in a
+            // refresh (nothing else may wake this output).
+            let interval = o.clock.interval();
+            self.wake_after(i, interval);
+            return None;
+        };
         let buffer = surface.swapchain.buffer(slot);
         if buffer.released.replace(false) {
             // Back from KMS before wgpu draws into it.
@@ -2459,7 +2737,11 @@ impl DrmBackend {
         surface.drawing = Some(slot);
         o.machine.begin_frame();
         let now = clock::monotonic_now();
-        o.drawing = Some((now, o.clock.next_vblank(now)));
+        o.drawing = Some(pump::Drawing {
+            started: now,
+            aimed: o.clock.next_vblank(now),
+            gpu_done: None,
+        });
         Some(o.output.clone())
     }
 
@@ -2471,6 +2753,9 @@ impl DrmBackend {
             && let Some(slot) = surface.drawing.take()
         {
             surface.swapchain.release(slot);
+            // Nothing drawn: no render time to measure (a cursor-only
+            // commit's flip is not this frame's).
+            self.outputs[i].drawing = None;
         }
     }
 }
@@ -2547,13 +2832,20 @@ fn pause(state: &mut Limen) {
         b.pause_input();
         for i in 0..b.outputs.len() {
             b.disarm_flip_watchdog(i);
+            if let Some(token) = b.outputs[i].retry_timer.take() {
+                b.handle.remove(token);
+            }
             let o = &mut b.outputs[i];
             o.machine.pause();
+            o.drawing = None;
+            o.frame_fence = None;
             if let Some(mut f) = o.feedback.take() {
                 f.discarded();
             }
             if let Some(s) = o.surface.as_mut() {
-                s.swapchain.reset_states();
+                // What was on the screen may be scanned out again after
+                // the resume until limen's first flip: not drawn into.
+                s.swapchain.hold_shown();
                 if let Some(slot) = s.drawing.take() {
                     s.swapchain.release(slot);
                 }
@@ -2596,6 +2888,10 @@ fn resume(state: &mut Limen) {
         for o in &mut b.outputs {
             o.machine.resume();
             o.render_state.reset_damage();
+            if let Some(s) = o.surface.as_mut() {
+                // A refusal around the switch said nothing about fences.
+                s.fences.resume();
+            }
         }
         // Connectors may have changed while away; the state certainly did.
         // Every output is tested again before its modeset. A udev change

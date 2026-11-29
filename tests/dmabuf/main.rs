@@ -51,16 +51,27 @@ pub fn gpu_turn() -> std::sync::MutexGuard<'static, ()> {
     TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// The fds open in this process (the compositor's and the in-test
+/// clients'): tests that make and drop many fd-owning objects check that
+/// none stay.
+pub fn open_fds() -> usize {
+    std::fs::read_dir("/proc/self/fd")
+        .expect("reading /proc/self/fd")
+        .count()
+}
+
 /// True (after printing why) when this compositor cannot take dmabufs, so
 /// the calling test should stop here.
 pub fn skip_without_dmabuf(compositor: &Compositor, test: &str) -> bool {
     if compositor.state.dmabuf_available() {
         return false;
     }
-    eprintln!(
-        "skipping {test}: the compositor's GPU ({}) cannot import dmabufs; \
-         run with LIMEN_TEST_GPU=hardware",
-        compositor.state.renderer.gpu.info.name
+    crate::support::skip::gpu(
+        test,
+        &format!(
+            "the compositor's GPU ({}) cannot import dmabufs; run with LIMEN_TEST_GPU=hardware",
+            compositor.state.renderer.gpu.info.name
+        ),
     );
     true
 }

@@ -18,7 +18,7 @@ use crate::{
 
 fn skip(test: &str) -> bool {
     if software_gpu() {
-        eprintln!("skipping {test}: dmabufs need a GPU; run with LIMEN_TEST_GPU=hardware");
+        crate::support::skip::gpu(test, "dmabufs need a GPU; run with LIMEN_TEST_GPU=hardware");
         return true;
     }
     false

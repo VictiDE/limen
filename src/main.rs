@@ -6,6 +6,7 @@ use limen::{BackendKind, Options, RunExtras, state::parse_size};
 
 const USAGE: &str = "\
 usage: limen [--backend headless|drm|nested] [--socket NAME] [--wm-socket NAME]
+             [--launcher-fd N [--allow-any-lock-client]]
              [--size WxH] [--outputs SPEC,... | --output SPEC...] [--nested-outputs N]
              [--fallback-placement] [--screenshot-on-exit FILE.png]
              [--debug-socket NAME] [--high-contrast] [--no-dmabuf] [--no-explicit-sync]
@@ -23,6 +24,10 @@ usage: limen [--backend headless|drm|nested] [--socket NAME] [--wm-socket NAME]
                         (default: $LIMEN_SOCKET, else the first free wayland-N)
   --wm-socket           the window manager's socket; only clients connecting there see
                         limen_window_manager_v1 (default: the socket's name with -wm appended)
+  --launcher-fd N       the session launcher's channel (an inherited Unix socket): the window
+                        manager and the lock program are handed in over it, no window-manager
+                        socket is bound, and only the lock program may lock (docs/architecture.md)
+  --allow-any-lock-client  with --launcher-fd, still let any unsandboxed client lock
   --size                headless output size in pixels, and the nested window's size when the
                         host leaves it to limen (default: 1280x720)
   --outputs SPEC,...    headless outputs, one per spec: WIDTHxHEIGHT[@SCALE][+X+Y][:key=value]...
@@ -194,6 +199,16 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
                     None => return Err(format!("-- comes after --kiosk\n{USAGE}")),
                 }
             }
+            "--launcher-fd" => {
+                let fd: i32 = value("--launcher-fd")?
+                    .parse()
+                    .map_err(|_| "--launcher-fd needs a descriptor number".to_string())?;
+                if fd < 3 {
+                    return Err(format!("--launcher-fd {fd} is not an inherited descriptor"));
+                }
+                options.launcher_fd = Some(fd);
+            }
+            "--allow-any-lock-client" => options.allow_any_lock_client = true,
             "-h" | "--help" => return Err(USAGE.to_string()),
             other => return Err(format!("unknown argument {other:?}\n{USAGE}")),
         }
@@ -270,6 +285,10 @@ fn main() -> ExitCode {
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
+        Err(err) if err.is::<limen::ExitedWhileLocked>() => {
+            eprintln!("limen: {err:#}");
+            ExitCode::from(limen::EXIT_WHILE_LOCKED)
+        }
         Err(err) => {
             eprintln!("limen: {err:#}");
             ExitCode::FAILURE
@@ -315,6 +334,11 @@ mod tests {
         assert!(options.dmabuf && options.explicit_sync);
         assert!(!parse(&["--no-dmabuf"]).unwrap().0.dmabuf);
         assert!(!parse(&["--no-explicit-sync"]).unwrap().0.explicit_sync);
+        let (options, _) = parse(&["--launcher-fd", "5", "--allow-any-lock-client"]).unwrap();
+        assert_eq!(options.launcher_fd, Some(5));
+        assert!(options.allow_any_lock_client);
+        assert!(parse(&["--launcher-fd", "1"]).is_err());
+        assert!(parse(&["--launcher-fd", "x"]).is_err());
         let (options, _) = parse(&["--scale", "1.5", "--draw-cursor"]).unwrap();
         assert_eq!(options.clients.scale, 1.5);
         assert!(options.clients.draw_cursor);

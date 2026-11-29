@@ -551,6 +551,78 @@ delegate_noop!(ClientState: ignore WpContentTypeV1);
 delegate_noop!(ClientState: ignore WpTearingControlManagerV1);
 delegate_noop!(ClientState: ignore WpTearingControlV1);
 
+/// A buffer larger than the device's textures (an shm
+/// buffer one pixel wider than `max_texture_dimension_2d`), and absurd
+/// viewport and scale combinations, are shown as nothing for their own
+/// surface; every other surface goes on being drawn, frame after frame.
+#[test]
+fn oversized_buffers_and_absurd_viewports_freeze_nothing() {
+    let mut c = Compositor::start_fallback("surface-oversized");
+    let mut good = TestClient::connect(&mut c);
+    let window = good.window(&mut c, "good", 0xff0000);
+    let at = |c: &Compositor| {
+        let g = c.window_geometry("good");
+        ((g.loc.x + 10) as u32, (g.loc.y + 10) as u32)
+    };
+    c.settle();
+    let (x, y) = at(&c);
+    assert_pixel(&c.frame(), x, y, rgb(0xff0000), 1);
+
+    let mut bad = TestClient::connect(&mut c);
+    let max = c
+        .state
+        .renderer
+        .gpu
+        .device
+        .limits()
+        .max_texture_dimension_2d as i32;
+    // Too wide for any texture.
+    let wide = bad.toplevel(&mut c, "too-wide");
+    let buffer = bad.buffer(max + 1, 1, |_, _| [0, 255, 0, 255]);
+    wide.surface.attach(Some(&buffer), 0, 0);
+    wide.surface.damage_buffer(0, 0, max + 1, 1);
+    wide.surface.commit();
+    // A 1x1 buffer at an enormous scale (its logical size rounds to 0).
+    let scaled = bad.toplevel(&mut c, "huge-scale");
+    let one = bad.solid(1, 1, 0x00ff00);
+    scaled.surface.set_buffer_scale(1 << 30);
+    scaled.surface.attach(Some(&one), 0, 0);
+    scaled.surface.commit();
+    // A viewport stretching a pixel to the largest destination there is.
+    let stretched = bad.toplevel(&mut c, "huge-viewport");
+    let viewporter: WpViewporter = bad.bind(1);
+    let viewport = viewporter.get_viewport(&stretched.surface, &bad.qh, ());
+    viewport.set_destination(i32::MAX, i32::MAX);
+    viewport.set_source(0.0, 0.0, 1.0, 1.0);
+    let one = bad.solid(1, 1, 0x00ff00);
+    stretched.surface.attach(Some(&one), 0, 0);
+    stretched.surface.commit();
+    // And the opposite: a large buffer shown in a 1x1 viewport.
+    let squeezed = bad.toplevel(&mut c, "tiny-viewport");
+    let viewport2 = viewporter.get_viewport(&squeezed.surface, &bad.qh, ());
+    viewport2.set_destination(1, 1);
+    let big = bad.solid(1024, 1024, 0x00ff00);
+    squeezed.surface.attach(Some(&big), 0, 0);
+    squeezed.surface.commit();
+    let _ = bad.roundtrip(&mut c);
+    c.run_for(std::time::Duration::from_millis(200));
+
+    // The good window changes colour: the next frames show it.
+    for (i, colour) in [0x0000ff, 0xffff00, 0x00ffff].into_iter().enumerate() {
+        let buffer = good.solid(400, 300, colour);
+        window.surface.attach(Some(&buffer), 0, 0);
+        window.surface.damage_buffer(0, 0, 400, 300);
+        window.surface.commit();
+        good.roundtrip(&mut c).unwrap();
+        c.settle();
+        let frame = c.frame();
+        c.save(&frame, &format!("after-{i}"));
+        let (x, y) = at(&c);
+        assert_pixel(&frame, x, y, rgb(colour), 1);
+    }
+    drop((viewport, viewport2));
+}
+
 /// A window covered everywhere by an opaque one gets frame callbacks about
 /// once a second, as a hidden window does, while the one in front gets one
 /// per frame; uncovered, it gets one per frame again.

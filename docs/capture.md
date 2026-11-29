@@ -89,7 +89,7 @@ The screen shows the client's cursor surface or a named shape from the xcursor t
 
 `capture_policy` returns `LockSurfacesOnly` from the moment a lock is asked for (`ext-session-lock-v1`, `scene.lock`) until a valid unlock, whatever a test forced (`Limen::force_capture_policy` applies only while unlocked). The lock's start and end also run `capture_poll` at once, so captures on the GPU are cancelled in the same dispatch that starts the lock.
 
-Being captured is visible inside limen: `Limen::capture_counts()` counts live sessions per output (by name) and per window, cursor sessions included, and wlr-screencopy clients that copied within the last second. The debug socket's `state` has it as `capture`: `{"outputs": {"HEADLESS-1": 2}, "windows": {"3": 1}, "in_flight": 0, "dmabuf": true}`. The shell's indicator can read it through the window-manager protocol later.
+Being captured is known inside limen, not yet shown to the user: nothing limen drives tells the person at the screen that a capture runs; the shell's capture indicator is set by hand. `Limen::capture_counts()` counts live sessions per output (by name) and per window, cursor sessions included, and wlr-screencopy clients that copied within the last second. The debug socket's `state` has it as `capture`: `{"outputs": {"HEADLESS-1": 2}, "windows": {"3": 1}, "in_flight": 0, "dmabuf": true}`. The shell's indicator can read it through the window-manager protocol later.
 
 ## Tests
 

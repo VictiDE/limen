@@ -9,6 +9,7 @@ pub mod capture;
 pub mod config;
 pub mod cursor;
 pub mod debug;
+pub mod gpu_loss;
 pub mod input;
 pub mod kiosk;
 pub mod motion;
@@ -29,6 +30,16 @@ use calloop::{
     EventLoop,
     signals::{Signal, Signals},
 };
+
+/// `run` ended while the session was locked (the binary exits with
+/// [`EXIT_WHILE_LOCKED`]); the session launcher must end the login session
+/// rather than leave the VT to whatever started it.
+#[derive(Debug, thiserror::Error)]
+#[error("stopped while the session was locked")]
+pub struct ExitedWhileLocked;
+
+/// The exit status of a limen that stopped while the session was locked.
+pub const EXIT_WHILE_LOCKED: u8 = 3;
 
 /// What `run` does besides compositing.
 #[derive(Debug, Default, Clone)]
@@ -58,6 +69,11 @@ pub fn run_to_exit(options: Options, extras: RunExtras) -> anyhow::Result<Option
     // SIGHUP would otherwise kill limen without its teardown.
     let signals = Signals::new(&[Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP])
         .context("blocking signals")?;
+    // More descriptors before anything opens one;
+    // programs limen starts get the original limit back.
+    if let Some(original) = protocol::limits::raise_fd_limit() {
+        let _ = protocol::limits::ORIGINAL_FD_LIMIT.set(original);
+    }
     let mut state = Limen::new(&event_loop, options)?;
     let _debug = extras
         .debug_socket
@@ -85,6 +101,8 @@ pub fn run_to_exit(options: Options, extras: RunExtras) -> anyhow::Result<Option
     // Tell whoever started us where clients connect; one line each, easy to
     // parse. The window manager connects to the second socket.
     println!("WAYLAND_DISPLAY={}", state.socket_name);
+    // Empty with a launcher channel: the window manager is handed in over
+    // it (`protocol::launcher`), and no window-manager socket exists.
     println!("LIMEN_WM_DISPLAY={}", state.wm_socket_name);
     if let Some(satellite) = &state.clients.xwayland {
         println!("DISPLAY=:{}", satellite.display());
@@ -104,6 +122,11 @@ pub fn run_to_exit(options: Options, extras: RunExtras) -> anyhow::Result<Option
     }
     if let Some(error) = state.backend.exit_error() {
         anyhow::bail!("{error}");
+    }
+    if state.scene.lock.is_locked() {
+        // The launcher must not leave a logged-in console behind a session
+        // that was locked (docs/lock-security.md): this status says so.
+        return Err(ExitedWhileLocked.into());
     }
     Ok(state.kiosk_status())
 }

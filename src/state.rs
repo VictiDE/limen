@@ -116,6 +116,17 @@ pub struct Options {
     pub dmabuf: bool,
     /// Offer `wp_linux_drm_syncobj_manager_v1` (explicit sync) with dmabufs.
     pub explicit_sync: bool,
+    /// The launcher channel (`--launcher-fd`, `protocol::launcher`): an
+    /// inherited Unix socket over which the session launcher hands in the
+    /// window manager's and the lock program's connections. limen takes
+    /// ownership of the descriptor. With it no window-manager socket is
+    /// bound, and only the lock program may lock (unless
+    /// `allow_any_lock_client`).
+    pub launcher_fd: Option<i32>,
+    /// With a launcher channel, still let any unsandboxed client lock
+    /// (`--allow-any-lock-client`). Without a channel any unsandboxed
+    /// client may lock anyway (standalone use, as other compositors).
+    pub allow_any_lock_client: bool,
     /// The client protocols: output scale, cursor.
     pub clients: crate::protocol::clients::ClientOptions,
     /// Kiosk placement (`--kiosk`, see `crate::kiosk`): every toplevel
@@ -145,6 +156,8 @@ impl Default for Options {
             nested: NestedOptions::default(),
             dmabuf: true,
             explicit_sync: true,
+            launcher_fd: None,
+            allow_any_lock_client: false,
             clients: Default::default(),
             kiosk: false,
         }
@@ -168,15 +181,24 @@ pub fn parse_size(s: &str) -> Result<(u32, u32), String> {
 #[derive(Debug, Default)]
 pub struct ClientState {
     pub compositor_state: CompositorClientState,
-    /// Connected through the window manager's socket: may see and bind
+    /// Connected through the window manager's socket, or handed in by the
+    /// launcher as the window manager: may see and bind
     /// `limen_window_manager_v1`.
     pub privileged: bool,
+    /// Handed in by the launcher as the lock program (`protocol::launcher`):
+    /// may lock and take over a lock (`protocol::lock`).
+    pub locker: bool,
+    /// Handed in by the launcher (either role): not counted against the
+    /// connection limits.
+    pub trusted: bool,
     /// Connected through a `wp_security_context_v1` listener (a sandbox):
     /// sees no privileged globals (`protocol::security::is_restricted`).
     pub security_context: Option<smithay::wayland::security_context::SecurityContext>,
     /// The compositor's flag for a client gone
     /// (`SelectionGlobals::client_gone`).
     pub gone: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// What it holds (`protocol::limits`).
+    pub counts: crate::protocol::limits::ClientCounts,
 }
 
 impl ClientData for ClientState {
@@ -208,6 +230,9 @@ pub struct FrameStats {
     pub rendered: u64,
     /// Times an output was due a frame but nothing had changed.
     pub unchanged: u64,
+    /// Frames the GPU rejected every attempt at (`render::errors`): not
+    /// shown, tried again with the next frame.
+    pub failed: u64,
     /// CPU time of every `output_due` so far (building, encoding and
     /// submitting frames, frame callbacks), rendered or not.
     pub cpu_time: Duration,
@@ -255,6 +280,8 @@ pub struct Limen {
     /// The dmabuf and explicit-sync globals; empty when the GPU cannot
     /// import dmabufs.
     pub dmabuf: DmabufGlobals,
+    /// Listener back-off, connection counts (`protocol::limits`).
+    pub limits: crate::protocol::limits::Limits,
     /// `wlr-output-management` (`protocol::output_management`).
     pub output_management: crate::protocol::output_management::OutputManagementState,
     /// Screen capture: its globals, sessions and copies (`crate::capture`).
@@ -273,8 +300,13 @@ pub struct Limen {
     pub backend: Backend,
     pub background: Srgb8,
     pub stats: FrameStats,
+    /// The window manager ended the session (`exit_session`); the loop
+    /// stops.
+    pub exit_requested: bool,
     /// Every rendered frame, when `Options::record_frames` is set.
     pub frame_log: Option<Vec<FrameRecord>>,
+    /// Recovery from a lost GPU device (`crate::gpu_loss`).
+    pub gpu_recovery: crate::gpu_loss::GpuRecovery,
 
     /// Bumped by every change that can alter the picture; each output
     /// records the generation its last frame looked at
@@ -363,25 +395,53 @@ impl Limen {
 
         let (socket, socket_path) = bind_socket(&options)?;
         let socket_name = socket_display_name(&options.socket, &socket_path);
-        let wm_socket_option = Some(match &options.wm_socket {
-            Some(name) => name.clone(),
-            None if options.socket.as_deref().is_some_and(|s| s.contains('/')) => {
-                format!("{}-wm", socket_path.display())
-            }
-            None => format!("{socket_name}-wm"),
-        });
-        let (wm_socket, wm_socket_path) = bind_socket(&Options {
-            socket: wm_socket_option.clone(),
-            ..options.clone()
-        })?;
-        let wm_socket_name = socket_display_name(&wm_socket_option, &wm_socket_path);
+        // With a launcher channel the window manager is handed in over it
+        // and no window-manager socket exists (a
+        // process that connected to it early became the next window
+        // manager). Without one, the socket is for development.
+        let mut sockets = vec![(socket, false)];
+        let (wm_socket_path, wm_socket_name) = if options.launcher_fd.is_some() {
+            (PathBuf::new(), String::new())
+        } else {
+            let wm_socket_option = Some(match &options.wm_socket {
+                Some(name) => name.clone(),
+                None if options.socket.as_deref().is_some_and(|s| s.contains('/')) => {
+                    format!("{}-wm", socket_path.display())
+                }
+                None => format!("{socket_name}-wm"),
+            });
+            let (wm_socket, wm_socket_path) = bind_socket(&Options {
+                socket: wm_socket_option.clone(),
+                ..options.clone()
+            })?;
+            sockets.push((wm_socket, true));
+            let name = socket_display_name(&wm_socket_option, &wm_socket_path);
+            (wm_socket_path, name)
+        };
 
-        for (socket, privileged) in [(socket, false), (wm_socket, true)] {
-            loop_handle
+        let mut listeners = Vec::new();
+        for (socket, privileged) in sockets {
+            // A failed accept (EMFILE, ENFILE, ...) is never fatal:
+            // the listener pauses and is enabled
+            // again after a back-off (`protocol::limits`).
+            let paused = std::rc::Rc::new(std::cell::Cell::new(false));
+            let pause = std::rc::Rc::clone(&paused);
+            let token = loop_handle
                 .insert_source(
                     Generic::new(socket, Interest::READ, PollMode::Level),
                     move |_, socket, state| {
-                        while let Some(stream) = socket.accept()? {
+                        loop {
+                            let stream = match socket.accept() {
+                                Ok(Some(stream)) => stream,
+                                Ok(None) => break,
+                                Err(err) => {
+                                    tracing::warn!(
+                                        "accepting a connection: {err}; the socket pauses"
+                                    );
+                                    pause.set(true);
+                                    return Ok(PostAction::Disable);
+                                }
+                            };
                             if privileged {
                                 // One process at a time on the window
                                 // manager's socket (`protocol::wm`).
@@ -392,16 +452,13 @@ impl Limen {
                                 gone: Some(Arc::clone(&state.clients.selection.client_gone)),
                                 ..ClientState::default()
                             };
-                            if let Err(err) =
-                                state.display_handle.insert_client(stream, Arc::new(data))
-                            {
-                                tracing::warn!("cannot add a client: {err}");
-                            }
+                            state.admit_client(stream, data);
                         }
                         Ok(PostAction::Continue)
                     },
                 )
                 .map_err(|e| anyhow::anyhow!("inserting the socket source: {e}"))?;
+            listeners.push((token, paused));
         }
 
         // The display is moved into its callback; only its fd is polled.
@@ -419,7 +476,12 @@ impl Limen {
             .insert_source(
                 Generic::new(display_fd, Interest::READ, PollMode::Level),
                 move |_, _, state| {
-                    source.display.dispatch_clients(state)?;
+                    // A client's error disconnects that client inside
+                    // wayland-server; whatever comes back here is logged,
+                    // never fatal.
+                    if let Err(err) = source.display.dispatch_clients(state) {
+                        tracing::error!("dispatching the clients: {err}");
+                    }
                     Ok(PostAction::Continue)
                 },
             )
@@ -433,7 +495,13 @@ impl Limen {
         let xdg_shell_state = XdgShellState::new::<Self>(&dh);
         let xdg_decoration_state = XdgDecorationState::new::<Self>(&dh);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&dh);
-        let layer_shell_state = WlrLayerShellState::new::<Self>(&dh);
+        // Not for sandboxed clients: a layer surface
+        // on the top or overlay layer covers every window, can take the
+        // keyboard (exclusive interactivity) and can imitate system
+        // dialogs, the portal's consent dialog among them.
+        let layer_shell_state = WlrLayerShellState::new_with_filter::<Self, _>(&dh, |client| {
+            !crate::protocol::security::is_restricted(client)
+        });
         let activation_state = XdgActivationState::new::<Self>(&dh);
         let wm = WmState::new(&dh, options.hold_timeouts);
         let presentation_state = PresentationState::new::<Self>(&dh, clock.id() as u32);
@@ -445,7 +513,10 @@ impl Limen {
         seat.add_pointer();
         seat.add_touch();
         let materials = MaterialsState::new(&dh, options.high_contrast);
-        let session_lock = SessionLock::new(&dh);
+        let session_lock = SessionLock::new(
+            &dh,
+            options.launcher_fd.is_some() && !options.allow_any_lock_client,
+        );
         let idle = Idle::new(&dh, loop_handle.clone());
         let capture = crate::capture::CaptureState::new(&dh, &renderer);
         let clients = crate::protocol::clients::ClientProtocols::new(
@@ -481,6 +552,7 @@ impl Limen {
                 &display_handle_for_globals,
             ),
             retire_timer: None,
+            limits: Default::default(),
             clients,
             layer_shell_state,
             activation_state,
@@ -498,15 +570,26 @@ impl Limen {
             backend,
             background: options.background,
             stats: FrameStats::default(),
+            exit_requested: false,
             frame_log: options.record_frames.then(Vec::new),
+            gpu_recovery: Default::default(),
             generation: 1,
             keep_until_display_gone,
         };
+        for (token, paused) in listeners {
+            state.watch_paused(token, paused);
+        }
         state.create_dmabuf_globals(options.explicit_sync);
         // The system's keymap without a settings file (with one, applying
         // the file loads it).
         if options.clients.config.dir.is_none() {
             state.apply_keymap(&crate::config::LimenConfig::default());
+        }
+        if let Some(fd) = options.launcher_fd {
+            // SAFETY: the caller hands limen this descriptor (`--launcher-fd`,
+            // or a test's socket pair end) and does not use it again.
+            let fd = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+            state.listen_launcher(fd)?;
         }
         state.clients.config_pinned.high_contrast |= options.high_contrast;
         if let Some(dir) = options.clients.config.dir.clone() {
@@ -542,6 +625,7 @@ impl Limen {
 
     /// Call after every dispatch of the event loop.
     pub fn after_dispatch(&mut self) {
+        self.gpu_loss_check();
         self.popups.cleanup();
         self.lock_after_dispatch();
         self.after_dispatch_clients();
@@ -557,17 +641,13 @@ impl Limen {
     /// Gives clients back the buffers the GPU is done with; while some are
     /// still waiting, polls again shortly.
     fn release_retired_buffers(&mut self) {
-        let waiting = self.renderer.retirement.collect(&self.renderer.gpu.device);
+        let waiting = self.renderer.retirement.collect(&self.renderer.gpu);
         if !waiting || self.retire_timer.is_some() {
             return;
         }
         let timer = Timer::from_duration(Duration::from_millis(1));
         let token = self.loop_handle.insert_source(timer, |_, _, state| {
-            if state
-                .renderer
-                .retirement
-                .collect(&state.renderer.gpu.device)
-            {
+            if state.renderer.retirement.collect(&state.renderer.gpu) {
                 TimeoutAction::ToDuration(Duration::from_millis(1))
             } else {
                 state.retire_timer = None;
@@ -738,11 +818,14 @@ impl Limen {
         } else {
             (None, Vec::new())
         };
+        // A lost device draws nothing (`crate::gpu_loss`): the frame goes
+        // on without drawing, for its frame callbacks.
+        let lost = self.renderer.gpu.is_lost();
         // The cursor plane (DRM, `--drm-cursor-plane`): the cursor is drawn
         // into the plane's image when it changes, moved there, and left out
         // of the frame.
         let mut cursor_on_plane = false;
-        if let Backend::Drm(b) = &mut self.backend {
+        if !lost && let Backend::Drm(b) = &mut self.backend {
             match cursors.as_slice() {
                 [c] if view.transform == smithay::utils::Transform::Normal => {
                     let size = (
@@ -791,7 +874,8 @@ impl Limen {
         // Direct scan-out (DRM, `--drm-direct-scanout`): a full-screen
         // client buffer on the primary plane, nothing composed.
         let mut direct = false;
-        if let Backend::Drm(b) = &self.backend
+        if !lost
+            && let Backend::Drm(b) = &self.backend
             && b.direct_scanout_enabled()
             && !locked
             && !self.renderer.verify_damage
@@ -821,43 +905,56 @@ impl Limen {
                 }
             }
         }
-        let Some((target, render_state)) = self.backend.frame_parts(output) else {
-            return;
-        };
-        let outcome = if direct {
-            // Nothing composed: captures and the rest see no new frame.
-            FrameOutcome::Unchanged
+        let outcome = if lost {
+            FrameOutcome::Failed
         } else {
-            render_frame_with_cursor(
-                &mut self.renderer,
-                render_state,
-                target,
-                view,
-                background,
-                &surfaces,
-                &cursors,
-            )
+            let Some((target, render_state)) = self.backend.frame_parts(output) else {
+                return;
+            };
+            let mut outcome = if direct {
+                // Nothing composed: captures and the rest see no new frame.
+                FrameOutcome::Unchanged
+            } else {
+                render_frame_with_cursor(
+                    &mut self.renderer,
+                    render_state,
+                    target,
+                    view,
+                    background,
+                    &surfaces,
+                    &cursors,
+                )
+            };
+            if outcome == FrameOutcome::Rendered && self.renderer.gpu.is_lost() {
+                // Lost while the frame was submitted: wgpu dropped it.
+                render_state.forget();
+                outcome = FrameOutcome::Failed;
+            }
+            // Captures that are due, while this frame's working image is current
+            // (a failed frame has none: they wait for the next).
+            if outcome != FrameOutcome::Failed {
+                crate::capture::frame_rendered(
+                    &mut self.capture,
+                    &mut self.renderer,
+                    render_state,
+                    &self.scene,
+                    crate::capture::FrameInfo {
+                        output,
+                        outcome,
+                        time: frame_time.into(),
+                        pointer: self.input.pointer,
+                        scale,
+                        background,
+                        policy: capture_policy,
+                        windows: &capture_windows,
+                        view,
+                        cursor: capture_cursor,
+                        window_cursors: &window_cursors,
+                    },
+                );
+            }
+            outcome
         };
-        // Captures that are due, while this frame's working image is current.
-        crate::capture::frame_rendered(
-            &mut self.capture,
-            &mut self.renderer,
-            render_state,
-            &self.scene,
-            crate::capture::FrameInfo {
-                output,
-                outcome,
-                time: frame_time.into(),
-                pointer: self.input.pointer,
-                scale,
-                background,
-                policy: capture_policy,
-                windows: &capture_windows,
-                view,
-                cursor: capture_cursor,
-                window_cursors: &window_cursors,
-            },
-        );
         let refresh = output
             .current_mode()
             .map(|m| {
@@ -885,6 +982,18 @@ impl Limen {
                     .frame_submitted(output, feedback, frame_time, refresh);
                 self.lock_record_frame(output, locked);
             }
+            FrameOutcome::Failed => {
+                // Nothing was drawn: nothing is shown or committed, and the
+                // next frame (in full, without what made the GPU refuse
+                // this one) is asked for at once. Frame callbacks still go
+                // out below, so clients keep drawing. (With the device
+                // lost, `crate::gpu_loss` runs the frames instead.)
+                feedback.discarded();
+                if !lost {
+                    self.stats.failed += 1;
+                    self.mark_changed();
+                }
+            }
             FrameOutcome::Unchanged if direct => {
                 // Shown on the primary plane; its feedback went with it.
                 self.stats.rendered += 1;
@@ -896,13 +1005,26 @@ impl Limen {
                 if cursor_on_plane && let Backend::Drm(b) = &mut self.backend {
                     b.cursor_plane_commit(output);
                 }
-                // What is on screen already shows these commits.
-                feedback.presented(
-                    frame_time,
-                    refresh,
-                    0,
-                    wp_presentation_feedback::Kind::empty(),
-                );
+                // What is on screen already shows these commits: when it
+                // was shown, where the backend knows it (DRM: the last
+                // flip's time and vblank sequence).
+                match self.backend.last_presented(output) {
+                    Some((time, sequence)) => {
+                        use wp_presentation_feedback::Kind;
+                        feedback.presented::<_, Monotonic>(
+                            time,
+                            refresh,
+                            sequence,
+                            Kind::Vsync | Kind::HwClock | Kind::HwCompletion,
+                        );
+                    }
+                    None => feedback.presented(
+                        frame_time,
+                        refresh,
+                        0,
+                        wp_presentation_feedback::Kind::empty(),
+                    ),
+                }
             }
         }
 

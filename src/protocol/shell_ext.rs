@@ -113,13 +113,29 @@ pub fn window_icon(surface: &WlSurface) -> Option<ToplevelIcon> {
     })
 }
 
-/// The pixels of an icon image in a sealed-size memfd, for `icon_image`.
+/// The pixels of an icon image in a sealed memfd (it can neither shrink,
+/// grow nor change: the window manager maps it without fear), for
+/// `icon_image`.
 pub fn icon_image_fd(image: &IconImage) -> std::io::Result<std::os::fd::OwnedFd> {
-    let fd = rustix::fs::memfd_create("limen-icon", rustix::fs::MemfdFlags::CLOEXEC)?;
+    use rustix::fs::{MemfdFlags, SealFlags};
+    let fd = rustix::fs::memfd_create(
+        "limen-icon",
+        MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+    )?;
     let mut file = std::fs::File::from(fd);
     std::io::Write::write_all(&mut file, &image.pixels)?;
+    rustix::fs::fcntl_add_seals(
+        &file,
+        SealFlags::SHRINK | SealFlags::GROW | SealFlags::WRITE | SealFlags::SEAL,
+    )?;
     Ok(std::os::fd::OwnedFd::from(file))
 }
+
+/// The largest icon edge limen keeps, in buffer pixels, and how many images
+/// one icon may have (images were heap copies without
+/// bound).
+pub const ICON_MAX_EDGE: i32 = 512;
+pub const ICON_MAX_IMAGES: usize = 16;
 
 impl XdgDialogHandler for Limen {
     fn modal_changed(&mut self, toplevel: ToplevelSurface, is_modal: bool) {
@@ -243,10 +259,16 @@ impl Dispatch<XdgToplevelIconV1, IconBuilder> for Limen {
                 icon.post_error(Error::Immutable, "the icon was already given to a toplevel");
             }
             Request::SetName { icon_name } => data.icon.lock().unwrap().name = Some(icon_name),
+            Request::AddBuffer { scale, .. } if scale < 1 => {
+                icon.post_error(Error::InvalidBuffer, "the scale must be at least 1");
+            }
             Request::AddBuffer { buffer, scale } => {
                 let copied = with_buffer_contents(&buffer, |ptr, len, d| {
                     if d.width != d.height || d.width <= 0 {
                         return Err("the buffer must be a square");
+                    }
+                    if d.width > ICON_MAX_EDGE {
+                        return Err("the icon is larger than 512 pixels");
                     }
                     let (w, stride, offset) =
                         (d.width as usize, d.stride as usize, d.offset as usize);
@@ -274,6 +296,10 @@ impl Dispatch<XdgToplevelIconV1, IconBuilder> for Limen {
                         // A buffer of the same size and scale replaces the old one.
                         icon.images
                             .retain(|i| !(i.size == size && i.scale == scale));
+                        if icon.images.len() >= ICON_MAX_IMAGES {
+                            tracing::debug!(scale, "an icon with too many images: one ignored");
+                            return;
+                        }
                         icon.images.push(IconImage {
                             size,
                             scale,
@@ -311,3 +337,27 @@ impl XdgSystemBellHandler for Limen {
 delegate_xdg_dialog!(Limen);
 delegate_xdg_foreign!(Limen);
 delegate_xdg_system_bell!(Limen);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The memfd handed to the window manager is sealed: it can neither
+    /// shrink, grow nor change.
+    #[test]
+    fn icon_memfds_are_sealed() {
+        let image = IconImage {
+            size: 2,
+            scale: 1,
+            pixels: std::sync::Arc::new(vec![7; 16]),
+        };
+        let fd = icon_image_fd(&image).unwrap();
+        let seals = rustix::fs::fcntl_get_seals(&fd).unwrap();
+        use rustix::fs::SealFlags;
+        assert!(
+            seals
+                .contains(SealFlags::SHRINK | SealFlags::GROW | SealFlags::WRITE | SealFlags::SEAL)
+        );
+        assert!(rustix::fs::ftruncate(&fd, 0).is_err());
+    }
+}

@@ -62,16 +62,40 @@ use crate::{
     scene::{NodeId, Placement, tree::surface_size},
 };
 
-/// The listening debug socket. Removing it from disk when dropped.
+/// The listening debug socket. Removing it from disk when dropped (only
+/// if it is still this socket, not whatever took its name since).
 #[derive(Debug)]
 pub struct DebugSocket {
     path: PathBuf,
+    /// Device and inode of the socket file.
+    file: (u64, u64),
 }
 
 impl Drop for DebugSocket {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        use std::os::unix::fs::MetadataExt;
+        if std::fs::symlink_metadata(&self.path).is_ok_and(|m| (m.dev(), m.ino()) == self.file) {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
+}
+
+/// The longest request line; a client that sends more is disconnected.
+const MAX_LINE: usize = 64 * 1024;
+
+/// Whether `dir` is private to this user: owned by them, no access for
+/// group or others (the debug socket injects input and reads the screen,
+/// security review).
+fn private_directory(dir: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(dir).with_context(|| format!("reading {}", dir.display()))?;
+    anyhow::ensure!(
+        meta.uid() == rustix::process::getuid().as_raw() && meta.mode() & 0o077 == 0,
+        "the debug socket's directory {} must be the user's own with mode 0700 \
+         (it gives whoever can connect the keyboard and the screen)",
+        dir.display()
+    );
+    Ok(())
 }
 
 /// Where a socket option points: an absolute path, or a name in
@@ -91,6 +115,7 @@ pub fn socket_path(name: &str) -> anyhow::Result<PathBuf> {
 /// Starts listening on the debug socket and serves it from the event loop.
 pub fn listen(handle: &LoopHandle<'static, Limen>, name: &str) -> anyhow::Result<DebugSocket> {
     let path = socket_path(name)?;
+    private_directory(path.parent().unwrap_or(Path::new("/")))?;
     // A socket left over by a compositor that died is in the way; one that
     // answers belongs to a live one.
     if path.exists() {
@@ -104,7 +129,18 @@ pub fn listen(handle: &LoopHandle<'static, Limen>, name: &str) -> anyhow::Result
     let listener =
         UnixListener::bind(&path).with_context(|| format!("binding {}", path.display()))?;
     listener.set_nonblocking(true)?;
-    let socket = DebugSocket { path };
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    let socket = {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(&path)?;
+        DebugSocket {
+            path,
+            file: (meta.dev(), meta.ino()),
+        }
+    };
     handle
         .insert_source(
             Generic::new(listener, Interest::READ, PollMode::Level),
@@ -134,6 +170,12 @@ struct Connection {
 
 impl Limen {
     fn debug_client(&mut self, stream: UnixStream) {
+        // The user's own processes only.
+        let uid = rustix::net::sockopt::socket_peercred(&stream).map(|c| c.uid);
+        if uid.ok() != Some(rustix::process::getuid()) {
+            tracing::warn!("debug socket: a connection of another user refused");
+            return;
+        }
         if let Err(e) = stream.set_nonblocking(true) {
             tracing::warn!("debug socket: {e}");
             return;
@@ -158,11 +200,18 @@ impl Limen {
                             // Replies are small; write them in one go.
                             let mut stream: &UnixStream = stream;
                             let _ = stream.set_nonblocking(false);
+                            // A client that does not read stalls limen at
+                            // most this long, then is dropped.
+                            let _ =
+                                stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
                             let written = writeln!(stream, "{reply}");
                             let _ = stream.set_nonblocking(true);
                             if written.is_err() {
                                 return Ok(PostAction::Remove);
                             }
+                        }
+                        Ok(_) if connection.line.len() > MAX_LINE => {
+                            return Ok(PostAction::Remove);
                         }
                         Ok(_) => {}
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -242,12 +291,11 @@ impl Limen {
             }
             ["dump", dir] => {
                 let dir = Path::new(dir);
-                std::fs::create_dir_all(dir)
-                    .with_context(|| format!("creating {}", dir.display()))?;
+                crate::render::capture::private_dir(dir)?;
                 let state = self.debug_state();
-                std::fs::write(
-                    dir.join("state.json"),
-                    serde_json::to_string_pretty(&state)?,
+                crate::render::capture::write_private(
+                    &dir.join("state.json"),
+                    serde_json::to_string_pretty(&state)?.as_bytes(),
                 )?;
                 self.read_last_frame()?.save_png(&dir.join("frame.png"))?;
                 Ok(json!({ "dir": dir }))
@@ -383,8 +431,7 @@ impl Limen {
             }
             ["recorded-frames", dir] => {
                 let dir = Path::new(dir);
-                std::fs::create_dir_all(dir)
-                    .with_context(|| format!("creating {}", dir.display()))?;
+                crate::render::capture::private_dir(dir)?;
                 let frames = self
                     .session_lock
                     .frames
