@@ -783,13 +783,15 @@ impl NestedBackend {
             presenter,
             frame,
             pending_ack,
+            render_state,
             ..
         } = &mut *o;
         let (Some(presenter), Some((texture, _))) = (presenter.as_mut(), frame.as_ref()) else {
             feedback.discarded();
             return;
         };
-        let outcome = presenter.present(&self.gpu, texture, &window.surface, &qh, || {
+        let damage = render_state.last_damage().rects().to_vec();
+        let outcome = presenter.present(&self.gpu, texture, &window.surface, &qh, &damage, || {
             if let Some(serial) = pending_ack.take() {
                 window.xdg_surface.ack_configure(serial);
             }

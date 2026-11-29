@@ -41,6 +41,7 @@ use super::{
 };
 use crate::render::{
     GpuDevice,
+    damage::Rect,
     device::{GPU_WAIT, wait_for_gpu},
 };
 
@@ -123,18 +124,22 @@ impl Presenter {
 
     /// Hands `frame` to the host. `before_commit` runs just before the
     /// commit that shows it (to ack a configure and ask for the frame
-    /// callback and presentation feedback of this frame).
+    /// callback and presentation feedback of this frame). `damage` is what
+    /// changed since the last frame, in its pixels: what the host is told
+    /// with shm (Vulkan's WSI damages the whole surface itself; wgpu does
+    /// not offer `VK_KHR_incremental_present`).
     pub fn present(
         &mut self,
         gpu: &GpuDevice,
         frame: &wgpu::Texture,
         surface: &WlSurface,
         qh: &QueueHandle<Host>,
+        damage: &[Rect],
         before_commit: impl FnOnce(),
     ) -> anyhow::Result<PresentOutcome> {
         match self {
             Self::Wsi(w) => w.present(gpu, frame, before_commit),
-            Self::Shm(s) => s.present(gpu, frame, surface, qh, before_commit),
+            Self::Shm(s) => s.present(gpu, frame, surface, qh, damage, before_commit),
         }
     }
 
@@ -451,6 +456,7 @@ impl Shm {
         frame: &wgpu::Texture,
         surface: &WlSurface,
         qh: &QueueHandle<Host>,
+        damage: &[Rect],
         before_commit: impl FnOnce(),
     ) -> anyhow::Result<PresentOutcome> {
         let device = &gpu.device;
@@ -526,7 +532,14 @@ impl Shm {
         staging.unmap();
 
         surface.attach(Some(&slot.buffer.buffer), 0, 0);
-        surface.damage_buffer(0, 0, size.0 as i32, size.1 as i32);
+        // The whole frame is written into the buffer; the host is told
+        // what differs from the frame it shows.
+        if damage.is_empty() {
+            surface.damage_buffer(0, 0, size.0 as i32, size.1 as i32);
+        }
+        for r in damage {
+            surface.damage_buffer(r.x0, r.y0, r.width() as i32, r.height() as i32);
+        }
         before_commit();
         surface.commit();
         slot.busy = true;
