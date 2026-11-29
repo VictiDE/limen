@@ -2,7 +2,7 @@
 
 use std::{path::PathBuf, process::ExitCode};
 
-use limen::{Options, RunExtras, state::parse_size};
+use limen::{BackendKind, Options, RunExtras, state::parse_size};
 
 const USAGE: &str = "\
 usage: limen [--backend headless|drm|nested] [--socket NAME] [--wm-socket NAME]
@@ -10,17 +10,19 @@ usage: limen [--backend headless|drm|nested] [--socket NAME] [--wm-socket NAME]
              [--debug-socket NAME] [--high-contrast] [--no-dmabuf] [--no-explicit-sync]
              [--scale S] [--draw-cursor] [--xwayland [--xwayland-command PATH]]
              [--config-dir DIR | --no-config]
-             [DRM options]
+             [DRM options] [--nested-present auto|wsi|shm]
        limen debug NAME REQUEST...
        limen --drm-probe [--drm-device PATH] [--drm-connector NAME] [--drm-mode MODE]
              [--drm-format FORMAT]
 
-  --backend             output backend (default: headless; nested is not implemented yet)
+  --backend             output backend (default: nested when WAYLAND_DISPLAY is set, that is
+                        inside a Wayland session, else drm; tests name headless)
   --socket              Wayland socket name in $XDG_RUNTIME_DIR, or an absolute path
                         (default: $LIMEN_SOCKET, else the first free wayland-N)
   --wm-socket           the window manager's socket; only clients connecting there see
                         limen_window_manager_v1 (default: the socket's name with -wm appended)
-  --size                headless output size in pixels (default: 1280x720)
+  --size                headless output size in pixels, and the nested window's size when the
+                        host leaves it to limen (default: 1280x720)
   --scale               headless output scale, fractions allowed (default: 1)
   --draw-cursor         draw the cursor into headless frames (the DRM backend always does)
   --xwayland            start xwayland-satellite on the first free display and print DISPLAY=:N
@@ -53,7 +55,13 @@ DRM backend (see docs/drm.md):
   --drm-no-fence        wait for the GPU before each commit instead of IN_FENCE_FD
   --drm-vrr             variable refresh rate where the monitor supports it
   --no-tap              no tap to click on touchpads
-  --natural-scroll      natural scrolling";
+  --natural-scroll      natural scrolling
+
+Nested backend (see docs/nested.md): a window (app id limen) in the compositor WAYLAND_DISPLAY
+  names.
+  Ctrl+Alt+G grabs and releases the host's input (shortcuts inhibited, pointer confined).
+  --nested-present P    auto (Vulkan WSI where the GPU can present to the window, else wl_shm),
+                        wsi or shm (default: auto)";
 
 /// What the command line asks for.
 struct Parsed {
@@ -70,11 +78,12 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
     let mut extras = RunExtras::default();
     let mut probe = false;
     let mut config_dir = limen::config::default_dir();
+    let mut backend = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let mut value = |name: &str| args.next().ok_or(format!("{name} needs a value"));
         match arg.as_str() {
-            "--backend" => options.backend = value("--backend")?.parse()?,
+            "--backend" => backend = Some(value("--backend")?.parse()?),
             "--socket" => options.socket = Some(value("--socket")?),
             "--wm-socket" => options.wm_socket = Some(value("--wm-socket")?),
             "--fallback-placement" => options.fallback_placement = true,
@@ -126,12 +135,16 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
                 options.drm.input.natural_scroll = true;
                 options.drm.input.pin_natural_scroll = true;
             }
+            "--nested-present" => options.nested.present = value("--nested-present")?.parse()?,
             "--no-dmabuf" => options.dmabuf = false,
             "--no-explicit-sync" => options.explicit_sync = false,
             "-h" | "--help" => return Err(USAGE.to_string()),
             other => return Err(format!("unknown argument {other:?}\n{USAGE}")),
         }
     }
+    options.backend = backend.unwrap_or_else(|| {
+        BackendKind::automatic(std::env::var("WAYLAND_DISPLAY").ok().as_deref())
+    });
     if let Some(dir) = &config_dir {
         let config = limen::config::load(dir);
         limen::config::apply_to_options(&mut options, &config);
@@ -200,7 +213,6 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use limen::BackendKind;
 
     fn parse(args: &[&str]) -> Result<(Options, RunExtras), String> {
         parse_args(args.iter().map(|s| s.to_string())).map(|p| (p.options, p.extras))
@@ -281,7 +293,7 @@ mod tests {
     }
 
     #[test]
-    fn names_the_unimplemented_backends() {
+    fn names_the_backends() {
         assert_eq!(
             parse(&["--backend", "drm"]).unwrap().0.backend,
             BackendKind::Drm
@@ -291,6 +303,41 @@ mod tests {
             BackendKind::Nested
         );
         assert!(parse(&["--backend", "x11"]).is_err());
+    }
+
+    /// Without --backend: a window inside a Wayland session, else the
+    /// console.
+    #[test]
+    fn chooses_the_backend_from_the_session() {
+        assert_eq!(
+            BackendKind::automatic(Some("wayland-1")),
+            BackendKind::Nested
+        );
+        assert_eq!(BackendKind::automatic(Some("")), BackendKind::Drm);
+        assert_eq!(BackendKind::automatic(None), BackendKind::Drm);
+    }
+
+    #[test]
+    fn parses_nested_options() {
+        use limen::backend::nested::present::PresentChoice;
+        assert_eq!(parse(&[]).unwrap().0.nested.present, PresentChoice::Auto);
+        assert_eq!(
+            parse(&["--nested-present", "shm"])
+                .unwrap()
+                .0
+                .nested
+                .present,
+            PresentChoice::Shm
+        );
+        assert_eq!(
+            parse(&["--nested-present", "wsi"])
+                .unwrap()
+                .0
+                .nested
+                .present,
+            PresentChoice::Wsi
+        );
+        assert!(parse(&["--nested-present", "x11"]).is_err());
     }
 
     #[test]

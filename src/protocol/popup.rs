@@ -5,8 +5,9 @@
 //!   (`PositionerState::get_unconstrained_geometry`: flip, slide and resize
 //!   as the client allows) against a constraint rectangle: the usable area
 //!   (the output without the exclusive zones of layer surfaces) for popups
-//!   of windows, the whole output for popups of layer surfaces (a bar's
-//!   menu may cover other bars, but not leave the screen). Nested popups are
+//!   of windows, the whole output for popups of layer surfaces and of the
+//!   window manager's decorations and shell surfaces (a bar's menu may
+//!   cover other bars, but not leave the screen). Nested popups are
 //!   placed relative to their parent popup. This happens when the popup is
 //!   created and on `reposition`.
 //! - **Grabs.** `xdg_popup.grab` in reply to a press or key takes smithay's
@@ -55,6 +56,23 @@ impl Limen {
             .and_then(|id| self.scene.node(id))
         {
             (self.scene.usable_area(), node.geometry().loc)
+        } else if let Some((window, decoration)) = self.scene.decoration_for_surface(&root) {
+            // A decoration of the window manager (`get_popup`): the whole
+            // output, from the decoration's origin.
+            let node = self.scene.node(window)?;
+            let offset = node
+                .decorations
+                .iter()
+                .find(|d| d.id == decoration)
+                .map_or_else(Default::default, |d| d.offset);
+            (self.scene.output_area, node.geometry().loc + offset)
+        } else if let Some(shell) = self
+            .scene
+            .shell_for_surface(&root)
+            .and_then(|id| self.scene.shell(id))
+        {
+            let [x, y] = shell.props.position.value();
+            (self.scene.output_area, (x.round() as i32, y.round() as i32).into())
         } else if let Some(layer) = self
             .scene
             .layer_for_surface(&root)

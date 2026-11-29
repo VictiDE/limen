@@ -67,7 +67,7 @@ pub fn render_frame(
     renderer: &mut Renderer,
     state: &mut OutputRenderState,
     target: RenderTarget<'_>,
-    scale: i32,
+    scale: f64,
     background: LinearRgba,
     surfaces: &[SceneSurface],
 ) -> FrameOutcome {
