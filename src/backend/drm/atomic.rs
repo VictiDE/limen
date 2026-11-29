@@ -6,10 +6,12 @@
 //! up in tests) and produce an [`AtomicRequest`], which `kms.rs` turns into
 //! the ioctl.
 //!
-//! Only the one primary plane per CRTC is driven. A modeset also turns off
-//! everything limen does not drive: other CRTCs, other connectors and every
-//! other plane (the previous DRM master's cursor plane, say), so nothing
-//! stale stays on screen.
+//! Only the one primary plane per CRTC is driven. Every output has its own
+//! pipe and its own requests: a modeset or a flip touches one CRTC. A
+//! modeset also turns off everything limen does not drive: other CRTCs,
+//! other connectors and every other plane (the previous DRM master's cursor
+//! plane, say), so nothing stale stays on screen; the pipes of limen's other
+//! outputs are spared (`others`).
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -196,7 +198,8 @@ pub struct ModesetOptions {
     /// degamma LUTs, colour matrix, HDR metadata, colorspace, plane rotation
     /// and alpha.
     pub reset_color: bool,
-    /// Turn off the CRTCs, connectors and planes limen does not drive.
+    /// Turn off the CRTCs, connectors and planes limen does not drive (the
+    /// other outputs' pipes are spared).
     pub disable_others: bool,
     /// `VRR_ENABLED` on the CRTC, if it has it. `None` leaves it as it is.
     pub vrr: Option<bool>,
@@ -252,24 +255,40 @@ fn plane_in_use(table: &PropTable, plane: ObjectId) -> bool {
 }
 
 /// A full modeset: `pipe` shows `frame` in the mode `mode_blob`.
+///
+/// `others` are the pipes of limen's other outputs. With
+/// `disable_others`, everything else is turned off, but their connectors,
+/// CRTCs and primary planes are left as they are, so a modeset of one
+/// output does not black out the others. Only where one of their
+/// connectors or planes sits on this pipe's CRTC (state another master
+/// left, seen after a VT switch) is it detached: a CRTC drives one
+/// connector and one primary plane here, and that output's own modeset
+/// puts it back where it belongs.
 pub fn build_modeset(
     table: &PropTable,
     objects: &KmsObjects,
     pipe: Pipe,
+    others: &[Pipe],
     mode_blob: u64,
     frame: &PlaneFrame,
     options: ModesetOptions,
 ) -> Result<AtomicRequest, MissingProperty> {
     let mut request = AtomicRequest::default();
+    let ours = u64::from(pipe.crtc);
 
     if options.disable_others {
         for &connector in &objects.connectors {
-            if connector != pipe.connector && table.value(connector, "CRTC_ID").unwrap_or(0) != 0 {
+            let on = table.value(connector, "CRTC_ID").unwrap_or(0);
+            if connector == pipe.connector || on == 0 {
+                continue;
+            }
+            let spared = others.iter().any(|p| p.connector == connector);
+            if !spared || on == ours {
                 request.set(table, connector, "CRTC_ID", 0)?;
             }
         }
         for &crtc in &objects.crtcs {
-            if crtc == pipe.crtc {
+            if crtc == pipe.crtc || others.iter().any(|p| p.crtc == crtc) {
                 continue;
             }
             if table.value(crtc, "ACTIVE").unwrap_or(0) != 0 {
@@ -280,7 +299,11 @@ pub fn build_modeset(
             }
         }
         for &plane in &objects.planes {
-            if plane != pipe.plane && plane_in_use(table, plane) {
+            if plane == pipe.plane || !plane_in_use(table, plane) {
+                continue;
+            }
+            let spared = others.iter().any(|p| p.plane == plane);
+            if !spared || table.value(plane, "CRTC_ID") == Some(ours) {
                 disable_plane(&mut request, table, plane)?;
             }
         }
@@ -328,14 +351,25 @@ pub fn build_modeset(
     Ok(request)
 }
 
-/// A page flip: the plane shows another framebuffer, nothing else changes.
+/// A page flip: the plane shows another framebuffer, nothing else changes,
+/// except `VRR_ENABLED` on the CRTC when `vrr` asks for a value it does
+/// not have (variable refresh turned on or off between modesets; the
+/// property needs no modeset).
 pub fn build_flip(
     table: &PropTable,
     pipe: Pipe,
     frame: &PlaneFrame,
+    vrr: Option<bool>,
 ) -> Result<AtomicRequest, MissingProperty> {
     let mut request = AtomicRequest::default();
     set_plane(&mut request, table, pipe.plane, pipe.crtc, frame)?;
+    if let Some(vrr) = vrr
+        && table
+            .value(pipe.crtc, "VRR_ENABLED")
+            .is_some_and(|v| v != u64::from(vrr))
+    {
+        request.set(table, pipe.crtc, "VRR_ENABLED", u64::from(vrr))?;
+    }
     Ok(request)
 }
 
@@ -366,15 +400,20 @@ mod tests {
 
     const CONN: ObjectId = 100;
     const CONN2: ObjectId = 101;
+    const CONN3: ObjectId = 102;
     const CRTC: ObjectId = 200;
     const CRTC2: ObjectId = 201;
+    const CRTC3: ObjectId = 202;
     const PRIMARY: ObjectId = 300;
     const CURSOR: ObjectId = 301;
     const PRIMARY2: ObjectId = 302;
+    const PRIMARY3: ObjectId = 303;
+    const CURSOR2: ObjectId = 304;
 
-    /// A device with two connectors and two CRTCs, as another compositor
-    /// left it: CONN2 on CRTC (our CRTC), CRTC2 active, the cursor plane
-    /// on our CRTC, a gamma LUT, a rotated primary plane.
+    /// A device with three connectors and three CRTCs, as another
+    /// compositor left it: CONN2 on CRTC (our CRTC), CONN3 on CRTC3, all
+    /// CRTCs active, a cursor plane on our CRTC and one on CRTC2, a gamma
+    /// LUT, a rotated primary plane.
     fn table() -> (PropTable, KmsObjects) {
         let mut t = PropTable::default();
         let mut id = 1;
@@ -382,12 +421,12 @@ mod tests {
             t.insert(obj, name, id, value);
             id += 1;
         };
-        for (conn, crtc) in [(CONN, 0), (CONN2, CRTC)] {
+        for (conn, crtc) in [(CONN, 0), (CONN2, CRTC), (CONN3, CRTC3)] {
             add(&mut t, conn, "CRTC_ID", u64::from(crtc));
             add(&mut t, conn, "DPMS", 0);
             add(&mut t, conn, "HDR_OUTPUT_METADATA", 0);
         }
-        for (crtc, active) in [(CRTC, 1), (CRTC2, 1)] {
+        for (crtc, active) in [(CRTC, 1), (CRTC2, 1), (CRTC3, 1)] {
             add(&mut t, crtc, "ACTIVE", active);
             add(&mut t, crtc, "MODE_ID", 77);
             add(&mut t, crtc, "VRR_ENABLED", 0);
@@ -397,6 +436,8 @@ mod tests {
             (PRIMARY, CRTC, 9u64),
             (CURSOR, CRTC, 10),
             (PRIMARY2, CRTC2, 11),
+            (PRIMARY3, CRTC3, 12),
+            (CURSOR2, CRTC2, 13),
         ] {
             for name in [
                 "SRC_X",
@@ -417,9 +458,9 @@ mod tests {
         }
         add(&mut t, PRIMARY, "rotation", 4);
         let objects = KmsObjects {
-            connectors: vec![CONN, CONN2],
-            crtcs: vec![CRTC, CRTC2],
-            planes: vec![PRIMARY, CURSOR, PRIMARY2],
+            connectors: vec![CONN, CONN2, CONN3],
+            crtcs: vec![CRTC, CRTC2, CRTC3],
+            planes: vec![PRIMARY, CURSOR, PRIMARY2, PRIMARY3, CURSOR2],
         };
         (t, objects)
     }
@@ -429,12 +470,31 @@ mod tests {
         crtc: CRTC,
         plane: PRIMARY,
     };
+    const PIPE2: Pipe = Pipe {
+        connector: CONN2,
+        crtc: CRTC2,
+        plane: PRIMARY2,
+    };
+    const PIPE3: Pipe = Pipe {
+        connector: CONN3,
+        crtc: CRTC3,
+        plane: PRIMARY3,
+    };
 
     #[test]
     fn modeset_drives_the_pipe_and_clears_the_rest() {
         let (t, objects) = table();
         let frame = PlaneFrame::full(42, (1920, 1080));
-        let r = build_modeset(&t, &objects, PIPE, 99, &frame, ModesetOptions::default()).unwrap();
+        let r = build_modeset(
+            &t,
+            &objects,
+            PIPE,
+            &[],
+            99,
+            &frame,
+            ModesetOptions::default(),
+        )
+        .unwrap();
 
         assert_eq!(r.get(CONN, "CRTC_ID"), Some(u64::from(CRTC)));
         assert_eq!(r.get(CRTC, "MODE_ID"), Some(99));
@@ -448,12 +508,15 @@ mod tests {
         assert_eq!(r.get(PRIMARY, "CRTC_H"), Some(1080));
         assert_eq!(r.get(PRIMARY, "IN_FENCE_FD"), None);
 
-        // The other connector was on our CRTC; the other CRTC was active.
+        // The other connector was on our CRTC; the other CRTCs were active.
         assert_eq!(r.get(CONN2, "CRTC_ID"), Some(0));
-        assert_eq!(r.get(CRTC2, "ACTIVE"), Some(0));
-        assert_eq!(r.get(CRTC2, "MODE_ID"), Some(0));
+        assert_eq!(r.get(CONN3, "CRTC_ID"), Some(0));
+        for crtc in [CRTC2, CRTC3] {
+            assert_eq!(r.get(crtc, "ACTIVE"), Some(0));
+            assert_eq!(r.get(crtc, "MODE_ID"), Some(0));
+        }
         // Every other plane is off.
-        for plane in [CURSOR, PRIMARY2] {
+        for plane in [CURSOR, PRIMARY2, PRIMARY3, CURSOR2] {
             assert_eq!(r.get(plane, "FB_ID"), Some(0));
             assert_eq!(r.get(plane, "CRTC_ID"), Some(0));
         }
@@ -469,6 +532,127 @@ mod tests {
     }
 
     #[test]
+    fn modeset_spares_the_other_outputs() {
+        let (mut t, objects) = table();
+        // limen drives CONN3 on CRTC3 already (as the table has it).
+        let frame = PlaneFrame::full(42, (1920, 1080));
+        let r = build_modeset(
+            &t,
+            &objects,
+            PIPE,
+            &[PIPE3],
+            99,
+            &frame,
+            ModesetOptions::default(),
+        )
+        .unwrap();
+        for (object, name) in [
+            (CONN3, "CRTC_ID"),
+            (CRTC3, "ACTIVE"),
+            (CRTC3, "MODE_ID"),
+            (CRTC3, "VRR_ENABLED"),
+            (PRIMARY3, "FB_ID"),
+            (PRIMARY3, "CRTC_ID"),
+        ] {
+            assert_eq!(r.get(object, name), None, "{object}.{name} touched");
+        }
+        // What limen does not drive still goes off.
+        assert_eq!(r.get(CONN2, "CRTC_ID"), Some(0));
+        assert_eq!(r.get(CRTC2, "ACTIVE"), Some(0));
+        assert_eq!(r.get(PRIMARY2, "FB_ID"), Some(0));
+        assert_eq!(r.get(CURSOR, "FB_ID"), Some(0));
+        assert_eq!(r.get(CURSOR2, "FB_ID"), Some(0));
+        assert_eq!(r.get(CONN, "CRTC_ID"), Some(u64::from(CRTC)));
+        // Applied: the next modeset of the other output spares this one.
+        t.apply(&r);
+        let r = build_modeset(
+            &t,
+            &objects,
+            PIPE3,
+            &[PIPE],
+            98,
+            &frame,
+            ModesetOptions::default(),
+        )
+        .unwrap();
+        let touched: std::collections::BTreeSet<ObjectId> =
+            r.entries.keys().map(|(o, _)| *o).collect();
+        assert_eq!(
+            touched,
+            [CONN3, CRTC3, PRIMARY3].into_iter().collect(),
+            "{}",
+            r.describe()
+        );
+    }
+
+    #[test]
+    fn another_output_left_on_our_crtc_is_detached() {
+        // After a VT switch: CONN2, which limen drives on CRTC2, sits on
+        // our CRTC (the table's state). Its CRTC and plane stay; the
+        // connector is detached so that our CRTC drives one connector.
+        let (mut t, objects) = table();
+        let frame = PlaneFrame::full(42, (1920, 1080));
+        let r = build_modeset(
+            &t,
+            &objects,
+            PIPE,
+            &[PIPE2, PIPE3],
+            99,
+            &frame,
+            ModesetOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(r.get(CONN2, "CRTC_ID"), Some(0));
+        assert_eq!(r.get(CRTC2, "ACTIVE"), None);
+        assert_eq!(r.get(PRIMARY2, "FB_ID"), None);
+        assert_eq!(r.get(CONN3, "CRTC_ID"), None);
+        // Its primary plane on our CRTC: detached too.
+        t.insert(PRIMARY2, "CRTC_ID", 9000, u64::from(CRTC));
+        let r = build_modeset(
+            &t,
+            &objects,
+            PIPE,
+            &[PIPE2],
+            99,
+            &frame,
+            ModesetOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(r.get(PRIMARY2, "CRTC_ID"), Some(0));
+        // ...but not without disable_others (the last rung of the ladder).
+        let options = ModesetOptions {
+            disable_others: false,
+            ..ModesetOptions::default()
+        };
+        let r = build_modeset(&t, &objects, PIPE, &[PIPE2], 99, &frame, options).unwrap();
+        assert_eq!(r.get(PRIMARY2, "CRTC_ID"), None);
+        assert_eq!(r.get(CONN2, "CRTC_ID"), None);
+    }
+
+    #[test]
+    fn flips_touch_one_crtc_and_change_vrr_when_asked() {
+        let (t, _) = table();
+        let frame = PlaneFrame::full(43, (1920, 1080));
+        // VRR_ENABLED is 0: asking for off changes nothing.
+        let r = build_flip(&t, PIPE2, &frame, Some(false)).unwrap();
+        assert!(r.entries.keys().all(|(o, _)| *o == PRIMARY2));
+        let r = build_flip(&t, PIPE2, &frame, Some(true)).unwrap();
+        assert_eq!(r.get(CRTC2, "VRR_ENABLED"), Some(1));
+        assert_eq!(r.get(CRTC, "VRR_ENABLED"), None);
+        let touched: std::collections::BTreeSet<ObjectId> =
+            r.entries.keys().map(|(o, _)| *o).collect();
+        assert_eq!(touched, [CRTC2, PRIMARY2].into_iter().collect());
+        // A CRTC without the property: nothing to set.
+        let mut stripped = PropTable::default();
+        for name in t.names(PRIMARY2) {
+            let p = t.get(PRIMARY2, name).unwrap();
+            stripped.insert(PRIMARY2, name, p.id, p.value);
+        }
+        let r = build_flip(&stripped, PIPE2, &frame, Some(true)).unwrap();
+        assert!(r.entries.keys().all(|(o, _)| *o == PRIMARY2));
+    }
+
+    #[test]
     fn minimal_modeset_touches_only_the_pipe() {
         let (t, objects) = table();
         let frame = PlaneFrame::full(42, (1920, 1080));
@@ -477,7 +661,7 @@ mod tests {
             disable_others: false,
             vrr: None,
         };
-        let r = build_modeset(&t, &objects, PIPE, 99, &frame, options).unwrap();
+        let r = build_modeset(&t, &objects, PIPE, &[], 99, &frame, options).unwrap();
         let objects_touched: std::collections::BTreeSet<ObjectId> =
             r.entries.keys().map(|(o, _)| *o).collect();
         assert_eq!(objects_touched, [CONN, CRTC, PRIMARY].into_iter().collect());
@@ -490,7 +674,7 @@ mod tests {
         let (t, _) = table();
         let mut frame = PlaneFrame::full(43, (1920, 1080));
         frame.in_fence = Some(17);
-        let r = build_flip(&t, PIPE, &frame).unwrap();
+        let r = build_flip(&t, PIPE, &frame, None).unwrap();
         assert_eq!(r.get(PRIMARY, "FB_ID"), Some(43));
         assert_eq!(r.get(PRIMARY, "IN_FENCE_FD"), Some(17));
         assert!(r.entries.keys().all(|(o, _)| *o == PRIMARY));
@@ -510,7 +694,7 @@ mod tests {
             }
         }
         assert_eq!(
-            build_flip(&stripped, PIPE, &frame),
+            build_flip(&stripped, PIPE, &frame, None),
             Err(MissingProperty {
                 object: PRIMARY,
                 name: "IN_FENCE_FD"
@@ -522,6 +706,7 @@ mod tests {
             &t,
             &objects,
             PIPE,
+            &[],
             1,
             &PlaneFrame::full(1, (8, 8)),
             ModesetOptions::default(),
@@ -548,17 +733,35 @@ mod tests {
         let (mut t, objects) = table();
         let mut frame = PlaneFrame::full(42, (100, 100));
         frame.dst = (-10, -20, 100, 100);
-        let r = build_flip(&t, PIPE, &frame).unwrap();
+        let r = build_flip(&t, PIPE, &frame, None).unwrap();
         assert_eq!(r.get(PRIMARY, "CRTC_X"), Some(0xffff_fff6));
         assert_eq!(r.get(PRIMARY, "CRTC_Y"), Some(0xffff_ffec));
 
-        let r = build_modeset(&t, &objects, PIPE, 99, &frame, ModesetOptions::default()).unwrap();
+        let r = build_modeset(
+            &t,
+            &objects,
+            PIPE,
+            &[],
+            99,
+            &frame,
+            ModesetOptions::default(),
+        )
+        .unwrap();
         t.apply(&r);
         assert_eq!(t.value(CRTC2, "ACTIVE"), Some(0));
         assert_eq!(t.value(CURSOR, "FB_ID"), Some(0));
         assert_eq!(t.value(CRTC, "MODE_ID"), Some(99));
         // A second modeset has nothing else to turn off.
-        let r = build_modeset(&t, &objects, PIPE, 99, &frame, ModesetOptions::default()).unwrap();
+        let r = build_modeset(
+            &t,
+            &objects,
+            PIPE,
+            &[],
+            99,
+            &frame,
+            ModesetOptions::default(),
+        )
+        .unwrap();
         assert_eq!(r.get(CRTC2, "ACTIVE"), None);
         assert_eq!(r.get(CURSOR, "FB_ID"), None);
         assert!(r.describe().contains(&format!("{CRTC}.MODE_ID=99")));

@@ -20,6 +20,7 @@ use smithay::reexports::drm::{
 
 use super::{
     alloc::{Allocator, ScanoutImage},
+    assign::CrtcCandidate,
     atomic::{AtomicRequest, KmsObjects, ObjectId, PropTable},
     formats::{MOD_INVALID, PlaneFormats, parse_in_formats},
     hotplug::ConnectorState,
@@ -118,6 +119,18 @@ impl ConnectorInfo {
             name: self.name.clone(),
             connected: self.connected,
             modes: self.modes.iter().map(ModeInfo::from_drm).collect(),
+            identity: self.identity.clone(),
+        }
+    }
+
+    /// What the CRTC assignment needs to know of it (`assign.rs`);
+    /// `driven` is the CRTC limen drives it with now.
+    pub fn crtc_candidate(&self, driven: Option<crtc::Handle>) -> CrtcCandidate {
+        CrtcCandidate {
+            connector: raw(self.handle),
+            possible: self.possible_crtcs.iter().map(|&c| raw(c)).collect(),
+            driven: driven.map(raw),
+            current: self.current_crtc.map(raw),
         }
     }
 }
@@ -254,37 +267,27 @@ impl KmsState {
         self.connectors.iter().find(|c| raw(c.handle) == id)
     }
 
-    /// The CRTC for a connector: the one driving it now if possible (no
-    /// needless reallocation), else the first possible one not in `taken`.
-    pub fn crtc_for(
-        &self,
-        connector: &ConnectorInfo,
-        taken: &[crtc::Handle],
-    ) -> Option<crtc::Handle> {
-        if let Some(c) = connector.current_crtc
-            && connector.possible_crtcs.contains(&c)
-            && !taken.contains(&c)
-        {
-            return Some(c);
-        }
-        connector
-            .possible_crtcs
-            .iter()
-            .copied()
-            .find(|c| !taken.contains(c))
+    /// A CRTC by object id.
+    pub fn crtc(&self, id: ObjectId) -> Option<crtc::Handle> {
+        self.crtcs.iter().copied().find(|&c| raw(c) == id)
     }
 
-    /// The primary plane of a CRTC.
-    pub fn primary_plane(&self, crtc: crtc::Handle) -> Option<&PlaneInfo> {
-        // A plane already on this CRTC first, then any that can be.
+    /// The primary plane of a CRTC, not one of `taken` (the primary planes
+    /// of limen's other outputs).
+    pub fn primary_plane(&self, crtc: crtc::Handle, taken: &[plane::Handle]) -> Option<&PlaneInfo> {
+        // A plane already on this CRTC first, then the one that can serve
+        // the fewest CRTCs (a plane that can serve several stays for the
+        // others).
         let primaries = || {
-            self.planes
-                .iter()
-                .filter(move |p| p.kind == PlaneType::Primary && p.possible_crtcs.contains(&crtc))
+            self.planes.iter().filter(move |p| {
+                p.kind == PlaneType::Primary
+                    && p.possible_crtcs.contains(&crtc)
+                    && !taken.contains(&p.handle)
+            })
         };
         primaries()
             .find(|p| p.crtc == Some(crtc))
-            .or_else(|| primaries().next())
+            .or_else(|| primaries().min_by_key(|p| p.possible_crtcs.len()))
     }
 
     pub fn connector_states(&self) -> Vec<ConnectorState> {
@@ -476,29 +479,34 @@ mod tests {
     }
 
     #[test]
-    fn keeps_the_crtc_driving_the_connector() {
+    fn describes_the_connector_for_the_assignment() {
         let s = state(connector(Some(41)));
-        assert_eq!(s.crtc_for(&s.connectors[0], &[]), Some(h(41)));
-        // Taken by another output: the first free one.
-        assert_eq!(s.crtc_for(&s.connectors[0], &[h(41)]), Some(h(40)));
-        let s = state(connector(None));
-        assert_eq!(s.crtc_for(&s.connectors[0], &[]), Some(h(40)));
-        assert_eq!(s.crtc_for(&s.connectors[0], &[h(40), h(41)]), None);
+        assert_eq!(
+            s.connectors[0].crtc_candidate(Some(h(40))),
+            CrtcCandidate {
+                connector: 90,
+                possible: vec![40, 41],
+                driven: Some(40),
+                current: Some(41),
+            }
+        );
+        assert_eq!(s.crtc(41), Some(h(41)));
+        assert_eq!(s.crtc(42), None);
     }
 
     #[test]
     fn picks_the_primary_plane_already_on_the_crtc() {
         let s = state(connector(None));
+        let id = |p: Option<&PlaneInfo>| p.map(|p| object_id(p.handle));
         // Plane 33 can drive both CRTCs and is on 40 now: keep it there.
-        assert_eq!(
-            s.primary_plane(h(40)).map(|p| object_id(p.handle)),
-            Some(33)
-        );
-        assert_eq!(
-            s.primary_plane(h(41)).map(|p| object_id(p.handle)),
-            Some(32)
-        );
+        assert_eq!(id(s.primary_plane(h(40), &[])), Some(33));
+        assert_eq!(id(s.primary_plane(h(41), &[])), Some(32));
         // Never the cursor plane.
-        assert!(s.primary_plane(h(42)).is_none());
+        assert!(s.primary_plane(h(42), &[]).is_none());
+        // Plane 33 drives another output: 30, the one only for CRTC 40.
+        assert_eq!(id(s.primary_plane(h(40), &[h(33)])), Some(30));
+        // Plane 32 drives another output: 33 may serve CRTC 41.
+        assert_eq!(id(s.primary_plane(h(41), &[h(32)])), Some(33));
+        assert!(s.primary_plane(h(41), &[h(32), h(33)]).is_none());
     }
 }
