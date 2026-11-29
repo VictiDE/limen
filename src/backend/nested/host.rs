@@ -862,6 +862,8 @@ delegate_noop!(Host: ignore ZwpLinuxDmabufV1);
 /// Whether an `xdg_toplevel.configure` states array holds `state`.
 pub fn has_state(states: &[u8], state: xdg_toplevel::State) -> bool {
     states
-        .chunks_exact(4)
-        .any(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]) == state as u32)
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|c| u32::from_ne_bytes(*c) == state as u32)
 }

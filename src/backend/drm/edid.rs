@@ -36,7 +36,7 @@ pub fn parse(edid: &[u8]) -> Option<Identity> {
 
     let mut name = None;
     let mut serial = None;
-    for d in edid[54..126].chunks_exact(18) {
+    for d in edid[54..126].as_chunks::<18>().0 {
         if d[..3] != [0, 0, 0] {
             continue; // a detailed timing, not a descriptor
         }
