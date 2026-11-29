@@ -9,6 +9,7 @@ pub mod capture;
 pub mod config;
 pub mod cursor;
 pub mod debug;
+pub mod guard;
 pub mod input;
 pub mod motion;
 pub mod output;
