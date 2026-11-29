@@ -19,6 +19,7 @@
 //! | `button CODE press\|release` | a pointer button by Linux code (`BTN_LEFT` = 272) |
 //! | `motion DX DY` | moves the pointer by a delta, as a mouse does (relative motion, constraints) |
 //! | `scroll DX DY` | scrolls by DX, DY logical pixels (a finger on a touchpad) |
+//! | `axis vertical\|horizontal VALUE [v120 N]` | a mouse wheel: VALUE logical pixels on one axis, with N 120ths of a notch (default: 120 per 15 pixels, rounded) |
 //! | `record-frames` | from now on every rendered frame is read back and kept (slow; tests) |
 //! | `recorded-frames DIR` | writes the kept frames as `DIR/frame-N.png` and forgets them; the reply lists each with `number`, `locked` and `confirmed` |
 //!
@@ -253,6 +254,27 @@ impl Limen {
                     horizontal: number(dx)?,
                     vertical: number(dy)?,
                     v120: (None, None),
+                    stop: false,
+                });
+                Ok(json!({}))
+            }
+            ["axis", axis, value, rest @ ..] => {
+                let value = number(value)?;
+                let v120 = match rest {
+                    [] => (value / 15.0 * 120.0).round() as i32,
+                    ["v120", n] => n.parse().context("the v120 count is not a number")?,
+                    _ => anyhow::bail!("usage: axis vertical|horizontal VALUE [v120 N]"),
+                };
+                let (horizontal, vertical, steps) = match *axis {
+                    "vertical" => (0.0, value, (None, Some(v120))),
+                    "horizontal" => (value, 0.0, (Some(v120), None)),
+                    other => anyhow::bail!("unknown axis {other:?} (vertical or horizontal)"),
+                };
+                self.inject(InputEvent::PointerAxis {
+                    source: smithay::backend::input::AxisSource::Wheel,
+                    horizontal,
+                    vertical,
+                    v120: steps,
                     stop: false,
                 });
                 Ok(json!({}))
