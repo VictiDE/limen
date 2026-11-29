@@ -488,7 +488,11 @@ impl Limen {
             keep_until_display_gone,
         };
         state.create_dmabuf_globals(options.explicit_sync);
+        state.clients.config_pinned.high_contrast |= options.high_contrast;
         if let Some(dir) = options.clients.config.dir.clone() {
+            let shared = crate::config::load_shared(&dir);
+            state.apply_shared_config(&shared);
+            state.watch_shared_config(&dir);
             let config = crate::config::load(&dir);
             state.apply_config_at_start(&config);
             state.watch_config(dir);
