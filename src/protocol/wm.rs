@@ -901,10 +901,10 @@ impl Limen {
             return;
         };
         if let Some(timer) = session.unresponsive_timer {
-            self.loop_handle.remove(timer);
+            crate::state::remove_source_later(&self.loop_handle, timer);
         }
         if let Some(timer) = session.flush_timer {
-            self.loop_handle.remove(timer);
+            crate::state::remove_source_later(&self.loop_handle, timer);
         }
         let holds: Vec<u64> = self.wm.holds.iter().map(|h| h.id).collect();
         for id in holds {
@@ -1043,7 +1043,7 @@ impl Limen {
         };
         let hold = self.wm.holds.remove(index);
         if let Some(timer) = hold.timer {
-            self.loop_handle.remove(timer);
+            crate::state::remove_source_later(&self.loop_handle, timer);
         }
         hold.barrier.signal();
         let dh = self.display_handle.clone();
@@ -1236,7 +1236,7 @@ impl Limen {
         };
         let hold = self.wm.configure_holds.remove(index);
         if let Some(timer) = hold.timer {
-            self.loop_handle.remove(timer);
+            crate::state::remove_source_later(&self.loop_handle, timer);
         }
         if let Some(node) = self.scene.node(window) {
             let toplevel = node.toplevel();
@@ -1572,7 +1572,7 @@ impl Limen {
         session.update_started = None;
         session.alive_at = None;
         if let Some(timer) = session.unresponsive_timer.take() {
-            self.loop_handle.remove(timer);
+            crate::state::remove_source_later(&self.loop_handle, timer);
         }
         let transaction = std::mem::take(&mut session.transaction);
 

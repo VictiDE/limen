@@ -274,6 +274,22 @@ pub struct FrameStats {
     pub motions_ended_unseen: u64,
 }
 
+/// Removes an event source once the current turn of the event loop is
+/// over, instead of now. An event of the same poll batch may still be on
+/// its way to it (a hold's timer that expired in the batch whose window
+/// manager request ends the hold, a dmabuf's fences signalled as its client
+/// went), and calloop warns about each event for a source removed in the
+/// meantime ("Received an event for non-existent source": hundreds per
+/// burst of windows closing at once, found in a soak run). Only for sources
+/// whose callback finds nothing left to do once their purpose is gone.
+pub(crate) fn remove_source_later(
+    handle: &calloop::LoopHandle<'static, Limen>,
+    token: calloop::RegistrationToken,
+) {
+    let later = handle.clone();
+    handle.insert_idle(move |_| later.remove(token));
+}
+
 /// A motion that changes nothing on any output for this many frames in a
 /// row is ended on its target: something "moving" must show (no damage, no
 /// frame due). Without it, a value that crawls below a pixel, or moves where
