@@ -10,6 +10,12 @@ use crate::scenes::{self, Change, Scene};
 /// work of those frames.
 fn checked(scene: &mut Scene, frames: u32) -> FrameStats {
     scene.c.state.renderer.verify_damage = true;
+    // With a simulated swapchain (`LIMEN_TEST_SWAPCHAIN`), images older
+    // than the last full frame get it first, in full; checked too, but not
+    // measured: the costs are those of frames that follow each other.
+    for _ in 1..limen::backend::headless::swapchain_from_env() {
+        scene.frame();
+    }
     let verified = scene.c.state.renderer.verified_frames;
     let rendered = scene.c.state.stats.rendered;
     let before = scene.c.state.renderer.stats();

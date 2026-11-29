@@ -44,6 +44,13 @@ pub struct RenderTarget<'a> {
     /// frame; 2, the one before; ...; 0, nothing known (it is presented in
     /// full).
     pub age: u32,
+    /// The image is one of the output's images that `age` counts in (its
+    /// swapchain). False for an image drawn outside it (the DRM backend's
+    /// off-screen fallback): that frame's damage is then carried into the
+    /// next frame of the swapchain, which the frame never reached
+    /// (it used to take a history entry of its own, and the next image
+    /// of age N got the wrong N - 1 entries).
+    pub chained: bool,
 }
 
 /// How the present pass encodes the linear working image for an output,

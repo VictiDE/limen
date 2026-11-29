@@ -756,6 +756,7 @@ impl NestedBackend {
                 // The frame texture holds the last frame, unless it was
                 // just made.
                 age: if fresh { 0 } else { 1 },
+                chained: true,
             },
             &mut o.render_state,
         ))

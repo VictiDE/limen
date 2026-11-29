@@ -1209,6 +1209,7 @@ impl DrmBackend {
                     keep_alpha: true,
                 },
                 age: 0,
+                chained: true,
             },
             &mut c.state,
         ))
@@ -1439,6 +1440,7 @@ impl DrmBackend {
                         keep_alpha: false,
                     },
                     age: age.min(u64::from(u32::MAX)) as u32,
+                    chained: true,
                 },
                 &mut o.render_state,
             ));
@@ -1480,6 +1482,8 @@ impl DrmBackend {
                 size,
                 encoding: OutputEncoding::default(),
                 age: 0,
+                // Never shown: its damage goes to the next scan-out frame.
+                chained: false,
             },
             &mut o.render_state,
         ))
