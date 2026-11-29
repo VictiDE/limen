@@ -24,7 +24,10 @@
 //! - On lock: pointer grabs and pointer operations end, pointer and keyboard
 //!   focus move to the lock surfaces (or nowhere), key and pointer bindings
 //!   stop matching (`input`), the window manager is told `session_locked`,
-//!   and the renderer forgets its earlier frames (`Backend::forget_frames`).
+//!   the renderer forgets its earlier frames (`Backend::forget_frames`), and
+//!   screen capture follows (`Limen::capture_policy`: output captures show
+//!   only the lock, window captures are black, captures on the GPU are
+//!   cancelled).
 //!   Ctrl+Alt+Backspace of the DRM backend is ignored; its VT switch keys
 //!   still work.
 //! - Lock surfaces are configured to their output's size, and again when it
@@ -235,6 +238,9 @@ impl Limen {
         self.session_lock.first_lock_frame = Some(self.backend.frames_submitted() + 1);
         self.backend.forget_frames();
         self.session_lock.focus = None;
+        // Captures already on the GPU are cancelled before anything more is
+        // handed out; window captures go black.
+        self.capture_poll();
 
         // The pointer: no implicit grab keeps a window under it, no pointer
         // operation sends its motion to the window manager.
@@ -266,6 +272,7 @@ impl Limen {
         lock.first_lock_frame = None;
         lock.focus = None;
         self.backend.forget_frames();
+        self.capture_poll();
         self.refresh_keyboard_focus();
         self.update_pointer_focus();
         self.mark_changed();

@@ -8,7 +8,9 @@
 //! - [`placement`]: the fallback column layout, used only with
 //!   `--fallback-placement` while no window manager has placed a window.
 //! - [`lock`]: the session lock; while locked only lock surfaces are drawn.
+//! - [`capture`]: a window's surfaces drawn alone, for screen capture.
 
+pub mod capture;
 pub mod lock;
 pub mod node;
 pub mod placement;
