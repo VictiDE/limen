@@ -45,6 +45,7 @@ use crate::{
     motion::{Motion, property},
     protocol::{
         dmabuf::DmabufGlobals,
+        lock::SessionLock,
         materials::MaterialsState,
         wm::{HoldTimeouts, WmState},
     },
@@ -196,6 +197,9 @@ pub struct Limen {
     pub popups: PopupManager,
     pub layer_shell_state: WlrLayerShellState,
     pub wm: WmState,
+    /// `ext-session-lock-v1` (`protocol::lock`); the scene's side is
+    /// `scene.lock`.
+    pub session_lock: SessionLock,
     pub input: InputState,
     pub fallback_placement: bool,
     pub materials: MaterialsState,
@@ -332,6 +336,7 @@ impl Limen {
             .context("creating the keyboard (xkb keymap)")?;
         seat.add_pointer();
         let materials = MaterialsState::new(&dh, options.high_contrast);
+        let session_lock = SessionLock::new(&dh);
 
         let output_area = output_area(backend.output());
         let scene = Scene::new(backend.output().clone(), output_area);
@@ -359,6 +364,7 @@ impl Limen {
             retire_timer: None,
             layer_shell_state,
             wm,
+            session_lock,
             input: InputState::default(),
             fallback_placement: options.fallback_placement,
             scene,
@@ -389,6 +395,7 @@ impl Limen {
     /// Call after every dispatch of the event loop.
     pub fn after_dispatch(&mut self) {
         self.popups.cleanup();
+        self.lock_after_dispatch();
         self.wm_maybe_start_update();
         self.release_retired_buffers();
         if let Err(err) = self.display_handle.flush_clients() {
@@ -508,7 +515,12 @@ impl Limen {
         let output = self.backend.output().clone();
         let scale = output.current_scale().integer_scale();
         let surfaces = self.scene.visible_surfaces();
-        let background = self.background.to_linear();
+        let locked = self.scene.lock.is_locked();
+        let background = if locked {
+            crate::scene::lock::LOCKED_BACKGROUND.to_linear()
+        } else {
+            self.background.to_linear()
+        };
 
         let mut feedback = OutputPresentationFeedback::new(&output);
         for node in self.scene.toplevels().filter(|n| n.is_visible()) {
@@ -547,6 +559,7 @@ impl Limen {
                 }
                 tracing::trace!(surfaces = surfaces.len(), "frame rendered");
                 self.backend.frame_submitted(feedback, frame_time, refresh);
+                self.lock_record_frame(locked);
             }
             FrameOutcome::Unchanged => {
                 self.stats.unchanged += 1;
@@ -561,9 +574,10 @@ impl Limen {
         }
 
         // Frame callbacks: visible windows every frame, hidden ones (not
-        // mapped or not placed yet) at most about once a second.
+        // mapped or not placed yet, or behind the lock) at most about once a
+        // second.
         for node in self.scene.toplevels() {
-            let visible = node.is_visible();
+            let visible = node.is_visible() && !locked;
             node.window.send_frame(
                 &output,
                 frame_time,
@@ -580,6 +594,14 @@ impl Limen {
             self.scene
                 .toplevels()
                 .flat_map(|n| n.decorations.iter().map(|d| d.surface.clone())),
+        );
+        others.extend(
+            self.scene
+                .lock
+                .entries()
+                .iter()
+                .filter(|e| e.surface.alive())
+                .map(|e| e.surface.wl_surface().clone()),
         );
         for surface in others {
             send_frames_for_tree(&surface, &output, frame_time, throttle);

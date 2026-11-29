@@ -8,12 +8,14 @@
 //! - `layer`: wlr-layer-shell
 //! - [`wm`]: `limen_window_management_v1`, the window manager
 //! - [`materials`]: `limen_materials_v1` and `ext-background-effect-v1`
+//! - [`lock`]: `ext-session-lock-v1`, the screen lock
 //!
 //! The seat lives in `input::seat`.
 
 mod compositor;
 pub mod dmabuf;
 mod layer;
+pub mod lock;
 pub mod materials;
 mod output;
 pub mod wm;

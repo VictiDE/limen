@@ -38,6 +38,8 @@ pub enum Owner {
     Decoration(NodeId),
     Shell(NodeId),
     Layer(NodeId),
+    /// A lock surface (see `scene::lock`).
+    Lock,
 }
 
 /// A rounded rectangle in global logical coordinates.
@@ -179,6 +181,8 @@ pub struct Scene {
     output: Output,
     /// The output's area in the global space.
     pub output_area: Rectangle<i32, Logical>,
+    /// The session lock: while locked, only lock surfaces are drawn.
+    pub lock: super::lock::SceneLock,
 }
 
 impl Scene {
@@ -192,6 +196,7 @@ impl Scene {
             next_decoration: 1,
             output,
             output_area,
+            lock: super::lock::SceneLock::default(),
         }
     }
 
@@ -576,9 +581,14 @@ impl Scene {
         }
     }
 
-    /// Every surface to draw, back to front.
+    /// Every surface to draw, back to front. While the session is locked,
+    /// only the lock surfaces (see `scene::lock`).
     pub fn visible_surfaces(&self) -> Vec<SceneSurface> {
         let mut out = Vec::new();
+        if self.lock.is_locked() {
+            self.push_lock(&mut out);
+            return out;
+        }
         self.push_layers(&mut out, Layer::Background);
         self.push_layers(&mut out, Layer::Bottom);
         for id in &self.stacking {
@@ -606,6 +616,33 @@ impl Scene {
         self.push_layers(&mut out, Layer::Top);
         self.push_layers(&mut out, Layer::Overlay);
         out
+    }
+
+    /// The output's lock surface and its subsurfaces, at the output's origin,
+    /// clipped to the output.
+    fn push_lock(&self, out: &mut Vec<SceneSurface>) {
+        let Some(lock) = self.lock.surface_for(&self.output) else {
+            return;
+        };
+        let area = self.output_area;
+        let clip = SceneClip {
+            rect: [
+                f64::from(area.loc.x),
+                f64::from(area.loc.y),
+                f64::from(area.size.w),
+                f64::from(area.size.h),
+            ],
+            radii: [0.0; 4],
+        };
+        let transform = NodeTransform::identity(area.loc);
+        push_surface_tree(
+            out,
+            lock.wl_surface(),
+            Point::default(),
+            &transform,
+            Some(clip),
+            Owner::Lock,
+        );
     }
 
     /// The boxes of the visible nodes, bottom to top, as drawn now.

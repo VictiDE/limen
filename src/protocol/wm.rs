@@ -1079,6 +1079,7 @@ impl Limen {
             .as_ref()
             .is_none_or(|(_, r)| r.as_ref() != Some(&self.output_report()))
             || session.seat.is_none()
+            || self.wm_lock_report_due()
         {
             return true;
         }
@@ -1140,9 +1141,17 @@ impl Limen {
                 )
             })
             .collect();
+        if let Some(session) = &self.wm.session {
+            let (manager, id) = (session.manager.clone(), session.id);
+            self.wm_report_lock(&manager, id);
+        }
+        // While locked the pointer is the lock's: its position is not told.
         let pointer = self.input.pointer;
-        let pointer_changed = self.input.reported_pointer != Some(pointer);
-        self.input.reported_pointer = Some(pointer);
+        let pointer_changed =
+            !self.scene.lock.is_locked() && self.input.reported_pointer != Some(pointer);
+        if pointer_changed {
+            self.input.reported_pointer = Some(pointer);
+        }
         let pointer_op = self
             .input
             .pointer_op
