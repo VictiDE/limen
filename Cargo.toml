@@ -54,6 +54,8 @@ limen-protocols = { path = "../limen-protocols", features = ["client"] }
 
 [dev-dependencies]
 rustix = { version = "1", features = ["process"] }
+# The client protocol tests (tests/clients): input method, virtual keyboard.
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
 # The in-test window manager speaks the protocol from the client side.
 limen-protocols = { path = "../limen-protocols", features = ["client"] }
 
@@ -67,3 +69,8 @@ smithay = { version = "0.7.0", default-features = false, features = [
     "backend_session_libseat",
 ] }
 drm-fourcc = "2.2"
+
+# The client protocols (cursor themes; settings). A table of its own so that
+# the lines above stay the same as on other branches.
+[target.'cfg(not(windows))'.dependencies]
+xcursor = "0.3"

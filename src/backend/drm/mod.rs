@@ -25,7 +25,6 @@
 pub mod alloc;
 pub mod atomic;
 pub mod clock;
-pub mod cursor;
 pub mod formats;
 pub mod gpu;
 pub mod hotplug;
@@ -76,7 +75,6 @@ use self::{
         ModesetOptions, Pipe, PlaneFrame, build_disable, build_flip, build_modeset, build_power_off,
     },
     clock::FrameClock,
-    cursor::CursorPass,
     formats::{FormatChoice, FormatPreference, ScanoutFormat, choose_format, modifier_name},
     gpu::{AdapterChoice, VulkanCtx, create_gpu},
     hotplug::{ConnectorState, OutputPlan},
@@ -188,7 +186,6 @@ pub struct DrmBackend {
     fallback: Option<(wgpu::Texture, wgpu::TextureView)>,
     keys: BackendKeys,
     pointer: [f64; 2],
-    cursor: CursorPass,
     sync: Option<SyncFdExporter>,
     idle_scheduled: bool,
     feedback: Option<OutputPresentationFeedback>,
@@ -342,7 +339,6 @@ impl DrmBackend {
             gbm,
             device: gpu.device.clone(),
             queue: gpu.queue.clone(),
-            cursor: CursorPass::new(&gpu.device),
             ctx,
             libinput: libinput.clone(),
             output,
@@ -529,28 +525,9 @@ impl DrmBackend {
             return;
         };
 
-        // The cursor, then the fence over everything submitted so far.
+        // The fence over everything submitted so far. The cursor is the
+        // frame's last quad (`crate::cursor`).
         let surface = self.surface.as_ref().unwrap();
-        let image = &surface.swapchain.buffer(slot).image;
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("cursor"),
-            });
-        let scale = self.output.current_scale().fractional_scale() as f32;
-        self.cursor.encode(
-            &self.device,
-            &self.queue,
-            &mut encoder,
-            &image.view,
-            image.format.wgpu,
-            image.dmabuf.size,
-            [
-                self.pointer[0] * f64::from(scale),
-                self.pointer[1] * f64::from(scale),
-            ],
-            scale,
-        );
         let use_fence = surface.in_fence;
         if use_fence && let Some(sync) = &mut self.sync {
             sync.stage(&self.queue);
@@ -564,7 +541,7 @@ impl DrmBackend {
             alloc::Ownership::Release,
         );
         slot_state.released.set(true);
-        let index = self.queue.submit([encoder.finish(), release]);
+        let index = self.queue.submit([release]);
         let fence = match (&mut self.sync, use_fence) {
             (Some(sync), true) => match sync.export(&self.queue) {
                 Ok(f) => f,

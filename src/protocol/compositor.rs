@@ -39,6 +39,12 @@ impl CompositorHandler for Limen {
     fn new_surface(&mut self, surface: &WlSurface) {
         track_surface_offset(surface);
         super::dmabuf::add_dmabuf_pre_commit_hook(surface);
+        super::surface::add_subsurface_position_hook(surface);
+        // The scale to draw at, before the first buffer (one output).
+        let output = self.backend.output().clone();
+        smithay::wayland::compositor::with_states(surface, |states| {
+            super::surface::send_output_state(surface, states, &output)
+        });
     }
 
     fn commit(&mut self, surface: &WlSurface) {

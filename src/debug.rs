@@ -282,6 +282,11 @@ impl Limen {
                     "moving": node.props.is_moving(),
                     "stack": stack_index(node.id),
                     "focused": has_focus(node.wl_surface()),
+                    "content_type": crate::protocol::surface::content_type_name(
+                        crate::protocol::surface::presentation_hints(node.wl_surface()).content_type,
+                    ),
+                    "allow_tearing": crate::protocol::surface::presentation_hints(node.wl_surface())
+                        .allow_tearing,
                     "decorations": node.decorations.iter().map(|d| json!({
                         "offset": [d.offset.x, d.offset.y],
                         "above": d.above,
@@ -363,6 +368,7 @@ impl Limen {
                 "focus": wm_focus,
             },
             "pointer": self.input.pointer,
+            "cursor": self.clients.cursor.describe(),
             "stacking": stacking.iter().map(|id| id.0).collect::<Vec<_>>(),
             "windows": windows,
             "shells": shells,

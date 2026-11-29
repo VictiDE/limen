@@ -12,7 +12,7 @@ use super::{
     dmabuf::{DmabufTexture, Ownership},
     import::{ImportedFrom, Importer, SurfaceTextureSlot},
     passes::{
-        compose::{Quad, QuadClip},
+        compose::{Quad, QuadClip, UvMap},
         material::{self, GlassOutputState, SurfaceMapping, Working},
     },
 };
@@ -53,14 +53,16 @@ pub enum FrameOutcome {
 struct Prepared {
     bind_group: wgpu::BindGroup,
     opaque: bool,
-    uv: [f32; 4],
+    uv: UvMap,
     drawn: DrawnSurface,
     /// The client dmabuf it samples, which needs ownership barriers.
     dmabuf: Option<std::sync::Arc<DmabufTexture>>,
 }
 
 /// Renders `surfaces` (back to front) over `background` into `target`,
-/// unless the frame would equal the last one.
+/// unless the frame would equal the last one. `scale` is the output's
+/// integer scale; see [`render_frame_scaled`] for fractional scales and the
+/// cursor.
 pub fn render_frame(
     renderer: &mut Renderer,
     state: &mut OutputRenderState,
@@ -68,6 +70,28 @@ pub fn render_frame(
     scale: i32,
     background: LinearRgba,
     surfaces: &[SceneSurface],
+) -> FrameOutcome {
+    render_frame_scaled(
+        renderer,
+        state,
+        target,
+        f64::from(scale),
+        background,
+        surfaces,
+        None,
+    )
+}
+
+/// [`render_frame`] at any output scale (logical to physical pixels, a
+/// fractional value), with the cursor drawn last if given.
+pub fn render_frame_scaled(
+    renderer: &mut Renderer,
+    state: &mut OutputRenderState,
+    target: RenderTarget<'_>,
+    scale: f64,
+    background: LinearRgba,
+    surfaces: &[SceneSurface],
+    cursor: Option<&crate::cursor::CursorDraw>,
 ) -> FrameOutcome {
     let importer = Importer {
         gpu: &renderer.gpu,
@@ -77,10 +101,13 @@ pub fn render_frame(
         retirement: &renderer.retirement,
     };
     let high_contrast = renderer.material.high_contrast;
-    let prepared: Vec<Prepared> = surfaces
+    let mut prepared: Vec<Prepared> = surfaces
         .iter()
         .filter_map(|surface| prepare_surface(&importer, surface, scale, high_contrast))
         .collect();
+    if let Some(cursor) = cursor {
+        prepared.push(cursor_quad(cursor, scale));
+    }
 
     let description = FrameDescription {
         size: target.size,
@@ -196,7 +223,7 @@ fn create_working_image(renderer: &Renderer, size: (u32, u32)) -> WorkingImage {
 fn prepare_surface(
     importer: &Importer<'_>,
     surface: &SceneSurface,
-    scale: i32,
+    scale: f64,
     high_contrast: bool,
 ) -> Option<Prepared> {
     with_states(&surface.surface, |states| {
@@ -232,26 +259,20 @@ fn prepare_surface(
         }
         let texture = slot.as_ref()?;
 
-        // Logical to physical pixels of the output.
-        let scale = f64::from(scale);
-        let physical = |v: f64| (v * scale) as f32;
-        let dst = surface.dst.map(physical);
+        // Logical to physical pixels of the output; edges land on whole
+        // pixels so that fractional scales stay sharp.
+        let dst = physical_rect(surface.dst, scale);
         let clip = surface.clip.map(|c| QuadClip {
-            rect: c.rect.map(physical),
-            radii: c.radii.map(physical),
+            rect: c.rect.map(|v| (v * scale) as f32),
+            radii: c.radii.map(|v| (v * scale) as f32),
         });
-        let (bw, bh) = (f64::from(buffer_size.w), f64::from(buffer_size.h));
-        let mut uv = [
-            (view.src.loc.x / bw) as f32,
-            (view.src.loc.y / bh) as f32,
-            (view.src.size.w / bw) as f32,
-            (view.src.size.h / bh) as f32,
-        ];
-        if texture.y_inverted {
-            // Rows are stored bottom to top: walk v the other way.
-            uv[1] = 1.0 - uv[1];
-            uv[3] = -uv[3];
-        }
+        let uv = surface_uv(
+            view.src,
+            buffer_size,
+            renderer_state.buffer_transform(),
+            texture.y_inverted,
+        );
+        let opacity = surface.opacity * crate::protocol::surface::alpha_multiplier(states);
         Some(Prepared {
             bind_group: texture.bind_group.clone(),
             opaque: texture.opaque,
@@ -261,14 +282,14 @@ fn prepare_surface(
                 contents: texture.source.clone(),
                 dst,
                 src: view.src,
-                opacity: surface.opacity,
+                opacity,
                 clip,
                 glass: material::surface_glass(
                     states,
                     SurfaceMapping {
                         dst,
                         logical: surface.logical_size,
-                        opacity: surface.opacity,
+                        opacity,
                         clip,
                     },
                     high_contrast,
@@ -276,4 +297,108 @@ fn prepare_surface(
             },
         })
     })
+}
+
+/// A rectangle in global logical coordinates to output pixels, with each
+/// edge rounded to the nearest pixel (exact at integer scales).
+fn physical_rect(r: [f64; 4], scale: f64) -> [f32; 4] {
+    let x0 = (r[0] * scale).round();
+    let y0 = (r[1] * scale).round();
+    let x1 = ((r[0] + r[2]) * scale).round();
+    let y1 = ((r[1] + r[3]) * scale).round();
+    [x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32]
+}
+
+/// Which texture coordinates a surface's corners show: the viewport's
+/// source rectangle (surface coordinates, smithay's `SurfaceView::src`),
+/// through the buffer transform, upside down for `Y_INVERT` buffers.
+fn surface_uv(
+    src: smithay::utils::Rectangle<f64, smithay::utils::Logical>,
+    buffer_size: smithay::utils::Size<i32, smithay::utils::Logical>,
+    transform: smithay::utils::Transform,
+    y_inverted: bool,
+) -> UvMap {
+    let (bw, bh) = (f64::from(buffer_size.w), f64::from(buffer_size.h));
+    let map = |x: f64, y: f64| {
+        let [u, v] = crate::protocol::surface::surface_to_buffer_uv(transform, [x / bw, y / bh]);
+        // Rows are stored bottom to top: walk v the other way.
+        [u, if y_inverted { 1.0 - v } else { v }]
+    };
+    let (x, y, w, h) = (src.loc.x, src.loc.y, src.size.w, src.size.h);
+    let origin = map(x, y);
+    let across = map(x + w, y);
+    let down = map(x, y + h);
+    UvMap {
+        origin: [origin[0] as f32, origin[1] as f32],
+        x: [(across[0] - origin[0]) as f32, (across[1] - origin[1]) as f32],
+        y: [(down[0] - origin[0]) as f32, (down[1] - origin[1]) as f32],
+    }
+}
+
+/// The cursor as the frame's last quad.
+fn cursor_quad(cursor: &crate::cursor::CursorDraw, scale: f64) -> Prepared {
+    let dst = physical_rect(cursor.dst, scale);
+    Prepared {
+        bind_group: cursor.bind_group.clone(),
+        opaque: false,
+        uv: UvMap::rect([0.0, 0.0, 1.0, 1.0]),
+        dmabuf: None,
+        drawn: DrawnSurface {
+            contents: cursor.contents.clone(),
+            dst,
+            src: smithay::utils::Rectangle::default(),
+            opacity: 1.0,
+            clip: None,
+            glass: Vec::new(),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smithay::utils::{Rectangle, Size, Transform};
+
+    #[test]
+    fn edges_round_to_pixels() {
+        assert_eq!(physical_rect([10.0, 20.0, 30.0, 40.0], 1.0), [10.0, 20.0, 30.0, 40.0]);
+        assert_eq!(physical_rect([10.0, 20.0, 30.0, 40.0], 2.0), [20.0, 40.0, 60.0, 80.0]);
+        // 1.5: 15, 30 to 60, 90.
+        assert_eq!(physical_rect([10.0, 20.0, 30.0, 40.0], 1.5), [15.0, 30.0, 45.0, 60.0]);
+        // 1.25: 12.5 rounds to 13 (half away from zero), 50 to 50.
+        assert_eq!(physical_rect([10.0, 0.0, 30.0, 8.0], 1.25), [13.0, 0.0, 37.0, 10.0]);
+    }
+
+    #[test]
+    fn crops_and_transforms_pick_texture_coordinates() {
+        let size = Size::from((100, 50));
+        let whole = Rectangle::new((0.0, 0.0).into(), (100.0, 50.0).into());
+        assert_eq!(
+            surface_uv(whole, size, Transform::Normal, false),
+            UvMap::rect([0.0, 0.0, 1.0, 1.0])
+        );
+        let crop = Rectangle::new((25.0, 10.0).into(), (50.0, 25.0).into());
+        assert_eq!(
+            surface_uv(crop, size, Transform::Normal, false),
+            UvMap::rect([0.25, 0.2, 0.5, 0.5])
+        );
+        assert_eq!(
+            surface_uv(whole, size, Transform::Normal, true),
+            UvMap {
+                origin: [0.0, 1.0],
+                x: [1.0, 0.0],
+                y: [0.0, -1.0],
+            }
+        );
+        // 90: across the surface walks down the buffer, down the surface
+        // walks right to left.
+        assert_eq!(
+            surface_uv(whole, size, Transform::_90, false),
+            UvMap {
+                origin: [1.0, 0.0],
+                x: [0.0, 1.0],
+                y: [-1.0, 0.0],
+            }
+        );
+    }
 }

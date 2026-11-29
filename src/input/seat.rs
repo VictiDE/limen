@@ -18,8 +18,12 @@ impl SeatHandler for Limen {
         &mut self.seat_state
     }
 
-    fn cursor_image(&mut self, _seat: &Seat<Self>, _image: CursorImageStatus) {
-        // No cursor is drawn yet.
+    fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
+        // See `crate::cursor`.
+        if self.clients.cursor.status != image {
+            self.clients.cursor.status = image;
+            self.cursor_moved();
+        }
     }
 
     fn focus_changed(&mut self, _seat: &Seat<Self>, _focused: Option<&WlSurface>) {}

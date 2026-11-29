@@ -2,7 +2,7 @@
 //! pointer operations (interactive move or resize run by the window manager).
 //!
 //! Hit testing uses where surfaces are drawn (node position, box fitting and
-//! scale, the clip); input regions are not looked at yet.
+//! scale, the clip) and their input regions.
 
 use smithay::{
     backend::input::{Axis, AxisSource, ButtonState},
@@ -47,6 +47,7 @@ impl Limen {
         {
             self.input.pointer_trail.pop_front();
         }
+        self.cursor_moved();
         if let Some(op) = &mut self.input.pointer_op {
             op.delta = [x - op.start[0], y - op.start[1]];
             op.moved = true;
@@ -71,7 +72,13 @@ impl Limen {
                 .surface_under(point)
                 .map(|(surface, local)| (surface.surface, point - local))
         };
-        self.input.pointer_focus = focus.as_ref().map(|(s, _)| s.clone());
+        let focus_surface = focus.as_ref().map(|(s, _)| s.clone());
+        if focus_surface.is_none() && self.input.pointer_focus.is_some() {
+            // Over nothing a client drew: the compositor's own arrow.
+            self.clients.cursor.status =
+                smithay::input::pointer::CursorImageStatus::default_named();
+        }
+        self.input.pointer_focus = focus_surface;
         let event = MotionEvent {
             location: point,
             serial: SERIAL_COUNTER.next_serial(),
@@ -138,7 +145,7 @@ impl Limen {
                 match surface.owner {
                     Owner::Window(id) | Owner::Decoration(id) => self.wm_window_interaction(id),
                     Owner::Shell(id) => self.wm_shell_interaction(id),
-                    Owner::Layer(_) => {}
+                    Owner::Layer(_) | Owner::Cursor => {}
                 }
             }
         }

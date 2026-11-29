@@ -18,7 +18,8 @@ struct Globals {
 struct Quad {
     // x, y, width, height in output pixels.
     @location(0) dst: vec4<f32>,
-    // u, v, width, height in texture coordinates.
+    // Texture coordinates: the top-left corner's (xy), and what moving
+    // across the width adds (zw)...
     @location(1) src: vec4<f32>,
     // x: opacity; y: 1 when the buffer has no alpha channel; z: 1 when
     // clipped.
@@ -27,6 +28,9 @@ struct Quad {
     @location(3) clip_rect: vec4<f32>,
     // ...and the radii top-left, top-right, bottom-right, bottom-left.
     @location(4) clip_radii: vec4<f32>,
+    // ...and what moving down the height adds (xy). Rotated and flipped
+    // buffers have both.
+    @location(5) src_y: vec4<f32>,
 }
 
 struct VertexOutput {
@@ -48,7 +52,7 @@ fn vs_main(@builtin(vertex_index) index: u32, quad: Quad) -> VertexOutput {
     );
     var out: VertexOutput;
     out.position = vec4<f32>(ndc, 0.0, 1.0);
-    out.uv = quad.src.xy + corner * quad.src.zw;
+    out.uv = quad.src.xy + corner.x * quad.src.zw + corner.y * quad.src_y.xy;
     out.params = quad.params;
     out.clip_rect = quad.clip_rect;
     out.clip_radii = quad.clip_radii;

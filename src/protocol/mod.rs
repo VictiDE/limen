@@ -9,9 +9,16 @@
 //! - [`wm`]: `limen_window_management_v1`, the window manager
 //! - [`materials`]: `limen_materials_v1` and `ext-background-effect-v1`
 //!
+//! - [`clients`]: the client protocols beyond the core, held together:
+//!   [`surface`] (viewporter, fractional scale, single-pixel buffers, alpha
+//!   modifier, content type, tearing control), [`cursor`] (cursor shapes)
+//!
 //! The seat lives in `input::seat`.
 
+pub mod clients;
 mod compositor;
+pub mod cursor;
+pub mod surface;
 pub mod dmabuf;
 mod layer;
 pub mod materials;
