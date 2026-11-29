@@ -143,8 +143,10 @@ pub fn account_flip(
     drawing: Drawing,
     flip: Duration,
 ) {
-    if let Some(done) = drawing.gpu_done {
-        budget.record(done.saturating_sub(drawing.started));
+    // A time before the frame began is not this frame's (a sync file of an
+    // already signalled stub fence carries the stub's old stamp).
+    if let Some(done) = drawing.gpu_done.filter(|d| *d >= drawing.started) {
+        budget.record(done - drawing.started);
     }
     match drawing.aimed {
         Some(aimed) if flip > aimed + interval / 2 => budget.missed(interval),
@@ -202,6 +204,26 @@ mod tests {
 
     fn us(us: u64) -> Duration {
         Duration::from_micros(us)
+    }
+
+    #[test]
+    fn a_gpu_time_before_the_frame_is_no_sample() {
+        let mut budget = RenderBudget::default();
+        let interval = us(16_667);
+        for _ in 0..20 {
+            account_flip(
+                &mut budget,
+                interval,
+                Drawing {
+                    started: us(1_000_000),
+                    aimed: None,
+                    // lavapipe's sync files: a stub fence stamped at boot.
+                    gpu_done: Some(us(2_347)),
+                },
+                us(1_016_000),
+            );
+        }
+        assert_eq!(budget.budget(), None, "no samples");
     }
 
     #[test]

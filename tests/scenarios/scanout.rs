@@ -473,12 +473,17 @@ fn sync_file_from_a_wgpu_submission_signals() {
         assert_eq!(after.status, 1, "signalled");
         // When it signalled: the GPU's finish, which the DRM backend's
         // late-frame budget measures.
+        // (lavapipe's sync files hold an already signalled stub fence,
+        // stamped long before.)
         let done = signal_time(fd.as_fd()).expect("a signal time");
         let now = limen::backend::drm::clock::monotonic_now();
-        assert!(
-            done >= submitted && done <= now,
-            "signalled at {done:?}, submitted at {submitted:?}, now {now:?}"
-        );
+        assert!(done <= now, "signalled at {done:?}, now {now:?}");
+        if !software_gpu() {
+            assert!(
+                done >= submitted,
+                "signalled at {done:?}, submitted at {submitted:?}"
+            );
+        }
         eprintln!(
             "frame {frame}: sync file on timeline {:?}, {} fence(s), status {} at export, {} after poll",
             status.name, status.fences, status.status, after.status
