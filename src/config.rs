@@ -9,7 +9,7 @@
 //!
 //! | Setting | When |
 //! |---|---|
-//! | `[input.keyboard]` layout, variant, options, model, repeat | live: a new keymap goes to clients |
+//! | `[input.keyboard]` layout, variant, options, model, repeat | live: a new keymap goes to clients; without a `layout` in the file, the system's keyboard settings (below) |
 //! | `numlock` | at start |
 //! | `[input.pointer]`, `[input.touchpad]` (libinput: speed, profile, natural scrolling, left-handed, tap, tap-and-drag, disable while typing, click and scroll methods; `--no-tap` and `--natural-scroll` win) | live, DRM backend |
 //! | `scroll_factor` | live, DRM backend |
@@ -28,6 +28,18 @@
 //! | `[render]` `gpu = "software"` | at start (headless) |
 //! | `[render]` `max_blur_radius` (largest blur σ, logical pixels) | live |
 //! | `[xwayland]` enabled, command | at start (with `--xwayland`) |
+
+//!
+//! **The keymap's layouts**, in this order: `limen.toml`'s
+//! `[input.keyboard] layout` when the file writes one (with its variant,
+//! model and options); else the system's, as systemd-localed keeps them
+//! (`localectl set-x11-keymap`): `/etc/X11/xorg.conf.d/00-keyboard.conf`'s
+//! `XkbLayout`, `XkbVariant`, `XkbModel` and `XkbOptions`, else
+//! `/etc/vconsole.conf`'s `XKBLAYOUT`, `XKBVARIANT`, `XKBMODEL` and
+//! `XKBOPTIONS` (the file's `options` still apply when it writes them);
+//! else `us`. The files are read, not localed over D-Bus, so the start
+//! needs no bus; they are read at start and with every change of
+//! `limen.toml` (not when only localed's files change).
 
 use std::path::{Path, PathBuf};
 
@@ -54,6 +66,129 @@ pub struct ConfigOptions {
     /// nothing (tests).
     pub dir: Option<PathBuf>,
     pub pinned: Pinned,
+    /// Where the system's keyboard settings are (`/` for the binary: its
+    /// `etc/X11/xorg.conf.d/00-keyboard.conf` and `etc/vconsole.conf`);
+    /// `None` reads none (tests, unless they give a directory).
+    pub system_root: Option<PathBuf>,
+}
+
+/// An xkb keymap by its names, as localed or `limen.toml` give it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeymapNames {
+    pub layout: String,
+    pub variant: String,
+    pub model: String,
+    pub options: String,
+}
+
+/// The names in localed's X11 keyboard file (`Option "XkbLayout" "us,de"`
+/// lines in its `InputClass` section).
+pub fn parse_x11_keyboard_conf(text: &str) -> KeymapNames {
+    let mut names = KeymapNames::default();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('#') {
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("Option") else {
+            continue;
+        };
+        let quoted: Vec<&str> = rest.split('"').skip(1).step_by(2).collect();
+        let [key, value, ..] = quoted.as_slice() else {
+            continue;
+        };
+        let slot = match key.to_ascii_lowercase().as_str() {
+            "xkblayout" => &mut names.layout,
+            "xkbvariant" => &mut names.variant,
+            "xkbmodel" => &mut names.model,
+            "xkboptions" => &mut names.options,
+            _ => continue,
+        };
+        *slot = value.to_string();
+    }
+    names
+}
+
+/// The names in `/etc/vconsole.conf`'s `XKB*` lines (systemd writes them
+/// with the console keymap).
+pub fn parse_vconsole(text: &str) -> KeymapNames {
+    let mut names = KeymapNames::default();
+    for line in text.lines() {
+        let line = line.trim();
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim().trim_matches(|c| c == '"' || c == '\'');
+        let slot = match key.trim() {
+            "XKBLAYOUT" => &mut names.layout,
+            "XKBVARIANT" => &mut names.variant,
+            "XKBMODEL" => &mut names.model,
+            "XKBOPTIONS" => &mut names.options,
+            _ => continue,
+        };
+        *slot = value.to_string();
+    }
+    names
+}
+
+/// The system's keymap under `root`, as localed keeps it: its X11 file,
+/// else the console's `XKB*` settings; `None` when neither names a layout.
+pub fn localed_keymap(root: &Path) -> Option<KeymapNames> {
+    let read = |path: &str| std::fs::read_to_string(root.join(path)).ok();
+    if let Some(names) = read("etc/X11/xorg.conf.d/00-keyboard.conf")
+        .map(|t| parse_x11_keyboard_conf(&t))
+        .filter(|n| !n.layout.is_empty())
+    {
+        return Some(names);
+    }
+    read("etc/vconsole.conf")
+        .map(|t| parse_vconsole(&t))
+        .filter(|n| !n.layout.is_empty())
+}
+
+/// Whether `limen.toml` in `dir` writes `[input.keyboard] layout` (rather
+/// than leaving it to the default).
+pub fn writes_keyboard_layout(dir: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(dir.join("limen.toml")) else {
+        return false;
+    };
+    let Ok(table) = text.parse::<toml::Table>() else {
+        return false;
+    };
+    table
+        .get("input")
+        .and_then(|i| i.get("keyboard"))
+        .and_then(|k| k.get("layout"))
+        .is_some()
+}
+
+/// The keymap to load, and where it came from: `limen.toml`'s when it
+/// writes a layout, else localed's (with the file's options if it writes
+/// some), else the file's defaults.
+pub fn keymap(
+    config: &LimenConfig,
+    written: bool,
+    localed: Option<KeymapNames>,
+) -> (KeymapNames, &'static str) {
+    let k = &config.input.keyboard;
+    let own = KeymapNames {
+        layout: k.layout.clone(),
+        variant: k.variant.clone(),
+        model: k.model.clone(),
+        options: k.options.clone(),
+    };
+    if written {
+        return (own, "limen.toml");
+    }
+    match localed {
+        Some(mut names) => {
+            if !k.options.is_empty() {
+                names.options = k.options.clone();
+            }
+            (names, "localed")
+        }
+        None => (own, "default"),
+    }
 }
 
 /// The default directory: `$XDG_CONFIG_HOME/victi` or `~/.config/victi`.
@@ -81,16 +216,15 @@ pub fn output_config<'a>(
     config.output_for(&output.name(), &physical.make, &physical.model, "")
 }
 
-/// The xkb settings of `[input.keyboard]`.
-fn xkb(config: &LimenConfig) -> XkbConfig<'_> {
-    let k = &config.input.keyboard;
+/// The xkb settings of a keymap's names.
+fn xkb(names: &KeymapNames) -> XkbConfig<'_> {
     let opt = |s: &str| (!s.is_empty()).then(|| s.to_string());
     XkbConfig {
         rules: "",
-        model: &k.model,
-        layout: &k.layout,
-        variant: &k.variant,
-        options: opt(&k.options),
+        model: &names.model,
+        layout: &names.layout,
+        variant: &names.variant,
+        options: opt(&names.options),
     }
 }
 
@@ -175,18 +309,11 @@ impl Limen {
     /// start and on every change of the file.
     pub fn apply_config(&mut self, config: &LimenConfig) {
         // Keyboard: keymap and repeat.
+        self.apply_keymap(config);
         if let Some(keyboard) = self.seat.get_keyboard() {
             let k = &config.input.keyboard;
-            if let Err(err) = keyboard.set_xkb_config(self, xkb(config)) {
-                tracing::error!(
-                    layout = k.layout,
-                    variant = k.variant,
-                    "cannot load the keymap: {err}"
-                );
-            }
             keyboard.change_repeat_info(k.repeat_rate as i32, k.repeat_delay as i32);
         }
-        self.refresh_keyboard_layouts();
         // Libinput devices; the outputs that come later.
         if let crate::backend::Backend::Drm(drm) = &mut self.backend {
             drm.apply_input_settings(&config.input);
@@ -209,6 +336,41 @@ impl Limen {
         }
         self.outputs_changed();
         self.mark_changed();
+    }
+
+    /// Loads the keymap `config` asks for, or the system's (see the module
+    /// documentation for the order). Called at start, with or without a
+    /// settings file, and with every change of the file.
+    pub fn apply_keymap(&mut self, config: &LimenConfig) {
+        let written = self
+            .clients
+            .config_dir
+            .as_deref()
+            .is_some_and(writes_keyboard_layout);
+        let localed = self.clients.system_root.as_deref().and_then(localed_keymap);
+        let (names, source) = keymap(config, written, localed);
+        if let Some(keyboard) = self.seat.get_keyboard() {
+            match keyboard.set_xkb_config(self, xkb(&names)) {
+                Ok(()) => {
+                    if source != self.clients.keymap_source {
+                        tracing::info!(
+                            layout = names.layout,
+                            variant = names.variant,
+                            source,
+                            "keymap"
+                        );
+                    }
+                    self.clients.keymap_source = source;
+                }
+                Err(err) => tracing::error!(
+                    layout = names.layout,
+                    variant = names.variant,
+                    source,
+                    "cannot load the keymap: {err}"
+                ),
+            }
+        }
+        self.refresh_keyboard_layouts();
     }
 
     /// Applies the shared settings of `victi.toml` (at start and on every
@@ -342,6 +504,86 @@ mod tests {
             Some("breeze_cursors")
         );
         assert!(options.clients.xwayland.is_none(), "not asked for");
+    }
+
+    #[test]
+    fn reads_the_keymaps_localed_keeps() {
+        let x11 = r#"# Written by systemd-localed(8), read by systemd-localed and Xorg.
+Section "InputClass"
+        Identifier "system-keyboard"
+        MatchIsKeyboard "on"
+        Option "XkbLayout" "us,de"
+        Option "XkbModel" "pc105"
+        Option "XkbVariant" ",nodeadkeys"
+        Option "XkbOptions" "grp:alt_shift_toggle"
+EndSection
+"#;
+        assert_eq!(
+            parse_x11_keyboard_conf(x11),
+            KeymapNames {
+                layout: "us,de".into(),
+                variant: ",nodeadkeys".into(),
+                model: "pc105".into(),
+                options: "grp:alt_shift_toggle".into(),
+            }
+        );
+        let vconsole = "KEYMAP=de\nXKBLAYOUT=de\nXKBMODEL=pc105\nXKBVARIANT=\"nodeadkeys\"\n";
+        assert_eq!(
+            parse_vconsole(vconsole),
+            KeymapNames {
+                layout: "de".into(),
+                variant: "nodeadkeys".into(),
+                model: "pc105".into(),
+                options: String::new(),
+            }
+        );
+
+        // The X11 file first, then the console's, else nothing.
+        let root = std::env::temp_dir().join(format!("limen-keymap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("etc/X11/xorg.conf.d")).unwrap();
+        assert_eq!(localed_keymap(&root), None);
+        std::fs::write(root.join("etc/vconsole.conf"), vconsole).unwrap();
+        assert_eq!(localed_keymap(&root).unwrap().layout, "de");
+        std::fs::write(root.join("etc/X11/xorg.conf.d/00-keyboard.conf"), x11).unwrap();
+        assert_eq!(localed_keymap(&root).unwrap().layout, "us,de");
+
+        // limen.toml writes a layout, or not.
+        assert!(!writes_keyboard_layout(&root));
+        std::fs::write(
+            root.join("limen.toml"),
+            "version = 1\n[input.keyboard]\nrepeat_rate = 30\n",
+        )
+        .unwrap();
+        assert!(!writes_keyboard_layout(&root));
+        std::fs::write(
+            root.join("limen.toml"),
+            "version = 1\n[input.keyboard]\nlayout = \"fr\"\n",
+        )
+        .unwrap();
+        assert!(writes_keyboard_layout(&root));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_file_wins_then_localed_then_us() {
+        let mut config = LimenConfig::default();
+        let localed = KeymapNames {
+            layout: "us,de".into(),
+            ..KeymapNames::default()
+        };
+        assert_eq!(keymap(&config, false, Some(localed.clone())).0, localed);
+        assert_eq!(keymap(&config, false, Some(localed.clone())).1, "localed");
+        assert_eq!(keymap(&config, false, None).0.layout, "us");
+        config.input.keyboard.layout = "fr".into();
+        assert_eq!(keymap(&config, true, Some(localed.clone())).0.layout, "fr");
+        // Options of the file apply to localed's layouts too.
+        config.input.keyboard.options = "ctrl:nocaps".into();
+        let (names, source) = keymap(&config, false, Some(localed));
+        assert_eq!(
+            (names.layout.as_str(), names.options.as_str(), source),
+            ("us,de", "ctrl:nocaps", "localed")
+        );
     }
 
     #[test]

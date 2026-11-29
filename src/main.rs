@@ -203,6 +203,8 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
         limen::config::apply_to_options(&mut options, &config);
     }
     options.clients.config.dir = config_dir;
+    // The system's keyboard settings when limen.toml names no layout.
+    options.clients.config.system_root = Some(PathBuf::from("/"));
     Ok(Parsed {
         options,
         extras,

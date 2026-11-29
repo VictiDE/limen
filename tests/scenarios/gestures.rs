@@ -315,3 +315,51 @@ fn the_window_manager_reads_and_switches_keyboard_layouts() {
     assert_eq!(state["keyboard"]["active"], 0);
     assert_eq!(state["keyboard"]["layouts"][1], "German");
 }
+
+/// Without a layout in `limen.toml`, the keymap is the system's (localed's
+/// X11 keyboard file), and the window manager hears its layouts; a layout
+/// the file writes wins.
+#[test]
+fn the_system_keymap_applies_without_a_layout_in_the_file() {
+    let root = crate::harness::RuntimeDir::new("keymap-root");
+    let x11 = root.path().join("etc/X11/xorg.conf.d");
+    std::fs::create_dir_all(&x11).unwrap();
+    std::fs::write(
+        x11.join("00-keyboard.conf"),
+        "Section \"InputClass\"\n  Identifier \"system-keyboard\"\n  Option \"XkbLayout\" \"us,de\"\nEndSection\n",
+    )
+    .unwrap();
+    let config = crate::harness::RuntimeDir::new("keymap-config");
+    std::fs::write(
+        config.path().join("limen.toml"),
+        "version = 1\n[input.keyboard]\nrepeat_rate = 30\n",
+    )
+    .unwrap();
+    let (root_path, config_path) = (root.path().to_path_buf(), config.path().to_path_buf());
+    let mut c = Compositor::start_with("keymap", move |o| {
+        o.clients.config.system_root = Some(root_path);
+        o.clients.config.dir = Some(config_path);
+    });
+    let wm = c.connect_wm();
+    c.run_until("the layouts", |c| {
+        c.wm(wm).state.keyboard_layouts.len() == 2
+    });
+    assert_eq!(
+        c.state.debug_state()["keyboard"]["keymap_source"],
+        "localed"
+    );
+
+    // The file names a layout: it wins (the watcher applies it).
+    std::fs::write(
+        config.path().join("limen.toml"),
+        "version = 1\n[input.keyboard]\nlayout = \"fr\"\n",
+    )
+    .unwrap();
+    c.run_until("the file's layout", |c| {
+        c.wm(wm).state.keyboard_layouts == ["French"]
+    });
+    assert_eq!(
+        c.state.debug_state()["keyboard"]["keymap_source"],
+        "limen.toml"
+    );
+}
