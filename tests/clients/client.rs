@@ -63,6 +63,14 @@ pub struct ClientState {
     /// The last `preferred_scale` per wp_fractional_scale_v1 surface, in
     /// 120ths.
     pub preferred_scale: HashMap<ObjectId, u32>,
+    /// `wlr-output-management` (`output_management.rs`): the heads, every
+    /// mode with its size, the last `done` serial.
+    pub om_heads: Vec<crate::output_management::Head>,
+    pub om_modes: Vec<(
+        wayland_protocols_wlr::output_management::v1::client::zwlr_output_mode_v1::ZwlrOutputModeV1,
+        (i32, i32),
+    )>,
+    pub om_serial: u32,
     /// Data this client offers, by source object (any selection protocol).
     pub offered: HashMap<ObjectId, Vec<u8>>,
     /// Mime types per offer object.

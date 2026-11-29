@@ -5,6 +5,8 @@
 //! - [`dmabuf`]: zwp_linux_dmabuf_v1, wp_linux_drm_syncobj_manager_v1
 //! - `xdg`: xdg_wm_base (toplevels, popups), xdg-decoration
 //! - `output`: wl_output with xdg-output, wp_presentation
+//! - [`output_management`]: `wlr-output-management-unstable-v1`, for
+//!   `wlr-randr`, `kanshi`, `wdisplays`
 //! - `layer`: wlr-layer-shell
 //! - [`wm`]: `limen_window_management_v1`, the window manager
 //! - [`materials`]: `limen_materials_v1` and `ext-background-effect-v1`
@@ -36,6 +38,7 @@ mod layer;
 pub mod lock;
 pub mod materials;
 mod output;
+pub mod output_management;
 pub mod pointer_ext;
 mod popup;
 pub mod security;
