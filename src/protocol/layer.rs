@@ -92,15 +92,27 @@ impl Limen {
     /// A layer surface committed: arrange the output again (it may have
     /// mapped, unmapped or changed its anchors, size, margins or zone),
     /// send the initial configure in reply to the initial commit.
+    ///
+    /// A null buffer unmaps the surface, and the layer-shell protocol puts
+    /// it back where it was right after `get_layer_surface`: its next
+    /// commit (without a buffer) is an initial commit again and gets a
+    /// configure, after which the client may map it again with a buffer.
     pub(crate) fn layer_committed(&mut self, surface: &WlSurface) -> bool {
         let Some(id) = self.scene.layer_for_surface(surface) else {
             return false;
         };
         let has_buffer = crate::scene::tree::surface_size(surface).w > 0;
-        self.scene.layer_mut(id).unwrap().mapped = has_buffer;
+        let layer = self.scene.layer_mut(id).unwrap();
+        let unmapped = layer.mapped && !has_buffer;
+        layer.mapped = has_buffer;
+        if unmapped {
+            // Not configured until its next (initial) commit; the
+            // unmapping commit itself is not answered.
+            layer.configured = false;
+        }
         self.arrange_layers();
         let layer = self.scene.layer_mut(id).unwrap();
-        if !layer.configured {
+        if !layer.configured && !unmapped {
             layer.surface.layer_surface().send_configure();
             layer.configured = true;
         }

@@ -7,7 +7,8 @@
 //!             [--subsurface-offset DX,DY] [--popup COLOR] [--duration SECONDS]
 //!             [--layer NAMESPACE=COLOR [--layer-anchor EDGES] [--layer-size WxH]
 //!              [--layer-exclusive N] [--layer-layer LAYER] [--layer-keyboard MODE]
-//!              [--layer-output NAME] [--pattern NAME] [--material SPEC]...] ...
+//!              [--layer-output NAME] [--layer-remap SECONDS] [--pattern NAME]
+//!              [--material SPEC]...] ...
 //!             [--dmabuf [--dmabuf-format FOURCC]]
 //! ```
 //!
@@ -50,7 +51,11 @@
 //! the compositor configures. `--pattern` and `--material` after a `--layer`
 //! apply to that layer surface as they do to a window (a wallpaper is a
 //! background layer with a pattern, a glass bar a transparent layer with a
-//! region).
+//! region). `--layer-remap SECONDS` unmaps the layer surface that long after
+//! it was first drawn (a null buffer) and maps it again at once, as the
+//! protocol says: a commit without a buffer, then a buffer once the
+//! compositor configures it again (`layer-unmapped NAMESPACE`,
+//! `layer-remap NAMESPACE`).
 //!
 //! `--dmabuf` puts every buffer in GPU memory instead of wl_shm: a dmabuf
 //! allocated and filled with Vulkan on the high-performance GPU (see
@@ -360,6 +365,9 @@ struct LayerArgs {
     materials: Vec<MaterialSpec>,
     /// `--layer-output`: the name of the `wl_output` to put it on.
     output: Option<String>,
+    /// `--layer-remap`: unmap this long after the first draw, then map
+    /// again.
+    remap: Option<Duration>,
 }
 
 #[derive(Debug, Default)]
@@ -487,10 +495,11 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                     pattern: None,
                     materials: Vec::new(),
                     output: None,
+                    remap: None,
                 });
             }
             option @ ("--layer-anchor" | "--layer-size" | "--layer-exclusive" | "--layer-layer"
-            | "--layer-keyboard" | "--layer-output") => {
+            | "--layer-keyboard" | "--layer-output" | "--layer-remap") => {
                 let v = value(option)?;
                 let layer = out
                     .layers
@@ -516,6 +525,10 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                         layer.exclusive = v.parse().map_err(|_| format!("bad zone {v:?}"))?;
                     }
                     "--layer-output" => layer.output = Some(v),
+                    "--layer-remap" => {
+                        let secs: f64 = v.parse().map_err(|_| format!("bad remap {v:?}"))?;
+                        layer.remap = Some(Duration::from_secs_f64(secs));
+                    }
                     "--layer-layer" => {
                         use zwlr_layer_shell_v1::Layer;
                         layer.layer = match v.as_str() {
@@ -575,6 +588,9 @@ struct Layer {
     /// Set once the regions are created and committed.
     material_objects: Option<(LimenSurfaceMaterialsV1, Vec<LimenMaterialRegionV1>)>,
     closed: bool,
+    /// `--layer-remap`: when to unmap, once drawn; done once.
+    remap_at: Option<Instant>,
+    remapped: bool,
 }
 
 struct Subsurface {
@@ -795,6 +811,8 @@ fn run(args: Args) -> Result<(), String> {
                 size: None,
                 material_objects: None,
                 closed: false,
+                remap_at: None,
+                remapped: false,
             }
         })
         .collect();
@@ -852,6 +870,7 @@ fn run(args: Args) -> Result<(), String> {
         if let Some(message) = app.failed.take() {
             return Err(message);
         }
+        app.remap_layers();
         queue
             .dispatch_pending(&mut app)
             .map_err(|e| format!("dispatch: {e}"))?;
@@ -1329,8 +1348,35 @@ impl App {
         layer.surface.damage_buffer(0, 0, size.0, size.1);
         layer.surface.commit();
         layer.size = Some(size);
+        if !layer.remapped
+            && layer.remap_at.is_none()
+            && let Some(after) = layer.args.remap
+        {
+            layer.remap_at = Some(Instant::now() + after);
+        }
         if let Some(count) = announce {
             say(format_args!("materials {} {count}", layer.args.namespace));
+        }
+    }
+
+    /// `--layer-remap`: unmaps the layer surfaces whose time has come and
+    /// asks for them to be mapped again: a null buffer, then a commit
+    /// without a buffer (the initial commit again); the compositor's
+    /// configure draws them.
+    fn remap_layers(&mut self) {
+        let now = Instant::now();
+        for layer in &mut self.layers {
+            if layer.closed || !layer.remap_at.is_some_and(|t| t <= now) {
+                continue;
+            }
+            layer.remap_at = None;
+            layer.remapped = true;
+            layer.surface.attach(None, 0, 0);
+            layer.surface.commit();
+            layer.size = None;
+            say(format_args!("layer-unmapped {}", layer.args.namespace));
+            layer.surface.commit();
+            say(format_args!("layer-remap {}", layer.args.namespace));
         }
     }
 
