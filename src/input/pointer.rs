@@ -6,7 +6,7 @@
 
 use smithay::{
     backend::input::{Axis, AxisSource, ButtonState},
-    input::pointer::{AxisFrame, ButtonEvent, MotionEvent},
+    input::pointer::{AxisFrame, ButtonEvent, ClickGrab, MotionEvent},
     utils::{Logical, Point, SERIAL_COUNTER},
 };
 
@@ -121,11 +121,22 @@ impl Limen {
         }
     }
 
+    /// Where a drag that starts now begins: the latest press of a held
+    /// button, or the pointer if none is held.
+    pub(crate) fn drag_start(&self) -> [f64; 2] {
+        if self.input.pressed_buttons.is_empty() {
+            self.input.pointer
+        } else {
+            self.input.press_position
+        }
+    }
+
     pub(crate) fn handle_pointer_button(&mut self, button: u32, pressed: bool) {
         if pressed {
             if !self.input.pressed_buttons.contains(&button) {
                 self.input.pressed_buttons.push(button);
             }
+            self.input.press_position = self.input.pointer;
         } else {
             self.input.pressed_buttons.retain(|b| *b != button);
         }
@@ -136,9 +147,18 @@ impl Limen {
                 let velocity = self.pointer_velocity();
                 self.wm_pointer_op_released(velocity);
             }
-            if !pressed && let Some(Some(id)) = self.input.swallowed_buttons.remove(&button) {
-                self.wm_pointer_binding_released(id);
+            if !pressed && let Some(binding) = self.input.swallowed_buttons.remove(&button) {
+                // Its press went to a binding, never to a client.
+                if let Some(id) = binding {
+                    self.wm_pointer_binding_released(id);
+                }
+                return;
             }
+            // No surface has pointer focus during the operation, so no
+            // client gets this; smithay still sees it, so that the buttons
+            // it believes held are the real ones and the implicit grab of
+            // the next press starts and ends as it should.
+            self.send_button(button, pressed);
             return;
         }
 
@@ -182,6 +202,12 @@ impl Limen {
             }
         }
 
+        self.send_button(button, pressed);
+    }
+
+    /// A button event through smithay's pointer (its grab, then the surface
+    /// with pointer focus).
+    fn send_button(&mut self, button: u32, pressed: bool) {
         let Some(pointer) = self.seat.get_pointer() else {
             return;
         };
@@ -233,24 +259,51 @@ impl Limen {
         pointer.frame(self);
     }
 
+    /// Ends the implicit grab of a press (smithay's click grab), which keeps
+    /// the pressed surface focused until every button is up; other grabs
+    /// (a popup's) stay.
+    fn end_implicit_grab(&mut self) {
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        let implicit = pointer
+            .with_grab(|_, grab| grab.is::<ClickGrab<Limen>>())
+            .unwrap_or(false);
+        if implicit {
+            let time = self.input.time_ms();
+            pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), time);
+        }
+    }
+
     /// Starts or ends a pointer operation (from the window manager's update).
     pub(crate) fn set_pointer_op(&mut self, active: bool) {
         // While locked the pointer is the lock's: no operation starts.
         let active = active && !self.scene.lock.is_locked();
         match (active, self.input.pointer_op.is_some()) {
             (true, false) => {
+                // Measured from the press that began the drag, so the point
+                // grabbed stays under the pointer even if it moved while the
+                // window manager started the operation.
+                let start = self.drag_start();
+                let pointer = self.input.pointer;
+                let delta = [pointer[0] - start[0], pointer[1] - start[1]];
                 // With no button held there is nothing to wait for: the
                 // release is reported at once (a move the client asked for
                 // after its button was already up).
                 let released = self.input.pressed_buttons.is_empty();
                 self.input.pointer_op = Some(PointerOp {
-                    start: self.input.pointer,
+                    start,
+                    delta,
+                    moved: delta != [0.0, 0.0],
                     released,
-                    ..PointerOp::default()
                 });
+                self.wm_pointer_op_started(start);
                 if released {
                     self.wm_pointer_op_released([0.0, 0.0]);
                 }
+                self.end_implicit_grab();
+                // Nothing has pointer focus now: the surface that had it
+                // gets `leave`.
                 self.update_pointer_focus();
             }
             (false, true) => {
