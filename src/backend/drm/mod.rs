@@ -1111,16 +1111,22 @@ impl DrmBackend {
         let Some(format) = formats::scanout_format(drm_fourcc::DrmFourcc::Argb8888) else {
             return false;
         };
+        let Some(modifier) = self.ctx.cursor_modifier(&format, size) else {
+            tracing::info!(
+                output = self.outputs[i].name,
+                "no cursor plane: this GPU cannot render and export a LINEAR cursor image"
+            );
+            return false;
+        };
         let mut images = Vec::new();
         for _ in 0..2 {
-            let image =
-                match alloc::allocate_vulkan(&self.ctx, size, &format, &[formats::MOD_LINEAR]) {
-                    Ok(image) => image,
-                    Err(e) => {
-                        tracing::warn!("no cursor plane image: {e:#}");
-                        return false;
-                    }
-                };
+            let image = match alloc::allocate_vulkan(&self.ctx, size, &format, &[modifier]) {
+                Ok(image) => image,
+                Err(e) => {
+                    tracing::warn!("no cursor plane image: {e:#}");
+                    return false;
+                }
+            };
             match kms::add_framebuffer(&self.card, &image) {
                 Ok(fb) => images.push(Slot {
                     image,
