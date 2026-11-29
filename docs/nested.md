@@ -1,6 +1,6 @@
 # limen as a window: the nested backend
 
-`limen --backend nested` runs limen as one window inside another Wayland compositor (niri, KWin, another limen, ...): for development, and for showing the desktop without taking over the machine. Inside the window everything is the real compositor: the window manager protocol, motion, glass, dmabuf clients, the debug socket.
+`limen --backend nested` runs limen as a window inside another Wayland compositor (niri, KWin, another limen, ...): for development, and for showing the desktop without taking over the machine. Inside the window everything is the real compositor: the window manager protocol, motion, glass, dmabuf clients, the debug socket. With `--nested-outputs N` it opens N windows, each one output of limen's layout.
 
 Code: `src/backend/nested/`. Tests: `tests/nested/`.
 
@@ -32,15 +32,29 @@ What to expect:
 - Closing the window stops limen (exit status 0) and its clients with it. If the host compositor dies, limen stops with an error.
 - With nothing changing inside, limen draws nothing; when the window is hidden (another workspace), it does not draw either.
 
+Several outputs:
+
+```
+limen --backend nested --socket limen-nested --fallback-placement --nested-outputs 2 &
+```
+
+- Two windows, titled `limen NESTED-1` and `limen NESTED-2` (app id `limen` for both), each one output of limen: `NESTED-1` and `NESTED-2`, side by side in limen's layout, left to right in window order unless `limen.toml` places them (`[[output]] name = "NESTED-2"`, `position`). A window moved into the second window's output shows there; the pointer crosses from one window to the other as from one monitor to the next, as far as the host lets it.
+- Each window has its own size and scale: resizing one changes only its output (the outputs to its right move along), and one on a monitor with another scale takes that scale.
+- Up to 8 (`--nested-outputs 1` to `8`; 1 is the default and gives the single window above, titled `limen`).
+
 `limen` without `--backend` inside a Wayland session also starts nested (see [Which backend](#which-backend)).
 
 ## Design
 
 ### The host connection
 
-limen is a plain Wayland client of the host (`host.rs`, wayland-client through libwayland, so that Vulkan's WSI can be handed the `wl_display`): `wl_compositor`, `xdg_wm_base` (both required), and, when there, `wl_shm`, `wl_seat`, `wp_presentation`, `wp_viewporter`, `wp_fractional_scale_v1`, `xdg-decoration` (server-side asked for), `pointer-constraints`, `keyboard-shortcuts-inhibit`, `wp_cursor_shape_v1`, `linux-dmabuf` (its default feedback's main device picks the GPU). One `xdg_toplevel`, title and app id `limen`, minimum size 160x120.
+limen is a plain Wayland client of the host (`host.rs`, wayland-client through libwayland, so that Vulkan's WSI can be handed the `wl_display`): `wl_compositor`, `xdg_wm_base` (both required), and, when there, `wl_shm`, `wl_seat`, `wp_presentation`, `wp_viewporter`, `wp_fractional_scale_v1`, `xdg-decoration` (server-side asked for), `pointer-constraints`, `keyboard-shortcuts-inhibit`, `wp_cursor_shape_v1`, `linux-dmabuf` (its default feedback's main device picks the GPU). One `xdg_toplevel` per output, all on the one connection: app id `limen`, title `limen` for a single window, `limen NESTED-k` for window k of several, minimum size 160x120.
 
-The connection's fd is a calloop source. Events are collected while the queue is dispatched and then handled with the whole compositor at hand (`HostEvent`, `mod.rs`). Start-up waits up to 10 s for the first configure, so the output starts at the size the host chose.
+The connection's fd is a calloop source. Events are collected while the queue is dispatched and then handled with the whole compositor at hand (`HostEvent`, `mod.rs`). Every host object that belongs to one window carries the window's index as its user data (the surface, xdg_surface, toplevel and fractional scale object, frame callbacks, presentation feedback, the shm buffers, the shortcuts inhibitor), and the events it brings say which window they are about; `wl_keyboard.enter` and `wl_pointer.enter` name the window by its surface. Start-up waits up to 10 s for the first configure of every window, so each output starts at the size the host chose.
+
+### One window, one output
+
+Window k (from 1) is output `NESTED-k` (make `VictiDE`, model `limen nested`), and everything of the output is the window's own (`NestedOutput` in `mod.rs`; its host objects are `HostWindow` in `host.rs`): its `wl_output` global, its size and scale (from that window's configure and preferred scale), its presenter (a Vulkan surface and swapchain, or shm buffers), its frame texture and renderer state (`OutputRenderState`), its frame scheduling on that window's frame callbacks, its presentation feedback, frame counters, the session lock's `frame_shown`, its suspended state, and its retry and wait-for-buffer state. All windows render on the one GPU device; the adapter is chosen so that it can present to every window. A frame of an output renders that output only (`Limen::output_due`). limen lays the outputs out like any others (`Limen::outputs_changed`): left to right in window order, unless `limen.toml` or `wlr-output-management` says otherwise. The host's scale for a window wins over `limen.toml`'s scale for its output (`Backend::output_pins`). A nested output cannot be disabled; its window can be closed.
 
 ### Frames
 
@@ -48,7 +62,7 @@ Every frame is rendered by the normal pipeline (compose and glass in linear ligh
 
 | Path | How | When |
 |---|---|---|
-| `wsi` | `wgpu::Surface` from the raw `wl_display` and `wl_surface` (Vulkan `VK_KHR_wayland_surface`); the frame is copied into the acquired swapchain image (`Bgra8Unorm`, colour space sRGB, alpha opaque) and presented; the Vulkan driver attaches and commits (dmabufs on NVIDIA, `wl_shm` on lavapipe) | `auto`, when the adapter can present to the window with a non-`*Srgb` 8-bit format and copies into it |
+| `wsi` | `wgpu::Surface` from the raw `wl_display` and the window's `wl_surface` (Vulkan `VK_KHR_wayland_surface`); the frame is copied into the acquired swapchain image (`Bgra8Unorm`, colour space sRGB, alpha opaque) and presented; the Vulkan driver attaches and commits (dmabufs on NVIDIA, `wl_shm` on lavapipe) | `auto`, when the adapter can present to the window with a non-`*Srgb` 8-bit format and copies into it (chosen per window) |
 | `shm` | the frame is copied into memory and written into a `wl_shm` `XRGB8888` buffer (up to three, reused after `wl_buffer.release`); limen attaches and commits | `auto` when WSI is unusable (no surface support, no usable format, driver error); always with `--nested-present shm` |
 
 No `*Srgb` swapchain format is used while a plain one exists, so the hardware never encodes on top of the shader; if a driver offered only `*Srgb` formats, the present pass would leave the encoding to the hardware instead (it does that for every `*Srgb` target), never both.
@@ -61,18 +75,18 @@ A third path, dmabufs from exported Vulkan images as the DRM backend allocates t
 
 ### Frame clock
 
-- A change asks for a frame (`schedule_frame`). If no frame is with the host, it is drawn at once (an idle callback); otherwise when the host's frame callback for the last one comes.
+- Each output runs its own clock on its window's frame callbacks. A change asks every output for a frame (`schedule_frame`). An output with no frame with the host draws at once (on the next turn of the event loop, woken by a calloop ping: an idle callback asked for outside an event source's callback, as the window manager's update does, would wait for the next event, and the loop could sleep with a frame due); otherwise when the host's frame callback for its last frame comes. An output whose damage finds nothing changed on it draws nothing.
 - Before each present limen asks for `wl_surface.frame` and `wp_presentation.feedback`; both are double-buffered, so they ride on the commit that shows the frame, whether limen or the driver makes it.
 - Unchanged frames (damage finds nothing) are neither drawn nor presented, and ask for no callback: with nothing changing nothing happens at all.
-- A hidden window gets no frame callbacks (or one a second, depending on the host), so limen draws nothing more than that; animations inside resume when the window is shown.
+- A hidden window gets no frame callbacks (or one a second, depending on the host), so limen draws nothing more than that for its output; the other windows' outputs go on; animations inside resume when the window is shown.
 - Presentation feedback to limen's clients is answered from the host's `wp_presentation_feedback` (its time, refresh, sequence and flags; the host's clock must be `CLOCK_MONOTONIC`, else the time it was learnt is used), or at the frame callback where the host has no `wp_presentation`. The host's refresh becomes the output mode's refresh.
 - A present that finds no free swapchain image or shm buffer is retried (16 ms timer, or when the host releases a buffer); the frame is drawn again then.
 
 ### Size and scale
 
-`geometry.rs`. The size of `xdg_toplevel.configure` is the output's logical size. A dimension the host leaves to limen (0) is the current one, else `--size` (1280x720), no larger than `configure_bounds`. The host's preferred scale is the output's scale: `wp_fractional_scale_v1.preferred_scale` (with a `wp_viewport` whose destination is the logical size, buffer scale 1), else `wl_surface.preferred_buffer_scale` (integer, `set_buffer_scale`), else 1. Buffers are `round(logical × scale)` pixels.
+`geometry.rs`, per window. The size of a window's `xdg_toplevel.configure` is its output's logical size. A dimension the host leaves to limen (0) is the current one, else `--size` (1280x720), no larger than `configure_bounds`. The host's preferred scale is the output's scale: `wp_fractional_scale_v1.preferred_scale` (with a `wp_viewport` whose destination is the logical size, buffer scale 1), else `wl_surface.preferred_buffer_scale` (integer, `set_buffer_scale`), else 1. Buffers are `round(logical × scale)` pixels.
 
-A new size or scale is a new mode of the output (physical size, the scale; `Scale::Fractional` for a fractional one, whose integer advertised to `wl_output` clients is rounded up): the swapchain is reconfigured, the scene's output area and the layer map follow, fallback placement lays windows out again, and the window manager hears of it in its next update like of any output change. The configure is acknowledged with the first frame at the new size; a configure that changes nothing is acknowledged at once.
+A new size or scale is a new mode of that window's output (physical size, the scale; `Scale::Fractional` for a fractional one, whose integer advertised to `wl_output` clients is rounded up): its swapchain is reconfigured, the layout is made again (outputs to its right move along), the scene's output areas and the layer map follow, fallback placement lays windows out again, and the window manager hears of it in its next update like of any output change. The configure is acknowledged with the first frame at the new size; a configure that changes nothing is acknowledged at once.
 
 For a fractional scale the renderer takes a scale as `f64` (`render_frame`), and the output's logical area is its mode divided by the fractional scale.
 
@@ -81,14 +95,14 @@ For a fractional scale the renderer takes a scale as `f64` (`render_frame`), and
 The host seat's events go into limen's input path (`Limen::inject`), as libinput's do on DRM:
 
 - keyboard: the host's keymap (`wl_keyboard.keymap`) replaces limen's (`set_keymap_from_string`, so limen's clients get it too); keys by evdev code; the host's locked modifiers (Caps Lock, Num Lock) and layout group are taken over when they differ (the bits mean the same, since the keymap is the host's); the repeat rate and delay become those limen sends its clients. Keys still held when the window loses the keyboard are released.
-- pointer: motion (window-local logical coordinates are limen's global ones), buttons, scrolling with its source, continuous values, wheel steps (`axis_value120`, or `axis_discrete` × 120 before wl_pointer 8) and stops, gathered per `wl_pointer.frame`.
+- pointer: motion (in logical coordinates local to the window the pointer entered; limen adds that window's output's position in its layout to make them global, so the pointer goes from one window to the next as from one monitor to the next), buttons, scrolling with its source, continuous values, wheel steps (`axis_value120`, or `axis_discrete` × 120 before wl_pointer 8) and stops, gathered per `wl_pointer.frame`.
 - touch: not forwarded (limen's input path has no touch yet).
-- Ctrl+Alt+G (`input.rs`, matched on evdev codes, its G press and release never reach clients) toggles the grab: a `zwp_keyboard_shortcuts_inhibitor_v1` and a persistent `zwp_confined_pointer_v1` on the window. The title says whether it is on, and when the host refuses or lacks the protocols; the debug socket's `state` shows what the host says is in effect (`backend.grab`).
+- Ctrl+Alt+G (`input.rs`, matched on evdev codes, its G press and release never reach clients) toggles the grab: a `zwp_keyboard_shortcuts_inhibitor_v1` on every window (the host applies the one of the window with its keyboard focus, so Super bindings reach limen whichever window has it) and a persistent `zwp_confined_pointer_v1` on the window that had the keyboard focus when Ctrl+Alt+G was pressed. Only one window confines the pointer: confined in every window, the pointer would be trapped in the first one it enters and the other outputs cut off. Every title says whether the grab is on, and when the host refuses or lacks the protocols; the debug socket's `state` shows what the host says is in effect (`backend.grab`, with `confined_to`).
 - cursor: on `wl_pointer.enter` limen sets the host's default shape through `wp_cursor_shape_v1`, else its own arrow (the DRM backend's, drawn on the CPU into a `wl_shm` cursor surface at the integer scale). Client cursors inside limen are not shown yet (limen does not draw them on any backend).
 
 ### Stopping
 
-`xdg_toplevel.close` stops the event loop: limen exits with status 0, its sockets removed. An error on the host connection (the host died or dropped limen) stops it with `limen: lost the connection to the host compositor (...)` and status 1. On the way out the Vulkan surface is destroyed before the `wl_surface` it was made on.
+`xdg_toplevel.close` of any window stops the event loop: limen exits with status 0, its sockets removed. (Closing one of several windows could instead remove its output and stop with the last; it stops, as one window does, which is simpler and what a person closing a limen window expects.) An error on the host connection (the host died or dropped limen) stops it with `limen: lost the connection to the host compositor (...)` and status 1. On the way out every Vulkan surface is destroyed before the `wl_surface` it was made on.
 
 ### Which backend
 
@@ -102,7 +116,7 @@ The lock's questions to the backend (`Backend::frame_shown`, `docs/architecture.
 
 ### The debug socket
 
-`state` has a `backend` object; for nested: the adapter, the presentation path (`present.path` `wsi` or `shm`, format, present mode), logical and buffer size, scale, frames presented, the grab, and the host's optional protocols.
+`state` has a `backend` object; for nested: the adapter, the presentation path (`present.path` `wsi` or `shm`, format, present mode), logical and buffer size, scale and frames presented of the first window (as with one window), `windows` with the same for every window (its output, title, frames shown, suspended), the windows with the pointer and the keyboard focus, the grab, and the host's optional protocols. `outputs` lists `NESTED-1` ... with their areas in the layout and per-output frame counts; `screenshot PATH NESTED-2` writes one output's last frame.
 
 ## What was verified
 
@@ -120,20 +134,25 @@ The scenario tests (`tests/nested`):
 - `host_resize_is_a_new_output_mode`: the host's window manager resizes the window; the nested output, its usable area, the buffer size and the layout of its windows follow, and the host shows the new frame, pixel for pixel;
 - `host_input_reaches_a_nested_client`: a key, motion (with surface coordinates), a button and a wheel step injected into the host reach a client inside; Ctrl+Alt+G toggles the grab and shows in the title, and its G never reaches the client;
 - `nested_limen_stops_when_the_window_is_closed` (status 0, sockets removed, clients gone) and `..._when_the_host_dies` (host SIGKILLed: status 1, the message, socket removed);
-- `frames_follow_the_host`: no frame drawn, presented or composed by the host while nothing changes; a 1.5 s animation is drawn at the host's pace (about 90 frames at the host's 60 Hz, never faster); with the window hidden by the host's window manager, no frames at all;
+- `frames_follow_the_host`: no frame drawn, presented or composed by the host while nothing changes; a 1.5 s animation is drawn at the host's pace (about 90 frames at the host's 60 Hz, never faster); with the window hidden by the host's window manager, 2 frames in 2 s while a motion runs inside (until the frame ping, this part passed only because the nested limen's event loop slept through the motion);
 - `session_lock_inside_a_nested_limen`: an in-test lock client locks the nested limen; `locked` comes after the host drew a locked frame, no host frame shows a session pixel from then until the unlock, nor any nested frame made while locked; the host shows the lock surface, then the session again;
 - `nested_lock_waits_for_the_host_to_show_it`: the host's window manager hides the window, the lock starts: no `locked` while hidden; shown again, `locked` comes and the first host frame with the window shows the lock;
+- `two_nested_outputs_are_two_host_windows` / `..._through_shm` (`--nested-outputs 2`): the host has two windows of app id `limen` titled `limen NESTED-1` and `limen NESTED-2`; the nested `state` lists the outputs `NESTED-1` at (0, 0, 640x480) and `NESTED-2` at (640, 0, 600x400), make `VictiDE`, model `limen nested`; the nested window manager sees two outputs with distinct `wl_output` globals; each host window equals its own output's frame within 1 per channel; a blue client placed at nested x 690 shows in the second window (at 50, 60 in it) and not at all in the first, a red one on `NESTED-1` the other way round; on both paths (one swapchain or one set of shm buffers per window);
+- `host_resize_of_one_window_changes_only_its_output`: the host shrinks the second window to 500x300: `NESTED-2` takes that mode and buffer size, `NESTED-1` keeps its mode; the host narrows the first window to 560: `NESTED-2` moves to x 560; each host window shows its new frame, pixel for pixel;
+- `input_in_the_second_window_reaches_its_output`: a client on `NESTED-2` at nested (740, 50); host pointer motion 150, 80 into the second window enters it at (50, 30) (nested pointer at 790, 80), further motion and a button reach it, a key reaches it through the focused second window; the pointer moved into the first window is at the first output's coordinates; Ctrl+Alt+G shows in both titles and confines the pointer to the focused `NESTED-2`, and its G never reaches the client;
+- `frames_follow_each_host_window`: idle, neither output commits a frame; a 1.5 s motion on each output is drawn on each at the host's pace (about 90 frames each on the GPU; on lavapipe 66 to 90 for the second); with the second window hidden by the host's window manager, a motion on each output draws about 90 frames on `NESTED-1` and 2 on `NESTED-2` in 2 s; shown again, `NESTED-2` draws and its motion ends;
+- `closing_one_of_two_windows_stops_the_nested_limen`: the host closes the second window; the nested limen exits with status 0 and both windows go;
 - `grab_under_niri` (ignored by default; needs `niri`): `cargo test --test nested -- --ignored niri`.
 
 Not verified:
 
 - a real desktop: niri on NVIDIA driving a monitor (only niri nested in a headless limen, on the same GPU, was tried) and real input devices;
 - hosts with integer `preferred_buffer_scale` only (KWin and niri send fractional scales);
-- the shm fallback was forced, never needed: WSI worked on every driver and host tried.
+- the shm fallback was forced, never needed: WSI worked on every driver and host tried;
+- several outputs under niri or KWin (only under a headless limen host), and windows on monitors with different scales.
 
 ## Not done
 
-- `--nested-outputs N` (more windows as more outputs): the scene has one output.
 - Touch, tablets, gestures from the host; client cursor surfaces (limen draws none on any backend yet).
 - A dmabuf presentation path (see Frames).
 - `wl_output` scale of hosts without `preferred_buffer_scale` and fractional scaling (old hosts): such a window stays at scale 1.
