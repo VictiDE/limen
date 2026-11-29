@@ -483,8 +483,10 @@ fn sync_file_from_a_wgpu_submission_signals() {
 /// time covers its own submission: the semaphore is staged and submitted
 /// under the device's submission lock, so another thread's submission
 /// (here: empty ones, as fast as they come) cannot take it and signal it
-/// early. Each frame is real work; when its sync file signals, the frame's
-/// own submission must be done.
+/// early. Each frame is real work (about 15 ms on an RTX 4060); when its
+/// sync file signals, the frame's own submission must be done. With the
+/// other threads submitting past the lock (`gpu.queue.submit`), this fails
+/// on the first frame or so.
 #[test]
 fn sync_file_covers_its_own_submission_on_a_shared_device() {
     let _watch = Watch::new("exporting sync files while other threads submit");
@@ -521,11 +523,17 @@ fn sync_file_covers_its_own_submission_on_a_shared_device() {
         })
         .collect();
     let mut exporter = SyncFdExporter::new(&ctx).expect("an exportable semaphore");
+    // Less on lavapipe, where it is CPU time of a shared machine.
+    let (size, clears, frames) = if software_gpu() {
+        (1024, 8, 10)
+    } else {
+        (4096, 32, 40)
+    };
     let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("work"),
         size: wgpu::Extent3d {
-            width: 2048,
-            height: 2048,
+            width: size,
+            height: size,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
@@ -537,11 +545,11 @@ fn sync_file_covers_its_own_submission_on_a_shared_device() {
     });
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     let mut exported = 0;
-    for frame in 0..20 {
+    for frame in 0..frames {
         let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        for i in 0..16 {
+        for i in 0..clears {
             let _ = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: None,
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -550,7 +558,7 @@ fn sync_file_covers_its_own_submission_on_a_shared_device() {
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            g: f64::from(i) / 16.0,
+                            g: f64::from(i) / f64::from(clears),
                             ..wgpu::Color::BLACK
                         }),
                         store: wgpu::StoreOp::Store,
@@ -579,7 +587,7 @@ fn sync_file_covers_its_own_submission_on_a_shared_device() {
     for other in others {
         other.join().unwrap();
     }
-    eprintln!("{exported} of 20 frames had a sync file to wait for");
+    eprintln!("{exported} of {frames} frames had a sync file to wait for");
 }
 
 /// The exported dmabuf imports into the DRM driver (PRIME on the render
