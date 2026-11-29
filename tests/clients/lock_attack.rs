@@ -6,6 +6,7 @@
 //!   asked for while locked with a stale serial or with serials guessed
 //!   from the global counter; with the serial of another client's press.
 //!   And the other requests that name a press: `wl_data_device.start_drag`.
+//! - An input method's keyboard grab hears nothing while locked.
 //!
 //! Every test types a password while locked and checks every key: the lock
 //! surface gets each one, no other client gets any (nor a keyboard
@@ -14,9 +15,12 @@
 //! so a test passing also says that no path got that far.
 
 use limen::backend::TestInput;
-use wayland_client::protocol::{
-    wl_data_device_manager::WlDataDeviceManager, wl_output::WlOutput, wl_seat::WlSeat,
-    wl_surface::WlSurface,
+use wayland_client::{
+    Connection, Dispatch, QueueHandle, WEnum,
+    protocol::{
+        wl_data_device_manager::WlDataDeviceManager, wl_output::WlOutput, wl_seat::WlSeat,
+        wl_surface::WlSurface,
+    },
 };
 use wayland_protocols::{
     ext::session_lock::v1::client::{
@@ -25,6 +29,10 @@ use wayland_protocols::{
         ext_session_lock_v1::ExtSessionLockV1,
     },
     xdg::shell::client::xdg_wm_base::XdgWmBase,
+};
+use wayland_protocols_misc::zwp_input_method_v2::client::{
+    zwp_input_method_keyboard_grab_v2::{self, ZwpInputMethodKeyboardGrabV2},
+    zwp_input_method_manager_v2::ZwpInputMethodManagerV2,
 };
 
 use crate::{
@@ -417,4 +425,57 @@ fn a_drag_needs_a_press_of_its_own_client() {
     let mark = attacker.state.log.len();
     type_at_the_lock(&mut c, &mut locker, &mut [(&mut attacker, mark)], &PASSWORD);
     locker.unlock(&mut c);
+}
+
+/// An input method's keyboard grab, taken before the lock or asked
+/// for while locked, hears no key typed into the lock.
+#[test]
+fn an_input_method_hears_no_key_while_locked() {
+    let mut c = Compositor::start_fallback("attack-input-method");
+    let mut ime = TestClient::connect(&mut c);
+    let ime_seat: WlSeat = ime.bind(9);
+    let manager: ZwpInputMethodManagerV2 = ime.bind(1);
+    let input_method = manager.get_input_method(&ime_seat, &ime.qh, ());
+    let _grab = input_method.grab_keyboard(&ime.qh, ());
+    let mut app = TestClient::connect(&mut c);
+    let (_seat, _pointer, _keyboard) = app.seat();
+    app.window(&mut c, "app", 0x202020);
+    ime.roundtrip(&mut c).unwrap();
+    // Unlocked the grab hears keys.
+    c.state.tap(KEY_Z);
+    ime.roundtrip(&mut c).unwrap();
+    assert!(
+        ime.state.has(&format!("im-key {KEY_Z} pressed")),
+        "{:?}",
+        ime.state.log
+    );
+
+    let mark = ime.state.log.len();
+    let mut locker = Locker::lock(&mut c);
+    type_at_the_lock(&mut c, &mut locker, &mut [(&mut ime, mark)], &PASSWORD);
+    // A grab asked for while locked.
+    let _again = input_method.grab_keyboard(&ime.qh, ());
+    ime.roundtrip(&mut c).unwrap();
+    type_at_the_lock(&mut c, &mut locker, &mut [(&mut ime, mark)], &PASSWORD);
+    locker.unlock(&mut c);
+}
+
+impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        _: &ZwpInputMethodKeyboardGrabV2,
+        event: zwp_input_method_keyboard_grab_v2::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwp_input_method_keyboard_grab_v2::Event::Key { key, state: s, .. } = event {
+            let pressed =
+                s == WEnum::Value(wayland_client::protocol::wl_keyboard::KeyState::Pressed);
+            state.log.push(format!(
+                "im-key {key} {}",
+                if pressed { "pressed" } else { "released" }
+            ));
+        }
+    }
 }
