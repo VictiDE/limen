@@ -27,7 +27,7 @@ use smithay::{
 
 use super::{
     CaptureState, FrameInfo, FrameMeta, FrameState, JobTag, WlrFrame,
-    gpu::{Crop, CursorDraw, JobResult, Target, TargetError},
+    gpu::{Crop, JobResult, Target, TargetError},
 };
 use crate::{
     Limen,
@@ -247,7 +247,6 @@ pub fn serve(
     output_state: &OutputRenderState,
     info: &FrameInfo<'_>,
     serial: u64,
-    output_pointer: Option<[f64; 2]>,
 ) {
     let Some(last) = output_state.last_frame() else {
         return;
@@ -275,14 +274,11 @@ pub fn serve(
         let frame_with_damage = frame.with_damage;
         let size = (crop.width, crop.height);
         let full = size == last.size;
-        let cursor = if frame.overlay_cursor {
-            output_pointer.map(|position| CursorDraw {
-                position,
-                scale: info.scale as f32,
-            })
-        } else {
-            None
-        };
+        let cursor = info
+            .cursor
+            .as_ref()
+            .filter(|_| frame.overlay_cursor)
+            .map(|c| super::painted(c, &info.view, last.size).draw);
         // With damage: what changed since the client's last
         // `copy_with_damage`, inside the region, from its corner.
         let damage = if frame_with_damage {

@@ -93,6 +93,7 @@ use calloop::{
 };
 use limen_protocols::window_management::server::{
     limen_decoration_v1::LimenDecorationV1,
+    limen_gesture_binding_v1::LimenGestureBindingV1,
     limen_key_binding_v1::LimenKeyBindingV1,
     limen_layer_v1::{self, LimenLayerV1},
     limen_node_v1::LimenNodeV1,
@@ -122,7 +123,12 @@ use smithay::{
 
 use crate::{
     Limen,
-    input::{FocusTarget, keyboard::KeyBindingSpec, pointer::PointerBindingSpec},
+    input::{
+        FocusTarget,
+        gesture::{GestureBindingSpec, GestureKind, GestureTotals},
+        keyboard::KeyBindingSpec,
+        pointer::PointerBindingSpec,
+    },
     scene::{
         NodeId, Placement,
         transaction::{Applied, Transaction},
@@ -191,6 +197,7 @@ pub(crate) struct OutputReport {
     geometry: Rectangle<i32, Logical>,
     scale: f64,
     usable_area: Rectangle<i32, Logical>,
+    primary: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -274,6 +281,21 @@ pub(crate) struct PointerBinding {
     enabled: bool,
 }
 
+pub(crate) struct GestureBinding {
+    id: u64,
+    object: LimenGestureBindingV1,
+    kind: Option<GestureKind>,
+    fingers: u32,
+    modifiers: u32,
+    enabled: bool,
+}
+
+/// A group of nodes (`get_group`).
+pub(crate) struct GroupEntry {
+    id: NodeId,
+    node: LimenNodeV1,
+}
+
 /// An event that is not state: sent once, before the next `update_start`.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum OneShot {
@@ -291,6 +313,14 @@ pub(crate) enum OneShot {
     /// A pointer operation started, from this point.
     PointerOpStarted([f64; 2]),
     PointerOpRelease([f64; 2]),
+    /// A gesture binding took a gesture: the window under the pointer and
+    /// where the pointer was.
+    GestureBegin(u64, Option<NodeId>, [f64; 2]),
+    /// The gesture's totals since begin (merged: a newer one replaces one
+    /// not sent yet).
+    GestureUpdate(u64, GestureTotals),
+    /// Cancelled or not, and the velocity at the end.
+    GestureEnd(u64, bool, [f64; 2]),
 }
 
 /// What a client asked about its window; passed on to the window manager.
@@ -346,6 +376,10 @@ pub struct WmSession {
     layers: Vec<LayerEntry>,
     key_bindings: Vec<KeyBinding>,
     pointer_bindings: Vec<PointerBinding>,
+    gesture_bindings: Vec<GestureBinding>,
+    groups: Vec<GroupEntry>,
+    /// The keyboard layouts and the active one, as last told.
+    reported_layouts: Option<(Vec<String>, u32)>,
     one_shots: Vec<OneShot>,
     syncs: Vec<SyncRequest>,
     unresponsive_timer: Option<RegistrationToken>,
@@ -364,6 +398,14 @@ impl WmSession {
             .iter()
             .find(|e| &e.output == output && !e.closed)
             .map(|e| &e.object)
+    }
+
+    /// The output an output object stands for, by the object's id.
+    pub(crate) fn output_by_id(&self, id: u64) -> Option<smithay::output::Output> {
+        self.outputs
+            .iter()
+            .find(|e| e.id == id)
+            .map(|e| e.output.clone())
     }
 
     /// The window manager destroyed output object `id`.
@@ -532,6 +574,8 @@ impl GlobalDispatch<LimenWindowManagerV1, ()> for Limen {
         state.wm.next_session += 1;
         let manager = data_init.init(resource, ManagerData { session: id });
         tracing::info!(session = id, "a window manager bound");
+        // Kiosk placement hands over: its views of the newest window go.
+        state.kiosk_release_views();
         state.wm.session = Some(WmSession {
             id,
             manager,
@@ -551,6 +595,9 @@ impl GlobalDispatch<LimenWindowManagerV1, ()> for Limen {
             layers: Vec::new(),
             key_bindings: Vec::new(),
             pointer_bindings: Vec::new(),
+            gesture_bindings: Vec::new(),
+            groups: Vec::new(),
+            reported_layouts: None,
             one_shots: Vec::new(),
             syncs: Vec::new(),
             unresponsive_timer: None,
@@ -607,6 +654,18 @@ impl Dispatch<LimenWindowManagerV1, ManagerData> for Limen {
             }
             Request::GetShellSurface { id, surface } => {
                 state.wm_get_shell_surface(session, manager, id, surface, data_init);
+            }
+            Request::GetGroup { id } => {
+                if state.wm.current(session).is_none() {
+                    data_init.init(id, objects::ObjectData::new(0, NodeId(0)));
+                    return;
+                }
+                let group = state.scene.add_group();
+                let node = data_init.init(id, objects::ObjectData::new(session, group));
+                if let Some(s) = state.wm.current_mut(session) {
+                    s.groups.push(GroupEntry { id: group, node });
+                }
+                state.wm_push(session, crate::scene::transaction::Op::NodeCreated(group));
             }
             // Not while locked: ending the session
             // under the lock may hand the VT to the shell it was started
@@ -772,6 +831,12 @@ impl Limen {
                 node.props.direct = false;
                 node.props.position.release([0.0, 0.0], now);
             }
+        }
+        // Members of groups keep where they are drawn.
+        self.scene.remove_groups(now);
+        // A gesture a binding holds stays withheld until it ends.
+        if let Some(held) = &mut self.input.gesture {
+            held.binding = None;
         }
         let layers: Vec<NodeId> = self.scene.layers().map(|l| l.id).collect();
         for id in layers {
@@ -1121,6 +1186,51 @@ impl Limen {
             .unwrap_or_default()
     }
 
+    pub(crate) fn wm_enabled_gesture_bindings(&self) -> Vec<GestureBindingSpec> {
+        self.wm
+            .session
+            .as_ref()
+            .map(|s| {
+                s.gesture_bindings
+                    .iter()
+                    .filter(|b| b.enabled)
+                    .filter_map(|b| {
+                        Some(GestureBindingSpec {
+                            id: b.id,
+                            kind: b.kind?,
+                            fingers: b.fingers,
+                            modifiers: b.modifiers,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn wm_gesture_begin(&mut self, id: u64, window: Option<NodeId>, at: [f64; 2]) {
+        self.wm_queue(OneShot::GestureBegin(id, window, at));
+    }
+
+    /// Queues the gesture's totals, replacing totals of the same binding
+    /// that were not sent yet (nothing of it queued after them).
+    pub(crate) fn wm_gesture_update(&mut self, id: u64, totals: GestureTotals) {
+        let Some(session) = &mut self.wm.session else {
+            return;
+        };
+        let last = session.one_shots.iter_mut().rev().find(|e| {
+            matches!(e, OneShot::GestureBegin(b, ..) | OneShot::GestureUpdate(b, _) | OneShot::GestureEnd(b, ..) if *b == id)
+        });
+        if let Some(OneShot::GestureUpdate(_, queued)) = last {
+            *queued = totals;
+        } else {
+            session.one_shots.push(OneShot::GestureUpdate(id, totals));
+        }
+    }
+
+    pub(crate) fn wm_gesture_end(&mut self, id: u64, cancelled: bool, velocity: [f64; 2]) {
+        self.wm_queue(OneShot::GestureEnd(id, cancelled, velocity));
+    }
+
     pub(crate) fn wm_key_binding_pressed(&mut self, id: u64) {
         self.wm_queue(OneShot::KeyPressed(id));
     }
@@ -1174,6 +1284,7 @@ impl Limen {
         if !self.wm.socket_waiting.is_empty() {
             self.wm_socket_admit();
         }
+        self.gesture_after_unlock();
         let Some(session) = &self.wm.session else {
             return;
         };
@@ -1354,12 +1465,20 @@ impl Limen {
                     b.enabled = enabled;
                 }
             }
+            for (id, enabled) in applied.gesture_bindings {
+                if let Some(b) = session.gesture_bindings.iter_mut().find(|b| b.id == id) {
+                    b.enabled = enabled;
+                }
+            }
             for (id, position) in applied.direct_started {
                 session.one_shots.push(OneShot::DirectStarted(id, position));
             }
         }
         if let Some(active) = applied.pointer_op {
             self.set_pointer_op(active);
+        }
+        if let Some(index) = applied.keyboard_layout {
+            self.set_keyboard_layout(index);
         }
         if let Some(on) = applied.pointer_tracking
             && let Some(session) = &mut self.wm.session
@@ -1420,6 +1539,7 @@ impl Limen {
             geometry: crate::output::logical_area(output),
             scale: output.current_scale().fractional_scale(),
             usable_area: self.scene.usable_area_of(output),
+            primary: self.scene.primary_output() == Some(output),
         }
     }
 
@@ -1526,6 +1646,11 @@ impl Limen {
         {
             return true;
         }
+        if !session.seat_destroyed
+            && session.reported_layouts.as_ref() != Some(&self.keyboard_layouts())
+        {
+            return true;
+        }
         let windows = self.announceable_windows();
         for entry in session.windows.iter().filter(|w| !w.closed) {
             if !windows.contains(&entry.id) {
@@ -1586,6 +1711,7 @@ impl Limen {
             String,
             Option<CurrentNode>,
             Option<String>,
+            Option<(i32, u32, u32)>,
         );
         let window_reports: Vec<Announced> = windows
             .iter()
@@ -1597,9 +1723,11 @@ impl Limen {
                     node.identifier.clone(),
                     self.current_node(*id),
                     node.tag.clone(),
+                    window_credentials(&dh, node.wl_surface()),
                 )
             })
             .collect();
+        let layouts = self.keyboard_layouts();
         let focused = match self.input.wm_focus {
             FocusTarget::Window(id) => Some(id),
             _ => None,
@@ -1695,6 +1823,7 @@ impl Limen {
             else {
                 continue;
             };
+            let first = entry.reported.is_none();
             let old = entry.reported.clone().unwrap_or(OutputReport {
                 scale: -1.0,
                 ..OutputReport::default()
@@ -1710,6 +1839,9 @@ impl Limen {
             if old.usable_area != report.usable_area {
                 let u = report.usable_area;
                 object.usable_area(u.loc.x, u.loc.y, u.size.w, u.size.h);
+            }
+            if first || old.primary != report.primary {
+                object.primary(u32::from(report.primary));
             }
             entry.reported = Some(report.clone());
         }
@@ -1745,6 +1877,21 @@ impl Limen {
             .one_shots
             .retain(|e| !matches!(e, OneShot::PointerOpStarted(_)));
         if let Some(seat) = session.seat.as_ref().filter(|_| !seat_destroyed) {
+            if session.reported_layouts.as_ref() != Some(&layouts) {
+                let (names, active) = &layouts;
+                let names_changed = session
+                    .reported_layouts
+                    .as_ref()
+                    .is_none_or(|(old, _)| old != names);
+                if names_changed {
+                    seat.keyboard_layouts(names.len() as u32);
+                    for (index, name) in names.iter().enumerate() {
+                        seat.keyboard_layout_name(index as u32, name.clone());
+                    }
+                }
+                seat.keyboard_layout(*active);
+                session.reported_layouts = Some(layouts.clone());
+            }
             if pointer_changed {
                 seat.pointer_position(pointer[0], pointer[1]);
             }
@@ -1768,7 +1915,7 @@ impl Limen {
         session
             .windows
             .retain(|w| !w.closed || w.object.is_alive() || windows.contains(&w.id));
-        for (id, report, identifier, current, tag) in &window_reports {
+        for (id, report, identifier, current, tag, credentials) in &window_reports {
             if report.is_none() {
                 continue;
             }
@@ -1784,6 +1931,9 @@ impl Limen {
                 };
                 manager.window(&object);
                 object.identifier(identifier.clone());
+                if let Some((pid, uid, gid)) = credentials {
+                    object.pid(*pid, *uid, *gid);
+                }
                 if let Some(c) = current {
                     let [x, y] = c.position;
                     let [w, h] = c.size;
@@ -2025,9 +2175,42 @@ impl Limen {
                                 .iter()
                                 .find(|v| v.id == id)
                                 .and_then(|v| v.node.clone())
+                        })
+                        .or_else(|| {
+                            session
+                                .groups
+                                .iter()
+                                .find(|g| g.id == id)
+                                .map(|g| g.node.clone())
                         });
                     if let Some(node) = node {
                         node.direct_started(x, y);
+                    }
+                }
+                OneShot::GestureBegin(id, window, [x, y]) => {
+                    let window = window
+                        .and_then(|w| session.window(w))
+                        .filter(|w| !w.closed)
+                        .map(|w| w.object.clone());
+                    if let Some(b) = session.gesture_bindings.iter().find(|b| b.id == id) {
+                        b.object.begin(window.as_ref(), x, y);
+                    }
+                }
+                OneShot::GestureUpdate(id, t) => {
+                    if let Some(b) = session.gesture_bindings.iter().find(|b| b.id == id) {
+                        b.object.update(
+                            t.delta[0],
+                            t.delta[1],
+                            t.delta_unaccelerated[0],
+                            t.delta_unaccelerated[1],
+                            t.scale,
+                            t.rotation,
+                        );
+                    }
+                }
+                OneShot::GestureEnd(id, cancelled, [vx, vy]) => {
+                    if let Some(b) = session.gesture_bindings.iter().find(|b| b.id == id) {
+                        b.object.end(u32::from(cancelled), vx, vy);
                     }
                 }
                 OneShot::WindowRequest(id, request) => {
@@ -2094,6 +2277,18 @@ impl Limen {
             }
         }
     }
+}
+
+/// The credentials of the client that made a window, for
+/// `limen_window_v1.pid`: none for a client behind a security context (its
+/// peer is the sandbox's proxy) or one whose credentials cannot be read.
+fn window_credentials(dh: &DisplayHandle, surface: &WlSurface) -> Option<(i32, u32, u32)> {
+    let client = surface.client()?;
+    if crate::protocol::security::is_restricted(&client) {
+        return None;
+    }
+    let credentials = client.get_credentials(dh).ok()?;
+    (credentials.pid > 0).then_some((credentials.pid, credentials.uid, credentials.gid))
 }
 
 #[cfg(test)]

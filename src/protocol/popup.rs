@@ -40,6 +40,17 @@ use smithay::{
 use crate::Limen;
 
 impl Limen {
+    /// Where a window's content is drawn now, rounded as
+    /// [`crate::scene::ToplevelNode::geometry`] rounds it, its group
+    /// counted.
+    fn drawn_origin(
+        &self,
+        node: &crate::scene::ToplevelNode,
+    ) -> smithay::utils::Point<i32, smithay::utils::Logical> {
+        let ([x, y], _) = self.scene.drawn_box(&node.props, node.committed_size());
+        (x.round() as i32, y.round() as i32).into()
+    }
+
     /// Places a popup inside its constraint rectangle; see the module
     /// documentation.
     pub(crate) fn unconstrain_popup(&self, popup: &PopupSurface) {
@@ -72,8 +83,8 @@ impl Limen {
             .node_for_surface(&root)
             .and_then(|id| self.scene.node(id))
         {
-            let output = of_rect(crate::state::node_rect(node));
-            (self.scene.usable_area_of(&output), node.geometry().loc)
+            let output = of_rect(crate::state::node_rect(&self.scene, node));
+            (self.scene.usable_area_of(&output), self.drawn_origin(node))
         } else if let Some((window, decoration)) = self.scene.decoration_for_surface(&root) {
             // A decoration of the window manager (`get_popup`): the whole
             // output, from the decoration's origin.
@@ -83,14 +94,17 @@ impl Limen {
                 .iter()
                 .find(|d| d.id == decoration)
                 .map_or_else(Default::default, |d| d.offset);
-            let output = of_rect(crate::state::node_rect(node));
-            (area(&output), node.geometry().loc + offset)
+            let output = of_rect(crate::state::node_rect(&self.scene, node));
+            (area(&output), self.drawn_origin(node) + offset)
         } else if let Some(shell) = self
             .scene
             .shell_for_surface(&root)
             .and_then(|id| self.scene.shell(id))
         {
-            let [x, y] = shell.props.position.value();
+            let ([x, y], _) = self.scene.drawn_box(
+                &shell.props,
+                crate::scene::tree::surface_size(&shell.surface),
+            );
             let output = of_rect(crate::state::shell_rect(&self.scene, shell));
             (area(&output), (x.round() as i32, y.round() as i32).into())
         } else {

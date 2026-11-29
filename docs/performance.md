@@ -63,6 +63,24 @@ What the numbers say:
 - Two outputs: the one that did not change renders nothing (as before); the changing one repaints the cell.
 - Idle: nothing is rendered when nothing changed, as before (0 frames in a second left alone).
 
+## Glass with many captures
+
+`glass-frames-20` was the most expensive scene (hot spot 1 below). Looking at one of its frames (`LIMEN_DEBUG_GLASS`, a temporary print of the plan): every frame repaints the whole output (3.63 of 3.69 Mpx). The top window moves; the frames below share captures (frames 4 to 19 share the fourth, past `MAX_CAPTURES`), and a capture's copy area must be repainted, so the repaint spreads from frame to overlapping frame until it covers all of them. Of the 30 Mpx shaded per frame, about 10 went to captures (copies and ladders), 7 to glass, 9 to composing and 3.7 to the present pass. The glass shaded 0.33 Mpx per frame for twenty frames, although each frame's glass is under an opaque window but for a ring 12 pixels wide: it was not culled, for two reasons:
+
+- the cover of opaque surfaces was kept as disjoint rectangles, bounded to 64; twenty overlapping windows split it into more than that, and from then on lower windows' covers were dropped (less cover only draws more, so the bound is safe, but here it hid almost nothing);
+- what a quad or region draws is the bounding box of its visible pieces per repainted rectangle: for a ring, the whole frame.
+
+Changed (`material::plan_repaint`): the cover keeps the opaque rectangles themselves, overlapping (`Region::add_overlapping`; it is only subtracted from), so it holds one rectangle per window; and where the visible pieces are less than half their bounding box (up to eight pieces) they are drawn as pieces, a scissored draw each. Every frame stays equal to the full repaint (`LIMEN_VERIFY_DAMAGE`: `tests/perf/damage.rs` and the whole suite).
+
+RTX 4060, release, `LIMEN_BENCH_HZ=1000`, 300 frames, three alternating rounds against the tree before the change, on a host with a load average of about 22 and other GPU users:
+
+| Scene | GPU ms before | GPU ms after | GPU p90 before → after | CPU ms before → after | Draws | Mpx shaded |
+|---|---|---|---|---|---|---|
+| glass-frames-20 | 1.238 (1.238, 1.283, 1.235) | 1.000 (1.011, 0.999, 1.000) | 1.61 → 1.06 | 0.62–0.81 → 0.59–0.86 | 233 → 326 | 30.27 → 23.14 |
+| overview-12 | 0.260 | 0.259 | 0.27 → 0.27 | 0.14–0.18 → 0.13–0.18 | 50.5 → 63.6 | 5.34 → 5.31 |
+
+Tried and not kept: copying and blurring, for a capture shared by several regions, only their sample areas grown by the margin instead of their bounding box (exact, by the same margin argument): 30.27 → 29.63 Mpx, GPU within the noise (1.27 → 1.21 ms median), more passes and CPU (78 → 88 passes, 233 → 310 draws); the bounding box was not where the cost was. Not tried: a half-resolution start of the ladder's memory (it saves memory, not time: the full-resolution steps are already skipped when no σ needs them), and the spreading itself, which needs either a pyramid per capture (memory) or the backdrop of a capture composed into its base without touching the working image, so that a capture's copy area need not be repainted (see Remaining).
+
 ### After the correctness fixes (2026-11-29)
 
 Every frame now runs in GPU error scopes (`docs/gpu-errors.md`), every scissor goes through a clipping choke point, and the frame keeps a little more state (the previous frame's description, carried damage). Same method as above (RTX 4060, release, 1000 Hz, 300 frames, three alternating rounds, median of the runs' medians), before: `main` at `9cd3bb4`, after: branch of work at `d4921e7`:
@@ -93,11 +111,11 @@ Per output: the working image, `Rgba16Float` (8 bytes a pixel: 29.5 MB at 2560x1
 
 Ranked by what they cost in the scenes above:
 
-1. **Many overlapping glass regions changing together** (`glass-frames-20`: about 1.5 ms of GPU at 2560x1440). Each capture taken again is a full copy and ladder over its dirty regions' areas, and with several captures a frame the pyramid cannot be kept between frames (one set of textures per output). A pyramid per capture (memory: one more ladder each) or updates in place per capture would make these as cheap as the lone bar.
+1. **Many overlapping glass regions changing together** (`glass-frames-20`: 1.0 ms of GPU at 2560x1440 since then, 1.24 before). The repaint spreads through captures over every overlapping frame (see "Glass with many captures"), so the whole output is repainted each frame; each capture taken again is a copy and ladder over its dirty regions' areas, and with several captures a frame the pyramid cannot be kept between frames (one set of textures per output). A pyramid per capture (memory: one more ladder each), updates in place per capture, or composing a capture's backdrop straight into its base (so that its copy area need not be repainted, which is what spreads) would make these as cheap as the lone bar.
 2. **Full-screen client buffers** (`video-1440`): one composed pass and the present pass of the whole output; with shm, a copy and an upload of 14.7 MB a frame on the CPU (2 to 3 ms). dmabufs cost no copy; direct scan-out (`--drm-direct-scanout`) skips composition altogether once proven on a display.
 3. **The ladder's memory**: chain A's and B's full-resolution levels and the full-size scratch image are made even when every region's blur is large enough to start at half resolution (any σ from 2.83 px); starting the chains at mip 1 then would halve the ladder's memory. Sizing to the largest σ alone saves little (the coarse levels are small).
 4. **Per-frame CPU work of the plan**: with many quads and glass regions (`glass-frames-20`, `overview-12`) the repaint plan (the glass fixpoint, the top-down cover with rectangle subtraction per quad and rectangle) costs up to half a millisecond more than the full repaint's simple loop. The description, a few hash maps and vectors are still allocated every frame; the plan's lists are kept between frames.
-5. **Frame callbacks of hidden windows**: a window covered entirely by an opaque one still gets a frame callback every frame of its output; throttling those (as for hidden windows) would let clients idle.
+5. ~~Frame callbacks of hidden windows~~: done (`scene::occlusion`): a window that opaque surfaces cover everywhere gets frame callbacks about once a second, as a hidden one does; captures and views still get it frames.
 
 What would need a protocol or client change:
 

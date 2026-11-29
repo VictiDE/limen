@@ -40,6 +40,10 @@ pub enum Op {
     BeginDirect(NodeId),
     DirectPosition(NodeId, [f64; 2]),
     EndDirect(NodeId, [f64; 2]),
+    /// `limen_node_v1.set_group`: into a group, or out of it.
+    Group(NodeId, Option<NodeId>),
+    /// `limen_node_v1.set_output`: confined to an output, or not.
+    Confine(NodeId, Option<super::node::Confine>),
     ProposeSize(NodeId, [i32; 2]),
     States(NodeId, u32),
     DecorationMode(NodeId, u32),
@@ -50,6 +54,9 @@ pub enum Op {
     Focus(FocusTarget),
     KeyBindingEnabled(u64, bool),
     PointerBindingEnabled(u64, bool),
+    GestureBindingEnabled(u64, bool),
+    /// `limen_seat_v1.set_keyboard_layout`.
+    KeyboardLayout(u32),
     StartPointerOp,
     EndPointerOp,
     /// `limen_seat_v1.set_pointer_tracking`: whether the window under the
@@ -80,6 +87,8 @@ pub struct Applied {
     pub direct_started: Vec<(NodeId, [f64; 2])>,
     pub key_bindings: Vec<(u64, bool)>,
     pub pointer_bindings: Vec<(u64, bool)>,
+    pub gesture_bindings: Vec<(u64, bool)>,
+    pub keyboard_layout: Option<u32>,
     pub pointer_op: Option<bool>,
     pub pointer_tracking: Option<bool>,
 }
@@ -225,6 +234,12 @@ impl Limen {
                         props.position.release(velocity, now);
                     }
                 }
+                Op::Group(id, group) => self.scene.set_group(id, group),
+                Op::Confine(id, confine) => {
+                    if let Some(props) = self.scene.props_mut(id) {
+                        props.confine = confine;
+                    }
+                }
                 Op::ProposeSize(id, [w, h]) => {
                     if let Some(node) = self.scene.node_mut(id) {
                         let size = (w > 0 || h > 0).then(|| (w, h).into());
@@ -287,6 +302,10 @@ impl Limen {
                 Op::PointerBindingEnabled(id, enabled) => {
                     applied.pointer_bindings.push((id, enabled))
                 }
+                Op::GestureBindingEnabled(id, enabled) => {
+                    applied.gesture_bindings.push((id, enabled))
+                }
+                Op::KeyboardLayout(index) => applied.keyboard_layout = Some(index),
                 Op::StartPointerOp => applied.pointer_op = Some(true),
                 Op::EndPointerOp => applied.pointer_op = Some(false),
                 Op::PointerTracking(on) => applied.pointer_tracking = Some(on),

@@ -30,6 +30,7 @@ use limen_protocols::materials::client::{
 };
 use limen_protocols::window_management::client::{
     limen_decoration_v1::{self, LimenDecorationV1},
+    limen_gesture_binding_v1::{self, LimenGestureBindingV1},
     limen_key_binding_v1::{self, LimenKeyBindingV1},
     limen_layer_v1::{self, LimenLayerV1},
     limen_node_v1::{self, LimenNodeV1},
@@ -82,6 +83,8 @@ pub struct WmWindow {
     pub fullscreen_requests: Vec<Option<LimenOutputV1>>,
     /// The last `urgent`.
     pub urgent: Option<u32>,
+    /// `pid`: process, user and group id.
+    pub pid: Option<(i32, u32, u32)>,
     pub closed: bool,
     pub node: Option<LimenNodeV1>,
 }
@@ -96,6 +99,8 @@ pub struct WmOutput {
     pub geometry: Option<(i32, i32, i32, i32)>,
     pub usable_area: Option<(i32, i32, i32, i32)>,
     pub scale: Option<f64>,
+    /// The last `primary`.
+    pub primary: Option<u32>,
     /// `removed` came.
     pub removed: bool,
 }
@@ -137,6 +142,19 @@ pub struct WmPointerBinding {
     pub pressed_on: Option<(Option<LimenWindowV1>, f64, f64)>,
 }
 
+/// A gesture binding and what it heard.
+#[derive(Debug)]
+pub struct WmGestureBinding {
+    pub object: LimenGestureBindingV1,
+    /// Every `begin`: the window under the pointer, x, y.
+    pub begins: Vec<(Option<LimenWindowV1>, f64, f64)>,
+    /// Every `update`: dx, dy, dx and dy without acceleration, scale,
+    /// rotation.
+    pub updates: Vec<[f64; 6]>,
+    /// Every `end`: cancelled, velocity x and y.
+    pub ends: Vec<(u32, f64, f64)>,
+}
+
 /// The window manager's view of the world.
 pub struct WmState {
     pub registry: WlRegistry,
@@ -161,6 +179,11 @@ pub struct WmState {
     pub layers: Vec<WmLayer>,
     pub key_bindings: Vec<WmKeyBinding>,
     pub pointer_bindings: Vec<WmPointerBinding>,
+    pub gesture_bindings: Vec<WmGestureBinding>,
+    /// `keyboard_layouts`/`keyboard_layout_name`: the names, and the last
+    /// `keyboard_layout`.
+    pub keyboard_layouts: Vec<String>,
+    pub keyboard_layout: Option<u32>,
     /// Nodes that got `direct_started`, with the position.
     pub direct_started: Vec<(f64, f64)>,
     /// The last `pointer_op_motion` and `pointer_op_release` of a seat.
@@ -236,6 +259,9 @@ impl TestWm {
                 layers: Vec::new(),
                 key_bindings: Vec::new(),
                 pointer_bindings: Vec::new(),
+                gesture_bindings: Vec::new(),
+                keyboard_layouts: Vec::new(),
+                keyboard_layout: None,
                 direct_started: Vec::new(),
                 pointer_op_motion: None,
                 pointer_op_release: None,
@@ -633,6 +659,7 @@ impl Dispatch<LimenWindowManagerV1, ()> for WmState {
                     activation_requests: Vec::new(),
                     fullscreen_requests: Vec::new(),
                     urgent: None,
+                    pid: None,
                     closed: false,
                     node: None,
                 });
@@ -647,6 +674,7 @@ impl Dispatch<LimenWindowManagerV1, ()> for WmState {
                     geometry: None,
                     usable_area: None,
                     scale: None,
+                    primary: None,
                     removed: false,
                 });
             }
@@ -751,6 +779,7 @@ impl Dispatch<LimenWindowV1, ()> for WmState {
             Event::ActivationRequested { seat } => window.activation_requests.push(seat.is_some()),
             Event::FullscreenRequested { output } => window.fullscreen_requests.push(output),
             Event::Urgent { urgent } => window.urgent = Some(urgent),
+            Event::Pid { pid, uid, gid } => window.pid = Some((pid, uid, gid)),
             Event::Closed => window.closed = true,
             _ => {}
         }
@@ -792,6 +821,7 @@ impl Dispatch<LimenOutputV1, ()> for WmState {
                 height,
             } => output.usable_area = Some((x, y, width, height)),
             Event::Scale { scale } => output.scale = Some(scale),
+            Event::Primary { primary } => output.primary = Some(primary),
             Event::Removed => output.removed = true,
             _ => {}
         }
@@ -861,6 +891,9 @@ impl Dispatch<LimenSeatV1, ()> for WmState {
                 velocity_y,
             } => state.pointer_op_release = Some((velocity_x, velocity_y)),
             Event::PointerPosition { x, y } => state.pointer_position = Some((x, y)),
+            Event::KeyboardLayouts { .. } => state.keyboard_layouts.clear(),
+            Event::KeyboardLayoutName { name, .. } => state.keyboard_layouts.push(name),
+            Event::KeyboardLayout { index } => state.keyboard_layout = Some(index),
             _ => {}
         }
     }
@@ -910,6 +943,49 @@ impl Dispatch<LimenPointerBindingV1, Tag> for WmState {
                 binding.pressed_on = Some((window, x, y));
             }
             limen_pointer_binding_v1::Event::Released => binding.released += 1,
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<LimenGestureBindingV1, Tag> for WmState {
+    fn event(
+        state: &mut Self,
+        object: &LimenGestureBindingV1,
+        event: limen_gesture_binding_v1::Event,
+        _: &Tag,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        state.log.push(format!("gesture binding {event:?}"));
+        let Some(binding) = state
+            .gesture_bindings
+            .iter_mut()
+            .find(|b| &b.object == object)
+        else {
+            return;
+        };
+        match event {
+            limen_gesture_binding_v1::Event::Begin { window, x, y } => {
+                binding.begins.push((window, x, y))
+            }
+            limen_gesture_binding_v1::Event::Update {
+                dx,
+                dy,
+                dx_unaccelerated,
+                dy_unaccelerated,
+                scale,
+                rotation,
+            } => {
+                binding
+                    .updates
+                    .push([dx, dy, dx_unaccelerated, dy_unaccelerated, scale, rotation])
+            }
+            limen_gesture_binding_v1::Event::End {
+                cancelled,
+                velocity_x,
+                velocity_y,
+            } => binding.ends.push((cancelled, velocity_x, velocity_y)),
             _ => {}
         }
     }

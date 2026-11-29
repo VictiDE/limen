@@ -27,6 +27,7 @@ wgpu presents to window systems, not to KMS. limen therefore allocates the image
 | `clock.rs` | frame clock from page-flip timestamps (pure) |
 | `session.rs` | when an output may draw and commit: session, connector, power, flip in flight, failures (pure; one per output) |
 | `hotplug.rs` | connector readings compared, the per-connector plan: add, remove, replace, remodeset (pure) |
+| `handover.rs` | taking a pipe over in the mode another master left, and leaving the last frame at exit (pure) |
 | `input.rs` | libinput events into `InputEvent`, the backend's own keys, device settings |
 | `edid.rs` | make, model and serial number from a monitor's EDID |
 | `probe.rs` | `limen --drm-probe` |
@@ -139,7 +140,7 @@ Each output's frame clock learns its CRTC's real refresh interval from its flip 
 - A second pause or a second activation without the other between changes nothing (a flip in flight stays in flight).
 - A udev change of the card is read in an idle callback, after every other event of the same dispatch: on hardware the change comes together with the pause, which is then handled first. Several changes are read once; a resume reads the connectors itself.
 - Started before its VT is active (`session opened ... active=false`): the outputs are made but nothing is committed and no input device is opened; everything happens with the first activation.
-- Stopping: SIGINT, SIGTERM and SIGHUP stop the event loop; nothing in a paused session waits for a flip or the GPU, so limen exits at once.
+- Stopping: SIGINT, SIGTERM and SIGHUP stop the event loop (in kiosk mode they go to the kiosk program, and limen stops when it exits); nothing in a paused session waits for a flip or the GPU, so limen exits at once. What the monitors show then: see [Hand-over between compositors](#hand-over-between-compositors).
 - Hotplug: see [Hotplug](#hotplug).
 - Commit failures, per output: retried with a modeset and a fresh test, by a timer one refresh after the failure, doubling up to a second, for as long as commits fail (`pump::retry_delay`); a still desktop is not left with the old picture. After three in a row the pipe is turned off meanwhile (black, not the session's picture; it counts as covered for the lock). A rebuild of the buffers that fails keeps the old pipe. The other outputs go on.
 - Paused: what was on the screen or queued is held, not freed, until limen's first flip after the resume.
@@ -151,10 +152,20 @@ libinput through smithay (`LibinputInputBackend`, devices opened through the ses
 ### Hooks left open
 
 - VRR: `VRR_ENABLED` is set per output (settings, `wlr-output-management`, `--drm-vrr`) where the connector says `vrr_capable`; the frame clock does not schedule for it yet.
-- HDR: `render::Transfer` has only sRGB; PQ goes there, with `HDR_OUTPUT_METADATA` and `Colorspace` (already reset by every modeset).
-- Direct scan-out (`--drm-direct-scanout`) and the cursor plane (`--drm-cursor-plane`): written and tested against made-up property tables (`planes.rs`), off by default until the first-run check below passes. Overlay planes: not used. Without the cursor plane the cursor is the frame's last quad; moving it repaints where it was and is.
+- HDR: `render::Transfer` has only sRGB; PQ goes there, with `HDR_OUTPUT_METADATA` and `Colorspace` (already reset by every modeset). What it takes, and what the G40B can show: [color.md](color.md).
+- Direct scan-out (`--drm-direct-scanout`) and the cursor plane (`--drm-cursor-plane`): written and tested against made-up property tables (`planes.rs`), off by default until the first-run check below passes. Overlay planes: not used. Without the cursor plane the present pass lays the cursor over the frame; moving it re-presents where it was and is, without composing.
 - Mirroring, cloning, and mapping a touch screen to its own monitor: not done (see [Limits](#limits)).
-- The cursor is the frame's last quad (`src/cursor.rs`): the client's cursor surface or shape, from the xcursor theme (a built-in arrow without one); with `--drm-cursor-plane`, the same picture drawn into the cursor plane's image.
+- The cursor is laid over each frame by the present pass (`src/cursor.rs`, `render/frame.rs`): the client's cursor surface or shape, from the xcursor theme (a built-in arrow without one); with `--drm-cursor-plane`, the same picture drawn into the cursor plane's image.
+
+### Hand-over between compositors
+
+The login screen (`victi-greeter` in a kiosk-mode limen) hands the monitors to the session's limen and gets them back at logout. Until now limen's exit removed its framebuffers (`RMFB`), which turns their planes off: the monitor went dark (or showed the text console) until the next compositor's first modeset, and that modeset made the monitor resynchronize once more. `handover.rs`:
+
+- **Leaving the last frame** (`--drm-keep-frame-on-exit`, on by default with `--kiosk`, off with `--drm-blank-on-exit`): at exit, while limen is master, the framebuffer each primary plane shows is closed with `DRM_IOCTL_MODE_CLOSEFB` (Linux 6.9) instead of removed. The kernel keeps a closed framebuffer on its plane (and the GEM objects and memory behind it) until the next master's commit replaces it, and nothing turns the CRTC off, so the last frame stays on the screen past limen's exit. Every other framebuffer (the swapchain's other images, direct scan-out buffers, the cursor plane's) is removed as before, and so the cursor plane goes off. Where the kernel has no `CLOSEFB` (`ENOTTY`/`EINVAL`) the framebuffer is removed and limen logs that the monitor goes dark: the old behaviour. Not done while switched away (limen is not master; logind's VT switch already handed the screen over).
+- **Taking the pipe over** (always): at start limen reads, besides the properties, the mode each CRTC shows now (`DRM_IOCTL_MODE_GETCRTC`). When an output's CRTC already drives its connector (`CRTC_ID`), is active and shows a mode with exactly the timings limen chose (clock, sizes, sync and totals, flags; names, types and the rounded refresh rate aside), the first commit is a modeset request without `MODE_ID`, `ACTIVE` and the connector's `CRTC_ID` (`ModesetOptions::keep_mode`): only the plane (`FB_ID`, the rectangles, `IN_FENCE_FD`), the other planes and CRTCs turned off as in any modeset, the colour state reset where it is not already. With nothing that needs a modeset, the driver flips to limen's first frame without resynchronizing the monitor. It still carries `ALLOW_MODESET` (the driver decides; a property limen changes may need one, a colour reset for instance). If it is refused, the full modeset follows. Later modesets (a VT switch back, a new mode) are full ones; the CRTC's mode is recorded as limen's after each.
+- The two together: greeter on 1920x1080 at 240 Hz, session in the same mode: the greeter's last frame stays until the session's first frame replaces it, with no blank and no resynchronization. A session in another mode does one modeset, from the greeter's frame.
+
+Proven only against made-up property tables (`handover::tests`, `atomic::tests::a_kept_mode_touches_neither_mode_nor_routing`) and the ioctl number against the kernel's header (`kms::tests::closefb_is_the_kernels_ioctl`; `0xc00864d0` on the test machine's headers). Kernel 7.3.6 on the test machine has `CLOSEFB`; whether nvidia-drm keeps a closed framebuffer's memory scanned out after the process that imported it is gone is for the supervised run below.
 
 ## wgpu 30 and wgpu-hal facts this rests on
 
@@ -329,6 +340,20 @@ Neither direct scan-out nor the cursor plane has been on a display; late frames 
 
 Until all three pass, keep the two flags off in `victi-session`.
 
+## The next supervised run: a checklist
+
+For a person at the machine (as in the first run: from a free VT, niri on tty2, the binaries of the fixes work built with `cargo build --release`). Each step names what to collect.
+
+1. **Kiosk mode on DRM.** `limen --backend drm --kiosk -- stub-client --window kiosk=3060c0 --duration 20; echo $?` from a free VT. Check: the window fills the monitor without a window manager, the pointer moves over it, keys typed reach it (`key` lines in limen's stdout, which the stub client shares), and after 20 s limen exits with status 0 and the console comes back. Again with `sh -c 'trap "exit 42" TERM; stub-client --window kiosk=3060c0'` and `pkill -TERM -x limen` from ssh: status 42. Then the greeter: `limen --backend drm --kiosk -- victi-greeter …` (its README's wrapper), a login, a logout.
+2. **Keeping the last frame.** With step 1's first command: when limen exits the console must *not* come back at once; the window's colour stays (`the last frame stays on the monitor (CLOSEFB)` in the log) until logind switches the VT to text mode — note what shows and for how long. Then `--drm-blank-on-exit`: dark at once, as before. A `DRM_IOCTL_MODE_CLOSEFB` warning means the kernel or nvidia-drm refuses it: report the errno.
+3. **Taking the pipe over.** Run step 1 twice in a row from one shell: `limen … --kiosk -- stub-client … --duration 5; limen --backend drm --fallback-placement & sleep 10; kill %1`. The second limen must log `the monitor shows this mode already: taking the pipe over without a modeset` and `taking the pipe over`, and the monitor must not resynchronize (no black flash, no "HDMI" OSD) between the first limen's last frame and the second's first. Then with `--drm-mode 1920x1080@60` for the second: one modeset, from the first's frame. A refusal (`taking the pipe over was refused`) followed by a modeset is acceptable; report the request line.
+4. **Greeter to session and back** (with greetd and the VictiDE session): the login screen's frame stays until the session's bar appears; at logout the session's frame stays until the login screen's. Note anything else that shows (the console, black) and for how long.
+5. **Late frame scheduling** (unproven since the work branch): as in [First run of direct scan-out, the cursor plane and late frames](#first-run-of-direct-scan-out-the-cursor-plane-and-late-frames), step 1.
+6. **VT switching with the new input handling**: Ctrl+Alt+F2 to niri and back, five times, once during a window drag; keys and pointer must work after each return (`NO INPUT DEVICE` must not appear), no stuck modifiers.
+7. **Start on an inactive VT**: start limen with `sleep 3; limen …` and switch away within the 3 s; switch back: the outputs come up and input works (`session opened ... active=false`, then a full modeset on activation).
+8. **Direct scan-out** and 9. **the cursor plane**: steps 3 and 2 of the section above, now with the cursor drawn by the present pass (the screen's cursor is no longer composed into the frame; with the cursor plane it is not drawn at all into the frame).
+10. **Touchpad gestures** (if a touchpad is attached): metator with a gesture binding, or `limen debug NAME state` while swiping: `gesture` shows the held binding; libinput's unaccelerated deltas reach `update`.
+
 ## Checklist for the next supervised run (correctness fixes, 2026-11-29)
 
 The correctness fixes on the DRM side are proven only with the fake display of `backend/drm/pump.rs`, property tables (`atomic::tests`), the swapchain's states and, for the sync-file signal time and the cursor modifier, the RTX 4060 without a display. On a display, from a text console, `RUST_LOG=limen::backend::drm=debug,limen=info`, the debug socket's `state` at hand:
@@ -348,7 +373,8 @@ The correctness fixes on the DRM side are proven only with the fake display of `
 ```
 limen --backend drm [--drm-connector HDMI-A-1] [--drm-mode 1920x1080@60] [--drm-format auto|8bit|...] \
       [--drm-allocator vulkan|gbm] [--drm-no-fence] [--drm-vrr] [--drm-draw-at-once] \
-      [--drm-direct-scanout] [--drm-cursor-plane] [--no-tap] [--natural-scroll]
+      [--drm-direct-scanout] [--drm-cursor-plane] [--drm-keep-frame-on-exit | --drm-blank-on-exit] \
+      [--no-tap] [--natural-scroll] [--kiosk -- COMMAND...]
 ```
 
 from a console login, with the usual `--socket`, `--wm-socket` and `--fallback-placement`. `victi-session`'s launcher passes `--backend drm`. Without `--drm-connector` every connected monitor is driven; per-monitor settings go in `limen.toml` `[[output]]` entries (matched by connector name or EDID identity) or come from `wlr-output-management` tools.

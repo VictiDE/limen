@@ -86,3 +86,6 @@ wayland-protocols = { version = "0.32.13", features = ["client", "staging", "uns
 [target.'cfg(not(windows))'.dependencies]
 xcursor = "0.3"
 victi-config = { path = "../victi-config" }
+# Whether limen.toml writes a keyboard layout at all (else localed's is
+# used); the version victi-config already brings.
+toml = "0.9"

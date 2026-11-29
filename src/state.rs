@@ -129,6 +129,9 @@ pub struct Options {
     pub allow_any_lock_client: bool,
     /// The client protocols: output scale, cursor.
     pub clients: crate::protocol::clients::ClientOptions,
+    /// Kiosk placement (`--kiosk`, see `crate::kiosk`): every toplevel
+    /// full-screen, without a window manager.
+    pub kiosk: bool,
 }
 
 impl Default for Options {
@@ -156,6 +159,7 @@ impl Default for Options {
             launcher_fd: None,
             allow_any_lock_client: false,
             clients: Default::default(),
+            kiosk: false,
         }
     }
 }
@@ -266,6 +270,11 @@ pub struct Limen {
     pub idle: Idle,
     pub input: InputState,
     pub fallback_placement: bool,
+    /// Kiosk placement (`crate::kiosk`).
+    pub kiosk: bool,
+    pub(crate) kiosk_placement: crate::kiosk::KioskPlacement,
+    /// The kiosk's program, once started.
+    pub(crate) kiosk_child: Option<crate::kiosk::KioskChild>,
     pub materials: MaterialsState,
     pub dmabuf_state: DmabufState,
     /// The dmabuf and explicit-sync globals; empty when the GPU cannot
@@ -552,7 +561,10 @@ impl Limen {
             session_lock,
             idle,
             input: InputState::default(),
-            fallback_placement: options.fallback_placement,
+            fallback_placement: options.fallback_placement || options.kiosk,
+            kiosk: options.kiosk,
+            kiosk_placement: Default::default(),
+            kiosk_child: None,
             scene: Scene::new(),
             outputs: Default::default(),
             renderer,
@@ -569,6 +581,11 @@ impl Limen {
             state.watch_paused(token, paused);
         }
         state.create_dmabuf_globals(options.explicit_sync);
+        // The system's keymap without a settings file (with one, applying
+        // the file loads it).
+        if options.clients.config.dir.is_none() {
+            state.apply_keymap(&crate::config::LimenConfig::default());
+        }
         if let Some(fd) = options.launcher_fd {
             // SAFETY: the caller hands limen this descriptor (`--launcher-fd`,
             // or a test's socket pair end) and does not use it again.
@@ -580,7 +597,8 @@ impl Limen {
             let shared = crate::config::load_shared(&dir);
             state.apply_shared_config(&shared);
             state.watch_shared_config(&dir);
-            let config = crate::config::load(&dir);
+            let (config, extras) = crate::config::load_with_extras(&dir);
+            state.outputs.primary_entry = extras.primary;
             state.apply_config_at_start(&config);
             state.watch_config(dir);
         }
@@ -691,6 +709,10 @@ impl Limen {
         if !self.fallback_placement || self.wm.is_bound() {
             return;
         }
+        if self.kiosk {
+            self.kiosk_arrange();
+            return;
+        }
         for (id, geometry) in placement::arrange(&self.scene) {
             self.set_window_geometry(id, geometry);
         }
@@ -746,11 +768,12 @@ impl Limen {
         let view = self.frame_view(output);
         let reach = frame_reach(output, &view);
         self.scene.sample_time = (sample > now).then_some(sample);
-        let mut surfaces: Vec<SceneSurface> = self
-            .scene
-            .visible_surfaces()
+        let everything = self.scene.visible_surfaces();
+        // Windows nothing of is seen get frame callbacks as hidden ones do.
+        let occluded = crate::scene::occlusion::occluded_windows(&everything);
+        let mut surfaces: Vec<SceneSurface> = everything
             .into_iter()
-            .filter(|s| crate::output::overlap(s.dst, reach) > 0.0)
+            .filter(|s| crate::output::overlap(s.drawn(), reach) > 0.0)
             .collect();
         let nodes = self.frame_log.is_some().then(|| self.scene.node_boxes());
         self.scene.sample_time = None;
@@ -765,7 +788,10 @@ impl Limen {
 
         let mut feedback = OutputPresentationFeedback::new(output);
         for node in self.scene.toplevels().filter(|n| n.is_visible()) {
-            let primary = self.scene.output_for_rect(node_rect(node)).cloned();
+            let primary = self
+                .scene
+                .output_for_rect(node_rect(&self.scene, node))
+                .cloned();
             node.window.take_presentation_feedback(
                 &mut feedback,
                 |_, _| primary.clone(),
@@ -775,6 +801,24 @@ impl Limen {
 
         let capture_policy = self.capture_policy();
         let capture_windows = self.capture_windows_for(output);
+        // The screen's cursor as captures paint it (also where the screen
+        // does not draw it), when a capture is waiting.
+        let (capture_cursor, window_cursors) = if self.capture.is_waiting() {
+            let pointer = self.input.pointer;
+            let cursor = self
+                .cursor_draw(pointer, scale)
+                .filter(|c| crate::output::overlap(c.dst, reach) > 0.0);
+            let windows: Vec<(NodeId, crate::cursor::CursorDraw)> = capture_windows
+                .iter()
+                .filter_map(|(node, scale)| {
+                    let local = crate::capture::window_cursor_local(&self.scene, *node, pointer)?;
+                    Some((*node, self.cursor_draw(local, *scale)?))
+                })
+                .collect();
+            (cursor, windows)
+        } else {
+            (None, Vec::new())
+        };
         // A lost device draws nothing (`crate::gpu_loss`): the frame goes
         // on without drawing, for its frame callbacks.
         let lost = self.renderer.gpu.is_lost();
@@ -904,6 +948,9 @@ impl Limen {
                         background,
                         policy: capture_policy,
                         windows: &capture_windows,
+                        view,
+                        cursor: capture_cursor,
+                        window_cursors: &window_cursors,
                     },
                 );
             }
@@ -984,18 +1031,21 @@ impl Limen {
 
         // Frame callbacks, from the output that shows most of a surface:
         // visible windows every frame of it, hidden ones (not mapped or not
-        // placed yet, or behind the lock) at most about once a second,
+        // placed yet, behind the lock, or covered by opaque surfaces
+        // everywhere, `scene::occlusion`) at most about once a second,
         // unless a capture or a view (`limen_view_v1`) shows them (not while
         // locked: a window's capture is black then).
         let throttle = Some(Duration::from_millis(995));
         let primary_output = self.scene.primary_output().cloned();
         for node in self.scene.toplevels() {
-            let shown = (node.is_visible()
-                || self.capture.is_captured(node.id)
-                || self.scene.has_visible_view(node.id))
-                && !locked;
+            let seen = node.is_visible() && !occluded.contains(&node.id);
+            let shown =
+                (seen || self.capture.is_captured(node.id) || self.scene.has_visible_view(node.id))
+                    && !locked;
             let on = if node.is_visible() {
-                self.scene.output_for_rect(node_rect(node)).cloned()
+                self.scene
+                    .output_for_rect(node_rect(&self.scene, node))
+                    .cloned()
             } else {
                 // Captured or viewed only: the primary output's frames.
                 primary_output.clone()
@@ -1020,7 +1070,10 @@ impl Limen {
                 .map(|l| (l.surface.wl_surface().clone(), Some(l.output.clone()))),
         );
         others.extend(self.scene.toplevels().flat_map(|n| {
-            let on = self.scene.output_for_rect(node_rect(n)).cloned();
+            let on = self
+                .scene
+                .output_for_rect(node_rect(&self.scene, n))
+                .cloned();
             n.decorations
                 .iter()
                 .map(move |d| (d.surface.clone(), on.clone()))
@@ -1181,17 +1234,16 @@ fn frame_reach(output: &Output, view: &FrameView) -> Rectangle<i32, Logical> {
 }
 
 /// A window's box as drawn now, for choosing its output.
-pub(crate) fn node_rect(node: &crate::scene::ToplevelNode) -> [f64; 4] {
-    let (position, size) = node.props.current_box(node.committed_size());
+pub(crate) fn node_rect(scene: &Scene, node: &crate::scene::ToplevelNode) -> [f64; 4] {
+    let (position, size) = scene.drawn_box(&node.props, node.committed_size());
     let scale = node.props.scale.value()[0];
     [position[0], position[1], size[0] * scale, size[1] * scale]
 }
 
 /// A shell surface's box as drawn now.
 pub(crate) fn shell_rect(scene: &Scene, shell: &crate::scene::node::ShellNode) -> [f64; 4] {
-    let _ = scene;
     let content = crate::scene::tree::surface_size(&shell.surface);
-    let (position, size) = shell.props.current_box(content);
+    let (position, size) = scene.drawn_box(&shell.props, content);
     let scale = shell.props.scale.value()[0];
     [position[0], position[1], size[0] * scale, size[1] * scale]
 }

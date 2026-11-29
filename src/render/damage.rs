@@ -220,6 +220,21 @@ impl Region {
         }
     }
 
+    /// Adds `r` as one rectangle that may overlap others (unless one holds
+    /// it already; ones it holds go), so that a region built of many
+    /// overlapping rectangles does not split into ever more pieces. For
+    /// regions that are only subtracted from and subtracted
+    /// ([`Self::subtract_from`], [`Self::subtract`], [`Self::covers`]),
+    /// which overlapping rectangles do not change; [`Self::area`] counts
+    /// overlaps twice.
+    pub fn add_overlapping(&mut self, r: Rect) {
+        if r.is_empty() || self.rects.iter().any(|e| e.contains(&r)) {
+            return;
+        }
+        self.rects.retain(|e| !r.contains(e));
+        self.rects.push(r);
+    }
+
     /// Adds `r` and nothing more, however many rectangles that takes (for
     /// what must not grow: where opaque surfaces hide what is below).
     pub fn add_exact(&mut self, r: Rect) {

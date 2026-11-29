@@ -159,6 +159,8 @@ pub struct KmsState {
     pub connectors: Vec<ConnectorInfo>,
     pub crtcs: Vec<crtc::Handle>,
     pub planes: Vec<PlaneInfo>,
+    /// The mode each CRTC shows now (another master's, the firmware's).
+    pub crtc_modes: Vec<(crtc::Handle, Option<control::Mode>)>,
 }
 
 fn raw<H: ResourceHandle>(h: H) -> ObjectId {
@@ -189,8 +191,10 @@ pub fn read_state(card: &Card, probe: bool) -> anyhow::Result<KmsState> {
         }
     };
 
+    let mut crtc_modes = Vec::new();
     for &c in res.crtcs() {
         read_props(&mut props, raw(c), card.get_properties(c)?);
+        crtc_modes.push((c, card.get_crtc(c).ok().and_then(|info| info.mode())));
     }
     let mut connectors = Vec::new();
     for &handle in res.connectors() {
@@ -275,6 +279,7 @@ pub fn read_state(card: &Card, probe: bool) -> anyhow::Result<KmsState> {
         connectors,
         crtcs: res.crtcs().to_vec(),
         planes: plane_infos,
+        crtc_modes,
     })
 }
 
@@ -492,6 +497,41 @@ pub fn remove_framebuffer(card: &Card, fb: Framebuffer) {
     }
 }
 
+/// `DRM_IOCTL_MODE_CLOSEFB` (Linux 6.9): the framebuffer's handle goes, but
+/// a plane showing it keeps it until the next commit replaces it.
+const DRM_IOCTL_MODE_CLOSEFB: libc::c_ulong = 0xC008_64D0;
+
+/// Closes a framebuffer, leaving it on the plane that shows it
+/// (`handover`). `Err` where the kernel has no `CLOSEFB`; the caller
+/// removes it then.
+pub fn close_framebuffer(card: &Card, fb: &Framebuffer) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    #[repr(C)]
+    struct DrmModeClosefb {
+        fb_id: u32,
+        pad: u32,
+    }
+    let mut arg = DrmModeClosefb {
+        fb_id: object_id(fb.fb),
+        pad: 0,
+    };
+    // SAFETY: the ioctl takes a pointer to this struct, which outlives it.
+    let r = unsafe {
+        libc::ioctl(
+            card.as_fd().as_raw_fd(),
+            DRM_IOCTL_MODE_CLOSEFB as _,
+            &mut arg as *mut DrmModeClosefb,
+        )
+    };
+    if r != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if let Some(h) = fb.imported {
+        let _ = card.close_buffer(h);
+    }
+    Ok(())
+}
+
 /// Makes an atomic commit.
 pub fn commit(card: &Card, request: &AtomicRequest, flags: AtomicCommitFlags) -> io::Result<()> {
     let mut req = AtomicModeReq::new();
@@ -525,6 +565,14 @@ pub fn destroy_blob(card: &Card, blob: u64) {
 mod tests {
     use super::*;
 
+    /// `DRM_IOWR(0xD0, struct drm_mode_closefb)`: read and write, 8 bytes,
+    /// type 'd'.
+    #[test]
+    fn closefb_is_the_kernels_ioctl() {
+        let iowr: libc::c_ulong = (3 << 30) | (8 << 16) | ((b'd' as libc::c_ulong) << 8) | 0xD0;
+        assert_eq!(DRM_IOCTL_MODE_CLOSEFB, iowr);
+    }
+
     fn h<T: From<control::RawResourceHandle>>(id: u32) -> T {
         control::from_u32(id).unwrap()
     }
@@ -552,6 +600,7 @@ mod tests {
                 plane(32, PlaneType::Primary, &[41], Some(41)),
                 plane(33, PlaneType::Primary, &[40, 41], Some(40)),
             ],
+            crtc_modes: Vec::new(),
         }
     }
 

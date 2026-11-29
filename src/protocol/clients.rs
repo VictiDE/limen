@@ -67,6 +67,13 @@ pub struct ClientProtocols {
     /// `--scale`: every output's scale when pinned.
     pub default_scale: f64,
     pub config_watch: Option<crate::config::ConfigWatch>,
+    /// Where `limen.toml` is, and where the system's keyboard settings
+    /// are read from (`crate::config::keymap`).
+    pub config_dir: Option<std::path::PathBuf>,
+    pub system_root: Option<std::path::PathBuf>,
+    /// Where the keymap in use came from: `limen.toml`, `localed` or
+    /// `default`.
+    pub keymap_source: &'static str,
     /// `victi.toml`'s watcher.
     pub shared_watch: Option<crate::config::ConfigWatch>,
     /// The shared `[appearance]` last applied.
@@ -136,6 +143,9 @@ impl ClientProtocols {
             config_pinned: options.config.pinned,
             default_scale: options.scale,
             config_watch: None,
+            config_dir: options.config.dir.clone(),
+            system_root: options.config.system_root.clone(),
+            keymap_source: "default",
             shared_watch: None,
             appearance: Default::default(),
             motion: Default::default(),
@@ -201,7 +211,18 @@ impl Limen {
         if !self.clients.cursor.draw {
             return Vec::new();
         }
-        let pointer = self.input.pointer;
+        self.cursor_draw(self.input.pointer, scale)
+            .filter(|c| crate::output::overlap(c.dst, area) > 0.0)
+            .into_iter()
+            .collect()
+    }
+
+    /// The cursor as the screen shows it with the pointer at `pointer`
+    /// (global logical coordinates, or a captured window's own) on an
+    /// output of `scale`: the client's cursor surface (its hotspot at the
+    /// pointer), a theme shape, or nothing when hidden. Used by the frames
+    /// and by captures, which paint the same picture.
+    pub(crate) fn cursor_draw(&mut self, pointer: [f64; 2], scale: f64) -> Option<CursorDraw> {
         // While locked a cursor surface is drawn only if it is the lock
         // client's (the one with pointer focus), never a session client's:
         // the default arrow instead.
@@ -216,19 +237,16 @@ impl Limen {
                     .is_some_and(|f| f.id().same_client_as(&surface.id()))
         });
         if let Some((surface, origin)) = surface.filter(|_| allowed) {
-            surfaces.extend(
-                plain_surface_tree(&surface, origin, Owner::Cursor)
-                    .into_iter()
-                    .filter(meets),
-            );
-            return Vec::new();
+            // A buffer the GPU cannot take: the default arrow.
+            if let Some(draw) =
+                crate::render::frame::import_cursor_surface(&self.renderer, &surface, origin)
+            {
+                return Some(draw);
+            }
         }
         self.clients
             .cursor
             .draw_named(&self.renderer, pointer, scale)
-            .filter(|c| crate::output::overlap(c.dst, area) > 0.0)
-            .into_iter()
-            .collect()
     }
 
     /// After a frame of `output`: answers the frame callbacks of what is

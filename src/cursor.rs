@@ -2,10 +2,13 @@
 //! a hotspot, a named shape through `wp_cursor_shape_v1`, or nothing), the
 //! xcursor theme that named shapes come from, and the quad the frame draws.
 //!
-//! The cursor is drawn by the renderer as the last quad of a frame, over
-//! everything (the DRM backend has no cursor plane yet). The headless
-//! backend draws it only when asked (`Options::draw_cursor`), so that
-//! pictures of tests that move the pointer stay as they were.
+//! The cursor is laid over each frame by the present pass, over everything
+//! and not composed into the working image (`render::frame`), so captures
+//! take the frame with it or without it; with `--drm-cursor-plane` it is
+//! on the CRTC's cursor plane instead. The headless backend draws it only
+//! when asked (`Options::draw_cursor`), so that pictures of tests that move
+//! the pointer stay as they were. Captures draw the same picture whether
+//! the screen does or not (`crate::capture`).
 //!
 //! - **Theme.** `XCURSOR_THEME` and `XCURSOR_SIZE` (else the settings'
 //!   `[cursor]`, else `default` at 24), loaded with the `xcursor` crate from
@@ -44,6 +47,9 @@ pub struct CursorDraw {
     pub dst: [f64; 4],
     /// Identifies the image, for damage.
     pub contents: ImportedFrom,
+    /// Which texture coordinates the corners show (a client surface's
+    /// viewport and buffer transform; all of a theme image).
+    pub uv: crate::render::passes::compose::UvMap,
 }
 
 /// One decoded cursor image (premultiplied BGRA, as xcursor files store it).
@@ -170,6 +176,19 @@ impl CursorState {
         uploaded
     }
 
+    /// The theme's image for `icon` at `scale`, and how much it is
+    /// magnified on screen (logical pixels per image pixel).
+    pub fn named_image(
+        &mut self,
+        renderer: &Renderer,
+        icon: CursorIcon,
+        scale: f64,
+    ) -> (CursorImage, f64) {
+        let uploaded = self.named(renderer, icon, scale);
+        let factor = f64::from(self.size) / f64::from(uploaded.image.nominal.max(1));
+        (uploaded.image.clone(), factor)
+    }
+
     /// The named cursor's quad at the pointer, `None` for a client surface
     /// (drawn as a surface, see [`CursorState::surface`]) or a hidden cursor.
     pub fn draw_named(
@@ -206,6 +225,7 @@ impl CursorState {
                 buffer: ObjectId::null(),
                 commit: CommitCounter::from(uploaded.id),
             },
+            uv: crate::render::passes::compose::UvMap::rect([0.0, 0.0, 1.0, 1.0]),
         })
     }
 

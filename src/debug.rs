@@ -364,6 +364,67 @@ impl Limen {
                 });
                 Ok(json!({}))
             }
+            ["gesture", kind, phase, rest @ ..] => {
+                use crate::protocol::pointer_ext::Gesture;
+                let cancelled = match rest {
+                    [] => false,
+                    ["cancel"] => true,
+                    _ if *phase != "end" => false,
+                    _ => anyhow::bail!("usage: gesture KIND end [cancel]"),
+                };
+                let fingers = |rest: &[&str]| -> anyhow::Result<u32> {
+                    match rest {
+                        [n] => n.parse().context("the finger count is not a number"),
+                        _ => anyhow::bail!("usage: gesture KIND begin FINGERS"),
+                    }
+                };
+                let gesture = match (*kind, *phase, rest) {
+                    ("swipe", "begin", rest) => Gesture::SwipeBegin {
+                        fingers: fingers(rest)?,
+                    },
+                    ("swipe", "update", [dx, dy]) => {
+                        let (dx, dy) = (number(dx)?, number(dy)?);
+                        Gesture::SwipeUpdate {
+                            dx,
+                            dy,
+                            dx_unaccel: dx,
+                            dy_unaccel: dy,
+                        }
+                    }
+                    ("swipe", "end", _) => Gesture::SwipeEnd { cancelled },
+                    ("pinch", "begin", rest) => Gesture::PinchBegin {
+                        fingers: fingers(rest)?,
+                    },
+                    ("pinch", "update", [dx, dy, scale, rotation]) => {
+                        let (dx, dy) = (number(dx)?, number(dy)?);
+                        Gesture::PinchUpdate {
+                            dx,
+                            dy,
+                            dx_unaccel: dx,
+                            dy_unaccel: dy,
+                            scale: number(scale)?,
+                            rotation: number(rotation)?,
+                        }
+                    }
+                    ("pinch", "end", _) => Gesture::PinchEnd { cancelled },
+                    ("hold", "begin", rest) => Gesture::HoldBegin {
+                        fingers: fingers(rest)?,
+                    },
+                    ("hold", "end", _) => Gesture::HoldEnd { cancelled },
+                    _ => anyhow::bail!(
+                        "usage: gesture swipe|pinch|hold begin FINGERS | \
+                         gesture swipe update DX DY | gesture pinch update DX DY SCALE ROTATION | \
+                         gesture swipe|pinch|hold end [cancel]"
+                    ),
+                };
+                self.inject(InputEvent::Gesture(gesture));
+                Ok(json!({}))
+            }
+            ["layout", index] => {
+                let index = index.parse().context("the layout is not a number")?;
+                self.set_keyboard_layout(index);
+                Ok(json!({}))
+            }
             ["record-frames"] => {
                 self.record_lock_frames();
                 Ok(json!({}))
@@ -394,7 +455,7 @@ impl Limen {
                 "unknown request {line:?} (state, screenshot PATH [OUTPUT], \
                  screenshot-layout PATH [SCALE], dump DIR, \
                  key CODE press|release, pointer X Y, button CODE press|release, \
-                 motion DX DY, scroll DX DY, axis ..., \
+                 motion DX DY, scroll DX DY, axis ..., gesture KIND PHASE ..., layout N, \
                  output-add SPEC, output-remove NAME, output-set NAME SPEC, \
                  record-frames, recorded-frames DIR)"
             ),
@@ -422,7 +483,7 @@ impl Limen {
             .toplevels()
             .map(|node| {
                 let content = node.committed_size();
-                let (position, size) = node.props.current_box(content);
+                let (position, size) = self.scene.drawn_box(&node.props, content);
                 json!({
                     "id": node.id.0,
                     "identifier": node.identifier,
@@ -475,7 +536,7 @@ impl Limen {
             .views()
             .map(|view| {
                 let content = self.scene.content_size(view.id);
-                let (position, size) = view.props.current_box(content);
+                let (position, size) = self.scene.drawn_box(&view.props, content);
                 json!({
                     "id": view.id.0,
                     "window": view.window.0,
@@ -491,7 +552,7 @@ impl Limen {
             .shells()
             .map(|shell| {
                 let content = surface_size(&shell.surface);
-                let (position, size) = shell.props.current_box(content);
+                let (position, size) = self.scene.drawn_box(&shell.props, content);
                 json!({
                     "id": shell.id.0,
                     "visible": shell.is_visible(),
@@ -560,6 +621,15 @@ impl Limen {
                 "focus": wm_focus,
             },
             "pointer": self.input.pointer,
+            "keyboard": {
+                "layouts": self.keyboard_layouts().0,
+                "active": self.keyboard_layouts().1,
+                "keymap_source": self.clients.keymap_source,
+            },
+            "gesture": self.input.gesture.as_ref().map(|g| json!({
+                "binding": g.binding,
+                "kind": g.kind as u32,
+            })),
             "cursor": self.clients.cursor.describe(),
             "bells": self.clients.shell.bells,
             "xwayland": self.clients.xwayland.as_ref().map(|s| json!({

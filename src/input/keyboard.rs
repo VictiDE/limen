@@ -250,6 +250,46 @@ thread_local! {
     );
 }
 
+impl Limen {
+    /// Reads the keymap's layout names again (after a new keymap).
+    pub fn refresh_keyboard_layouts(&mut self) {
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        let names = keyboard.with_xkb_state(self, |context| {
+            let xkb = context.xkb().lock().unwrap();
+            xkb.layouts()
+                .map(|l| xkb.layout_name(l).to_string())
+                .collect::<Vec<_>>()
+        });
+        self.input.layout_names = names;
+    }
+
+    /// The keymap's layouts and the active one (`limen_seat_v1`'s
+    /// `keyboard_layouts`, the debug state).
+    pub fn keyboard_layouts(&self) -> (Vec<String>, u32) {
+        let active = self
+            .seat
+            .get_keyboard()
+            .map(|k| k.modifier_state().serialized.layout_effective)
+            .unwrap_or(0);
+        (self.input.layout_names.clone(), active)
+    }
+
+    /// Makes layout `index` the active one; an index beyond the last is
+    /// ignored. The focused client hears it with `wl_keyboard.modifiers`.
+    pub fn set_keyboard_layout(&mut self, index: u32) {
+        if index as usize >= self.input.layout_names.len() {
+            return;
+        }
+        if let Some(keyboard) = self.seat.get_keyboard() {
+            keyboard.with_xkb_state(self, |mut context| {
+                context.set_layout(smithay::input::keyboard::Layout(index));
+            });
+        }
+    }
+}
+
 enum KeyAction {
     Pressed(u64),
     Released(Option<u64>),
