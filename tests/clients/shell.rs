@@ -371,3 +371,22 @@ fn a_client_gets_a_limited_number_of_shm_objects() {
     let mut other = TestClient::connect(&mut c);
     other.window(&mut c, "still-served", 0x00ff00);
 }
+
+/// A toplevel icon's images are limited (an edge of at
+/// most 512 pixels, a scale of at least 1): an icon over that is a protocol
+/// error, not a heap copy without bound.
+#[test]
+fn icon_images_are_limited() {
+    for (edge, scale) in [(600, 1), (16, 0)] {
+        let mut c = Compositor::start_fallback("shell-icon-limits");
+        let mut client = TestClient::connect(&mut c);
+        let icons: XdgToplevelIconManagerV1 = client.bind(1);
+        let icon = icons.create_icon(&client.qh, ());
+        let buffer = client.solid(edge, edge, 0x00ff00);
+        icon.add_buffer(&buffer, scale);
+        assert!(
+            client.roundtrip(&mut c).is_err(),
+            "an icon image of {edge} pixels at scale {scale} was taken"
+        );
+    }
+}
