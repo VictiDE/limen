@@ -46,7 +46,8 @@ impl GpuDevice {
 
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("limen"),
-            required_features: wgpu::Features::empty(),
+            // dmabuf import (`texture_from_dmabuf_fd`), where the driver has it.
+            required_features: adapter.features() & wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF,
             required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
             ..Default::default()
         }))
