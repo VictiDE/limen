@@ -13,6 +13,7 @@ pub mod protocol;
 pub mod render;
 pub mod scene;
 pub mod state;
+pub mod xwayland;
 
 pub use backend::BackendKind;
 pub use state::{Limen, Options};
@@ -65,6 +66,9 @@ pub fn run(options: Options, extras: RunExtras) -> anyhow::Result<()> {
     // parse. The window manager connects to the second socket.
     println!("WAYLAND_DISPLAY={}", state.socket_name);
     println!("LIMEN_WM_DISPLAY={}", state.wm_socket_name);
+    if let Some(satellite) = &state.clients.xwayland {
+        println!("DISPLAY=:{}", satellite.display());
+    }
 
     event_loop
         .run(None, &mut state, |state| state.after_dispatch())

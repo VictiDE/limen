@@ -30,6 +30,8 @@ pub struct ClientOptions {
     /// do not say.
     pub cursor_theme: Option<String>,
     pub cursor_size: Option<u32>,
+    /// Start `xwayland-satellite` (`crate::xwayland`).
+    pub xwayland: Option<crate::xwayland::XwaylandOptions>,
 }
 
 impl Default for ClientOptions {
@@ -39,6 +41,7 @@ impl Default for ClientOptions {
             draw_cursor: false,
             cursor_theme: None,
             cursor_size: None,
+            xwayland: None,
         }
     }
 }
@@ -54,6 +57,8 @@ pub struct ClientProtocols {
     pub keyboard: KeyboardGlobals,
     pub security: smithay::wayland::security_context::SecurityContextState,
     pub shell: ShellGlobals,
+    /// The running `xwayland-satellite`, if limen started one.
+    pub xwayland: Option<crate::xwayland::Satellite>,
     /// The serials of the latest presses (buttons and keys), which popup
     /// grabs and other requests "in response to user input" must name.
     pub press_serials: std::collections::VecDeque<smithay::utils::Serial>,
@@ -90,6 +95,7 @@ impl ClientProtocols {
             keyboard: KeyboardGlobals::new(dh),
             security: super::security::new_global(dh),
             shell: ShellGlobals::new(dh),
+            xwayland: None,
         }
     }
 }

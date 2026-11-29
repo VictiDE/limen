@@ -392,6 +392,11 @@ impl Limen {
             evaluated_generation: 0,
         };
         state.create_dmabuf_globals(options.explicit_sync);
+        if let Some(xwayland) = options.clients.xwayland.clone()
+            && let Err(err) = state.start_xwayland(xwayland)
+        {
+            tracing::error!("X11 programs cannot run: {err:#}");
+        }
         // The first frame shows the empty background.
         state.schedule_frame();
         Ok(state)

@@ -396,6 +396,10 @@ impl Limen {
             "pointer": self.input.pointer,
             "cursor": self.clients.cursor.describe(),
             "bells": self.clients.shell.bells,
+            "xwayland": self.clients.xwayland.as_ref().map(|s| json!({
+                "display": format!(":{}", s.display()),
+                "pid": s.pid(),
+            })),
             "stacking": stacking.iter().map(|id| id.0).collect::<Vec<_>>(),
             "windows": windows,
             "shells": shells,
