@@ -86,6 +86,7 @@ impl Limen {
         };
         pointer.motion(self, focus, &event);
         pointer.frame(self);
+        self.update_pointer_constraint();
     }
 
     fn pointer_velocity(&self) -> [f64; 2] {

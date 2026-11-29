@@ -1342,16 +1342,33 @@ fn input_event(state: &mut Limen, event: RawInput<LibinputInputBackend>) {
                 }
             }
         }
-        Translated::PointerDelta { dx, dy } => {
-            let pos = with_drm(state, |b| {
-                b.pointer = input::move_pointer(b.pointer, (dx, dy), area);
-                b.cursor_moved();
-                b.pointer
+        Translated::PointerDelta {
+            dx,
+            dy,
+            dx_unaccel,
+            dy_unaccel,
+        } => {
+            // The seat moves the pointer (relative motion for clients,
+            // pointer constraints: `protocol::pointer_ext`).
+            state.inject(InputEvent::PointerRelative {
+                dx,
+                dy,
+                dx_unaccel,
+                dy_unaccel,
             });
-            if let Some([x, y]) = pos {
-                state.inject(InputEvent::PointerMotion { x, y });
-                state.mark_changed();
-            }
+            let pointer = state.input.pointer;
+            with_drm(state, |b| {
+                b.pointer = pointer;
+                b.cursor_moved();
+            });
+        }
+        Translated::TouchAt { down, slot, x, y } => {
+            let (x, y) = (area.0 + x * area.2, area.1 + y * area.3);
+            state.inject(InputEvent::Touch(if down {
+                crate::protocol::pointer_ext::Touch::Down { slot, x, y }
+            } else {
+                crate::protocol::pointer_ext::Touch::Motion { slot, x, y }
+            }));
         }
         Translated::PointerAbsolute { x, y } => {
             let pos = with_drm(state, |b| {

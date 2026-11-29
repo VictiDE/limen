@@ -13,13 +13,22 @@
 //!   [`surface`] (viewporter, fractional scale, single-pixel buffers, alpha
 //!   modifier, content type, tearing control), [`cursor`] (cursor shapes)
 //! - `popup`: popup placement, grabs, popups of layer surfaces
+//! - [`selection`]: clipboard, drag and drop, primary selection, data control
+//! - [`pointer_ext`]: pointer constraints, relative pointer, gestures, touch
+//! - [`keyboard_ext`]: text input, input method, virtual keyboard, shortcut
+//!   inhibitors
+//! - [`security`]: security contexts and the predicate for privileged globals
 //!
 //! The seat lives in `input::seat`.
 
 pub mod clients;
 mod compositor;
 pub mod cursor;
+pub mod keyboard_ext;
+pub mod pointer_ext;
 mod popup;
+pub mod security;
+pub mod selection;
 pub mod surface;
 pub mod dmabuf;
 mod layer;

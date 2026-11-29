@@ -9,7 +9,10 @@ use smithay::{
     wayland::cursor_shape::CursorShapeManagerState,
 };
 
-use super::surface::SurfaceGlobals;
+use super::{
+    keyboard_ext::KeyboardGlobals, pointer_ext::PointerGlobals, selection::SelectionGlobals,
+    surface::SurfaceGlobals,
+};
 use crate::{
     Limen,
     cursor::{CursorDraw, CursorState},
@@ -46,6 +49,10 @@ pub struct ClientProtocols {
     pub surface: SurfaceGlobals,
     pub cursor_shape: CursorShapeManagerState,
     pub cursor: CursorState,
+    pub selection: SelectionGlobals,
+    pub pointer: PointerGlobals,
+    pub keyboard: KeyboardGlobals,
+    pub security: smithay::wayland::security_context::SecurityContextState,
     /// The serials of the latest presses (buttons and keys), which popup
     /// grabs and other requests "in response to user input" must name.
     pub press_serials: std::collections::VecDeque<smithay::utils::Serial>,
@@ -77,6 +84,10 @@ impl ClientProtocols {
                 draw_cursor || options.draw_cursor,
             ),
             press_serials: Default::default(),
+            selection: SelectionGlobals::new(dh),
+            pointer: PointerGlobals::new(dh),
+            keyboard: KeyboardGlobals::new(dh),
+            security: super::security::new_global(dh),
         }
     }
 }
@@ -123,6 +134,10 @@ impl Limen {
         surfaces: &mut Vec<SceneSurface>,
         scale: f64,
     ) -> Option<CursorDraw> {
+        // The drag icon, drawn with or without a cursor.
+        if let Some((icon, origin)) = self.dnd_icon() {
+            surfaces.extend(plain_surface_tree(&icon, origin, Owner::Cursor));
+        }
         let cursor = &mut self.clients.cursor;
         if !cursor.draw {
             return None;
@@ -152,7 +167,8 @@ impl Limen {
                     .collect::<Vec<_>>()
             })
             .collect();
-        for popup in layer_popups {
+        let dnd_icon = self.dnd_icon().map(|(icon, _)| icon);
+        for popup in layer_popups.into_iter().chain(dnd_icon) {
             smithay::desktop::utils::send_frames_surface_tree(
                 &popup,
                 output,
@@ -173,10 +189,18 @@ impl Limen {
         }
     }
 
-    /// The pointer moved: a drawn cursor needs a new frame.
+    /// The pointer moved: a drawn cursor or a drag icon needs a new frame.
     pub(crate) fn cursor_moved(&mut self) {
-        if self.clients.cursor.draw {
+        if self.clients.cursor.draw || self.clients.selection.dnd_icon.is_some() {
             self.mark_changed();
+        }
+    }
+
+    /// Call after every dispatch: client disconnections may have taken the
+    /// source of a selection with them.
+    pub(crate) fn after_dispatch_clients(&mut self) {
+        if super::selection::take_disconnects() {
+            self.refresh_selections();
         }
     }
 }

@@ -74,7 +74,12 @@ impl Limen {
             self.clients.note_press(serial);
         }
         let time = self.input.time_ms();
-        let bindings = self.wm_enabled_key_bindings();
+        // A client that inhibits shortcuts gets every key.
+        let bindings = if self.shortcuts_inhibited() {
+            Vec::new()
+        } else {
+            self.wm_enabled_key_bindings()
+        };
         let swallowed = self.input.swallowed_keys.get(&code).copied();
         let action = keyboard.input(self, keycode, state, serial, time, |_, _, handle| {
             if !pressed {

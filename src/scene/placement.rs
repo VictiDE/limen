@@ -20,21 +20,25 @@ use crate::{Limen, input::FocusTarget};
 
 impl Limen {
     /// Under `--fallback-placement` without a window manager: gives keyboard
-    /// focus to `clicked`, or, if no live window has it, to the newest
-    /// window.
+    /// focus to `clicked`, or to the newest window if it is newer than the
+    /// focused one (a new window takes focus) or no live window has it.
     pub(crate) fn fallback_focus(&mut self, clicked: Option<NodeId>) {
         if !self.fallback_placement || self.wm.is_bound() {
             return;
         }
         let target = match clicked {
             Some(id) => id,
-            None => match self.input.wm_focus {
-                FocusTarget::Window(id) if self.scene.node(id).is_some() => return,
-                _ => match self.scene.toplevels().last() {
-                    Some(node) => node.id,
-                    None => return,
-                },
-            },
+            None => {
+                let Some(newest) = self.scene.toplevels().map(|n| n.id).max() else {
+                    return;
+                };
+                match self.input.wm_focus {
+                    FocusTarget::Window(id) if self.scene.node(id).is_some() && id >= newest => {
+                        return;
+                    }
+                    _ => newest,
+                }
+            }
         };
         if self.input.wm_focus == FocusTarget::Window(target) {
             return;
