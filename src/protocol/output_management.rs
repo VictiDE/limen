@@ -40,7 +40,7 @@ use smithay::{
     utils::Transform,
 };
 
-use crate::{Limen, backend::ModeRequest, output::management::OutputOverride};
+use crate::{Limen, backend::ModeRequest};
 
 const VERSION: u32 = 4;
 
@@ -308,7 +308,7 @@ impl Limen {
                 .outputs
                 .overrides
                 .entry(output.name())
-                .or_insert_with(OutputOverride::default);
+                .or_default();
             entry.enabled = Some(change.enabled);
             if change.enabled {
                 if change.mode.is_some() {

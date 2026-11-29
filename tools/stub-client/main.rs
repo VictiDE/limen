@@ -1911,6 +1911,46 @@ delegate_noop!(App: ignore WlSubsurface);
 delegate_noop!(App: ignore XdgPositioner);
 delegate_noop!(App: ignore ZxdgDecorationManagerV1);
 
+/// Every `wl_output` with the name it says (`wl_output.name`, version 4),
+/// bound on a queue of its own.
+fn output_names(
+    conn: &Connection,
+    globals: &GlobalList,
+) -> Result<Vec<(wayland_client::protocol::wl_output::WlOutput, Option<String>)>, String> {
+    use wayland_client::protocol::wl_output::{self, WlOutput};
+    struct Names(Vec<(WlOutput, Option<String>)>);
+    impl Dispatch<WlOutput, ()> for Names {
+        fn event(
+            state: &mut Self,
+            output: &WlOutput,
+            event: wl_output::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wl_output::Event::Name { name } = event
+                && let Some(entry) = state.0.iter_mut().find(|(o, _)| o == output)
+            {
+                entry.1 = Some(name);
+            }
+        }
+    }
+    let mut queue = conn.new_event_queue::<Names>();
+    let qh = queue.handle();
+    let registry = globals.registry();
+    let mut names = Names(Vec::new());
+    for global in globals.contents().clone_list() {
+        if global.interface == "wl_output" {
+            let output: WlOutput = registry.bind(global.name, global.version.min(4), &qh, ());
+            names.0.push((output, None));
+        }
+    }
+    queue
+        .roundtrip(&mut names)
+        .map_err(|e| format!("reading the outputs: {e}"))?;
+    Ok(names.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2066,44 +2106,4 @@ mod tests {
         assert_eq!(args.windows[0].materials.len(), 1);
         assert!(parse_args(["--layer-size", "1x1"].map(String::from)).is_err());
     }
-}
-
-/// Every `wl_output` with the name it says (`wl_output.name`, version 4),
-/// bound on a queue of its own.
-fn output_names(
-    conn: &Connection,
-    globals: &GlobalList,
-) -> Result<Vec<(wayland_client::protocol::wl_output::WlOutput, Option<String>)>, String> {
-    use wayland_client::protocol::wl_output::{self, WlOutput};
-    struct Names(Vec<(WlOutput, Option<String>)>);
-    impl Dispatch<WlOutput, ()> for Names {
-        fn event(
-            state: &mut Self,
-            output: &WlOutput,
-            event: wl_output::Event,
-            _: &(),
-            _: &Connection,
-            _: &QueueHandle<Self>,
-        ) {
-            if let wl_output::Event::Name { name } = event
-                && let Some(entry) = state.0.iter_mut().find(|(o, _)| o == output)
-            {
-                entry.1 = Some(name);
-            }
-        }
-    }
-    let mut queue = conn.new_event_queue::<Names>();
-    let qh = queue.handle();
-    let registry = globals.registry();
-    let mut names = Names(Vec::new());
-    for global in globals.contents().clone_list() {
-        if global.interface == "wl_output" {
-            let output: WlOutput = registry.bind(global.name, global.version.min(4), &qh, ());
-            names.0.push((output, None));
-        }
-    }
-    queue
-        .roundtrip(&mut names)
-        .map_err(|e| format!("reading the outputs: {e}"))?;
-    Ok(names.0)
 }
