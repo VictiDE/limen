@@ -137,6 +137,10 @@ pub struct DrmOptions {
     /// the settings say.
     pub vrr: bool,
     pub input: InputConfig,
+    /// `limen.toml`'s `[[output]]` entries: their mode and VRR are used
+    /// from an output's first modeset on (the compositor applies the same
+    /// settings again afterwards, which then changes nothing).
+    pub outputs: Vec<victi_config::OutputConfig>,
 }
 
 struct Slot {
@@ -588,10 +592,16 @@ impl DrmBackend {
             // Not driven: the mode is chosen when it is.
             return Ok(false);
         };
-        let mode = modes[choose_mode(&infos, request).context("no mode")?];
+        let chosen = choose_mode(&infos, request).context("no mode")?;
+        let mode = modes[chosen];
         if mode == surface.mode {
             return Ok(false);
         }
+        tracing::info!(
+            output = self.outputs[i].name,
+            mode = mode::describe_choice(&infos, request, chosen),
+            "mode chosen"
+        );
         tracing::info!(
             output = self.outputs[i].name,
             from = ?surface.mode,
@@ -1188,17 +1198,31 @@ impl DrmBackend {
             identity = ?info.identity,
             "monitor connected"
         );
+        // Its `[[output]]` entry from the start: the first modeset is
+        // already the configured mode.
+        let identity = info.identity.clone().unwrap_or_default();
+        let config = crate::output::management::config_for(
+            &self.options.outputs,
+            &info.name,
+            &[
+                identity.make.clone(),
+                identity.model.clone(),
+                identity.serial.clone(),
+            ],
+        );
+        let mode_request = mode::start_request(self.options.mode, config);
+        let vrr = self.options.vrr || config.is_some_and(|c| c.vrr == victi_config::Vrr::On);
         self.outputs.push(DrmOutput {
             connector: info.handle,
             name: info.name.clone(),
             output,
             global: None,
-            identity: info.identity.clone().unwrap_or_default(),
+            identity,
             surface: None,
             waiting: None,
             enabled: true,
-            mode_request: self.options.mode,
-            vrr: self.options.vrr,
+            mode_request,
+            vrr,
             machine: OutputMachine::new(self.session_active, true),
             clock: FrameClock::new(60_000),
             render_state: OutputRenderState::default(),
@@ -1405,7 +1429,13 @@ impl DrmBackend {
             .clone();
         let modes: Vec<ModeInfo> = info.modes.iter().map(ModeInfo::from_drm).collect();
         let request = self.outputs[i].mode_request;
-        let mode = info.modes[choose_mode(&modes, request).context("no mode")?];
+        let chosen = choose_mode(&modes, request).context("no mode")?;
+        tracing::info!(
+            output = info.name,
+            mode = mode::describe_choice(&modes, request, chosen),
+            "mode chosen"
+        );
+        let mode = info.modes[chosen];
         let size = (u32::from(mode.size().0), u32::from(mode.size().1));
         let mode_blob = kms::mode_blob(&self.card, &mode).context("creating the mode blob")?;
 
@@ -2046,6 +2076,12 @@ impl DrmBackend {
 }
 
 impl DrmBackend {
+    /// New `[[output]]` entries: for outputs that come from now on (the
+    /// compositor applies them to the others itself).
+    pub fn set_output_config(&mut self, outputs: &[victi_config::OutputConfig]) {
+        self.options.outputs = outputs.to_vec();
+    }
+
     /// New `[input]` settings: every device is configured again.
     pub fn apply_input_settings(&mut self, settings: &victi_config::InputConfig) {
         self.input_settings = settings.clone();
