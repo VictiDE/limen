@@ -99,6 +99,9 @@ pub struct HeadlessBackend {
     timer: Option<RegistrationToken>,
     last_frame_at: Option<Instant>,
     sequence: u64,
+    /// Tests unplug the output ([`Limen::headless_unplug`]): it then has no
+    /// global and makes no frames.
+    connected: bool,
 }
 
 impl HeadlessBackend {
@@ -143,21 +146,7 @@ impl HeadlessBackend {
         output.set_preferred(mode);
         let output_global = output.create_global::<Limen>(display);
 
-        let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("headless output"),
-            size: wgpu::Extent3d {
-                width: size.0,
-                height: size.1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: HEADLESS_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let (target, target_view) = output_target(gpu, size);
 
         Ok(Self {
             output,
@@ -175,7 +164,17 @@ impl HeadlessBackend {
             timer: None,
             last_frame_at: None,
             sequence: 0,
+            connected: true,
         })
+    }
+
+    /// Frames shown so far; a frame is shown when it is submitted.
+    pub fn frames_submitted(&self) -> u64 {
+        self.sequence
+    }
+
+    pub fn connected(&self) -> bool {
+        self.connected
     }
 
     pub fn output(&self) -> &Output {
@@ -216,7 +215,7 @@ impl HeadlessBackend {
     }
 
     pub fn schedule_frame(&mut self, handle: &LoopHandle<'static, Limen>) {
-        if self.timer.is_some() {
+        if self.timer.is_some() || !self.connected {
             return;
         }
         let now = Instant::now();
@@ -270,5 +269,77 @@ impl HeadlessBackend {
     /// Reads the last rendered frame back from the GPU.
     pub fn read_last_frame(&self, gpu: &GpuDevice) -> anyhow::Result<RgbaImage> {
         read_rgba_texture(gpu, &self.target)
+    }
+}
+
+fn output_target(gpu: &GpuDevice, size: (u32, u32)) -> (wgpu::Texture, wgpu::TextureView) {
+    let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("headless output"),
+        size: wgpu::Extent3d {
+            width: size.0,
+            height: size.1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: HEADLESS_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    (target, view)
+}
+
+/// Monitors coming and going, for tests: the one output is unplugged (its
+/// `wl_output` global goes, no frames are made) and plugged in again, with a
+/// new global and possibly another size, as a monitor swapped on the same
+/// port. This is what the DRM backend's hotplug does to the output, plus the
+/// global, which it keeps.
+impl Limen {
+    pub fn headless_unplug(&mut self) {
+        let Backend::Headless(b) = &mut self.backend else {
+            return;
+        };
+        if !b.connected {
+            return;
+        }
+        b.connected = false;
+        if let Some(token) = b.timer.take() {
+            self.loop_handle.remove(token);
+        }
+        self.display_handle
+            .remove_global::<Limen>(b.output_global.clone());
+    }
+
+    pub fn headless_plug(&mut self, size: (u32, u32)) {
+        let gpu = &self.renderer.gpu;
+        let Backend::Headless(b) = &mut self.backend else {
+            return;
+        };
+        if b.connected {
+            return;
+        }
+        if size != b.size {
+            let (target, view) = output_target(gpu, size);
+            b.target = target;
+            b.target_view = view;
+            b.size = size;
+            let mode = Mode {
+                size: (size.0 as i32, size.1 as i32).into(),
+                refresh: b.output.current_mode().map_or(60_000, |m| m.refresh),
+            };
+            b.output.change_current_state(Some(mode), None, None, None);
+            b.output.set_preferred(mode);
+        }
+        b.output_global = b.output.create_global::<Limen>(&self.display_handle);
+        b.connected = true;
+        let output = b.output.clone();
+        self.scene.output_area = smithay::utils::Rectangle::new(
+            output.current_location(),
+            (size.0 as i32, size.1 as i32).into(),
+        );
+        smithay::desktop::layer_map_for_output(&output).arrange();
+        self.mark_changed();
     }
 }

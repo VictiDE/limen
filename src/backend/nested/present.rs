@@ -90,6 +90,16 @@ impl Presenter {
         }
     }
 
+    /// Whether presenting never waits for the host's frame callback: shm,
+    /// or WSI in Mailbox or Immediate mode (FIFO may block in the driver
+    /// until the host sends the callback).
+    pub fn never_waits(&self) -> bool {
+        match self {
+            Self::Wsi(w) => w.config.present_mode != wgpu::PresentMode::Fifo,
+            Self::Shm(_) => true,
+        }
+    }
+
     /// The window has a new size in buffer pixels.
     pub fn resize(&mut self, device: &wgpu::Device, size: (u32, u32)) {
         match self {

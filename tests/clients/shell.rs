@@ -145,16 +145,21 @@ fn the_system_bell_rings() {
 }
 
 /// A client connecting through a security context's socket does not see
-/// data control, the input method, the virtual keyboard or the security
-/// context manager; an ordinary client does.
+/// data control, the input method, the virtual keyboard, the security
+/// context manager or screen capture; an ordinary client does.
 #[test]
 fn security_contexts_hide_privileged_globals() {
-    const PRIVILEGED: [&str; 5] = [
+    const PRIVILEGED: [&str; 10] = [
         "zwlr_data_control_manager_v1",
         "ext_data_control_manager_v1",
         "zwp_input_method_manager_v2",
         "zwp_virtual_keyboard_manager_v1",
         "wp_security_context_manager_v1",
+        "ext_image_copy_capture_manager_v1",
+        "ext_output_image_capture_source_manager_v1",
+        "ext_foreign_toplevel_image_capture_source_manager_v1",
+        "zwlr_screencopy_manager_v1",
+        "ext_foreign_toplevel_list_v1",
     ];
     let mut c = Compositor::start_fallback("security");
     let mut sandbox = TestClient::connect(&mut c);

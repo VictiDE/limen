@@ -18,6 +18,7 @@ mod support;
 
 mod client;
 mod config;
+mod lock;
 mod cursor;
 mod popup;
 mod seat;

@@ -45,7 +45,7 @@ impl Limen {
         let point: Point<f64, Logical> = (self.input.pointer[0], self.input.pointer[1]).into();
         match self.scene.surface_under(point)?.0.owner {
             Owner::Window(id) | Owner::Decoration(id) => Some(id),
-            Owner::Shell(_) | Owner::Layer(_) | Owner::Cursor => None,
+            Owner::Shell(_) | Owner::Layer(_) | Owner::Cursor | Owner::Lock => None,
         }
     }
 
@@ -150,8 +150,13 @@ impl Limen {
         }
         if pressed {
             let modifiers = self.active_modifiers();
-            let matched = self
-                .wm_enabled_pointer_bindings()
+            // No binding triggers while the session is locked.
+            let bindings = if self.scene.lock.is_locked() {
+                Vec::new()
+            } else {
+                self.wm_enabled_pointer_bindings()
+            };
+            let matched = bindings
                 .iter()
                 .rev()
                 .find(|b| b.button == button && b.modifiers == modifiers)
@@ -172,7 +177,7 @@ impl Limen {
                         self.fallback_focus(Some(id));
                     }
                     Owner::Shell(id) => self.wm_shell_interaction(id),
-                    Owner::Layer(_) | Owner::Cursor => {}
+                    Owner::Layer(_) | Owner::Cursor | Owner::Lock => {}
                 }
             }
         }
@@ -230,6 +235,8 @@ impl Limen {
 
     /// Starts or ends a pointer operation (from the window manager's update).
     pub(crate) fn set_pointer_op(&mut self, active: bool) {
+        // While locked the pointer is the lock's: no operation starts.
+        let active = active && !self.scene.lock.is_locked();
         match (active, self.input.pointer_op.is_some()) {
             (true, false) => {
                 // With no button held there is nothing to wait for: the

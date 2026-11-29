@@ -167,7 +167,8 @@ impl CursorState {
     ) -> Option<CursorDraw> {
         let icon = match &self.status {
             CursorImageStatus::Named(icon) => *icon,
-            CursorImageStatus::Surface(surface) if surface.is_alive() => return None,
+            // Drawn as a surface unless it may not be (see
+            // `Limen::frame_overlays`): then the default arrow.
             CursorImageStatus::Surface(_) => CursorIcon::Default,
             CursorImageStatus::Hidden => return None,
         };

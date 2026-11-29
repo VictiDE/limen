@@ -152,6 +152,11 @@ impl Limen {
     /// pointer is inside its region. Called after the pointer focus or
     /// position changed and when a constraint is made.
     pub(crate) fn update_pointer_constraint(&mut self) {
+        // No constraint while locked (smithay released the session's when
+        // the pointer left their surfaces).
+        if self.scene.lock.is_locked() {
+            return;
+        }
         let (Some(pointer), Some(surface)) =
             (self.pointer_handle(), self.input.pointer_focus.clone())
         else {
