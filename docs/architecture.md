@@ -32,7 +32,9 @@ limen/
   · lib.rs             start-up order and the run loop; a library so tests run limen in-process
   · debug.rs           the debug socket (--debug-socket): scene as JSON, screenshots, input
   · state.rs           the one state struct the event loop owns; the window-policy hook
-    config.rs          reads its part of the settings, applies changes live
+  · config.rs          reads limen.toml (victi-config), applies changes live
+  · cursor.rs          the pointer's picture: client surfaces, shapes, xcursor themes
+  · xwayland.rs        starts xwayland-satellite for X11 programs
     backend/
   · mod.rs             the backend enum: output, frame scheduling, frame targets
   ·   drm/             real session: libseat, KMS (atomic), scan-out images, page flips, libinput (docs/drm.md)
@@ -69,6 +71,16 @@ limen/
   · output.rs          wl_output, xdg-output, wp_presentation
   · layer.rs           wlr-layer-shell
   · activation.rs      xdg-activation-v1, reported to the WM
+  · clients.rs         the client protocols below, held in one field; their per-frame work
+  · surface.rs         viewporter, fractional scale, single-pixel buffers, alpha modifier,
+                       content type, tearing control; output enter and preferred scales
+  · cursor.rs          wp_cursor_shape_v1
+  · popup.rs           popup placement (constraints), grabs, popups of layer surfaces
+  · selection.rs       data device (clipboard, drag and drop), primary selection, data control
+  · pointer_ext.rs     pointer constraints, relative pointer, gestures, wl_touch
+  · keyboard_ext.rs    text input, input method, virtual keyboard, shortcut inhibitors
+  · shell_ext.rs       xdg dialog, toplevel icon, xdg-foreign, system bell
+  · security.rs        wp_security_context_v1; the predicate for privileged globals
   · wm.rs, wm/         limen_window_management_v1
   · materials.rs       limen_materials_v1 and ext-background-effect-v1
       lock.rs  screencopy.rs ...
@@ -83,6 +95,7 @@ limen/
       mode.rs  scale.rs  color.rs
   tests/
   · scenarios/         scripted runs against the headless backend (one test target)
+  · clients/           the client protocols, driven by clients inside the test
   · nested/            limen inside limen: the nested backend against a headless host in the test process
   · materials/         the materials protocol and the glass: protocol, pictures, glass with a window manager, glass on dmabufs, showcase, bench
   · dmabuf/            dmabuf import: the global, formats, failures, lifetimes, explicit sync, scaena
@@ -104,7 +117,7 @@ limen/
 
 The WM is never waited for inside this loop.
 
-Damage is all or nothing. Client pixels (shm or dmabuf, see Client buffers) are taken as sRGB-encoded with premultiplied alpha, decoded to linear light in the compose shader and blended in `Rgba16Float`. Each surface is one quad: its rectangle on screen (node position, box fitting, scale), its opacity (the node's, multiplied into each surface rather than into the node as a group) and an optional rounded clip with per-corner radii, evaluated per pixel. A node's translation is rounded to whole pixels, so settled nodes are sharp.
+Damage is all or nothing. The output scale is a real (fractional) value: global logical coordinates are multiplied by it and each quad edge is rounded to a whole output pixel, so a client drawing at the preferred fractional scale (with a viewport) maps one buffer pixel to one output pixel. Client pixels (shm or dmabuf, see Client buffers) are taken as sRGB-encoded with premultiplied alpha, decoded to linear light in the compose shader and blended in `Rgba16Float`. Each surface is one quad: its rectangle on screen (node position, box fitting, scale), its opacity (the node's, multiplied into each surface rather than into the node as a group, times the surface's `wp_alpha_modifier_v1`), its texture coordinates (an affine map: the viewport's source rectangle through the buffer transform, flipped for `Y_INVERT`) and an optional rounded clip with per-corner radii, evaluated per pixel. A node's translation is rounded to whole pixels, so settled nodes are sharp.
 
 ## Window management
 
@@ -120,7 +133,7 @@ Damage is all or nothing. Client pixels (shm or dmabuf, see Client buffers) are 
 - **Layers.** smithay's `LayerMap` arranges layer surfaces and gives the usable area; the WM can override a layer's position or hide it. Background and bottom layers draw below the nodes, top and overlay above.
 - **Input.** Key bindings are matched with xkbcommon before delivery (produced keysym minus consumed modifiers, or the level-1 keysym with exact modifiers; active modifiers are the effective ones without lock and mod2, consumed ones are xkb's default `XKB_CONSUMED_MODE_XKB`). Only the key that completes a binding is withheld; modifier keys reach the focused client. A pointer binding's `pressed` carries the window under the pointer (hit-tested on what is drawn) and the position. With `set_pointer_tracking(windows)` the window under the pointer is compared with what was last reported after every dispatch (pointer motion and motion of nodes alike) and a change starts an update with `pointer_window`; not during a pointer operation. A pointer operation started with no button held is released at once.
 - **Activation.** `protocol/activation.rs` serves `xdg-activation-v1`. A token is accepted if it was made with a serial of limen's seat no older than the last keyboard enter, and used within 10 s; accepted requests reach the WM as `activation_requested`, others set the window's `urgent` flag (reported with `urgent`), which keyboard focus clears.
-- **WM popups.** `get_popup` on a decoration or shell surface sets the xdg_popup's parent (as layer-shell's `get_popup` does in smithay) and places it again; `PopupManager` maps it on its first commit, and the scene draws the popups of decorations and shell surfaces with their node, above it. Keyboard focus follows the WM, except that an exclusive top or overlay layer surface takes it. A focused window is activated at once (its first configure already says so) but gets `wl_keyboard.enter` only once it has mapped. Pointer bindings and pointer operations drive drags. Hit testing uses where surfaces are drawn; input regions are not looked at yet.
+- **WM popups.** `get_popup` on a decoration or shell surface sets the xdg_popup's parent (as layer-shell's `get_popup` does in smithay) and places it again; `PopupManager` maps it on its first commit, and the scene draws the popups of decorations and shell surfaces with their node, above it. Keyboard focus follows the WM, except that an exclusive top or overlay layer surface takes it. A focused window is activated at once (its first configure already says so) but gets `wl_keyboard.enter` only once it has mapped. Pointer bindings and pointer operations drive drags. Hit testing uses where surfaces are drawn and their input regions (a click outside a CSD shadow's input region goes to what is below).
 
 Not acted on yet: session lock events are never sent (there is no lock yet); outputs and seats are never removed (there is one of each).
 
@@ -279,6 +292,54 @@ wgpu's swapchain targets a window system, not DRM. limen allocates the output im
 - KMS: atomic only, one primary plane per CRTC, a `TEST_ONLY` ladder before the first modeset; page-flip events drive the frame clock and presentation feedback.
 - wgpu's own `drm` feature (`SurfaceTargetUnsafe::Drm`, `VK_EXT_acquire_drm_display`) hands the CRTC to the Vulkan driver (no atomic commits of our own, no VRR control, no direct scanout) and is not used.
 
+## Client protocols
+
+Everything a program talks to besides the window manager. smithay implements most of them; limen's code is in `protocol/` (one module per group, held in `Limen::clients`) and decides where things are drawn, who gets input and what is privileged.
+
+| Protocol | Version | Notes |
+|---|---|---|
+| `wl_compositor`, `wl_subcompositor` | 6, 1 | preferred buffer scale (rounded up) and transform; `wl_surface.enter`; desynchronized subsurfaces take their position with the parent's commit |
+| `wl_shm` | 2 | `ARGB8888`, `XRGB8888` |
+| `zwp_linux_dmabuf_v1`, `wp_linux_drm_syncobj_manager_v1` | 5, 1 | on a GPU with a DRM node (see Client buffers) |
+| `wl_output`, `zxdg_output_manager_v1`, `wp_presentation` | 4, 3, 2 | one output |
+| `wl_seat` (keyboard, pointer, touch) | 9 | keymap and repeat from the settings |
+| `xdg_wm_base` | 6 | popups: constraints against the usable area, grabs, nested popups, reposition |
+| `zxdg_decoration_manager_v1` | 1 | the window manager decides |
+| `zwlr_layer_shell_v1` | 4 | popups of layer surfaces |
+| `xdg_activation_v1` | 1 | reported to the window manager |
+| `wp_viewporter` | 1 | crop and scale |
+| `wp_fractional_scale_manager_v1` | 1 | `preferred_scale` = output scale × 120 |
+| `wp_single_pixel_buffer_manager_v1` | 1 | 1×1 textures |
+| `wp_alpha_modifier_v1` | 1 | multiplies the surface's opacity |
+| `wp_content_type_manager_v1` | 1 | stored (`surface::presentation_hints`) for the backend |
+| `wp_tearing_control_manager_v1` | 1 | own implementation; stored for the backend |
+| `wp_cursor_shape_manager_v1` | 2 | on both sockets |
+| `wl_data_device_manager` | 3 | clipboard; drag and drop with an icon |
+| `zwp_primary_selection_device_manager_v1` | 1 | |
+| `zwlr_data_control_manager_v1`, `ext_data_control_manager_v1` | 2, 1 | privileged |
+| `zwp_pointer_constraints_v1`, `zwp_relative_pointer_manager_v1` | 1, 1 | |
+| `zwp_pointer_gestures_v1` | 3 | swipe, pinch, hold from libinput |
+| `zwp_keyboard_shortcuts_inhibit_manager_v1` | 1 | active at once |
+| `zwp_text_input_manager_v3`, `zwp_input_method_manager_v2`, `zwp_virtual_keyboard_manager_v1` | 1, 1, 1 | input method and virtual keyboard privileged |
+| `xdg_wm_dialog_v1` | 1 | modality kept |
+| `xdg_toplevel_icon_manager_v1` | 1 | own implementation (copies the icon) |
+| `zxdg_exporter_v2`, `zxdg_importer_v2` | 1, 1 | parents across clients (portals) |
+| `xdg_system_bell_v1` | 1 | counted |
+| `wp_security_context_manager_v1` | 1 | privileged (no nesting) |
+| `limen_window_manager_v1`, `limen_material_manager_v1`, `ext_background_effect_manager_v1` | 1, 1, 1 | see Window management and Materials |
+
+- **Scale.** Clients get the output scale through `wp_fractional_scale_v1` (in 120ths) and, as an integer rounded up, through `preferred_buffer_scale` and `wl_output.scale`; they get it when the surface is made, before their first buffer, and again when it changes (`--scale`, or `[[output]] scale` live).
+- **Hit testing.** Input regions decide which surface gets the pointer and touch; the topmost surface whose region contains the point wins, so subsurfaces without input and transparent shadows let input through.
+- **Cursor** (`src/cursor.rs`). The cursor is the frame's last quad, over everything: the client's cursor surface (hotspot at the pointer), or a named shape from the xcursor theme (`XCURSOR_THEME`/`XCURSOR_SIZE`, else `[cursor]`), the image nearest to size × output scale, drawn at size × scale pixels; a built-in arrow if the theme has nothing. Over no surface the shape is the default arrow. The DRM backend always draws it, the headless one with `--draw-cursor` (so pictures of other tests stay as they were). Animated cursors show their first frame.
+- **Popups** (`protocol/popup.rs`). smithay's positioner logic places a popup against a constraint rectangle relative to its parent: the usable area for popups of windows, the whole output for popups of layer surfaces and of the window manager's surfaces. `xdg_popup.grab` takes smithay's popup grab (keyboard to the topmost popup, pointer kept within the client, a press elsewhere dismisses the chain); a grab whose serial is not one of the latest presses is refused with `popup_done`. When a client closes its grabbing popup itself, the motion the ended grab swallows is sent again, so the next click reaches the window.
+- **Selections** (`protocol/selection.rs`). The selections follow keyboard focus. smithay notices a dead source only when it sends the selection again, so after any client disconnects limen moves the selection focus away and back: the focused client and clipboard managers hear at once that the selection is gone. The drag icon is drawn at the pointer (moved by its `wl_surface.offset`) until the drop. smithay sends no `target` event to a drag source on `accept`.
+- **Pointer** (`protocol/pointer_ext.rs`). Mice and touchpads send relative motion (`InputEvent::PointerRelative`; the DRM backend passes libinput's accelerated and raw deltas): the client under the pointer gets `relative_motion`, then the pointer moves unless a lock holds it still or a confinement keeps it in its region. A constraint activates when its surface has the pointer inside the region; a lock's position hint moves the pointer when the lock ends. Gestures and touch go through smithay's pointer and touch handles.
+- **Input methods** (`protocol/keyboard_ext.rs`). smithay connects the focused client's text input with the input method (fcitx5 works: activation, keyboard grab, keys forwarded through its virtual keyboard, commit strings); candidate popups are tracked as popups of the focused window. A shortcut inhibitor makes the window manager's bindings reach the client while it has focus.
+- **Privilege** (`protocol/security.rs`). `is_restricted(client)` is true for clients that connected through a `wp_security_context_v1` listener (Flatpak). Data control, the input method, the virtual keyboard and the security-context manager filter on it; capture protocols should too. The window manager's global is visible only on its own socket.
+- **Fallback focus.** Under `--fallback-placement` without a window manager, the newest window has keyboard focus and a press focuses a window, so programs can be typed into.
+- **X11** (`src/xwayland.rs`). `--xwayland` starts `xwayland-satellite` (`[xwayland] command`) on the first free display, prints `DISPLAY=:N`, restarts it when it exits and stops it with limen. The satellite needs nothing X-specific from limen. The session launcher (`victi-session`) currently starts its own satellite; only one of the two should.
+- **Settings** (`src/config.rs`): `limen.toml` from `$XDG_CONFIG_HOME/victi` (`--config-dir`, `--no-config`), watched; see the table in `config.rs` for what applies live (keymap and repeat, libinput settings, cursor, output scale, default motion, the largest blur) and what at start (DRM mode, software rendering, Num Lock, xwayland). Command-line flags win, also after a reload.
+
 ## Tests
 
 - Scenario tests run `limen` headless inside the test process (each with its own runtime directory and sockets under `/tmp/victi-test-limen-*`, so they run in parallel) and start the stub client, and later `metator`, as child processes. A test window manager (`tests/support/wm.rs`) runs on the test thread and is pumped after every turn of the compositor's loop, so a test decides when it answers. Tests check geometry from the scene, what clients and the window manager were told, and pictures, against references with a tolerance. Pictures go to `target/scenarios/`.
@@ -288,6 +349,7 @@ wgpu's swapchain targets a window system, not DRM. limen allocates the output im
 - The `dmabuf` test target needs a GPU; on lavapipe it checks that no dmabuf global exists and every other test says why it is skipped. On a GPU: the global and its feedback against what the device reports; windows from dmabufs (stub client `--dmabuf`, allocated and filled with Vulkan) against the same windows from shm, byte for byte, for every format; failed imports (a modifier not offered, a memfd, a wrong plane count, `create_immed`); a buffer destroyed while shown; a swapchain of two buffers redrawn a hundred times (imported once each, every commit shown, every replaced buffer released, nothing piling up); `Y_INVERT`; explicit sync with real DRM timelines; and a real client: scaena drawing the bar of victi-shell, which allocates its own dmabufs (`LIMEN_SCAENA`, `LIMEN_SCENES`). Its tests take turns on the GPU (two or three devices each). The `materials` target draws the stripes and the panels scenes with every buffer a dmabuf and compares them with shm.
 - The `materials` test target drives `limen_materials_v1` and `ext-background-effect-v1` from a client inside the test (requests, then the compositor's loop, then a `wl_display.sync`), and checks the glass over a test backdrop of black and white stripes and colour blocks: blur in linear light and close to the requested Gaussian, untouched pixels outside, rounded corners, tint, refraction near the edge only, high contrast without a capture, glass following what moves behind it, and no frame for an unchanged scene. Its `wm` tests do the same with the test window manager, which gives its own surfaces glass: a glass bar over a window moving with a spring (stepped with the manual clock), a glass frame decoration following its window, node opacity, clip, box fitting, scale and hide/show applied to glass, glass on glass between a top layer and a decoration, and region changes held together with a held buffer. Showcase pictures for people go to `target/showcase/` (`glass.png`: panels of every material; `desktop.png`: a glass bar over two windows placed by a window manager, one with a glass frame); the ignored `bench` test measures frame cost.
 - Tests drive the `limen` binary itself (arguments, SIGTERM, the screenshot on exit, the debug socket).
+- The `clients` target drives the client protocols from Wayland clients inside the test (`tests/clients/client.rs`, a general client that logs every event as a line): viewport crop and scale, buffer scale and transforms, fractional scale drawn pixel for pixel, input regions, opaque regions, single-pixel buffers, alpha modifier, content type and tearing hints, subsurface sync and desync; cursor shapes from the theme, client cursor surfaces, the cursor at scale 2; popup constraints against a bar's exclusive zone, grabs with nested popups and dismissal, a refused grab, reposition, popups of layer surfaces; clipboard between two clients and the source dying, primary selection, drag and drop with an icon, pointer lock and confinement with relative motion, gestures, touch, an input method committing text, a virtual keyboard, shortcut inhibition under the test window manager; dialogs, toplevel icons, xdg-foreign, the bell, a security context hiding privileged globals; xwayland-satellite (with a stand-in program); and the settings, at start and live.
 - The `nested` target runs `limen --backend nested` inside a headless limen in the test process (with test window managers on both): the host's frame shows the nested frame pixel for pixel (Vulkan WSI and the shm fallback), a resize is a new output mode, host input reaches a client inside, the grab key, stopping when the window is closed or the host dies, and frame pacing (nothing drawn while idle or hidden, never faster than the host). An ignored test runs the grab under niri. See [nested.md](nested.md).
 - The debug socket (`src/debug.rs`, `--debug-socket NAME`) is how scenarios outside the process look at limen: `state` returns the scene as JSON (node boxes as drawn, targets, focus, layers, usable area, whether everything has settled), `screenshot` and `dump` write the last frame as PNG, `key`, `pointer` and `button` inject input through the same path as a device. `victi-session/tests/scenarios` runs the whole session on it.
 - The `scanout` scenarios prove the DRM backend's GPU side without a display: the headless scene drawn again into exported scan-out images (8 and 10 bits, red/blue swapped too) and into GBM images, read back by importing the dmabuf into a second Vulkan device, equals the headless frame; frames round a swapchain with ownership transfers; a sync file from a wgpu submission signals; the dmabuf imports into the DRM driver, and becomes a framebuffer where the card node may be opened. `--backend drm` itself is never started by a test (from a console login it would take the screen).

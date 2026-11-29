@@ -13,7 +13,9 @@ Milestone 1: the window-manager protocol, motion, layer-shell and materials, hea
 - Headless backend: one output (default 1280x720, scale 1) rendered into an offscreen texture, frames on demand, the last frame readable as RGBA and as PNG; a manual clock and injected keyboard and pointer events for tests.
 - wgpu (Vulkan) renderer: shm import (`Argb8888`, `Xrgb8888`), compose in linear light into `Rgba16Float` with per-node position, box fitting, scale, opacity and rounded clip, present to 8-bit sRGB, no frame when nothing changed.
 - dmabuf import without copies (`zwp_linux_dmabuf_v1` version 5 with default feedback): the formats and modifiers are what the Vulkan device can import (`ARGB8888`, `XRGB8888`, `ABGR8888`, `XBGR8888`, `ABGR2101010`, `XBGR2101010`); one import per `wl_buffer`; buffers released only after the GPU has read them; explicit sync (`linux-drm-syncobj-v1`). Not offered on a device without a DRM node (lavapipe). See [docs/architecture.md](docs/architecture.md#client-buffers).
-- Protocols through smithay 0.7: `wl_compositor`, `wl_subcompositor`, `wl_shm`, `xdg_wm_base` (toplevels, minimal popups), `xdg-decoration`, `wl_seat`, `wl_output`/`xdg-output`, `wp_presentation`, `zwlr_layer_shell_v1`, frame callbacks.
+- The client protocols real programs need (table below; details in [docs/architecture.md](docs/architecture.md#client-protocols)): viewports and fractional scale drawn pixel for pixel, buffer transforms, input regions in hit testing, popups placed against the usable area with grabs, clipboard, primary selection, drag and drop, clipboard managers, pointer lock and relative motion, gestures, touch, input methods (fcitx5), cursor shapes and xcursor themes (the cursor is part of the frame), dialogs, icons, xdg-foreign, security contexts (Flatpak) hiding privileged globals. Checked with foot, kitty, GTK 4 (zenity), Qt 6 (Qt Designer, Dolphin), Firefox, mpv, vkcube, eglgears, fcitx5, wl-copy/wl-paste, and X11 programs (xterm, xmessage, glxgears) through xwayland-satellite.
+- X11 programs: `--xwayland` starts `xwayland-satellite` and prints `DISPLAY=:N`.
+- Settings: `limen.toml` (victi-config) from `$XDG_CONFIG_HOME/victi`, watched and applied live where safe (keymap, repeat, libinput, cursor, output scale, motion, blur limit); flags win.
 - `limen_window_management_v1` for the one window manager, on its own socket: the update sequence, the holds, windows, nodes with springs, timed and direct motion, decorations, shell surfaces, the output (with its connector name and identity), layers, focus, key and pointer bindings, pointer operations, the take-over of a window manager that binds later (windows in stacking order, what is kept of each node, the focused window), the window under the pointer (focus follows mouse), activation (`xdg-activation-v1`) and urgency, and popups of the window manager's decorations and shell surfaces. See [docs/architecture.md](docs/architecture.md#window-management).
 - Without a window manager, new windows are handled by a fallback policy: not shown until a window manager places them, or, with `--fallback-placement`, put into columns.
 - A debug socket (`--debug-socket NAME`, off by default) for scenario tests and people: the scene as JSON, screenshots, injected keys and pointer. See [Debug socket](#debug-socket).
@@ -21,6 +23,34 @@ Milestone 1: the window-manager protocol, motion, layer-shell and materials, hea
 - DRM backend (`--backend drm`): a session on a VT through libseat, one monitor with atomic KMS, scan-out images allocated with Vulkan (GBM as fallback) and drawn by the normal pipeline, `IN_FENCE_FD` sync files, page-flip timing, VT switches (Ctrl+Alt+Fn), hotplug, libinput keyboard, pointer and touchpad, a software cursor. Its GPU side is proven on the RTX 4060 without a display; the first run on the display is still to be done. `--drm-probe` reports what it would do without taking the screen. See [docs/drm.md](docs/drm.md).
 - Nested backend (`--backend nested`, the default inside a Wayland session): limen as one window in another Wayland compositor. Frames through Vulkan's Wayland WSI (`wl_shm` as the fallback), paced by the host's frame callbacks; the window's size and fractional scale are the output's mode and scale; the host's keyboard (with its keymap) and pointer go into limen's input path; Ctrl+Alt+G grabs the host's input (shortcuts inhibited, pointer confined) so Super bindings reach limen. Tested inside limen, KWin and niri, on lavapipe and the RTX 4060. See [docs/nested.md](docs/nested.md).
 - Not yet: the session lock.
+
+### Served protocols
+
+| Global | Version |
+|---|---|
+| `wl_compositor` / `wl_subcompositor` | 6 / 1 |
+| `wl_shm` | 2 |
+| `zwp_linux_dmabuf_v1` / `wp_linux_drm_syncobj_manager_v1` (GPU with a DRM node) | 5 / 1 |
+| `wl_output` / `zxdg_output_manager_v1` / `wp_presentation` | 4 / 3 / 2 |
+| `wl_seat` (keyboard, pointer, touch) | 9 |
+| `xdg_wm_base` / `zxdg_decoration_manager_v1` | 6 / 1 |
+| `zwlr_layer_shell_v1` | 4 |
+| `xdg_activation_v1` | 1 |
+| `wp_viewporter` / `wp_fractional_scale_manager_v1` | 1 / 1 |
+| `wp_single_pixel_buffer_manager_v1` / `wp_alpha_modifier_v1` | 1 / 1 |
+| `wp_content_type_manager_v1` / `wp_tearing_control_manager_v1` | 1 / 1 |
+| `wp_cursor_shape_manager_v1` | 2 |
+| `wl_data_device_manager` / `zwp_primary_selection_device_manager_v1` | 3 / 1 |
+| `zwlr_data_control_manager_v1` / `ext_data_control_manager_v1` (not for sandboxed clients) | 2 / 1 |
+| `zwp_pointer_constraints_v1` / `zwp_relative_pointer_manager_v1` / `zwp_pointer_gestures_v1` | 1 / 1 / 3 |
+| `zwp_keyboard_shortcuts_inhibit_manager_v1` | 1 |
+| `zwp_text_input_manager_v3` | 1 |
+| `zwp_input_method_manager_v2` / `zwp_virtual_keyboard_manager_v1` (not for sandboxed clients) | 1 / 1 |
+| `xdg_wm_dialog_v1` / `xdg_toplevel_icon_manager_v1` / `xdg_system_bell_v1` | 1 / 1 / 1 |
+| `zxdg_exporter_v2` / `zxdg_importer_v2` | 1 / 1 |
+| `wp_security_context_manager_v1` (not for sandboxed clients) | 1 |
+| `limen_material_manager_v1` / `ext_background_effect_manager_v1` | 1 / 1 |
+| `limen_window_manager_v1` (window manager's socket only) | 1 |
 
 ## Running
 
@@ -80,6 +110,8 @@ Ctrl+Alt+F1..F12 switch VTs, Ctrl+Alt+Backspace stops limen.
 | `dump DIR` | `DIR/state.json` and `DIR/frame.png` |
 | `key CODE press\|release` | a key by Linux code, through bindings and focus like a real keyboard |
 | `pointer X Y`, `button CODE press\|release` | the pointer, likewise |
+| `motion DX DY` | moves the pointer by a delta, as a mouse does (relative motion, pointer constraints) |
+| `scroll DX DY` | scrolls by DX, DY logical pixels (a finger on a touchpad) |
 
 `settled` is true when nothing moves, every change has been rendered, the window manager is idle and nothing is held back for it: wait for it before comparing a picture. From a shell: `limen debug NAME state` sends one request and prints the reply. The end-to-end scenarios in `victi-session/tests/scenarios` are built on it.
 
