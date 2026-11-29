@@ -85,7 +85,7 @@ fn glass_frame(
         qh,
         &surface,
         &[Glass {
-            rect: (0, 0, w, h),
+            rect: (0.0, 0.0, f64::from(w), f64::from(h)),
             ..glass
         }],
     );
@@ -752,7 +752,7 @@ fn held_commits_hold_their_regions() {
             let kept = policy_frame.borrow();
             let f = kept.as_ref().unwrap();
             let (w, h) = (600 + 2 * MARGIN, 200 + 2 * MARGIN);
-            f.regions[0].set_rounded_rect(0, 0, w, h, 0.0, 0.0, 0.0, 0.0);
+            f.regions[0].set_rounded_rect(0.0, 0.0, f64::from(w), f64::from(h), 0.0, 0.0, 0.0, 0.0);
             let buffer = wm.buffer(qh, (w, h), [0, 0, 0, 0]);
             f.decoration.sync_next_commit();
             f.surface.attach(Some(&buffer), 0, 0);
@@ -835,5 +835,5 @@ fn held_commits_hold_their_regions() {
 
 /// The width of the first committed region of `surface`.
 fn region_width(surface: &ServerSurface) -> i32 {
-    current_regions(surface)[0].shape.expect("a shape").width
+    current_regions(surface)[0].shape.expect("a shape").width as i32
 }

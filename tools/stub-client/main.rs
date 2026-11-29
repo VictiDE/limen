@@ -24,9 +24,10 @@
 //!   detail, for looking at glass.
 //! - `--material SPEC` adds a `limen_materials_v1` region, attached with the
 //!   window's first buffer. SPEC is `key=value` pairs separated by `;`:
-//!   `rect=X,Y,W,H` or `inset=N` (one is required), `radius=R` or
-//!   `radius=TL,TR,BR,BL`, `blur=SIGMA`, `refraction=DEPTH,WIDTH`,
-//!   `frost=AMOUNT`, `tint=COLOR,AMOUNT`, `rim=INTENSITY,WIDTH`. `inset=N`
+//!   `rect=X,Y,W,H` or `inset=N` (one is required; fractions allowed),
+//!   `radius=R` or `radius=TL,TR,BR,BL`, `opacity=A`, `blur=SIGMA`,
+//!   `refraction=DEPTH,WIDTH`, `frost=AMOUNT`, `tint=COLOR,AMOUNT`,
+//!   `rim=INTENSITY,WIDTH`. `inset=N`
 //!   covers the whole surface but N pixels at each side, and follows the
 //!   surface's size: a new size sends the new shape in the same commit as
 //!   the new buffer.
@@ -58,6 +59,12 @@
 //! `AR24`, `XR24`, `AB24`, `XB24`, `AB30`, `XB30`. The client exits with an
 //! error if the compositor offers no dmabuf or the GPU cannot make one.
 //!
+//! `--activate APP` asks (xdg-activation-v1) for the window APP of this
+//! client to be activated when the client first gets keyboard focus, with a
+//! token made with the serial of that keyboard enter (one the compositor
+//! accepts); `--activate-without-serial APP` does the same with a token
+//! made without a serial (one it does not).
+//!
 //! The client prints one line per event on stdout (`configure APP W H`,
 //! `frame APP`, `popup-configure X Y W H`, `closed APP`,
 //! `layer-configure NAMESPACE W H`, `keyboard-enter NAME`,
@@ -66,7 +73,8 @@
 //! coordinates), `pointer-leave NAME`, `button NAME CODE pressed|released`,
 //! `axis NAME vertical|horizontal VALUE [v120 N]` (one line per axis and
 //! pointer frame), where NAME is the app id or layer namespace, `materials NAME N`
-//! once N regions are committed, `contrast normal|high`, and with
+//! once N regions are committed, `contrast normal|high fill RRGGBB`,
+//! `activation-requested APP`, and with
 //! `--dmabuf`, `dmabuf FOURCC MODIFIER` the first time a buffer with that
 //! format and modifier is attached, e.g. `dmabuf XR24 0x300000000606015`)
 //! and exits on
@@ -125,6 +133,10 @@ use wayland_protocols::wp::linux_dmabuf::zv1::client::{
     zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
 };
 use wayland_protocols::xdg::{
+    activation::v1::client::{
+        xdg_activation_token_v1::{self, XdgActivationTokenV1},
+        xdg_activation_v1::XdgActivationV1,
+    },
     decoration::zv1::client::{
         zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
         zxdg_toplevel_decoration_v1::{self, ZxdgToplevelDecorationV1},
@@ -221,10 +233,11 @@ impl Pattern {
 /// One `--material` region.
 #[derive(Debug, Clone, PartialEq)]
 struct MaterialSpec {
-    rect: (i32, i32, i32, i32),
+    rect: (f64, f64, f64, f64),
     /// Instead of `rect`: the surface's size less this at each side.
-    inset: Option<i32>,
+    inset: Option<f64>,
     radii: [f64; 4],
+    opacity: f64,
     blur: f64,
     refraction: (f64, f64),
     frost: f64,
@@ -241,9 +254,10 @@ impl MaterialSpec {
                 .collect()
         };
         let mut out = Self {
-            rect: (0, 0, 0, 0),
+            rect: (0.0, 0.0, 0.0, 0.0),
             inset: None,
             radii: [0.0; 4],
+            opacity: 1.0,
             blur: 0.0,
             refraction: (0.0, 0.0),
             frost: 0.0,
@@ -259,11 +273,11 @@ impl MaterialSpec {
                     let [x, y, w, h] = n[..] else {
                         return Err(bad("rect"));
                     };
-                    out.rect = (x as i32, y as i32, w as i32, h as i32);
+                    out.rect = (x, y, w, h);
                     has_rect = true;
                 }
                 "inset" => {
-                    out.inset = Some(numbers(value, "inset")?[0] as i32);
+                    out.inset = Some(numbers(value, "inset")?[0]);
                     has_rect = true;
                 }
                 "radius" => {
@@ -273,6 +287,7 @@ impl MaterialSpec {
                         _ => return Err(bad("radius")),
                     }
                 }
+                "opacity" => out.opacity = numbers(value, "opacity")?[0],
                 "blur" => out.blur = numbers(value, "blur")?[0],
                 "frost" => out.frost = numbers(value, "frost")?[0],
                 "refraction" => {
@@ -302,9 +317,10 @@ impl MaterialSpec {
     }
 
     /// The region's rectangle on a surface of `size`.
-    fn rect_on(&self, size: (i32, i32)) -> (i32, i32, i32, i32) {
+    fn rect_on(&self, size: (i32, i32)) -> (f64, f64, f64, f64) {
+        let (w, h) = (f64::from(size.0), f64::from(size.1));
         match self.inset {
-            Some(n) => (n, n, (size.0 - 2 * n).max(0), (size.1 - 2 * n).max(0)),
+            Some(n) => (n, n, (w - 2.0 * n).max(0.0), (h - 2.0 * n).max(0.0)),
             None => self.rect,
         }
     }
@@ -348,6 +364,8 @@ struct Args {
     popup: Option<Argb>,
     duration: Option<Duration>,
     layers: Vec<LayerArgs>,
+    /// Windows to ask activation for, and whether with a serial.
+    activate: Vec<(String, bool)>,
     /// `--dmabuf`, with the `--dmabuf-format` if given.
     dmabuf: Option<Option<Fourcc>>,
 }
@@ -437,6 +455,10 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                 out.subsurface_offset = Some(parsed.ok_or(format!("bad offset {v:?}"))?);
             }
             "--popup" => out.popup = Some(Argb::parse(&value("--popup")?)?),
+            "--activate" => out.activate.push((value("--activate")?, true)),
+            "--activate-without-serial" => out
+                .activate
+                .push((value("--activate-without-serial")?, false)),
             "--duration" => {
                 let v = value("--duration")?;
                 let secs: f64 = v.parse().map_err(|_| format!("bad duration {v:?}"))?;
@@ -576,6 +598,10 @@ struct App {
     effect_manager: Option<ExtBackgroundEffectManagerV1>,
     layers: Vec<Layer>,
     _keyboard: Option<WlKeyboard>,
+    seat: Option<WlSeat>,
+    activation: Option<XdgActivationV1>,
+    /// Activations still to ask for, on the first keyboard enter.
+    activate: Vec<(String, bool)>,
     /// Name (app id or namespace) of the surface with keyboard focus.
     keyboard_focus: Option<String>,
     _pointer: Option<WlPointer>,
@@ -749,6 +775,15 @@ fn run(args: Args) -> Result<(), String> {
         .collect();
 
     let keyboard = seat.as_ref().map(|seat| seat.get_keyboard(&qh, ()));
+    let activation: Option<XdgActivationV1> = if args.activate.is_empty() {
+        None
+    } else {
+        Some(
+            globals
+                .bind(&qh, 1..=1, ())
+                .map_err(bind_err("xdg_activation_v1"))?,
+        )
+    };
     let pointer = seat.as_ref().map(|seat| seat.get_pointer(&qh, ()));
     let gpu = match args.dmabuf {
         Some(format) => Some(open_gpu(&conn, &globals, &qh, format)?),
@@ -770,6 +805,9 @@ fn run(args: Args) -> Result<(), String> {
         effect_manager,
         layers,
         _keyboard: keyboard,
+        seat,
+        activation,
+        activate: args.activate.clone(),
         keyboard_focus: None,
         _pointer: pointer,
         pointer_focus: None,
@@ -1403,6 +1441,9 @@ fn create_regions(
         .map(|spec| {
             let region = materials.get_region(qh, ());
             spec.set_shape(&region, size);
+            if spec.opacity != 1.0 {
+                region.set_opacity(spec.opacity);
+            }
             region.set_blur(spec.blur);
             region.set_refraction(spec.refraction.0, spec.refraction.1);
             region.set_frost(spec.frost);
@@ -1607,13 +1648,25 @@ impl Dispatch<LimenMaterialManagerV1, ()> for App {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let limen_material_manager_v1::Event::Contrast { contrast } = event {
+        if let limen_material_manager_v1::Event::Contrast {
+            contrast,
+            fill_red,
+            fill_green,
+            fill_blue,
+        } = event
+        {
             let contrast = match contrast {
                 WEnum::Value(limen_material_manager_v1::Contrast::High) => "high",
                 WEnum::Value(limen_material_manager_v1::Contrast::Normal) => "normal",
                 _ => "unknown",
             };
-            say(format_args!("contrast {contrast}"));
+            let byte = |c: u32| c >> 24;
+            say(format_args!(
+                "contrast {contrast} fill {:02x}{:02x}{:02x}",
+                byte(fill_red),
+                byte(fill_green),
+                byte(fill_blue)
+            ));
         }
     }
 }
@@ -1665,13 +1718,25 @@ impl Dispatch<WlKeyboard, ()> for App {
         event: wl_keyboard::Event,
         _: &(),
         _: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
         match event {
-            wl_keyboard::Event::Enter { surface, .. } => {
+            wl_keyboard::Event::Enter {
+                serial, surface, ..
+            } => {
                 let name = app.surface_name(&surface);
                 say(format_args!("keyboard-enter {name}"));
                 app.keyboard_focus = Some(name);
+                if let Some(activation) = &app.activation {
+                    for (target, with_serial) in std::mem::take(&mut app.activate) {
+                        let token = activation.get_activation_token(qh, target);
+                        if with_serial && let Some(seat) = &app.seat {
+                            token.set_serial(serial, seat);
+                        }
+                        token.set_surface(&surface);
+                        token.commit();
+                    }
+                }
             }
             wl_keyboard::Event::Leave { surface, .. } => {
                 let name = app.surface_name(&surface);
@@ -1779,6 +1844,33 @@ impl Dispatch<WlSeat, ()> for App {
 }
 
 delegate_noop!(App: ignore ZwlrLayerShellV1);
+delegate_noop!(App: ignore XdgActivationV1);
+
+/// A token for activating the window named by the user data: once it is
+/// made, the window is asked to be activated with it.
+impl Dispatch<XdgActivationTokenV1, String> for App {
+    fn event(
+        app: &mut Self,
+        token: &XdgActivationTokenV1,
+        event: xdg_activation_token_v1::Event,
+        target: &String,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_activation_token_v1::Event::Done { token: value } = event {
+            let surface = app
+                .windows
+                .iter()
+                .find(|w| &w.app_id == target)
+                .map(|w| w.surface.clone());
+            if let (Some(activation), Some(surface)) = (&app.activation, surface) {
+                activation.activate(value, &surface);
+                say(format_args!("activation-requested {target}"));
+            }
+            token.destroy();
+        }
+    }
+}
 delegate_noop!(App: ignore WlCompositor);
 delegate_noop!(App: ignore WlRegion);
 delegate_noop!(App: ignore ExtBackgroundEffectManagerV1);
@@ -1839,7 +1931,7 @@ mod tests {
                 "--pattern",
                 "stripes",
                 "--material",
-                "rect=10,20,300,40;radius=12,12,0,6.5;blur=24.5;refraction=8,16;frost=0.25;tint=80ffffff,0.5;rim=0.75,1.5",
+                "rect=10,20.5,300,40;radius=12,12,0,6.5;opacity=0.5;blur=24.5;refraction=8,16;frost=0.25;tint=80ffffff,0.5;rim=0.75,1.5",
                 "--material",
                 "rect=0,0,5,5",
             ]
@@ -1850,8 +1942,10 @@ mod tests {
         assert_eq!(window.pattern, Some(Pattern::Stripes));
         assert_eq!(window.materials.len(), 2);
         let m = &window.materials[0];
-        assert_eq!(m.rect, (10, 20, 300, 40));
+        assert_eq!(m.rect, (10.0, 20.5, 300.0, 40.0));
         assert_eq!(m.radii, [12.0, 12.0, 0.0, 6.5]);
+        assert_eq!(m.opacity, 0.5);
+        assert_eq!(window.materials[1].opacity, 1.0);
         assert_eq!(m.blur, 24.5);
         assert_eq!(m.refraction, (8.0, 16.0));
         assert_eq!(m.frost, 0.25);
@@ -1861,8 +1955,8 @@ mod tests {
         assert!(MaterialSpec::parse("blur=3").is_err());
         assert!(MaterialSpec::parse("rect=1,2,3;").is_err());
         let inset = MaterialSpec::parse("inset=8;blur=4").unwrap();
-        assert_eq!(inset.rect_on((400, 300)), (8, 8, 384, 284));
-        assert_eq!(inset.rect_on((10, 10)), (8, 8, 0, 0));
+        assert_eq!(inset.rect_on((400, 300)), (8.0, 8.0, 384.0, 284.0));
+        assert_eq!(inset.rect_on((10, 10)), (8.0, 8.0, 0.0, 0.0));
     }
 
     #[test]
@@ -1942,7 +2036,7 @@ mod tests {
         assert!(layer.anchor.contains(zwlr_layer_surface_v1::Anchor::Left));
         // `--material` belongs to the latest window or layer.
         assert_eq!(layer.materials.len(), 1);
-        assert_eq!(layer.materials[0].rect, (0, 0, 1280, 32));
+        assert_eq!(layer.materials[0].rect, (0.0, 0.0, 1280.0, 32.0));
         assert_eq!(args.windows[0].materials.len(), 1);
         assert!(parse_args(["--layer-size", "1x1"].map(String::from)).is_err());
     }

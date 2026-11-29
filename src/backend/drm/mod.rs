@@ -26,6 +26,7 @@ pub mod alloc;
 pub mod atomic;
 pub mod clock;
 pub mod cursor;
+pub mod edid;
 pub mod formats;
 pub mod gpu;
 pub mod hotplug;
@@ -178,6 +179,8 @@ pub struct DrmBackend {
     libinput: libinput::Libinput,
     output: Output,
     output_global: GlobalId,
+    /// The monitor's make, model and serial number, from its EDID.
+    identity: edid::Identity,
     kms: KmsState,
     connectors: Vec<ConnectorState>,
     surface: Option<Surface>,
@@ -324,10 +327,19 @@ impl DrmBackend {
                     .unwrap_or((0, 0))
                     .into(),
                 subpixel: Subpixel::Unknown,
-                make: "Unknown".to_string(),
-                model: info.name.clone(),
+                make: info
+                    .identity
+                    .as_ref()
+                    .and_then(|i| i.make.clone())
+                    .unwrap_or_else(|| "Unknown".to_string()),
+                model: info
+                    .identity
+                    .as_ref()
+                    .and_then(|i| i.model.clone())
+                    .unwrap_or_else(|| info.name.clone()),
             },
         );
+        let identity = info.identity.clone().unwrap_or_default();
         let output_global = output.create_global::<Limen>(display);
 
         let mut libinput =
@@ -347,6 +359,7 @@ impl DrmBackend {
             libinput: libinput.clone(),
             output,
             output_global,
+            identity,
             kms,
             connectors,
             surface: None,
@@ -419,6 +432,11 @@ impl DrmBackend {
 
     pub fn output(&self) -> &Output {
         &self.output
+    }
+
+    /// The monitor's make, model and serial number, from its EDID.
+    pub fn identity(&self) -> &edid::Identity {
+        &self.identity
     }
 
     pub fn output_global(&self) -> &GlobalId {
