@@ -67,6 +67,15 @@ impl Limen {
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
         };
+        // While locked, keys go to the lock and nowhere else: a keyboard
+        // grab taken after the lock began (an input method's
+        // `grab_keyboard`, which smithay grants at any time) would get
+        // them, the password too.
+        if self.scene.lock.is_locked() && keyboard.is_grabbed() {
+            tracing::debug!("a keyboard grab while locked: ended");
+            keyboard.unset_grab(self);
+            self.refresh_keyboard_focus();
+        }
         let keycode = xkb::Keycode::new(code + 8);
         let state = if pressed {
             KeyState::Pressed
