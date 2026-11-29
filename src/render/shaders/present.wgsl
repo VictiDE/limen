@@ -8,6 +8,8 @@ override ENCODE_SRGB: bool = false;
 // The target's channel order is BGR although its format says RGB (see
 // `OutputEncoding::swap_rb`).
 override SWAP_RB: bool = false;
+// Keep alpha, premultiplied (the cursor plane's image); else alpha is 1.
+override KEEP_ALPHA: bool = false;
 
 @group(0) @binding(0) var working: texture_2d<f32>;
 
@@ -64,11 +66,24 @@ fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let pixel = vec2<i32>(floor(at)) + vec2<i32>(params.offset);
     let texel = textureLoad(working, pixel, 0);
     var rgb = clamp(texel.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    var alpha = 1.0;
+    if KEEP_ALPHA {
+        alpha = clamp(texel.a, 0.0, 1.0);
+        if alpha > 0.0 {
+            rgb = clamp(texel.rgb / alpha, vec3<f32>(0.0), vec3<f32>(1.0));
+        }
+    }
     if ENCODE_SRGB {
         rgb = linear_to_srgb(rgb);
+    }
+    if KEEP_ALPHA {
+        // The hardware encodes sRGB formats before this is stored, so
+        // there premultiplying the encoded value is not possible here:
+        // the cursor image is a UNORM format (ENCODE_SRGB set).
+        rgb = rgb * alpha;
     }
     if SWAP_RB {
         rgb = rgb.bgr;
     }
-    return vec4<f32>(rgb, 1.0);
+    return vec4<f32>(rgb, alpha);
 }

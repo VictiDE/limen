@@ -79,6 +79,22 @@ impl Card {
             .is_ok_and(|v| v != 0)
     }
 
+    /// The cursor plane's buffer size the driver takes
+    /// (`DRM_CAP_CURSOR_WIDTH`/`HEIGHT`; 64x64 if it does not say).
+    pub fn cursor_size(&self) -> (u32, u32) {
+        let cap = |which| {
+            self.get_driver_capability(which)
+                .ok()
+                .filter(|v| *v > 0)
+                .unwrap_or(64)
+                .min(512) as u32
+        };
+        (
+            cap(DriverCapability::CursorWidth),
+            cap(DriverCapability::CursorHeight),
+        )
+    }
+
     pub fn supports_addfb2_modifiers(&self) -> bool {
         self.get_driver_capability(DriverCapability::AddFB2Modifiers)
             .is_ok_and(|v| v != 0)
