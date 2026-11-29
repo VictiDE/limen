@@ -638,3 +638,49 @@ fn cursor_hotspot_at_the_ends_of_i32() {
     }
     assert!(f.error.is_none(), "{:?}", f.error);
 }
+
+/// xdg-foreign: smithay exported any surface; when another client
+/// imported the handle and called `set_parent_of`, that client (a portal,
+/// say) got `invalid_surface` and was disconnected for the exporter's
+/// mistake. The exporter must get it.
+#[test]
+fn foreign_export_of_a_surface_without_a_toplevel() {
+    let (mut c, mut a) = start("regress-foreign");
+    let runtime = c.runtime_dir().to_path_buf();
+    let mut b = Fuzzer::connect(&c.state.socket_path, 1, "b", &runtime);
+    b.get_registry();
+    sync(&mut c, &mut b);
+    let (b_surface, _, _) = mapped_toplevel(&mut c, &mut b, 100, 100);
+    // A good export first: B's dialog gets A's window as parent.
+    let (a_surface, _, _) = mapped_toplevel(&mut c, &mut a, 100, 100);
+    let exporter = a.global("zxdg_exporter_v2").unwrap();
+    a.req(exporter, "export_toplevel", vec![new(), O(a_surface)]);
+    sync(&mut c, &mut a);
+    let handle = a
+        .strings
+        .get("handle")
+        .and_then(|h| h.last().cloned())
+        .unwrap();
+    let importer = b.global("zxdg_importer_v2").unwrap();
+    let imported = b
+        .req(importer, "import_toplevel", vec![new(), S(Some(handle))])
+        .unwrap();
+    b.req(imported, "set_parent_of", vec![O(b_surface)]);
+    sync(&mut c, &mut b);
+    assert!(b.error.is_none(), "{:?}", b.error);
+    // A surface without a role.
+    let bare = a.surface().unwrap();
+    a.req(exporter, "export_toplevel", vec![new(), O(bare)]);
+    sync(&mut c, &mut a);
+    let error = a.error.clone().expect("an error for the exporter");
+    assert_eq!(
+        (error.interface.as_str(), error.name),
+        ("zxdg_exporter_v2", Some("invalid_surface"))
+    );
+    sync(&mut c, &mut b);
+    assert!(
+        b.error.is_none(),
+        "the importer was disconnected: {:?}",
+        b.error
+    );
+}
