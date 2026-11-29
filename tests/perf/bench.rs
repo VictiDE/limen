@@ -28,6 +28,10 @@ use crate::scenes::{self, Change, Scene};
 struct Sample {
     gpu_ms: f64,
     cpu_ms: f64,
+    /// CPU time the test thread (the compositor's loop, the window
+    /// manager, the change) spent on the step: unlike the wall time of
+    /// `cpu_ms`, not inflated when the host is busy.
+    thread_ms: f64,
     stats: FrameStats,
     rendered: u64,
 }
@@ -43,6 +47,17 @@ fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
 }
 
+/// This thread's CPU time.
+fn thread_cpu() -> Duration {
+    let mut t = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: a valid timespec to write into.
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+    Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+}
+
 /// Runs `frames` steps of the scene's change and measures each.
 fn measure(scene: &mut Scene, frames: u32, full: bool) -> Vec<Sample> {
     let mut samples = Vec::new();
@@ -53,6 +68,7 @@ fn measure(scene: &mut Scene, frames: u32, full: bool) -> Vec<Sample> {
         let stats = scene.c.state.renderer.stats();
         let cpu = scene.c.state.stats.cpu_time;
         let rendered = scene.c.state.stats.rendered;
+        let thread = thread_cpu();
         if matches!(scene.change, Change::None) {
             // Idle: the outputs are due a frame (as after a frame callback
             // request that changed nothing) and find nothing to do.
@@ -62,6 +78,7 @@ fn measure(scene: &mut Scene, frames: u32, full: bool) -> Vec<Sample> {
         } else {
             scene.frame();
         }
+        let thread = thread_cpu() - thread;
         let gpu: Duration = scene
             .c
             .state
@@ -76,6 +93,7 @@ fn measure(scene: &mut Scene, frames: u32, full: bool) -> Vec<Sample> {
         samples.push(Sample {
             gpu_ms: ms(gpu),
             cpu_ms: ms(scene.c.state.stats.cpu_time - cpu),
+            thread_ms: ms(thread),
             stats: scene.c.state.renderer.stats().since(&stats),
             rendered: scene.c.state.stats.rendered - rendered,
         });
@@ -105,6 +123,7 @@ struct Summary {
     gpu_ms: f64,
     gpu_p90: f64,
     cpu_ms: f64,
+    thread_ms: f64,
     passes: f64,
     draws: f64,
     mpixels: f64,
@@ -129,6 +148,7 @@ fn summarize(scene: &str, samples: &[Sample]) -> Summary {
         gpu_ms: median(gpu),
         gpu_p90: p90,
         cpu_ms: median(samples.iter().map(|s| s.cpu_ms).collect()),
+        thread_ms: median(samples.iter().map(|s| s.thread_ms).collect()),
         passes: mean(&|s| s.stats.passes as f64),
         draws: mean(&|s| s.stats.draws as f64),
         mpixels: mean(&|s| s.stats.pixels as f64) / 1e6,
@@ -239,6 +259,7 @@ fn bench() {
                 "gpu_ms": s.gpu_ms,
                 "gpu_p90_ms": s.gpu_p90,
                 "cpu_ms": s.cpu_ms,
+                "thread_ms": s.thread_ms,
                 "passes": s.passes,
                 "draws": s.draws,
                 "mpixels": s.mpixels,
