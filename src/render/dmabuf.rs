@@ -435,13 +435,16 @@ impl DmabufImporter {
             .lookup(format.code, modifier)
             .ok_or(DmabufError::Unsupported(format.code, modifier))?;
         let (width, height) = (dmabuf.width(), dmabuf.height());
-        if width == 0 || height == 0 || width > info.max_extent.0 || height > info.max_extent.1 {
-            return Err(DmabufError::TooLarge(
-                width,
-                height,
-                info.max_extent.0,
-                info.max_extent.1,
-            ));
+        // What Vulkan can import, and what wgpu takes as a texture: a
+        // texture beyond wgpu's limit is invalid and makes every frame that
+        // samples it fail.
+        let wgpu_max = gpu.device.limits().max_texture_dimension_2d;
+        let max = (
+            info.max_extent.0.min(wgpu_max),
+            info.max_extent.1.min(wgpu_max),
+        );
+        if width == 0 || height == 0 || width > max.0 || height > max.1 {
+            return Err(DmabufError::TooLarge(width, height, max.0, max.1));
         }
         let planes = dmabuf.num_planes();
         if planes != info.planes as usize {
