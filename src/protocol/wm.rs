@@ -192,6 +192,7 @@ pub(crate) struct OutputReport {
     geometry: Rectangle<i32, Logical>,
     scale: f64,
     usable_area: Rectangle<i32, Logical>,
+    primary: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1470,6 +1471,7 @@ impl Limen {
             geometry: crate::output::logical_area(output),
             scale: output.current_scale().fractional_scale(),
             usable_area: self.scene.usable_area_of(output),
+            primary: self.scene.primary_output() == Some(output),
         }
     }
 
@@ -1753,6 +1755,7 @@ impl Limen {
             else {
                 continue;
             };
+            let first = entry.reported.is_none();
             let old = entry.reported.clone().unwrap_or(OutputReport {
                 scale: -1.0,
                 ..OutputReport::default()
@@ -1768,6 +1771,9 @@ impl Limen {
             if old.usable_area != report.usable_area {
                 let u = report.usable_area;
                 object.usable_area(u.loc.x, u.loc.y, u.size.w, u.size.h);
+            }
+            if first || old.primary != report.primary {
+                object.primary(u32::from(report.primary));
             }
             entry.reported = Some(report.clone());
         }

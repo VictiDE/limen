@@ -650,3 +650,103 @@ fn output_settings_apply_live() {
     drop(c);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The primary output: the one `limen.toml` marks with `[[output]] primary
+/// = true`, else the one at the layout's origin (so swapping two outputs'
+/// positions swaps it), else the first. The window manager hears it with
+/// `limen_output_v1.primary`, the debug state says it, and changing it
+/// moves no window; a layer surface that names no output goes to it.
+#[test]
+fn the_primary_output_is_chosen_and_moves_nothing() {
+    let dir = std::env::temp_dir().join(format!("limen-outputs-primary-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let write = |text: &str| {
+        let tmp = dir.join(".limen.toml.tmp");
+        std::fs::write(&tmp, text).unwrap();
+        std::fs::rename(&tmp, dir.join("limen.toml")).unwrap();
+    };
+    write("version = 1\n");
+    let mut c = Compositor::start_with("outputs-primary", |o| {
+        o.outputs = specs("1280x720,1920x1080");
+        o.clients.config.dir = Some(dir.clone());
+    });
+    let wm = c.connect_wm();
+    c.wm(wm).state.policy = Some(Box::new(|wm, qh| {
+        wm.place("red", qh, (1400, 100, 300, 200));
+    }));
+    c.spawn_client(&["--window", "red=ff0000"]);
+    c.wait_for_windows(&["red"]);
+    let primary = |c: &Compositor| c.state.scene.primary_output().map(|o| o.name());
+    let wm_primary = |c: &mut Compositor| {
+        c.wm(wm)
+            .state
+            .outputs
+            .iter()
+            .filter(|o| o.primary == Some(1))
+            .map(|o| o.name.clone().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(primary(&c).as_deref(), Some("HEADLESS-1"));
+    assert_eq!(wm_primary(&mut c), ["HEADLESS-1"]);
+
+    // Marked in the settings: HEADLESS-2, live; the window stays.
+    write("version = 1\n[[output]]\nname = \"HEADLESS-2\"\nprimary = true\n");
+    c.run_until("HEADLESS-2 primary", |c| {
+        c.state.scene.primary_output().map(|o| o.name()).as_deref() == Some("HEADLESS-2")
+    });
+    c.wm(wm).request_update();
+    c.run_until("the window manager told", |c| {
+        wm_primary(c) == ["HEADLESS-2"]
+    });
+    assert_eq!(c.window_geometry("red").loc, (1400, 100).into());
+    let state = c.state.debug_state();
+    assert_eq!(state["outputs"][1]["primary"], true);
+    assert_eq!(state["outputs"][0]["primary"], false);
+    // A layer surface that names no output goes to the primary one.
+    c.spawn_client(&[
+        "--layer",
+        "panel=00ff00",
+        "--layer-anchor",
+        "top",
+        "--layer-size",
+        "100x30",
+    ]);
+    c.run_until("the layer surface", |c| {
+        c.state.scene.layers().next().is_some()
+    });
+    assert_eq!(
+        c.state.scene.layers().next().unwrap().output.name(),
+        "HEADLESS-2"
+    );
+
+    // Unmarked, positions swapped: the output at the origin is primary.
+    write(
+        "version = 1\n[[output]]\nname = \"HEADLESS-1\"\nposition = { x = 1920, y = 0 }\n\
+         [[output]]\nname = \"HEADLESS-2\"\nposition = { x = 0, y = 0 }\n",
+    );
+    c.run_until("HEADLESS-1 moved right", |c| {
+        area(c, "HEADLESS-1").0 == 1920
+    });
+    assert_eq!(primary(&c).as_deref(), Some("HEADLESS-2"));
+    write("version = 1\n");
+    c.run_until("HEADLESS-1 back at the origin", |c| {
+        area(c, "HEADLESS-1").0 == 0
+    });
+    assert_eq!(primary(&c).as_deref(), Some("HEADLESS-1"));
+    c.wm(wm).request_update();
+    c.run_until("the window manager told", |c| {
+        wm_primary(c) == ["HEADLESS-1"]
+    });
+    assert_eq!(c.window_geometry("red").loc, (1400, 100).into());
+
+    // Two primaries: an error, the last good settings stay.
+    write(
+        "version = 1\n[[output]]\nname = \"HEADLESS-1\"\nprimary = true\n\
+         [[output]]\nname = \"HEADLESS-2\"\nprimary = true\nscale = 2.0\n",
+    );
+    c.run_for(Duration::from_millis(400));
+    assert_eq!(primary(&c).as_deref(), Some("HEADLESS-1"));
+    assert_eq!(area(&c, "HEADLESS-2").2, 1920, "the file was not applied");
+    drop(c);
+    let _ = std::fs::remove_dir_all(&dir);
+}

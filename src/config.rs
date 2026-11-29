@@ -15,6 +15,7 @@
 //! | `scroll_factor` | live, DRM backend |
 //! | `[cursor]` theme and size (`XCURSOR_THEME`/`XCURSOR_SIZE` win) | live |
 //! | `[[output]]` mode, scale, position, transform, enabled | live: the outputs are laid out again (`output::management`); `--drm-mode`, `--scale` and a headless spec's values win |
+//! | `[[output]]` primary (at most one entry; read by limen itself until `victi-config` has the key, see [`Extras`]) | live: where what belongs to no output goes from now on; nothing moves |
 //! | `[[output]]` vrr | live, DRM backend (`VRR_ENABLED` where the connector is `vrr_capable`); a no-op on the headless and nested backends; `"fullscreen"` counts as off for now (limen does not know which window the window manager made fullscreen) |
 //! | `[motion]` spring stiffness, damping, enabled | live, for motion that starts afterwards |
 //!
@@ -196,13 +197,99 @@ pub fn default_dir() -> Option<PathBuf> {
     victi_config::config_dir()
 }
 
+/// What limen reads of `limen.toml` that `victi-config` does not have
+/// yet: `[[output]] primary = true` (at most one entry). The schema it
+/// needs from `victi-config`: `OutputConfig::primary: bool`, default
+/// `false`, and a validation error when more than one entry says `true`.
+/// Until then limen reads the key itself and hands `victi-config` the file
+/// without it (the lines blanked, so error positions stay right); once
+/// `victi-config` has it, this stays correct.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Extras {
+    /// The index of the `[[output]]` entry marked primary.
+    pub primary: Option<usize>,
+}
+
+/// Takes the keys of [`Extras`] out of a `limen.toml` text: the text
+/// without them, and what they said; an error for a value that is not a
+/// boolean or for more than one primary entry.
+pub fn split_extras(text: &str) -> Result<(String, Extras), String> {
+    let table = text.parse::<toml::Table>().map_err(|e| e.to_string())?;
+    let mut extras = Extras::default();
+    if let Some(entries) = table.get("output").and_then(|o| o.as_array()) {
+        for (i, entry) in entries.iter().enumerate() {
+            match entry.get("primary") {
+                None | Some(toml::Value::Boolean(false)) => {}
+                Some(toml::Value::Boolean(true)) => {
+                    if let Some(first) = extras.primary {
+                        return Err(format!(
+                            "limen.toml: [[output]] entries {} and {} are both primary; at most one may be",
+                            first + 1,
+                            i + 1
+                        ));
+                    }
+                    extras.primary = Some(i);
+                }
+                Some(other) => {
+                    return Err(format!(
+                        "limen.toml: [[output]] entry {}: primary must be true or false, not {other}",
+                        i + 1
+                    ));
+                }
+            }
+        }
+    }
+    // Blank `primary = ...` lines inside `[[output]]` tables.
+    let mut in_output = false;
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('[') {
+            in_output = trimmed.starts_with("[[output]]");
+        }
+        let key = trimmed
+            .split('=')
+            .next()
+            .map(str::trim)
+            .filter(|_| trimmed.contains('='));
+        if in_output && key == Some("primary") {
+            out.push_str(if line.ends_with('\n') { "\n" } else { "" });
+        } else {
+            out.push_str(line);
+        }
+    }
+    Ok((out, extras))
+}
+
+/// Reads `limen.toml` in `dir` with its [`Extras`]; a missing file is the
+/// defaults.
+pub fn read(dir: &Path) -> Result<(LimenConfig, Extras), String> {
+    let path = dir.join("limen.toml");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((LimenConfig::default(), Extras::default()));
+        }
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let (stripped, extras) = split_extras(&text)?;
+    let config =
+        victi_config::load_str::<LimenConfig>(&path, &stripped).map_err(|e| e.to_string())?;
+    Ok((config, extras))
+}
+
 /// Reads `limen.toml` in `dir`; on an error, says so and uses the defaults.
 pub fn load(dir: &Path) -> LimenConfig {
-    match victi_config::load_dir::<LimenConfig>(dir) {
-        Ok(config) => config,
+    load_with_extras(dir).0
+}
+
+/// [`load`] with the [`Extras`].
+pub fn load_with_extras(dir: &Path) -> (LimenConfig, Extras) {
+    match read(dir) {
+        Ok(read) => read,
         Err(err) => {
             tracing::error!("{err}; using the default settings");
-            LimenConfig::default()
+            Default::default()
         }
     }
 }
@@ -414,23 +501,33 @@ impl Limen {
         }
     }
 
+    /// Applies `limen.toml`'s settings and what limen reads of it itself
+    /// ([`Extras`]: the primary output).
+    pub fn apply_settings(&mut self, config: &LimenConfig, extras: &Extras) {
+        self.outputs.primary_entry = extras.primary;
+        self.apply_config(config);
+    }
+
     /// Reads the settings and watches the file; applies them now and on
-    /// every change.
+    /// every change. The watcher only says that the file changed: it is
+    /// read again here (`read`), with the keys `victi-config` does not
+    /// know yet.
     pub fn watch_config(&mut self, dir: PathBuf) {
         let (sender, channel) = calloop::channel::channel::<ConfigEvent<LimenConfig>>();
-        let inserted = self.loop_handle.insert_source(channel, |event, _, state| {
-            if let calloop::channel::Event::Msg(event) = event {
-                match event {
-                    ConfigEvent::Updated(config) => {
-                        tracing::info!("settings applied");
-                        state.apply_config(&config);
-                    }
-                    ConfigEvent::Failed(err) => {
-                        tracing::error!("{err}; keeping the last good settings")
+        let reread = dir.clone();
+        let inserted = self
+            .loop_handle
+            .insert_source(channel, move |event, _, state| {
+                if let calloop::channel::Event::Msg(_) = event {
+                    match read(&reread) {
+                        Ok((config, extras)) => {
+                            tracing::info!("settings applied");
+                            state.apply_settings(&config, &extras);
+                        }
+                        Err(err) => tracing::error!("{err}; keeping the last good settings"),
                     }
                 }
-            }
-        });
+            });
         if let Err(err) = inserted {
             tracing::error!("cannot watch the settings: {err}");
             return;
@@ -584,6 +681,30 @@ EndSection
             (names.layout.as_str(), names.options.as_str(), source),
             ("us,de", "ctrl:nocaps", "localed")
         );
+    }
+
+    #[test]
+    fn the_primary_output_is_read_beside_victi_config() {
+        let text = "version = 1\n[[output]]\nname = \"DP-1\"\n\n[[output]]\nname = \"HDMI-A-1\"\nprimary = true # the main one\nscale = 1.5\n";
+        let (stripped, extras) = split_extras(text).unwrap();
+        assert_eq!(extras.primary, Some(1));
+        assert!(!stripped.contains("primary"));
+        assert_eq!(
+            stripped.lines().count(),
+            text.lines().count(),
+            "line numbers kept"
+        );
+        let config =
+            victi_config::load_str::<LimenConfig>(Path::new("limen.toml"), &stripped).unwrap();
+        assert_eq!(config.outputs.len(), 2);
+        assert_eq!(config.outputs[1].scale, 1.5);
+        // Two primaries, or not a boolean: errors.
+        let two = "version = 1\n[[output]]\nname = \"A\"\nprimary = true\n[[output]]\nname = \"B\"\nprimary = true\n";
+        assert!(split_extras(two).unwrap_err().contains("both primary"));
+        assert!(split_extras("[[output]]\nprimary = 1\n").is_err());
+        // A key named primary elsewhere is not touched.
+        let (other, extras) = split_extras("[appearance]\nprimary = true\n").unwrap();
+        assert!(other.contains("primary") && extras.primary.is_none());
     }
 
     #[test]
