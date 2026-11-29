@@ -85,6 +85,13 @@ impl Drop for DebugSocket {
     }
 }
 
+/// Whether the debug socket's test hooks are on (`LIMEN_TEST_HOOKS=1` in
+/// limen's environment): requests that break things on purpose, for tests
+/// of limen as a process.
+fn test_hooks() -> bool {
+    std::env::var_os("LIMEN_TEST_HOOKS").is_some_and(|v| v == "1")
+}
+
 /// The longest request line; a client that sends more is disconnected.
 const MAX_LINE: usize = 64 * 1024;
 
@@ -279,6 +286,24 @@ impl Limen {
                 anyhow::ensure!(scale > 0.0 && scale <= 8.0, "the scale is out of range");
                 self.read_layout_frame(scale)?.save_png(Path::new(path))?;
                 Ok(json!({ "path": path }))
+            }
+            // Test hooks (`LIMEN_TEST_HOOKS=1` only): the GPU device is lost
+            // now, or at its next submission (`docs/gpu-errors.md`).
+            ["test-lose-gpu", when] if test_hooks() => {
+                match *when {
+                    "now" => self.renderer.gpu.lose_for_test(),
+                    "submit" => self.renderer.gpu.lose_on_next_submit(),
+                    other => anyhow::bail!("{other:?} is neither now nor submit"),
+                }
+                // A frame is submitted: every output paints in full.
+                self.backend.forget_frames();
+                self.mark_changed();
+                Ok(json!({}))
+            }
+            // Test hook: a panic outside any client's requests, which ends
+            // limen (status 3 while the session is locked).
+            ["test-panic"] if test_hooks() => {
+                panic!("test hook: a panic outside any client's requests")
             }
             ["output-add", spec] => {
                 let spec = spec.parse().map_err(|e: String| anyhow::anyhow!(e))?;
@@ -621,6 +646,15 @@ impl Limen {
                 "unchanged_frames": self.stats.unchanged,
             },
             "backend": self.backend.describe(),
+            "gpu": json!({
+                "adapter": self.renderer.gpu.info.name,
+                "device": self.renderer.gpu.id,
+                "lost": self.renderer.gpu.is_lost(),
+                "recoveries": self.gpu_recovery.recoveries,
+                "attempts": self.gpu_recovery.attempts,
+                "given_up": self.gpu_recovery.given_up,
+                "rendered": self.stats.rendered,
+            }),
             "high_contrast": self.high_contrast(),
             "output": self.scene.primary_output().map(|o| self.output_json(o)),
             "outputs": self.scene.outputs().iter().map(|o| self.output_json(o)).collect::<Vec<_>>(),

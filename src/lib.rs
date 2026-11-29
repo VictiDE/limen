@@ -42,6 +42,23 @@ pub struct ExitedWhileLocked;
 /// The exit status of a limen that stopped while the session was locked.
 pub const EXIT_WHILE_LOCKED: u8 = 3;
 
+/// `run` ended because the session launcher is gone (its channel closed or
+/// broke for good, `protocol::launcher`): without it no window manager and
+/// no lock program can ever come again. The binary exits with
+/// [`EXIT_LAUNCHER_GONE`].
+#[derive(Debug, thiserror::Error)]
+#[error("the session launcher is gone")]
+pub struct LauncherGone;
+
+/// The exit status of a limen that stopped because its launcher is gone.
+pub const EXIT_LAUNCHER_GONE: u8 = 4;
+
+/// Whether a session lock holds now (the last lock state of any compositor
+/// of this process). The binary reads it when `run` panics: a panic while
+/// locked exits with [`EXIT_WHILE_LOCKED`] too.
+pub static SESSION_LOCKED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// What `run` does besides compositing.
 #[derive(Debug, Default, Clone)]
 pub struct RunExtras {
@@ -108,6 +125,10 @@ pub fn run_to_exit(options: Options, extras: RunExtras) -> anyhow::Result<Option
     if let Some(satellite) = &state.clients.xwayland {
         println!("DISPLAY=:{}", satellite.display());
     }
+    // Where the lock state is written (`protocol::lock::StateFile`).
+    if let Some(file) = &state.state_file {
+        println!("LIMEN_STATE_FILE={}", file.path().display());
+    }
     if let Some(command) = &extras.kiosk {
         state.start_kiosk(command)?;
     }
@@ -128,6 +149,9 @@ pub fn run_to_exit(options: Options, extras: RunExtras) -> anyhow::Result<Option
         // The launcher must not leave a logged-in console behind a session
         // that was locked (docs/lock-security.md): this status says so.
         return Err(ExitedWhileLocked.into());
+    }
+    if state.launcher_lost() {
+        return Err(LauncherGone.into());
     }
     Ok(state.kiosk_status())
 }

@@ -33,7 +33,10 @@
 //! - Lock surfaces are configured to their output's size, and again when it
 //!   changes.
 //!
-//! The lock state is shown in the debug socket's `state` (`lock`).
+//! The lock state is shown in the debug socket's `state` (`lock`), told
+//! to the launcher over its channel (`protocol::launcher`, `L` and `U`),
+//! and written to the state file ([`StateFile`]) at every lock and unlock,
+//! so that it can be read from outside however limen ends.
 
 use serde_json::{Value, json};
 use smithay::{
@@ -176,6 +179,99 @@ impl SessionLock {
 /// How many key events typed before the lock surface has a buffer are kept
 /// for it.
 const HELD_KEYS: usize = 64;
+
+/// The lock state file: one line, `locked` or `unlocked`, written when
+/// limen starts and at every lock and unlock (a new file renamed over the
+/// old one, mode 0600, so a reader sees one or the other whole), and left
+/// in place when limen exits, whatever way it does (a panic, an abort, a
+/// signal, a GPU fault): whoever started limen reads the last state there
+/// afterwards. "locked" means a lock began (from then on only lock surfaces
+/// are drawn) and no unlock followed. Only written into a directory that is
+/// the user's own with mode 0700 (the runtime directory).
+#[derive(Debug)]
+pub struct StateFile {
+    path: std::path::PathBuf,
+}
+
+impl StateFile {
+    /// The state file `asked` (`--state-file`: a name in the runtime
+    /// directory or an absolute path; by default the socket's path with
+    /// `.state` appended), written as unlocked. `None` (and logged) where
+    /// it cannot be.
+    pub fn open(
+        asked: Option<&str>,
+        runtime_dir: Option<&std::path::Path>,
+        socket: &std::path::Path,
+    ) -> Option<Self> {
+        use std::path::PathBuf;
+        let path = match asked {
+            Some(path) if path.contains('/') => PathBuf::from(path),
+            Some(name) => runtime_dir
+                .map(std::path::Path::to_path_buf)
+                .or_else(|| {
+                    std::env::var_os("XDG_RUNTIME_DIR")
+                        .filter(|d| !d.is_empty())
+                        .map(PathBuf::from)
+                })?
+                .join(name),
+            None => {
+                let mut path = socket.as_os_str().to_owned();
+                path.push(".state");
+                PathBuf::from(path)
+            }
+        };
+        let file = Self { path };
+        match file.check().and_then(|()| file.write(false)) {
+            Ok(()) => Some(file),
+            Err(err) => {
+                tracing::error!(
+                    path = %file.path.display(),
+                    "no lock state file: {err:#}"
+                );
+                None
+            }
+        }
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    /// Whether the file's directory is private to this user.
+    fn check(&self) -> anyhow::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        anyhow::ensure!(self.path.is_absolute(), "the path is not absolute");
+        let dir = self
+            .path
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("the path has no directory"))?;
+        let meta = std::fs::metadata(dir)?;
+        anyhow::ensure!(
+            meta.uid() == rustix::process::getuid().as_raw() && meta.mode() & 0o077 == 0,
+            "its directory {} is not the user's own with mode 0700",
+            dir.display()
+        );
+        Ok(())
+    }
+
+    /// Writes the state: a new file, renamed over the old one.
+    pub fn write(&self, locked: bool) -> anyhow::Result<()> {
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+        let mut temporary = self.path.as_os_str().to_owned();
+        temporary.push(format!(".{}.new", std::process::id()));
+        let temporary = std::path::PathBuf::from(temporary);
+        let _ = std::fs::remove_file(&temporary);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        file.write_all(if locked { b"locked\n" } else { b"unlocked\n" })?;
+        drop(file);
+        std::fs::rename(&temporary, &self.path)?;
+        Ok(())
+    }
+}
 
 /// The lock surface size for an output: its logical size.
 fn output_size(output: &Output) -> Size<u32, smithay::utils::Logical> {
@@ -440,6 +536,7 @@ impl Limen {
     fn lock_begin(&mut self) {
         tracing::info!("locking the session");
         self.scene.lock.lock();
+        self.lock_state_changed(true);
         self.session_lock.first_lock_frames = self
             .scene
             .outputs()
@@ -482,6 +579,7 @@ impl Limen {
     fn lock_end(&mut self) {
         tracing::info!("session unlocked");
         self.scene.lock.unlock();
+        self.lock_state_changed(false);
         let lock = &mut self.session_lock;
         lock.current = None;
         lock.pending = None;
@@ -496,6 +594,25 @@ impl Limen {
         self.refresh_keyboard_focus();
         self.update_pointer_focus();
         self.mark_changed();
+        // A launcher that went while the session was locked: limen stops
+        // now (`protocol::launcher`).
+        self.launcher_stop_if_gone();
+    }
+
+    /// The lock state changed: written to the state file, told to the
+    /// launcher.
+    fn lock_state_changed(&mut self, locked: bool) {
+        crate::SESSION_LOCKED.store(locked, std::sync::atomic::Ordering::Release);
+        if let Some(file) = &self.state_file
+            && let Err(err) = file.write(locked)
+        {
+            tracing::error!(path = %file.path().display(), "writing the lock state file: {err}");
+        }
+        self.launcher_reply(if locked {
+            crate::protocol::launcher::REPLY_LOCKED
+        } else {
+            crate::protocol::launcher::REPLY_UNLOCKED
+        });
     }
 
     /// Whether the window manager should hear `session_locked` or

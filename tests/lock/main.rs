@@ -810,3 +810,136 @@ fn exit_session_is_ignored_while_locked() {
     exit(&mut c);
     assert!(c.state.exit_requested);
 }
+
+/// The launcher hears the lock state on its channel (`L`, `U`), and the
+/// state file says it (`protocol::lock::StateFile`), written as a whole
+/// new file each time, mode 0600.
+#[test]
+fn the_lock_state_is_told_to_the_launcher_and_written_down() {
+    use limen::protocol::launcher::{REPLY_LOCKED, REPLY_UNLOCKED, ROLE_LOCK};
+    use std::os::unix::fs::PermissionsExt;
+    let mut c = Compositor::start_launched("lock-state", |o| o.size = SIZE);
+    let path = c.state.state_file.as_ref().unwrap().path().to_path_buf();
+    assert_eq!(path, c.runtime_dir().join("limen-lock-state.state"));
+    let read = || std::fs::read_to_string(&path).unwrap();
+    assert_eq!(read(), "unlocked\n");
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let mut lock = lock_and_draw(&mut c, LOCK_BLUE);
+    assert_eq!(read(), "locked\n");
+    assert_eq!(c.launcher_replies(), [ROLE_LOCK, REPLY_LOCKED]);
+    lock.unlock();
+    lock.roundtrip(&mut c).unwrap();
+    c.dispatch(Duration::from_millis(10));
+    assert_eq!(read(), "unlocked\n");
+    assert_eq!(c.launcher_replies(), [REPLY_UNLOCKED]);
+    // Nothing else was left in the directory (no half-written files).
+    let names: Vec<String> = std::fs::read_dir(c.runtime_dir())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".state"))
+        .collect();
+    assert_eq!(names, ["limen-lock-state.state"]);
+}
+
+/// A state file asked for by name goes into the runtime directory; one in
+/// a directory others can read is not written.
+#[test]
+fn the_state_file_goes_only_into_a_private_directory() {
+    let mut c = Compositor::start_with("lock-state-named", |o| {
+        o.size = SIZE;
+        o.state_file = Some("named.state".into());
+    });
+    let path = c.runtime_dir().join("named.state");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "unlocked\n");
+    let _lock = lock_and_draw(&mut c, LOCK_BLUE);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "locked\n");
+
+    let open = std::env::temp_dir().join(format!("limen-open-{}", std::process::id()));
+    std::fs::create_dir_all(&open).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let file = open.join("x.state");
+    let refused = limen::protocol::lock::StateFile::open(
+        Some(file.to_str().unwrap()),
+        None,
+        std::path::Path::new("/nowhere"),
+    );
+    assert!(refused.is_none());
+    assert!(!file.exists());
+    std::fs::remove_dir_all(&open).unwrap();
+}
+
+/// The launcher going away while the session is locked: the lock rules
+/// win. limen stays up and locked (the lock program can still unlock), and
+/// stops once it unlocked.
+#[test]
+fn a_launcher_gone_while_locked_leaves_the_lock_in_place() {
+    let mut c = Compositor::start_launched("lock-launcher-gone", |o| o.size = SIZE);
+    let mut lock = lock_and_draw(&mut c, LOCK_BLUE);
+    c.close_launcher();
+    c.dispatch(Duration::from_millis(10));
+    assert!(c.state.launcher.as_ref().unwrap().gone);
+    assert!(!c.state.launcher_lost(), "stopped while locked");
+    assert!(c.state.scene.lock.is_locked());
+    lock.unlock();
+    lock.roundtrip(&mut c).unwrap();
+    c.dispatch(Duration::from_millis(10));
+    assert!(!c.state.scene.lock.is_locked());
+    assert!(c.state.launcher_lost(), "limen goes on after the unlock");
+}
+
+/// limen as a process: a panic while the session is locked (here a test
+/// hook's, outside any client's requests) exits with status 3, like an
+/// orderly stop while locked; and the state file still says `locked`
+/// after limen is gone, which is what tells the launcher after an abort or
+/// a signal.
+#[test]
+fn a_panic_while_locked_exits_with_3_and_the_state_file_stays_locked() {
+    use std::io::{Read, Write};
+    // Only pumped while the lock client waits for answers.
+    let mut pump = Compositor::start("lock-process-pump");
+    let dir = pump.runtime_dir().to_path_buf();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_limen"));
+    command
+        .env("XDG_RUNTIME_DIR", &dir)
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("LIMEN_SOCKET")
+        .env("RUST_LOG", "warn")
+        .env("LIMEN_TEST_HOOKS", "1")
+        .args(["--backend", "headless", "--socket", "limen-process"])
+        .args(["--size", "320x200", "--debug-socket"])
+        .arg(dir.join("debug"));
+    if harness::software_gpu() {
+        command.env("VK_ICD_FILENAMES", harness::LAVAPIPE_ICD);
+    }
+    let mut limen = harness::ChildProcess::spawn(command);
+    pump.run_until("limen to start", |_| {
+        limen
+            .lines()
+            .iter()
+            .any(|l| l.starts_with("LIMEN_STATE_FILE="))
+    });
+    let state_file = dir.join("limen-process.state");
+    assert_eq!(std::fs::read_to_string(&state_file).unwrap(), "unlocked\n");
+
+    let mut lock = LockClient::connect_to(&mut pump, &dir.join("limen-process"));
+    lock.lock();
+    lock.roundtrip(&mut pump).unwrap();
+    lock.make_surfaces();
+    lock.roundtrip(&mut pump).unwrap();
+    lock.draw(LOCK_BLUE);
+    lock.run_until(&mut pump, "locked", |s, _| s.locked);
+    assert_eq!(std::fs::read_to_string(&state_file).unwrap(), "locked\n");
+
+    let mut debug = std::os::unix::net::UnixStream::connect(dir.join("debug")).unwrap();
+    writeln!(debug, "test-panic").unwrap();
+    let mut rest = Vec::new();
+    let _ = debug.read_to_end(&mut rest);
+    let status = limen.wait(harness::TIMEOUT);
+    assert_eq!(status.code(), Some(3), "limen exited with {status}");
+    assert_eq!(std::fs::read_to_string(&state_file).unwrap(), "locked\n");
+    drop(lock);
+}

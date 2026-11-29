@@ -25,8 +25,13 @@
 //!   protocol error and is disconnected. Live security contexts (two
 //!   descriptors and a listening socket each; smithay does not say which
 //!   client made one) are capped at [`SECURITY_CONTEXTS`] in all; one over
-//!   the cap is not listened on (its sandbox gets no connection). Other objects (dmabuf planes,
-//!   objects in general) are left to the general per-client limits.
+//!   the cap is not listened on (its sandbox gets no connection). Live
+//!   dmabuf buffers are capped at [`MAX_DMABUFS`] per client (beyond,
+//!   the import `failed`s).
+//! - **Objects.** Every [`OBJECT_COUNT_EVERY`] requests of a client its
+//!   objects (of any kind) are counted; beyond [`MAX_OBJECTS`] it is
+//!   disconnected. Commits queued behind buffers that are not ready are
+//!   capped at [`MAX_HELD_COMMITS`] per client.
 //! - **What a client can pile up** (the robustness tests' findings): the
 //!   `MAX_*` limits below, counted per client where needed
 //!   ([`ClientCounts`]). A client that goes beyond one where the protocol
@@ -84,6 +89,13 @@ pub struct ClientCounts {
     pub surfaces: AtomicUsize,
     /// Rectangles per live region, by the region's protocol id.
     pub region_rects: Mutex<HashMap<u32, usize>>,
+    /// Live dmabuf `wl_buffer`s.
+    pub dmabufs: AtomicUsize,
+    /// Commits queued behind a buffer that is not ready yet (an acquire
+    /// point or fences not signalled), over all its surfaces.
+    pub held_commits: AtomicUsize,
+    /// Requests handled since its objects were last counted.
+    pub requests_since_count: AtomicUsize,
 }
 
 /// `wl_surface`s per client.
@@ -109,6 +121,21 @@ pub const MAX_PENDING_CONFIGURES: usize = 64;
 /// Events from clients and input queued for the window manager while it
 /// has an update open; further ones are dropped.
 pub const MAX_WM_EVENTS: usize = 4096;
+/// Live dmabuf `wl_buffer`s per client (each holds the client's dmabuf fds
+/// and a `VkImage` with its imported memory; drivers bound the number of
+/// memory objects of a device, 4096 on some).
+pub const MAX_DMABUFS: usize = 256;
+/// Commits of one client queued behind buffers that are not ready (an
+/// explicit-sync acquire point or a dmabuf's fences not signalled yet):
+/// smithay keeps every later commit of such a surface, with its state and
+/// buffer, until the wait ends.
+pub const MAX_HELD_COMMITS: usize = 128;
+/// Objects per client (every protocol object wayland-rs keeps for it,
+/// whatever its kind).
+pub const MAX_OBJECTS: usize = 65536;
+/// How many requests of a client are handled between two counts of its
+/// objects ([`MAX_OBJECTS`]; a count walks them all).
+pub const OBJECT_COUNT_EVERY: usize = 4096;
 
 /// The counts of `client`, if it is one limen accepted.
 pub fn of(client: &Client) -> Option<&ClientCounts> {
@@ -139,6 +166,39 @@ pub fn take(
     }
     exceeded(dh, client, &format!("more than {max} {what}"));
     false
+}
+
+/// After `requests` more requests of client `id` were handled: every
+/// [`OBJECT_COUNT_EVERY`] requests its objects are counted, and a client
+/// with more than [`MAX_OBJECTS`] is disconnected with
+/// `wl_display.no_memory`.
+pub fn count_objects(dh: &DisplayHandle, id: ClientId, requests: usize) {
+    let mut due = false;
+    with_id(dh, id.clone(), |counts| {
+        let before = counts
+            .requests_since_count
+            .fetch_add(requests, Ordering::Relaxed);
+        if before + requests >= OBJECT_COUNT_EVERY {
+            counts.requests_since_count.store(0, Ordering::Relaxed);
+            due = true;
+        }
+    });
+    if !due {
+        return;
+    }
+    let mut objects = 0usize;
+    let _ = dh
+        .backend_handle()
+        .with_all_objects_for(id.clone(), |_| objects += 1);
+    if objects > MAX_OBJECTS {
+        tracing::warn!(client = ?id, objects, "a client went beyond limen's limits: objects");
+        display_error(
+            dh,
+            id,
+            2,
+            &format!("limen's limit: more than {MAX_OBJECTS} objects"),
+        );
+    }
 }
 
 /// Counts one less.
@@ -329,6 +389,8 @@ pub struct Limits {
     by_process: HashMap<i32, Vec<ClientId>>,
     /// Live security contexts.
     pub security_contexts: Rc<Cell<usize>>,
+    /// The client of each live dmabuf `wl_buffer` ([`MAX_DMABUFS`]).
+    pub dmabuf_owners: HashMap<smithay::reexports::wayland_server::backend::ObjectId, ClientId>,
 }
 
 impl Limen {

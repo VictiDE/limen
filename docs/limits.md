@@ -27,6 +27,9 @@ Where the protocol has no way to refuse, a client that goes beyond a limit is di
 | configures a toplevel leaves unacked | 64 | requests that ask for one (maximize, fullscreen and their opposites) get none |
 | events queued for the window manager during an update (bells, move, maximize, bindings) | 4096 | further ones are dropped |
 | an output's position (wlr-output-management) | 2^20 from the origin | the configuration `failed`s |
+| live dmabuf `wl_buffer`s per client | 256 (`MAX_DMABUFS`; each holds the client's dmabuf fds and a `VkImage` on its memory; some drivers allow only 4096 memory objects per device) | `create` answers `failed`; `create_immed` gets `invalid_wl_buffer` (smithay's) |
+| commits queued behind a buffer that is not ready (an explicit-sync acquire point or a dmabuf's fences not signalled), per client | 128 (`MAX_HELD_COMMITS`; smithay keeps every later commit of such a surface, with its state and buffer, until the wait ends; at most 8 of them wait with an fd of their own, `dmabuf::MAX_WAITS`) | `wl_display.no_memory` |
+| objects of any kind per client | 65536 (`MAX_OBJECTS`), counted every 4096 requests of the client (`OBJECT_COUNT_EVERY`; a count walks them all), so a client may be up to that many past it before it is noticed | `wl_display.no_memory` |
 
 Numbers from clients are clamped where smithay or limen do arithmetic with them: rectangles of regions and damage, positioner rectangles, offsets and sizes, window geometry, size limits, layer-surface sizes and margins, the cursor hotspot stay within 2^24 of the origin (`protocol::compositor::COORDINATE_LIMIT`); a negative region or damage size is an empty rectangle.
 
@@ -41,9 +44,10 @@ Numbers from clients are clamped where smithay or limen do arithmetic with them:
 
 `limen` raises its soft limit of open files to the hard one at start (`limits::raise_fd_limit`) and gives programs it starts the original one back. An `accept` that fails (`EMFILE`, `ENFILE`) on any listening socket (the main one, the window manager's, a security context's) pauses that listener for 250 ms instead of ending the event loop; the connections wait in the kernel's backlog. The shm and connection limits keep one client far below the hard limit. A security context's listen fd that is no listening Unix stream socket is `invalid_listen_fd`.
 
+## Work that grows with what a client holds
+
+A limit bounds memory; the time one turn of the loop takes needs more. smithay keeps every surface of every client in one list and removes a destroyed surface by walking it (`CompositorState::surfaces.retain`), so a client with thousands of surfaces going away costs the square of the surfaces there are (0.3 to 0.7 s for 4000 surfaces in the test suite's debug build on the test machine, lavapipe or the RTX 4060 alike: CPU work); `MAX_SURFACES` bounds it. The robustness suite's window-manager fuzzer saw its slowest turns there: a window manager disconnected while it held about 3000 surfaces (0.2 to 0.5 s). limen's fallback placement (`--fallback-placement`, tests and the greeter's kiosk) arranged every window again for each window created or destroyed, and each arrangement looked every window up in a list: a client going away with a thousand windows froze the loop for five seconds. The arrangement is now made once at the end of the dispatch (a new window gets its own place just before its initial configure, the others theirs at the end), which takes such a turn to well under a second (`robust::limits::a_thousand_windows_come_and_go_in_bounded_turns`).
+
 ## Not limited (yet)
 
-- **dmabuf buffers**: each import holds the client's dmabuf fds (1–4) and a `VkImage` on the client's own memory (one larger than the device's textures, or smaller than its layout, is refused at import). They are not counted per client; the raised fd limit and the connection limits are the bound.
-- **Commits waiting for an acquire point** (explicit sync) or a dmabuf's fences: smithay queues every later commit of the client behind them. A client that never signals its point and keeps committing grows that queue.
-- **Objects in general**: wayland-rs keeps every object a client creates; only the ones above are counted. A client can create many `wl_callback`s with `wl_display.sync` (each is answered and destroyed in the same dispatch) or other cheap objects.
 - **smithay's per-surface configure queue** beyond the client's own requests: a toplevel that never acks keeps every configure the window manager's changes send.

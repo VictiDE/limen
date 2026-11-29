@@ -183,12 +183,15 @@ struct CursorPlane {
     plane: ObjectId,
     size: (u32, u32),
     images: Vec<Slot>,
-    /// The image shown, or to be shown with the next commit.
-    current: usize,
+    /// Which image is shown and what it holds (the cursor's contents and
+    /// its size in pixels), and a picture the GPU still draws into the
+    /// other one.
+    shown: planes::CursorImages<(crate::render::import::ImportedFrom, (u32, u32))>,
+    /// Set by the GPU when the drawing in flight is done.
+    drawn_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Polls the device until it is (1 ms), while a drawing is in flight.
+    poll_timer: Option<RegistrationToken>,
     state: OutputRenderState,
-    /// What the current image shows: the cursor's contents and its size in
-    /// pixels.
-    drawn: Option<(crate::render::import::ImportedFrom, (u32, u32))>,
     /// What the next commit sets, and what the last one did.
     pending: Option<planes::CursorFrame>,
     committed: Option<planes::CursorFrame>,
@@ -455,7 +458,7 @@ impl DrmBackend {
             }
         };
 
-        let kms = kms::read_state(&card, true)?;
+        let kms = kms::read_state(&card, kms::probe_on(kms::Reading::Start))?;
         let connectors = kms.connector_states();
         for c in &connectors {
             tracing::info!(
@@ -1152,9 +1155,10 @@ impl DrmBackend {
             plane,
             size,
             images,
-            current: 0,
+            shown: Default::default(),
+            drawn_flag: None,
+            poll_timer: None,
             state: OutputRenderState::default(),
-            drawn: None,
             pending: None,
             committed: None,
         });
@@ -1162,6 +1166,9 @@ impl DrmBackend {
     }
 
     fn free_cursor(&self, cursor: CursorPlane) {
+        if let Some(timer) = cursor.poll_timer {
+            self.handle.remove(timer);
+        }
         for slot in cursor.images {
             if let Some(fb) = slot.fb {
                 kms::remove_framebuffer(&self.card, fb);
@@ -1187,7 +1194,7 @@ impl DrmBackend {
             c.pending = None;
             return None;
         }
-        Some(c.drawn.as_ref() != Some(&(contents.clone(), size)))
+        Some(c.shown.needs_draw(&(contents.clone(), size)))
     }
 
     /// The cursor plane's next image, to draw the cursor into (top-left,
@@ -1198,7 +1205,7 @@ impl DrmBackend {
     ) -> Option<(RenderTarget<'_>, &mut OutputRenderState)> {
         let i = self.index(output)?;
         let c = self.outputs[i].cursor.as_mut()?;
-        let next = 1 - c.current;
+        let next = c.shown.next();
         let slot = &c.images[next];
         if slot.released.replace(false) {
             let acquire = alloc::ownership_barriers(
@@ -1229,8 +1236,10 @@ impl DrmBackend {
     }
 
     /// The cursor goes to `position` (CRTC pixels of its top-left corner);
-    /// with `drawn`, the next image now holds that picture (it goes back to
-    /// KMS and is waited for: the plane has no fence).
+    /// with `drawn`, the next image now holds that picture: it goes back to
+    /// KMS and is shown once the GPU is done with it (the plane has no
+    /// fence; a finding: this used to wait for the GPU on the loop).
+    /// Until then the plane shows the image it showed, at `position`.
     pub fn cursor_plane_show(
         &mut self,
         output: &Output,
@@ -1244,7 +1253,7 @@ impl DrmBackend {
             return;
         };
         if let Some(picture) = drawn {
-            let next = 1 - c.current;
+            let next = c.shown.next();
             let release = alloc::ownership_barriers(
                 &self.ctx,
                 &self.device,
@@ -1252,21 +1261,83 @@ impl DrmBackend {
                 alloc::Ownership::Release,
             );
             c.images[next].released.set(true);
-            let index = self.gpu.submit([release]);
-            if let Err(e) = wait_for_gpu(&self.device, Some(index), Duration::from_secs(2)) {
-                tracing::warn!("{e:#}");
+            c.shown.drawing(picture);
+            let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            c.drawn_flag = Some(Arc::clone(&flag));
+            {
+                let _submitting = self.gpu.submission_lock();
+                self.gpu.queue.submit([release]);
+                self.gpu.queue.on_submitted_work_done(move || {
+                    flag.store(true, std::sync::atomic::Ordering::Release);
+                });
             }
-            let c = self.outputs[i].cursor.as_mut().unwrap();
-            c.current = next;
-            c.drawn = Some(picture);
+            self.poll_cursor_drawing(i);
         }
         let c = self.outputs[i].cursor.as_mut().unwrap();
-        if c.drawn.is_some() {
+        if c.shown.drawn.is_some() {
             c.pending = Some(planes::CursorFrame {
-                fb: c.images[c.current].fb_id(),
+                fb: c.images[c.shown.current].fb_id(),
                 size: c.size,
                 position,
             });
+        }
+    }
+
+    /// While output `i`'s cursor image is drawn: polls the device every
+    /// millisecond (wgpu runs the done callback only in a poll); once it is
+    /// drawn, the plane shows it with the next commit, which is asked for.
+    fn poll_cursor_drawing(&mut self, i: usize) {
+        let connector = self.outputs[i].id();
+        let Some(c) = self.outputs[i].cursor.as_mut() else {
+            return;
+        };
+        if c.poll_timer.is_some() {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let token = self.handle.insert_source(
+            Timer::from_duration(Duration::from_millis(1)),
+            move |_, _, state| {
+                let again = with_drm(state, |b| {
+                    let Some(i) = b.index_of(connector) else {
+                        return false;
+                    };
+                    let lost = !b.gpu.poll();
+                    let c = b.outputs[i].cursor.as_mut().unwrap();
+                    let done = c
+                        .drawn_flag
+                        .as_ref()
+                        .is_none_or(|f| f.load(std::sync::atomic::Ordering::Acquire));
+                    // A lost device never finishes; the image is taken as it
+                    // is after 2 s, as the old wait gave up.
+                    if !(done || lost || started.elapsed() > Duration::from_secs(2)) {
+                        return true;
+                    }
+                    c.poll_timer = None;
+                    c.drawn_flag = None;
+                    if c.shown.finished()
+                        && let Some(p) = c.pending.as_mut()
+                    {
+                        p.fb = c.images[c.shown.current].fb_id();
+                    }
+                    b.outputs[i].machine.request_frame();
+                    b.wake(i);
+                    false
+                });
+                if again == Some(true) {
+                    TimeoutAction::ToDuration(Duration::from_millis(1))
+                } else {
+                    TimeoutAction::Drop
+                }
+            },
+        );
+        match token {
+            Ok(token) => c.poll_timer = Some(token),
+            Err(e) => {
+                tracing::warn!("cannot poll for the cursor image: {e}");
+                c.drawn_flag = None;
+                c.shown.finished();
+            }
         }
     }
 
@@ -1566,8 +1637,8 @@ impl DrmBackend {
             });
         }
 
-        // Before the commit: a blocking modeset returns after its own
-        // vblank, whose event must not look older than the commit.
+        // Before the commit: its page-flip event must not look older than
+        // the commit.
         let committing = clock::monotonic_now();
         match self.commit_frame(i, slot, fence) {
             Ok(()) => {
@@ -1722,7 +1793,7 @@ impl DrmBackend {
             let adopt = surface.adopt;
             let mode = surface.mode;
             let crtc = surface.crtc;
-            let flags = AtomicCommitFlags::ALLOW_MODESET | AtomicCommitFlags::PAGE_FLIP_EVENT;
+            let flags = atomic::modeset_flags();
             if adopt {
                 // Taking the pipe over as it is: no modeset, no blank.
                 let kept = ModesetOptions {
@@ -2975,7 +3046,10 @@ impl DrmBackend {
     /// for outputs that wait for one. The compositor's layout follows
     /// (`apply_output_change`).
     fn rescan(&mut self) {
-        let new_state = match kms::read_state(&self.card, true) {
+        // Not probed again: the kernel probed the connectors
+        // when it sent the change; a forced probe of every connector took
+        // hundreds of milliseconds of the loop at every VT switch.
+        let new_state = match kms::read_state(&self.card, kms::probe_on(kms::Reading::Rescan)) {
             Ok(s) => s,
             Err(e) => {
                 tracing::error!("reading the DRM device: {e:#}");

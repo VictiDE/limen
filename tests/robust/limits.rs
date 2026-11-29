@@ -394,3 +394,66 @@ fn subsurface_nesting() {
     assert!(f.error.is_none(), "{:?}", f.error);
     eprintln!("2000 subsurfaces committed in {:?}", started.elapsed());
 }
+
+/// Objects of any kind (here `xdg_positioner`s, which nothing else
+/// counts): every `OBJECT_COUNT_EVERY` requests the client's objects are
+/// counted, and beyond `MAX_OBJECTS` it is disconnected.
+#[test]
+fn objects_of_any_kind() {
+    let (mut c, mut f) = start("limits-objects");
+    let wm_base = f.global("xdg_wm_base").unwrap();
+    let mut slowest = std::time::Duration::ZERO;
+    for i in 0..limits::MAX_OBJECTS + 2 * limits::OBJECT_COUNT_EVERY {
+        f.req(wm_base, "create_positioner", vec![N(0)]);
+        if i % 1024 == 1023 {
+            let started = std::time::Instant::now();
+            f.pump(&mut c);
+            slowest = slowest.max(started.elapsed());
+        }
+        if f.dead() {
+            break;
+        }
+    }
+    assert_ended_for_memory(&mut c, &mut f);
+    assert!(
+        slowest < std::time::Duration::from_secs(1),
+        "a turn took {slowest:?}"
+    );
+}
+
+/// A client with a thousand windows going away (or creating them in one
+/// go) under the fallback placement: arranged once per turn, not once per
+/// window (that was cubic: five seconds for a thousand).
+#[test]
+fn a_thousand_windows_come_and_go_in_bounded_turns() {
+    let (mut c, mut f) = start("limits-many-windows");
+    let wm_base = f.global("xdg_wm_base").unwrap();
+    let mut slowest = std::time::Duration::ZERO;
+    let mut last = 0;
+    for i in 0..1000 {
+        let s = f.surface().unwrap();
+        last = s;
+        let x = f.req(wm_base, "get_xdg_surface", vec![N(0), O(s)]).unwrap();
+        f.req(x, "get_toplevel", vec![N(0)]);
+        f.req(s, "commit", vec![]);
+        if i % 250 == 249 {
+            let started = std::time::Instant::now();
+            f.pump(&mut c);
+            slowest = slowest.max(started.elapsed());
+        }
+    }
+    sync(&mut c, &mut f);
+    assert_eq!(c.state.scene.toplevels().count(), 1000);
+    // A protocol error ends the client: its windows go in one turn.
+    let started = std::time::Instant::now();
+    f.req(last, "set_buffer_scale", vec![I(0)]);
+    f.pump(&mut c);
+    slowest = slowest.max(started.elapsed());
+    assert!(f.dead());
+    c.dispatch(std::time::Duration::from_millis(10));
+    assert_eq!(c.state.scene.toplevels().count(), 0);
+    assert!(
+        slowest < std::time::Duration::from_secs(1),
+        "a turn took {slowest:?}"
+    );
+}

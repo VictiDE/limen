@@ -406,6 +406,22 @@ impl Fuzzer {
         compositor.dispatch(Duration::ZERO);
         let took = started.elapsed();
         self.slowest = self.slowest.max(took);
+        // `LIMEN_FUZZ_SLOW_MS`: name every turn slower than that, with the
+        // requests before it (finding what a slow turn was).
+        if let Some(slow) = std::env::var("LIMEN_FUZZ_SLOW_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            && took >= Duration::from_millis(slow)
+        {
+            let tail: Vec<&String> = self.trace.iter().rev().take(12).collect();
+            eprintln!(
+                "slow turn: {took:?} after (newest first):\n  {}",
+                tail.iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n  ")
+            );
+        }
         assert!(
             took <= dispatch_bound(),
             "one turn of the compositor took {took:?}\n{}",

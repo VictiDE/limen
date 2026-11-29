@@ -143,6 +143,9 @@ impl Limen {
         let toplevel = node.toplevel().clone();
         if !toplevel.is_initial_configure_sent() {
             node.initial_commit = true;
+            // Its place (the fallback placement), if it is still to be
+            // worked out.
+            self.arrange_fallback_for(id);
             // With a window manager, the initial configure waits for the
             // update that announces the window.
             if !self.hold_initial_configure(id) {
@@ -181,6 +184,11 @@ impl Limen {
 
 impl BufferHandler for Limen {
     fn buffer_destroyed(&mut self, buffer: &WlBuffer) {
+        if let Some(client) = self.limits.dmabuf_owners.remove(&buffer.id()) {
+            limits::with_id(&self.display_handle, client, |counts| {
+                limits::give_back(&counts.dmabufs)
+            });
+        }
         if let (Ok(dmabuf), Some(importer)) = (
             smithay::wayland::dmabuf::get_dmabuf(buffer),
             &self.renderer.dmabuf,

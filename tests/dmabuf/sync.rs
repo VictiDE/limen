@@ -257,3 +257,88 @@ fn waits_for_acquire_points_never_signalled_leave_no_fds_behind() {
         "{left} fds stayed open after three clients left with waits pending"
     );
 }
+
+/// A client that keeps committing behind an acquire point it never
+/// signals: smithay queues every later commit of the surface, so beyond
+/// `MAX_HELD_COMMITS` the client is disconnected (`wl_display.no_memory`);
+/// the compositor and other clients go on, and nothing of it stays.
+#[test]
+fn commits_queued_behind_an_unsignalled_acquire_point_are_limited() {
+    const NAME: &str = "commits_queued_behind_an_unsignalled_acquire_point_are_limited";
+    let _turn = gpu_turn();
+    let mut compositor = Compositor::start_fallback("dmabuf-held-commits");
+    if skip_without_dmabuf(&compositor, NAME) {
+        return;
+    }
+    if !compositor.state.explicit_sync_available() {
+        crate::support::skip::gpu(NAME, "no syncobj eventfd on this device");
+        return;
+    }
+    let node = RenderNode(
+        File::options()
+            .read(true)
+            .write(true)
+            .open(&importer(&compositor).support.render_node)
+            .expect("opening the render node"),
+    );
+    let allocator =
+        GpuAllocator::with_gpu(crate::harness::second_gpu()).expect("a GPU that exports dmabufs");
+    let fds_at_start = crate::open_fds();
+    let max = limen::protocol::limits::MAX_HELD_COMMITS;
+    let mut client = DmabufClient::connect(&mut compositor);
+    let dmabuf = client.dmabuf(&mut compositor);
+    let manager: WpLinuxDrmSyncobjManagerV1 = client.bind(1);
+    let window = client.toplevel(&mut compositor, "never");
+    let syncobj_surface = manager.get_surface(&window.surface, &client.qh, ());
+    let acquire = Timeline::new(&node, &manager, &client);
+    let release = Timeline::new(&node, &manager, &client);
+    let size = (window.size.0 as u32, window.size.1 as u32);
+    let mut gpu_buffer = allocator
+        .allocate(Fourcc::Xrgb8888, &client.offered(Fourcc::Xrgb8888), size)
+        .unwrap();
+    allocator
+        .write(&mut gpu_buffer, &solid_bgra(size, [0, 200, 0]))
+        .unwrap();
+    let buffer = client.create_immed(&dmabuf, &gpu_buffer);
+    client
+        .roundtrip(&mut compositor)
+        .expect("no protocol error");
+    let commit = |point: u32| {
+        syncobj_surface.set_acquire_point(&acquire.object, 0, point);
+        syncobj_surface.set_release_point(&release.object, 0, point);
+        window.surface.attach(Some(&buffer), 0, 0);
+        window.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+        window.surface.commit();
+    };
+    // The first waits; `max` more queue behind it.
+    for point in 1..=max as u32 + 1 {
+        commit(point);
+    }
+    client
+        .roundtrip(&mut compositor)
+        .expect("within the limit: still connected");
+    // One more: disconnected with `wl_display.no_memory`, which
+    // libwayland-client reports as ENOMEM, not as a protocol error.
+    commit(max as u32 + 2);
+    let error = client
+        .roundtrip(&mut compositor)
+        .expect_err("still connected");
+    assert!(
+        error.contains("os error 12"),
+        "not wl_display.no_memory: {error}"
+    );
+    drop(syncobj_surface);
+    drop(window);
+    drop(client);
+    drop(acquire);
+    drop(release);
+    compositor.run_for(Duration::from_millis(100));
+    let left = crate::open_fds().saturating_sub(fds_at_start);
+    assert!(left <= 2, "{left} fds stayed open");
+    // Another client goes on as before.
+    let mut other = DmabufClient::connect(&mut compositor);
+    let _ = other.toplevel(&mut compositor, "other");
+    other
+        .roundtrip(&mut compositor)
+        .expect("another client goes on");
+}
