@@ -609,6 +609,8 @@ pub struct MaterialStats {
     pub frames: u64,
     /// Backdrop captures taken (copy plus ladder).
     pub captures: u64,
+    /// Kept captures brought up to date where they changed.
+    pub updates: u64,
     /// Blur passes run by those captures.
     pub blur_passes: u64,
     /// Glass regions drawn.
@@ -916,7 +918,10 @@ pub enum CaptureMode {
     Unneeded,
     /// The last frame's ladder is still exact: drawn from as it is.
     Persisted,
-    /// Taken again.
+    /// The last frame's ladder, brought up to date where what is behind
+    /// the glass changed ([`Repaint::update`]).
+    Update,
+    /// Taken again ([`Repaint::captures`] says over which area).
     Take,
 }
 
@@ -941,6 +946,11 @@ pub struct Repaint {
     /// Every pixel repainted (working image), disjoint rectangles.
     pub region: Region,
     pub modes: Vec<CaptureMode>,
+    /// What each capture taken covers: its regions that need it.
+    pub captures: Vec<Capture>,
+    /// Where what is behind a kept capture changed (with
+    /// [`CaptureMode::Update`]).
+    pub update: Region,
     /// Where each quad is drawn (nowhere if it is hidden or not repainted).
     pub quads: Scissors,
     /// Where each glass region of the plan is drawn.
@@ -1007,6 +1017,7 @@ pub fn plan_repaint(
 
     // A lone capture the last frame left.
     let mut keep_last = false;
+    repaint.update.clear();
     if let (Repainting::Partial { changes, matched }, Some(last), [capture]) =
         (damage, last, plan.captures.as_slice())
     {
@@ -1022,41 +1033,102 @@ pub fn plan_repaint(
                 .iter()
                 .all(|&(new, old)| (new < point) == (old < last.point_index));
         if same {
+            // What changed behind the glass, inside what the capture
+            // copies.
             let copy = copy_rect(0);
-            let behind_changed = changes.surfaces.iter().any(|ch| {
+            for ch in &changes.surfaces {
                 let below = ch.new.is_some_and(|n| n < point)
                     || ch.old.is_some_and(|o| o < last.point_index);
-                below && ch.region.intersects(&copy)
-            });
-            if !behind_changed {
-                keep_last = true;
+                if below {
+                    for r in ch.region.rects() {
+                        if let Some(x) = r.intersect(&copy) {
+                            repaint.update.add(x);
+                        }
+                    }
+                }
+            }
+            keep_last = true;
+            if repaint.update.is_empty() {
                 repaint.modes[0] = CaptureMode::Persisted;
+            } else {
+                // The ladder is brought up to date where it changed; the
+                // glass changes where it reads that.
+                repaint.modes[0] = CaptureMode::Update;
+                let margin = capture_margin(capture.steps);
+                for g in regions_of(0) {
+                    let region = &plan.regions[g];
+                    let bounds = Rect::around_bounds(region.bounds);
+                    let reach = (margin + region.depth + 2.0).ceil() as i32;
+                    for b in repaint.update.rects().to_vec() {
+                        if let Some(x) = b.grow(reach).intersect(&bounds) {
+                            repaint.region.add(x);
+                        }
+                    }
+                }
             }
         }
     }
 
-    // Spread through the glass.
+    // Spread through the glass: a region reading anything repainted is
+    // drawn again, from a capture taken again. With several captures in
+    // the frame, a capture is taken only for the regions that need it;
+    // a lone capture is taken whole, so that the next frame may keep it.
+    let several = plan.captures.len() > 1;
+    repaint.captures.clear();
+    repaint
+        .captures
+        .extend(plan.captures.iter().map(|c| Capture {
+            area: [0.0; 4],
+            steps: c.steps,
+        }));
+    let mut dirty = vec![false; plan.regions.len()];
     loop {
         let mut grew = false;
-        for c in 0..plan.captures.len() {
-            if repaint.modes[c] != CaptureMode::Unneeded {
+        for g in 0..plan.regions.len() {
+            let Some(c) = plan.region_capture[g] else {
+                continue;
+            };
+            if dirty[g]
+                || matches!(
+                    repaint.modes[c],
+                    CaptureMode::Persisted | CaptureMode::Update
+                )
+            {
                 continue;
             }
             let margin = capture_margin(plan.captures[c].steps);
-            let reads = regions_of(c).any(|g| {
-                let reach = Rect::around_bounds(grow(plan.regions[g].sample_area(), margin));
-                repaint.region.intersects(&reach)
-            });
-            if reads {
-                repaint.modes[c] = CaptureMode::Take;
+            let reach = Rect::around_bounds(grow(plan.regions[g].sample_area(), margin));
+            if !repaint.region.intersects(&reach) {
+                continue;
+            }
+            repaint.modes[c] = CaptureMode::Take;
+            grew = true;
+            if several {
+                dirty[g] = true;
+                let sample =
+                    intersect(plan.regions[g].sample_area(), screen.bounds()).unwrap_or([0.0; 4]);
+                let area = &mut repaint.captures[c].area;
+                *area = if *area == [0.0; 4] {
+                    sample
+                } else {
+                    union(*area, sample)
+                };
+                if let Some(r) = reach.intersect(&screen) {
+                    repaint.region.add(r);
+                }
+            } else {
+                for d in regions_of(c) {
+                    dirty[d] = true;
+                }
+                repaint.captures[c].area = plan.captures[c].area;
                 repaint.region.add(copy_rect(c));
-                grew = true;
             }
         }
         if !grew {
             break;
         }
     }
+    let taken_rect = |repaint: &Repaint, c: usize| repaint.captures[c].copy_rect(size);
 
     // From the top down: what is hidden, what is read.
     let rects: Vec<Rect> = repaint.region.rects().to_vec();
@@ -1112,13 +1184,21 @@ pub fn plan_repaint(
                     repaint.glass.set(g, scratch.drain(..));
                 }
             }
-            PlanStep::Capture(c) => {
-                if !needed[*c] {
-                    repaint.modes[*c] = CaptureMode::Unneeded;
-                } else if repaint.modes[*c] == CaptureMode::Take {
-                    cover.subtract(&copy_rect(*c));
+            PlanStep::Capture(c) => match repaint.modes[*c] {
+                // Kept up to date even when nothing draws from it now, so
+                // that the next frame may keep it.
+                CaptureMode::Update => {
+                    for r in repaint.update.rects() {
+                        cover.subtract(r);
+                    }
                 }
-            }
+                _ if !needed[*c] => repaint.modes[*c] = CaptureMode::Unneeded,
+                CaptureMode::Take => {
+                    let r = taken_rect(repaint, *c);
+                    cover.subtract(&r);
+                }
+                _ => {}
+            },
         }
     }
     repaint.whole = repaint.region.covers(&screen);
@@ -1137,8 +1217,7 @@ pub fn plan_repaint(
     // kept, or still exact because nothing changed behind it.
     if let [capture] = plan.captures.as_slice() {
         let keep = match repaint.modes[0] {
-            CaptureMode::Take => true,
-            CaptureMode::Persisted => true,
+            CaptureMode::Take | CaptureMode::Persisted | CaptureMode::Update => true,
             CaptureMode::Unneeded => keep_last,
         };
         if keep && let Some(point) = keys.get(plan.capture_points[0]) {
@@ -1254,20 +1333,34 @@ pub fn encode_layers(
                     &mut renderer.frame_stats,
                 );
             }
-            PlanStep::Capture(c) => {
-                if repaint.modes[*c] != CaptureMode::Take {
-                    continue;
+            PlanStep::Capture(c) => match repaint.modes[*c] {
+                CaptureMode::Take => {
+                    let pyramid = state.pyramid.as_ref().expect("allocated above");
+                    stats.captures += 1;
+                    stats.blur_passes += u64::from(renderer.backdrop.encode_capture(
+                        encoder,
+                        pyramid,
+                        working.texture,
+                        &repaint.captures[*c],
+                        &mut renderer.frame_stats,
+                    ));
                 }
-                let pyramid = state.pyramid.as_ref().expect("allocated above");
-                stats.captures += 1;
-                stats.blur_passes += u64::from(renderer.backdrop.encode_capture(
-                    encoder,
-                    pyramid,
-                    working.texture,
-                    &plan.captures[*c],
-                    &mut renderer.frame_stats,
-                ));
-            }
+                CaptureMode::Update => {
+                    let Some(pyramid) = state.pyramid.as_ref() else {
+                        continue;
+                    };
+                    stats.updates += 1;
+                    stats.blur_passes += u64::from(renderer.backdrop.encode_capture_update(
+                        encoder,
+                        pyramid,
+                        working.texture,
+                        &plan.captures[*c],
+                        repaint.update.rects(),
+                        &mut renderer.frame_stats,
+                    ));
+                }
+                CaptureMode::Persisted | CaptureMode::Unneeded => {}
+            },
             PlanStep::Glass(range) => {
                 let (fill, group) = if high_contrast {
                     (true, &renderer.material.fill_group)

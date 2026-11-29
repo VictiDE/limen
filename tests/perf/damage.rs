@@ -63,12 +63,17 @@ fn a_blinking_cursor_repaints_its_cell() {
 fn a_blinking_cursor_under_a_glass_bar() {
     let mut scene = scenes::desktop("damage-blink-bar", SIZE, true, true);
     let full = full_frame(&mut scene);
+    // One frame to take the capture again after the full one.
+    scene.frame();
+    let captures = scene.c.state.renderer.material_stats().captures;
     let stats = checked(&mut scene, 8);
     // The cell is within reach of the bar's blur: the bar's capture is
-    // taken again (its copy area repainted), the rest of the output not.
+    // brought up to date around it, and the glass redrawn where it reads
+    // that; no capture is taken again.
+    assert_eq!(scene.c.state.renderer.material_stats().captures, captures);
     let per_frame = stats.pixels / stats.frames.max(1);
     assert!(
-        per_frame < full.pixels,
+        per_frame * 5 < full.pixels,
         "{per_frame} pixels a frame, {} in full",
         full.pixels
     );
