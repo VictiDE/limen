@@ -263,7 +263,7 @@ Measured on the RTX 4060 by `tests/perf` (`docs/performance.md`, which has the t
 
 `render/import.rs` turns a surface's current buffer into a `SurfaceTexture` (a bind group for the compose pass, its size, whether alpha is ignored, whether rows are upside down). Nothing after it knows where the pixels came from.
 
-- **wl_shm** (`Argb8888`, `Xrgb8888`): copied into a `Bgra8Unorm` texture, reused while the size stays.
+- **wl_shm** (`Argb8888`, `Xrgb8888`): copied into a `Bgra8Unorm` texture, reused while the size stays. A buffer wider or taller than the device's textures (`max_texture_dimension_2d`) is not imported: its surface draws nothing, and the same buffer contents are not tried (or logged) again; such a texture was invalid and made wgpu refuse every frame that sampled it, freezing the screen. A dmabuf that large fails at creation (`failed`, or `invalid_wl_buffer` for `create_immed`).
 - **dmabuf** (`zwp_linux_dmabuf_v1`): sampled where it is, in the client's memory (`render/dmabuf.rs`, `protocol/dmabuf.rs`).
 
 ### What is offered
