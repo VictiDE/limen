@@ -17,7 +17,8 @@ Milestone 1: the window-manager protocol, motion, layer-shell and materials, hea
 - `limen_window_management_v1` for the one window manager, on its own socket: the update sequence, the holds, windows, nodes with springs, timed and direct motion, decorations, shell surfaces, the output, layers, focus, key and pointer bindings, pointer operations. See [docs/architecture.md](docs/architecture.md#window-management).
 - Without a window manager, windows are not shown; `--fallback-placement` puts windows no window manager placed into columns.
 - Materials: `limen_materials_v1` and `ext-background-effect-v1`, on any surface: windows and their subsurfaces and popups, decorations, shell surfaces, layer surfaces. Glass is drawn under its surface in the same frame: blur at each region's own Gaussian σ (a half-octave ladder built once per capture), refraction through a rounded bevel, frost, tint, rim light, rounded corners; glass on glass. Glass follows its node: position, box fitting, scale, opacity, clip, show and hide, stacking; region changes are held with the buffer they were committed with. High contrast (`--high-contrast`, or `Limen::set_high_contrast` live) draws opaque fills. See [docs/architecture.md](docs/architecture.md#materials).
-- Not yet: DRM/KMS, the nested backend, libinput, the session lock.
+- DRM backend (`--backend drm`): a session on a VT through libseat, one monitor with atomic KMS, scan-out images allocated with Vulkan (GBM as fallback) and drawn by the normal pipeline, `IN_FENCE_FD` sync files, page-flip timing, VT switches (Ctrl+Alt+Fn), hotplug, libinput keyboard, pointer and touchpad, a software cursor. Its GPU side is proven on the RTX 4060 without a display; the first run on the display is still to be done. `--drm-probe` reports what it would do without taking the screen. See [docs/drm.md](docs/drm.md).
+- Not yet: the nested backend, the session lock.
 
 ## Running
 
@@ -46,7 +47,16 @@ Every buffer from the GPU instead of wl_shm (a dmabuf allocated and filled with 
 WAYLAND_DISPLAY=limen-0 stub-client --window red=ff0000 --dmabuf [--dmabuf-format AB24]
 ```
 
-`--no-dmabuf` and `--no-explicit-sync` leave the dmabuf and syncobj globals out. `--backend drm` and `--backend nested` exit with "not implemented yet".
+`--no-dmabuf` and `--no-explicit-sync` leave the dmabuf and syncobj globals out. `--backend nested` exits with "not implemented yet".
+
+On a real console (a VT login, not ssh, not inside another compositor), see [docs/drm.md](docs/drm.md) first:
+
+```
+limen --drm-probe                                   # safe anywhere: reads, never takes the screen
+limen --backend drm --socket limen-0 --fallback-placement
+```
+
+Ctrl+Alt+F1..F12 switch VTs, Ctrl+Alt+Backspace stops limen.
 
 ## Tests
 
