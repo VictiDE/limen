@@ -660,3 +660,104 @@ fn keys_typed_before_the_lock_surface_shows_reach_it() {
         lock.state.keyboard
     );
 }
+
+/// Two outputs of different scales: each gets its own lock surface at its
+/// own size, `locked` comes only once both have shown a locked frame, no
+/// frame of either shows a session pixel while locked, and an output
+/// plugged in while locked is black until the lock client gives it a lock
+/// surface.
+#[test]
+fn lock_with_two_outputs() {
+    let mut c = Compositor::start_with("lock-two", |o| {
+        o.fallback_placement = true;
+        o.outputs = limen::output::spec::parse_list("400x300,400x300@2").unwrap();
+    });
+    c.state.record_lock_frames();
+    c.spawn_client(&[
+        "--window",
+        "red=ff0000",
+        "--layer",
+        "bar=8000ff00",
+        "--layer-output",
+        "HEADLESS-2",
+        "--layer-anchor",
+        "top,left,right",
+        "--layer-size",
+        "0x24",
+        "--material",
+        "rect=0,0,200,24;blur=8",
+    ]);
+    c.wait_for_windows(&["red"]);
+    c.run_until("the bar", |c| c.state.scene.layers().any(|l| l.mapped));
+    c.settle();
+    assert!(session_pixels(&c.output_frame("HEADLESS-2")) > 1000);
+
+    let mut lock = LockClient::connect(&mut c);
+    lock.lock();
+    lock.roundtrip(&mut c).unwrap();
+    lock.run_until(&mut c, "locked", |s, _| s.locked);
+    {
+        // `locked` only after both outputs drew a locked frame: no frame made
+        // with the lock confirmed comes before the first locked frame of
+        // either output.
+        let frames = c.state.session_lock.frames.as_ref().unwrap();
+        for name in ["HEADLESS-1", "HEADLESS-2"] {
+            let first = frames
+                .iter()
+                .position(|f| f.locked && f.output == name)
+                .unwrap_or_else(|| panic!("no locked frame of {name} before `locked`"));
+            assert!(
+                frames[..first].iter().all(|f| !f.confirmed),
+                "confirmed before {name} showed the lock"
+            );
+        }
+    }
+    lock.make_surfaces();
+    lock.roundtrip(&mut c).unwrap();
+    let mut sizes: Vec<(u32, u32)> = lock
+        .state
+        .surfaces
+        .iter()
+        .filter_map(|s| s.configure.map(|(_, w, h)| (w, h)))
+        .collect();
+    sizes.sort();
+    assert_eq!(sizes, [(200, 150), (400, 300)]);
+    lock.draw(LOCK_BLUE);
+    wait_lock_drawn(&mut c, &mut lock);
+    for name in ["HEADLESS-1", "HEADLESS-2"] {
+        let frame = c.output_frame(name);
+        c.save(&frame, &format!("locked-{name}"));
+        assert_eq!(session_pixels(&frame), 0, "{name}");
+        assert_pixel(&frame, 390, 290, [0, 0, 188], 3);
+    }
+
+    // A third output while locked: black until its lock surface.
+    c.state
+        .headless_add_output("320x200".parse().unwrap())
+        .unwrap();
+    lock.run_until(&mut c, "the new output", |s, _| s.outputs.len() == 3);
+    c.settle();
+    let frame = c.output_frame("HEADLESS-3");
+    c.save(&frame, "3-black");
+    assert!(frame.pixels.as_chunks::<4>().0.iter().all(|p| p[..3] == [0, 0, 0]));
+    lock.make_surfaces();
+    lock.roundtrip(&mut c).unwrap();
+    lock.draw(LOCK_BLUE);
+    wait_lock_drawn(&mut c, &mut lock);
+    assert_pixel(&c.output_frame("HEADLESS-3"), 300, 190, [0, 0, 188], 3);
+    assert!(c.state.session_lock.confirmed());
+
+    lock.unlock();
+    lock.roundtrip(&mut c).unwrap();
+    c.settle();
+    assert!(session_pixels(&c.output_frame("HEADLESS-2")) > 1000);
+    let locked = check_frames(&c, "two outputs");
+    let frames = c.state.session_lock.frames.as_ref().unwrap();
+    for name in ["HEADLESS-1", "HEADLESS-2", "HEADLESS-3"] {
+        assert!(
+            frames.iter().any(|f| f.locked && f.output == name),
+            "no locked frame of {name}"
+        );
+    }
+    assert!(locked > 3);
+}

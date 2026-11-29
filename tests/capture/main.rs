@@ -955,3 +955,54 @@ impl PopupCount for limen::Limen {
             .count()
     }
 }
+
+/// Each output is a capture source of its own: a capture equals that
+/// output's frame, in its mode's orientation, with its transform; an
+/// output that goes away stops its sessions.
+#[test]
+fn each_output_is_a_source() {
+    let mut c = Compositor::start_with("capture-outputs", |o| {
+        o.fallback_placement = true;
+        o.outputs = limen::output::spec::parse_list("320x240,320x240@2:transform=90").unwrap();
+    });
+    c.spawn_client(&[
+        "--window",
+        "red=ff0000",
+        "--layer",
+        "band=00ff00",
+        "--layer-output",
+        "HEADLESS-2",
+        "--layer-anchor",
+        "top,left,right",
+        "--layer-size",
+        "0x40",
+    ]);
+    c.wait_for_windows(&["red"]);
+    c.run_until("the band", |c| c.state.scene.layers().any(|l| l.mapped));
+    c.settle();
+    let mut client = CaptureClient::connect(&mut c);
+    for (index, name, transform) in [(0, "HEADLESS-1", 0), (1, "HEADLESS-2", 1)] {
+        let source = client.output_source_at(&mut c, index);
+        let session = client.session(&mut c, &source, false);
+        assert_eq!(client.session_events(&session).size, Some((320, 240)));
+        let (image, events) = client.capture_shm(&mut c, &session, wl_shm::Format::Xrgb8888);
+        assert!(events.ready, "{name}: {events:?}");
+        assert_eq!(events.transform, Some(transform), "{name}");
+        let screenshot = c.output_frame(name);
+        c.save(&image, &format!("capture-{name}"));
+        assert_same(&image, &screenshot, name);
+    }
+    // The band is HEADLESS-2's top edge: upright the top 40 logical rows
+    // (80 pixels), turned by 90 the rightmost 80 columns of the mode.
+    let two = c.output_frame("HEADLESS-2");
+    harness::assert_pixel(&two, 300, 120, [0, 255, 0], 1);
+    harness::assert_pixel(&two, 200, 120, DEFAULT_BACKGROUND.to_array(), 1);
+
+    // HEADLESS-2 goes: its session stops.
+    let source = client.output_source_at(&mut c, 1);
+    let session = client.session(&mut c, &source, false);
+    c.state.headless_remove_output("HEADLESS-2").unwrap();
+    let id = session.id();
+    client.pump_until(&mut c, "the session stopped", |s| s.sessions[&id].stopped);
+    assert_eq!(c.state.capture_counts().outputs.get("HEADLESS-2"), None);
+}

@@ -78,6 +78,8 @@ pub struct WmWindow {
     pub current_clip: Option<(i32, i32, i32, i32, [f64; 4])>,
     /// `activation_requested` events, with whether a seat came with them.
     pub activation_requests: Vec<bool>,
+    /// Every `fullscreen_requested`, with its output.
+    pub fullscreen_requests: Vec<Option<LimenOutputV1>>,
     /// The last `urgent`.
     pub urgent: Option<u32>,
     pub closed: bool,
@@ -604,6 +606,7 @@ impl Dispatch<LimenWindowManagerV1, ()> for WmState {
                     current: None,
                     current_clip: None,
                     activation_requests: Vec::new(),
+                    fullscreen_requests: Vec::new(),
                     urgent: None,
                     closed: false,
                     node: None,
@@ -721,6 +724,7 @@ impl Dispatch<LimenWindowV1, ()> for WmState {
                 ))
             }
             Event::ActivationRequested { seat } => window.activation_requests.push(seat.is_some()),
+            Event::FullscreenRequested { output } => window.fullscreen_requests.push(output),
             Event::Urgent { urgent } => window.urgent = Some(urgent),
             Event::Closed => window.closed = true,
             _ => {}
