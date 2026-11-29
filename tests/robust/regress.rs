@@ -797,3 +797,69 @@ fn activation_token_with_another_clients_serial() {
         "the background window's activation was accepted with another client's serial"
     );
 }
+
+/// smithay's `xdg_dialog_v1` holds its toplevel, and the toplevel's data
+/// holds the dialog: a reference cycle only the dialog's `destroy`
+/// request breaks. A client that went without destroying it left its
+/// toplevel's surface state behind for good, and with it a commit the
+/// window manager still held (a new window's first buffer), with the shm
+/// pool's fd and mapping. Found by the fuzzer (seed 5148): a toplevel with
+/// a dialog object, a buffer committed, then a wrong `ack_configure`.
+#[test]
+fn dialog_of_a_client_that_goes_holds_nothing() {
+    use crate::session::{Session, fds_named};
+    let _one = crate::session::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut s = Session::start("regress-dialog-leak");
+    let base = fds_named("memfd:fuzz");
+    let runtime = s.c.runtime_dir().to_path_buf();
+    let mut f = Fuzzer::connect(&s.c.state.socket_path, 0, "dialog", &runtime);
+    f.get_registry();
+    sync(&mut s.c, &mut f);
+    let (surface, xdg, toplevel) = f.toplevel("dialog").unwrap();
+    let dialogs = f.global("xdg_wm_dialog_v1").unwrap();
+    f.req(dialogs, "get_xdg_dialog", vec![new(), O(toplevel)]);
+    sync(&mut s.c, &mut f);
+    let serial = f.info(xdg).configure.unwrap();
+    f.req(xdg, "ack_configure", vec![U(serial)]);
+    let buffer = f.shm_buffer(120, 80, 0).unwrap();
+    f.req(surface, "attach", vec![O(buffer), I(0), I(0)]);
+    f.req(surface, "commit", vec![]);
+    // A protocol error ends the client.
+    f.req(xdg, "ack_configure", vec![U(serial)]);
+    sync(&mut s.c, &mut f);
+    assert!(f.error.is_some());
+    drop(std::mem::take(&mut f.memfds));
+    drop(f);
+    s.c.run_until("the client's pools to be closed", |c| {
+        c.dispatch(Duration::from_millis(5));
+        fds_named("memfd:fuzz") == base
+    });
+    // Modality still works, and a second dialog object is refused.
+    let (mut c, mut f) = start("regress-dialog-modal");
+    let (_, _, toplevel) = mapped_toplevel(&mut c, &mut f, 50, 50);
+    let dialogs = f.global("xdg_wm_dialog_v1").unwrap();
+    let dialog = f
+        .req(dialogs, "get_xdg_dialog", vec![new(), O(toplevel)])
+        .unwrap();
+    f.req(dialog, "set_modal", vec![]);
+    sync(&mut c, &mut f);
+    let modal = |c: &Compositor| {
+        let node = c.state.scene.toplevels().next().unwrap();
+        limen::protocol::shell_ext::window_extras(node.wl_surface()).modal
+    };
+    assert!(modal(&c));
+    f.req(dialog, "destroy", vec![]);
+    sync(&mut c, &mut f);
+    assert!(!modal(&c));
+    let again = f
+        .req(dialogs, "get_xdg_dialog", vec![new(), O(toplevel)])
+        .unwrap();
+    f.req(again, "set_modal", vec![]);
+    sync(&mut c, &mut f);
+    assert!(modal(&c));
+    f.req(dialogs, "get_xdg_dialog", vec![new(), O(toplevel)]);
+    sync(&mut c, &mut f);
+    assert_eq!(f.error.as_ref().and_then(|e| e.name), Some("already_used"));
+}
