@@ -927,3 +927,29 @@ fn shm_pool_resized_to_nothing() {
         assert_eq!((error.interface.as_str(), error.code), ("wl_shm_pool", 2));
     }
 }
+
+/// wlr-output-management: an output placed near the ends of i32
+/// (`set_position(-2147483647, -2)`): the layout and every frame subtract
+/// margins from it (overflow). Such a configuration `failed`s. Found by
+/// the window-manager fuzzer (seed 7182).
+#[test]
+fn output_placed_at_the_ends_of_i32() {
+    let (mut c, mut f) = start("regress-output-position");
+    let manager = f.global("zwlr_output_manager_v1").unwrap();
+    sync(&mut c, &mut f);
+    let serial = f.serials.back().copied().unwrap();
+    let head = f.live("zwlr_output_head_v1")[0];
+    let config = f
+        .req(manager, "create_configuration", vec![new(), U(serial)])
+        .unwrap();
+    let ch = f.req(config, "enable_head", vec![new(), O(head)]).unwrap();
+    f.req(ch, "set_position", vec![I(-2147483647), I(-2)]);
+    f.req(config, "apply", vec![]);
+    sync(&mut c, &mut f);
+    c.settle();
+    assert_eq!(
+        f.seen.get(&("zwlr_output_configuration_v1", "failed")),
+        Some(&1)
+    );
+    assert!(f.error.is_none(), "{:?}", f.error);
+}
