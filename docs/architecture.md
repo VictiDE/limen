@@ -92,7 +92,8 @@ limen/
   · selection.rs       data device (clipboard, drag and drop), primary selection, data control
   · pointer_ext.rs     pointer constraints, relative pointer, gestures, wl_touch
   · keyboard_ext.rs    text input, input method, virtual keyboard, shortcut inhibitors
-  · shell_ext.rs       xdg dialog, toplevel icon, xdg-foreign, system bell
+  · shell_ext.rs       xdg dialog, toplevel icon, system bell
+  · foreign.rs         xdg-foreign: parents across clients (served by limen, not smithay)
   · security.rs        wp_security_context_v1; the predicate for privileged globals
   · wm.rs, wm/         limen_window_management_v1
   · materials.rs       limen_materials_v1 and ext-background-effect-v1
