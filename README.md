@@ -48,7 +48,7 @@ WAYLAND_DISPLAY=limen-0 stub-client --layer bar=00000000 --layer-anchor top,left
 
 | Request | Reply / effect |
 |---|---|
-| `state` | the scene: output and usable area, windows (`rect` as drawn now, `target`, `content`, `visible`, `focused`, `stack`, ...), shell surfaces, layers (`rect`, `layer`, `exclusive_zone`, ...), the window manager (`bound`, `in_update`, `held`, `focus`), the pointer, the stacking order, and `settled` |
+| `state` | the scene: output and usable area, windows (`rect` as drawn now, `target`, `content`, `visible`, `focused`, `stack`, ...), shell surfaces, layers (`rect`, `layer`, `exclusive_zone`, ...), each surface's committed material regions (`glass`: `rect`, `opacity`), the window manager (`bound`, `in_update`, `held`, `focus`), the pointer, the stacking order, `high_contrast` and `settled` |
 | `screenshot PATH` | the last rendered frame as PNG |
 | `dump DIR` | `DIR/state.json` and `DIR/frame.png` |
 | `key CODE press\|release` | a key by Linux code, through bindings and focus like a real keyboard |

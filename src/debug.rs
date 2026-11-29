@@ -27,7 +27,9 @@
 //! `target` where its position is going. `settled` is true when nothing
 //! moves, every change has been rendered, the window manager is idle and
 //! nothing is held back for it: a scenario waits for it before comparing
-//! pictures.
+//! pictures. `glass` lists a surface's committed material regions
+//! (`limen_materials_v1`: rect in surface-local logical pixels, opacity);
+//! `high_contrast` says whether they are drawn as fills.
 
 use std::{
     io::{self, BufRead, BufReader, Write},
@@ -47,6 +49,7 @@ use smithay::{
 use crate::{
     Limen,
     input::{FocusTarget, InputEvent},
+    protocol::materials::current_regions,
     scene::{NodeId, Placement, tree::surface_size},
 };
 
@@ -282,10 +285,12 @@ impl Limen {
                     "moving": node.props.is_moving(),
                     "stack": stack_index(node.id),
                     "focused": has_focus(node.wl_surface()),
+                    "glass": glass_json(node.wl_surface()),
                     "decorations": node.decorations.iter().map(|d| json!({
                         "offset": [d.offset.x, d.offset.y],
                         "above": d.above,
                         "size": size_json(surface_size(&d.surface)),
+                        "glass": glass_json(&d.surface),
                     })).collect::<Vec<_>>(),
                 })
             })
@@ -303,6 +308,7 @@ impl Limen {
                     "rect": box_json(position, size, shell.props.scale.value()[0]),
                     "stack": stack_index(shell.id),
                     "focused": has_focus(&shell.surface),
+                    "glass": glass_json(&shell.surface),
                 })
             })
             .collect();
@@ -335,6 +341,7 @@ impl Limen {
                         KeyboardInteractivity::OnDemand => "on_demand",
                     },
                     "focused": has_focus(layer.surface.wl_surface()),
+                    "glass": glass_json(layer.surface.wl_surface()),
                 })
             })
             .collect();
@@ -350,6 +357,7 @@ impl Limen {
             "time_ms": self.backend.now().as_secs_f64() * 1000.0,
             "settled": self.is_settled(),
             "frames": self.stats.rendered,
+            "high_contrast": self.high_contrast(),
             "output": {
                 "name": output.name(),
                 "rect": rect_json(self.scene.output_area),
@@ -369,6 +377,17 @@ impl Limen {
             "layers": layers,
         })
     }
+}
+
+/// The committed material regions of a surface that have a shape.
+fn glass_json(surface: &WlSurface) -> Value {
+    current_regions(surface)
+        .iter()
+        .filter_map(|r| {
+            let s = r.shape?;
+            Some(json!({ "rect": [s.x, s.y, s.width, s.height], "opacity": r.opacity }))
+        })
+        .collect()
 }
 
 fn rect_json(r: Rectangle<i32, Logical>) -> Value {
