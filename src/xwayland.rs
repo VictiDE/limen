@@ -62,6 +62,20 @@ pub fn free_display(tmp: &Path, first: u32) -> Option<u32> {
     })
 }
 
+/// Unblocks every signal, in a child between fork and exec: limen blocks
+/// SIGINT, SIGTERM and SIGHUP in every thread (they reach its event loop
+/// through a signalfd) and a child inherits the mask, so without this the
+/// satellite's `PR_SET_PDEATHSIG` and a kiosk program's SIGTERM would wait
+/// forever. Only async-signal-safe calls.
+pub(crate) fn unblock_signals() {
+    // SAFETY: sigemptyset and pthread_sigmask on a local set.
+    unsafe {
+        let mut set = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+        libc::sigemptyset(set.as_mut_ptr());
+        libc::pthread_sigmask(libc::SIG_SETMASK, set.as_ptr(), std::ptr::null_mut());
+    }
+}
+
 impl Satellite {
     fn spawn(&mut self) -> std::io::Result<()> {
         let mut command = Command::new(&self.options.command);
@@ -75,10 +89,11 @@ impl Satellite {
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::process::CommandExt;
-            // SAFETY: only prctl, which is async-signal-safe, runs between
-            // fork and exec.
+            // SAFETY: only prctl and the signal mask calls, which are
+            // async-signal-safe, run between fork and exec.
             unsafe {
                 command.pre_exec(|| {
+                    unblock_signals();
                     libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
                     Ok(())
                 });

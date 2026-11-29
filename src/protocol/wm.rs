@@ -560,6 +560,8 @@ impl GlobalDispatch<LimenWindowManagerV1, ()> for Limen {
         state.wm.next_session += 1;
         let manager = data_init.init(resource, ManagerData { session: id });
         tracing::info!(session = id, "a window manager bound");
+        // Kiosk placement hands over: its views of the newest window go.
+        state.kiosk_release_views();
         state.wm.session = Some(WmSession {
             id,
             manager,

@@ -10,6 +10,7 @@ pub mod config;
 pub mod cursor;
 pub mod debug;
 pub mod input;
+pub mod kiosk;
 pub mod motion;
 pub mod output;
 pub mod protocol;
@@ -36,11 +37,20 @@ pub struct RunExtras {
     pub screenshot_on_exit: Option<PathBuf>,
     /// Serve the debug socket (see [`debug`]) under this name.
     pub debug_socket: Option<String>,
+    /// Kiosk mode: the one program to run (see [`kiosk`]); limen exits with
+    /// its status.
+    pub kiosk: Option<Vec<String>>,
 }
 
 /// Runs the compositor until SIGINT, SIGTERM or SIGHUP (the console
 /// session ended).
 pub fn run(options: Options, extras: RunExtras) -> anyhow::Result<()> {
+    run_to_exit(options, extras).map(|_| ())
+}
+
+/// [`run`], returning the exit status limen should have: in kiosk mode the
+/// program's (`None` otherwise).
+pub fn run_to_exit(options: Options, extras: RunExtras) -> anyhow::Result<Option<i32>> {
     let mut event_loop: EventLoop<'static, Limen> =
         EventLoop::try_new().context("creating the event loop")?;
     // Block the signals before any other thread exists (the GPU driver starts
@@ -58,6 +68,10 @@ pub fn run(options: Options, extras: RunExtras) -> anyhow::Result<()> {
     event_loop
         .handle()
         .insert_source(signals, |event, _, state| {
+            // In kiosk mode the program gets it, and limen exits with it.
+            if state.kiosk_forward_signal(event.signal() as i32) {
+                return;
+            }
             tracing::info!(signal = ?event.signal(), "stopping");
             state.loop_signal.stop();
         })
@@ -75,6 +89,9 @@ pub fn run(options: Options, extras: RunExtras) -> anyhow::Result<()> {
     if let Some(satellite) = &state.clients.xwayland {
         println!("DISPLAY=:{}", satellite.display());
     }
+    if let Some(command) = &extras.kiosk {
+        state.start_kiosk(command)?;
+    }
 
     event_loop
         .run(None, &mut state, |state| state.after_dispatch())
@@ -88,5 +105,5 @@ pub fn run(options: Options, extras: RunExtras) -> anyhow::Result<()> {
     if let Some(error) = state.backend.exit_error() {
         anyhow::bail!("{error}");
     }
-    Ok(())
+    Ok(state.kiosk_status())
 }

@@ -266,3 +266,83 @@ fn debug_socket_reports_the_scene_and_takes_input() {
         "the debug socket was not removed"
     );
 }
+
+/// Kiosk mode: limen runs the one program, shows its window full-screen
+/// with no window manager, and exits with the program's status when it
+/// exits.
+#[test]
+fn kiosk_mode_exits_with_its_program() {
+    let runtime_dir = RuntimeDir::new("cli-kiosk");
+    let screenshot = runtime_dir.path().join("screenshot.png");
+    let debug = runtime_dir.path().join("debug");
+    let mut command = limen_command(&runtime_dir);
+    command
+        .args([
+            "--backend",
+            "headless",
+            "--socket",
+            "limen-kiosk",
+            "--size",
+            "320x200",
+        ])
+        .arg("--debug-socket")
+        .arg(&debug)
+        .args(["--kiosk", "--", "sh", "-c"])
+        // The window shows until the file appears, then the program exits
+        // with 7.
+        .arg(format!(
+            "{} --window kiosk=00ff00 & while [ ! -e {done} ]; do sleep 0.05; done; kill $!; wait; exit 7",
+            env!("CARGO_BIN_EXE_stub-client"),
+            done = runtime_dir.path().join("done").display(),
+        ));
+    let mut limen = ChildProcess::spawn(command);
+    wait_for(&limen, "frame kiosk");
+    // The client's window fills the output, without a window manager.
+    let shot = Command::new(env!("CARGO_BIN_EXE_limen"))
+        .arg("debug")
+        .arg(&debug)
+        .arg("screenshot")
+        .arg(&screenshot)
+        .output()
+        .expect("running limen debug");
+    assert!(shot.status.success(), "{shot:?}");
+    let image = RgbaImage::load_png(&screenshot).expect("loading the screenshot");
+    keep_for_inspection(&image, "cli-kiosk-screenshot");
+    assert_pixel(&image, 0, 0, [0, 255, 0], 1);
+    assert_pixel(&image, 319, 199, [0, 255, 0], 1);
+    std::fs::write(runtime_dir.path().join("done"), b"").unwrap();
+    let status = limen.wait(TIMEOUT);
+    assert_eq!(status.code(), Some(7), "limen exited with {status}");
+}
+
+/// SIGTERM to limen in kiosk mode goes to the program; limen exits when
+/// the program does, with its status.
+#[test]
+fn kiosk_mode_passes_sigterm_on() {
+    let runtime_dir = RuntimeDir::new("cli-kiosk-term");
+    let mut command = limen_command(&runtime_dir);
+    command.args([
+        "--backend",
+        "headless",
+        "--socket",
+        "limen-kiosk-term",
+        "--size",
+        "64x64",
+        "--kiosk",
+        "--",
+        "sh",
+        "-c",
+        "trap 'echo got-term; exit 42' TERM; echo ready; while :; do sleep 0.05; done",
+    ]);
+    let mut limen = ChildProcess::spawn(command);
+    wait_for(&limen, "ready");
+    rustix::process::kill_process(limen.pid(), rustix::process::Signal::TERM)
+        .expect("sending SIGTERM");
+    let status = limen.wait(TIMEOUT);
+    assert_eq!(status.code(), Some(42), "limen exited with {status}");
+    assert!(limen.has_line("got-term"), "{:?}", limen.lines());
+    assert!(
+        !runtime_dir.path().join("limen-kiosk-term").exists(),
+        "the socket was not removed"
+    );
+}
