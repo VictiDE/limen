@@ -225,7 +225,9 @@ impl HeadlessBackend {
             _ => now,
         };
         let token = handle.insert_source(Timer::from_deadline(deadline), |_, _, state| {
-            let Backend::Headless(backend) = &mut state.backend;
+            let Backend::Headless(backend) = &mut state.backend else {
+                return TimeoutAction::Drop;
+            };
             backend.timer = None;
             backend.last_frame_at = Some(Instant::now());
             state.output_due();

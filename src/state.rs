@@ -37,7 +37,7 @@ use smithay::{
 };
 
 use crate::{
-    backend::{Backend, BackendKind, HeadlessBackend},
+    backend::{Backend, BackendKind, DrmBackend, DrmOptions, HeadlessBackend},
     input::InputState,
     motion::{Motion, property},
     protocol::{
@@ -88,6 +88,8 @@ pub struct Options {
     pub record_frames: bool,
     /// High-contrast mode: materials are opaque fills.
     pub high_contrast: bool,
+    /// Settings of the DRM backend.
+    pub drm: DrmOptions,
 }
 
 impl Default for Options {
@@ -106,6 +108,7 @@ impl Default for Options {
             manual_clock: false,
             record_frames: false,
             high_contrast: false,
+            drm: DrmOptions::default(),
         }
     }
 }
@@ -232,7 +235,11 @@ impl Limen {
                 )?;
                 (gpu, Backend::Headless(backend))
             }
-            kind @ (BackendKind::Drm | BackendKind::Nested) => {
+            BackendKind::Drm => {
+                let (gpu, backend) = DrmBackend::new(&dh, &loop_handle, options.drm.clone())?;
+                (gpu, Backend::Drm(backend))
+            }
+            kind @ BackendKind::Nested => {
                 anyhow::bail!("the {kind} backend is not implemented yet")
             }
         };

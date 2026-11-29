@@ -1,10 +1,9 @@
 //! Backends: where frames go, and when an output is due a new one.
 //!
-//! Only the headless backend runs yet. The DRM backend (`drm/`) will own the
-//! session (libseat), the KMS device and its connectors; it will create the
-//! GPU device that drives the KMS device, allocate scan-out images that wgpu
-//! renders into, and call [`Limen::output_due`](crate::Limen::output_due)
-//! from page-flip events instead of a timer.
+//! - headless: an offscreen texture and a timer (tests);
+//! - drm: a real session; scan-out images that wgpu renders into, page
+//!   flips drive [`Limen::output_due`](crate::Limen::output_due). See
+//!   `drm/mod.rs` and `docs/drm.md`.
 
 pub mod drm;
 pub mod headless;
@@ -27,6 +26,7 @@ use crate::{
     render::{GpuDevice, RenderTarget, capture::RgbaImage, frame::OutputRenderState},
 };
 
+pub use drm::{DrmBackend, DrmOptions};
 pub use headless::{HeadlessBackend, HeadlessClock, TestInput};
 
 /// The backend chosen on the command line.
@@ -35,7 +35,7 @@ pub enum BackendKind {
     /// Paints into memory; for tests.
     #[default]
     Headless,
-    /// A real session on DRM/KMS. Not implemented yet.
+    /// A real session on DRM/KMS.
     Drm,
     /// A window inside another compositor. Not implemented yet.
     Nested,
@@ -68,8 +68,10 @@ impl fmt::Display for BackendKind {
 
 /// The running backend.
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)] // one per compositor, never moved around
 pub enum Backend {
     Headless(HeadlessBackend),
+    Drm(DrmBackend),
 }
 
 impl Backend {
@@ -77,6 +79,7 @@ impl Backend {
     pub fn output(&self) -> &Output {
         match self {
             Self::Headless(b) => b.output(),
+            Self::Drm(b) => b.output(),
         }
     }
 
@@ -84,6 +87,7 @@ impl Backend {
     pub fn output_global(&self) -> Option<&GlobalId> {
         match self {
             Self::Headless(b) => Some(b.output_global()),
+            Self::Drm(b) => Some(b.output_global()),
         }
     }
 
@@ -91,6 +95,7 @@ impl Backend {
     pub fn now(&self) -> Duration {
         match self {
             Self::Headless(b) => b.now(),
+            Self::Drm(b) => b.now(),
         }
     }
 
@@ -98,6 +103,7 @@ impl Backend {
     pub fn clock_is_manual(&self) -> bool {
         match self {
             Self::Headless(b) => b.clock_is_manual(),
+            Self::Drm(_) => false,
         }
     }
 
@@ -105,6 +111,7 @@ impl Backend {
     pub fn advance_clock(&mut self, by: Duration) {
         match self {
             Self::Headless(b) => b.advance_clock(by),
+            Self::Drm(_) => {}
         }
     }
 
@@ -112,6 +119,7 @@ impl Backend {
     pub fn schedule_frame(&mut self, handle: &LoopHandle<'static, Limen>) {
         match self {
             Self::Headless(b) => b.schedule_frame(handle),
+            Self::Drm(b) => b.schedule_frame(handle),
         }
     }
 
@@ -119,6 +127,7 @@ impl Backend {
     pub fn frame_pending(&self) -> bool {
         match self {
             Self::Headless(b) => b.frame_pending(),
+            Self::Drm(b) => b.frame_pending(),
         }
     }
 
@@ -126,12 +135,14 @@ impl Backend {
     pub fn frame_parts(&mut self) -> (RenderTarget<'_>, &mut OutputRenderState) {
         match self {
             Self::Headless(b) => b.frame_parts(),
+            Self::Drm(b) => b.frame_parts(),
         }
     }
 
     /// Tells the backend a frame was submitted. The backend answers the
     /// frame's presentation feedback when the frame is shown (headless: at
-    /// once, with `time` and `refresh`).
+    /// once, `time` and `refresh` are used; DRM: at the page flip, with the
+    /// vblank's time).
     pub fn frame_submitted(
         &mut self,
         feedback: OutputPresentationFeedback,
@@ -140,6 +151,7 @@ impl Backend {
     ) {
         match self {
             Self::Headless(b) => b.frame_submitted(feedback, time, refresh),
+            Self::Drm(b) => b.frame_submitted(feedback, time, refresh),
         }
     }
 
@@ -147,6 +159,7 @@ impl Backend {
     pub fn read_last_frame(&self, gpu: &GpuDevice) -> anyhow::Result<RgbaImage> {
         match self {
             Self::Headless(b) => b.read_last_frame(gpu),
+            Self::Drm(b) => b.read_last_frame(),
         }
     }
 
@@ -154,6 +167,7 @@ impl Backend {
     pub fn as_headless(&self) -> Option<&HeadlessBackend> {
         match self {
             Self::Headless(b) => Some(b),
+            Self::Drm(_) => None,
         }
     }
 }
