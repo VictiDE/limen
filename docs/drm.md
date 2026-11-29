@@ -1,6 +1,6 @@
 # limen on DRM/KMS
 
-`limen --backend drm` runs a real session on a virtual terminal: limen is the DRM master, drives one monitor with atomic KMS commits, renders with its own wgpu pipeline into images it allocated itself, and takes input from libinput. This document describes the design, what has been proven without a display, and the procedure for the first run on the display, which needs a person at the machine.
+`limen --backend drm` runs a real session on a virtual terminal: limen is the DRM master, drives every connected monitor (one output per connector, each with its own CRTC) with atomic KMS commits, renders with its own wgpu pipeline into images it allocated itself, and takes input from libinput. This document describes the design, what has been proven without a display, and the procedure for the first run on the display, which needs a person at the machine.
 
 Code: `src/backend/drm/`. Test: `tests/scenarios/scanout.rs`. First-run script: `tools/drm-first-run.sh`.
 
@@ -14,7 +14,8 @@ wgpu presents to window systems, not to KMS. limen therefore allocates the image
 
 | File | What |
 |---|---|
-| `mod.rs` | `DrmBackend`: session, card, output, frames, page flips, VT switches, hotplug, input |
+| `mod.rs` | `DrmBackend`: session, card, the outputs (one `DrmOutput` per connector), frames, page flips, VT switches, hotplug, input |
+| `assign.rs` | which CRTC drives which connector (pure) |
 | `gpu.rs` | the Vulkan adapter that drives the card (`VK_EXT_physical_device_drm` nodes = the card's `st_rdev`), raw `ash` handles of the wgpu device |
 | `alloc.rs` | scan-out images: Vulkan-allocated (main path) or GBM-allocated (fallback), wrapped for wgpu; ownership barriers |
 | `sync.rs` | sync files for `IN_FENCE_FD` from a `SYNC_FD` semaphore; `SYNC_IOC_FILE_INFO`, poll |
@@ -24,8 +25,8 @@ wgpu presents to window systems, not to KMS. limen therefore allocates the image
 | `mode.rs` | mode choice (pure) |
 | `swapchain.rs` | three buffers: free, drawing, queued, on screen; buffer age (pure) |
 | `clock.rs` | frame clock from page-flip timestamps (pure) |
-| `session.rs` | when an output may draw and commit: session, connector, power, flip in flight, failures (pure) |
-| `hotplug.rs` | connector readings compared, which connector to drive (pure) |
+| `session.rs` | when an output may draw and commit: session, connector, power, flip in flight, failures (pure; one per output) |
+| `hotplug.rs` | connector readings compared, the per-connector plan: add, remove, replace, remodeset (pure) |
 | `input.rs` | libinput events into `InputEvent`, the backend's own keys, device settings |
 | `edid.rs` | make, model and serial number from a monitor's EDID |
 | `probe.rs` | `limen --drm-probe` |
@@ -36,41 +37,118 @@ wgpu presents to window systems, not to KMS. limen therefore allocates the image
 1. libseat (smithay's `LibSeatSession`; logind where seatd is not running, as on the test machine) opens a session on the seat of the console limen was started from. Without one (ssh, a terminal inside another compositor whose session already has a controller) limen exits with a message.
 2. The card: `--drm-device`, else the seat's primary GPU from udev. Opened through the session (logind hands out the fd and makes limen master while the VT is active). Atomic and universal planes are required.
 3. The GPU: the Vulkan device whose `VK_EXT_physical_device_drm` primary or render node is the card's, opened by `GpuDevice::from_adapter` (the same path as the headless device, through `hal::vulkan::Adapter::open_with_callback`, with `VK_KHR_external_semaphore_fd` and `VK_EXT_queue_family_foreign` added when present).
-4. KMS state is read (connectors force-probed), with each connector's EDID (`edid.rs`: make as the PNP manufacturer ID, model from the product-name descriptor or the product code, serial from the serial descriptor or the numeric serial). The output is named after its connector (`DP-1`); the window manager gets that name and the EDID's make, model and serial (`limen_output_v1.name`, `identity`). The connector: `--drm-connector`, else the first connected one with modes. Its CRTC: the one driving it now if possible (no reallocation), else the first possible. The CRTC's primary plane (the one already on it first). The mode: `--drm-mode`, else the preferred mode at its highest refresh rate, else the largest, fastest progressive mode.
+4. KMS state is read (connectors force-probed), with each connector's EDID (`edid.rs`: make as the PNP manufacturer ID, model from the product-name descriptor or the product code, serial from the serial descriptor or the numeric serial). Every connected connector with modes gets an output (with `--drm-connector NAME`, only that one; limen exits if it has no monitor), named after its connector (`DP-1`); the window manager gets that name and the EDID's make, model and serial (`limen_output_v1.name`, `identity`), and `limen.toml`'s `[[output]]` entries match on them. CRTCs are assigned (see [Several outputs](#several-outputs)). Each CRTC's primary plane: the one already on it first, else a free one that can serve the fewest CRTCs. The mode: `--drm-mode`, else the preferred mode at its highest refresh rate, else the largest, fastest progressive mode; `limen.toml` and `wlr-output-management` may set another right after (`set_mode`). limen exits if no output can be driven at all.
 5. Format: the plane's `IN_FORMATS` intersected with the modifiers Vulkan can render and export (`VkDrmFormatModifierPropertiesListEXT` with `COLOR_ATTACHMENT | TRANSFER_SRC`, then `vkGetPhysicalDeviceImageFormatProperties2` with `VkPhysicalDeviceImageDrmFormatModifierInfoEXT` and `DMA_BUF` external info, `EXPORTABLE`). Order with `--drm-format auto`: `XBGR2101010`, `XRGB2101010`, `XRGB8888`, `XBGR8888`, `ARGB8888`, `ABGR8888`; `8bit` skips the first two. `XRGB2101010` has no wgpu format: it is rendered as `Rgb10a2Unorm` and the present pass swaps red and blue (`OutputEncoding::swap_rb`).
 6. Buffers: three images per output (`BUFFERS`), each registered with `ADDFB2` (with modifiers). Allocators in order: Vulkan, then GBM (`--drm-allocator` picks one).
-7. The `TEST_ONLY` ladder (needs master, so only while the session is active): for each format choice (the preferred one, then 8 bits) and each allocator, a `TEST_ONLY | ALLOW_MODESET` commit of the full modeset; refused, then without resetting colour state; refused, then touching only the pipe. The first configuration the driver accepts is used. If none is accepted, the first that allocated is tried anyway and the refusals are logged.
+7. The `TEST_ONLY` ladder, per output (needs master, so only while the session is active): for each format choice (the preferred one, then 8 bits) and each allocator, a `TEST_ONLY | ALLOW_MODESET` commit of the full modeset; refused, then without resetting colour state; refused, then touching only the pipe. The pipes of the outputs already set up are spared in every rung, so the kernel checks the new pipe together with them (bandwidth, shared clocks). The first configuration the driver accepts is used. If none is accepted, the first that allocated is tried anyway and the refusals are logged.
+8. The outputs get their `wl_output` globals when the compositor lays them out (`Limen::outputs_changed`, `set_enabled`), as headless outputs do.
 
 ### A frame
 
-1. A change asks for a frame. If no flip is pending, an idle callback draws at once; otherwise the flip's completion does.
-2. A free buffer is acquired; if KMS had it (released earlier), an acquire barrier moves it from `VK_QUEUE_FAMILY_FOREIGN_EXT` in `GENERAL` back to wgpu's queue in `COLOR_ATTACHMENT_OPTIMAL`.
-3. `Limen::output_due` renders into it with `render_frame`, as headless. Unchanged: the buffer goes back.
-4. A release barrier hands it to the foreign queue family in `GENERAL`; both in one submission, with the exportable semaphore added to its signal list (`hal::vulkan::Queue::add_signal_semaphore`). After the submit the semaphore is exported as a sync file (`vkGetSemaphoreFdKHR`, `SYNC_FD`). Staging and submitting happen under the device's submission lock (`GpuDevice::submission_lock`, held by every submission limen makes): wgpu-hal gives a staged semaphore to the next submission on the queue, whichever thread makes it (`SyncFdExporter::submit`).
-5. The commit: a full modeset (`ALLOW_MODESET | PAGE_FLIP_EVENT`, blocking) when one is needed, else a flip (`NONBLOCK | PAGE_FLIP_EVENT`): the plane's `FB_ID`, `SRC_*`, `CRTC_*` and `IN_FENCE_FD`. Without a sync file (`--drm-no-fence`, no `VK_KHR_external_semaphore_fd`, no `IN_FENCE_FD` property, or the driver refused a fence once) limen waits for the GPU on the CPU first.
-6. The page-flip event (`CLOCK_MONOTONIC`, vblank sequence) moves the buffer on screen, frees the previous one, feeds the frame clock and answers presentation feedback (`Vsync | HwClock | HwCompletion`, the measured refresh interval). If no event comes within a second, a watchdog goes on without it and logs it.
+Everything here happens per output: each has its own idle callback, swapchain, commits and flip events.
 
-A modeset also turns off what limen does not drive: other connectors and CRTCs, every other plane (the previous master's cursor plane), and resets gamma/degamma LUTs, colour matrix, HDR metadata, colorspace, plane rotation and alpha if the previous master changed them.
+1. A change asks every output for a frame. An output with no flip pending draws at once (an idle callback); otherwise its flip's completion does.
+2. A free buffer is acquired; if KMS had it (released earlier), an acquire barrier moves it from `VK_QUEUE_FAMILY_FOREIGN_EXT` in `GENERAL` back to wgpu's queue in `COLOR_ATTACHMENT_OPTIMAL`.
+3. `Limen::output_due(&output)` renders that output into it with `render_frame`, as headless. Unchanged: the buffer goes back.
+4. A release barrier hands it to the foreign queue family in `GENERAL`; both in one submission, with the exportable semaphore added to its signal list (`hal::vulkan::Queue::add_signal_semaphore`). After the submit the semaphore is exported as a sync file (`vkGetSemaphoreFdKHR`, `SYNC_FD`). Staging and submitting happen under the device's submission lock (`GpuDevice::submission_lock`, held by every submission limen makes): wgpu-hal gives a staged semaphore to the next submission on the queue, whichever thread makes it (`SyncFdExporter::submit`).
+5. The commit, one atomic request for this output's CRTC: a full modeset (`ALLOW_MODESET | PAGE_FLIP_EVENT`, blocking) when one is needed, else a flip (`NONBLOCK | PAGE_FLIP_EVENT`): the plane's `FB_ID`, `SRC_*`, `CRTC_*` and `IN_FENCE_FD`, and `VRR_ENABLED` when variable refresh was switched since. Without a sync file (`--drm-no-fence`, no `VK_KHR_external_semaphore_fd`, no `IN_FENCE_FD` property, or the driver refused a fence once) limen waits for the GPU on the CPU first.
+6. The page-flip event (`CLOCK_MONOTONIC`, vblank sequence) names its CRTC; it goes to the output that CRTC drives. It moves the buffer on screen, frees the previous one, feeds that output's frame clock and answers its presentation feedback (`Vsync | HwClock | HwCompletion`, the measured refresh interval). If no event comes within a second, that output's watchdog goes on without it and logs it.
+
+A modeset also turns off what limen does not drive: connectors and CRTCs no output uses, every plane that is not an output's primary plane (the previous master's cursor plane), and resets gamma/degamma LUTs, colour matrix, HDR metadata, colorspace, plane rotation and alpha of its own pipe if the previous master changed them. The pipes of the other outputs are spared (below).
+
+### Several outputs
+
+limen drives every connected monitor at once, each as its own output in the compositor's layout (`src/output/`, `docs/architecture.md`). Mirroring (one CRTC, or one picture, on several connectors) and cloning are not done: every connector limen drives has a CRTC and a picture of its own.
+
+#### What each output has
+
+| Piece | Per output |
+|---|---|
+| identity | the connector's name (`HDMI-A-1`), make, model and serial from its EDID; a smithay `Output` and, while it is driven and enabled, a `wl_output` global |
+| pipe | a CRTC, that CRTC's primary plane, a mode blob |
+| buffers | a swapchain of three scan-out images with framebuffers, format and allocator chosen and tested for this pipe |
+| state machine | an `OutputMachine` (`session.rs`): session, connected, power, modeset needed, flip in flight, frame wanted, failures |
+| frame clock | a `FrameClock` (`clock.rs`) fed by this CRTC's flip events |
+| renderer state | an `OutputRenderState` (damage, glass backdrops) |
+| commits | commit and flip counters, the flip watchdog, the pending presentation feedback, the idle callback that draws it |
+| settings | the mode asked for, variable refresh asked for, enabled, DPMS power |
+
+`Backend::outputs()` lists the driven outputs and the disabled ones (heads that can be enabled again), in the device's connector order (the order of the layout). A connector that waits for a CRTC is not listed: the layout has no area that nothing can show.
+
+#### CRTC assignment
+
+`assign.rs`, `assign_crtcs`: a pure function of each wanted connector's possible CRTCs (from its encoders), the CRTC limen drives it with (if any) and the CRTC driving it in the KMS state now (another master's or the firmware's).
+
+1. A connector limen already drives keeps its CRTC. A driven output is never moved to make room for another monitor: that would black out a working screen for a modeset.
+2. Which other connectors get a CRTC: in the device's connector order, each takes a free CRTC it can use; when none is free, connectors placed earlier in the same round (never driven ones) move to other CRTCs they can use if that frees one (augmenting paths). So as many monitors as possible are driven, and a connector earlier in the order is never left out for a later one.
+3. Where those go: each on the CRTC driving it now if that is free (the routing found stays), the rest on the first free CRTC they can use.
+4. Connectors left without a CRTC (more monitors than CRTCs, or the free CRTCs cannot reach them) are not driven. limen logs a warning, `describe()` lists them under `without_crtc` with the reason, and they get a CRTC when one frees up: a monitor unplugged or an output disabled runs the assignment again.
+
+Disabled outputs take part in no assignment: disabling one turns its pipe off and frees its CRTC, which a waiting connector may then take; enabling it runs the assignment again (it waits if nothing is free).
+
+#### Hotplug
+
+A udev change event of the card (and every resume) re-reads the connectors (`rescan`). `hotplug::plan` compares the new reading with the old one, for the connectors limen has outputs for, and gives one action per connector; every other output is left alone:
+
+| Connector | Action |
+|---|---|
+| connected with modes, no output yet (and named by `--drm-connector`, if given) | `Add`: a new output; a CRTC if one is free |
+| gone, disconnected, or connected without modes | `Remove`: its pipe is turned off (`build_disable`, if limen is master), its buffers freed, its global removed; the output leaves `outputs()` |
+| still connected, another EDID identity (another monitor on the same port) | `Replace`: removed and added, so the new monitor's `[[output]]` settings apply. An EDID that could not be read once is not another monitor |
+| same monitor, other modes | `Remodeset`: that output only chooses its mode again (its request kept), new buffers if the size changed, a modeset with its next frame |
+
+Removals come first, so their CRTCs are free for the additions; then the assignment runs. Then `Limen::outputs_changed()` applies every output's settings and lays the outputs out again (outputs joining and leaving, windows moved by the window manager, the pointer kept inside the layout). An unplugged monitor plugged in again is a new `Output` with the same name. A pipe turned off while its flip is in flight has that flip's event drained, so the next output on that CRTC does not take it for its own.
+
+#### Modesets spare the other pipes
+
+`build_modeset(table, objects, pipe, others, ...)` gets the pipes of the other driven outputs. With `disable_others`, it turns off every connector, CRTC and plane that is not in `pipe` or `others`; the other outputs' connectors, CRTCs and primary planes are left untouched, so setting up one monitor does not black out the others. Only where one of their connectors or planes sits on this pipe's CRTC (state another master left, seen after a VT switch) is it detached: here a CRTC drives one connector and one primary plane, and that output's own modeset routes it back. Flips touch the plane of one pipe (and its CRTC's `VRR_ENABLED`). Every commit is one atomic request for one CRTC; flips are `NONBLOCK` per output, so a slow output never holds back another.
+
+#### Clocks and motion
+
+Each output's frame clock learns its CRTC's real refresh interval from its flip events. `Backend::presentation_time(&output)` is that output's next vblank, predicted from its last flip (`FrameClock::next_vblank` at `CLOCK_MONOTONIC` now), moved into motion time (the backend's `now()`, time since start) by `clock::rebase`; before the first flip, and for an output limen does not know, it is `now()`. The compositor samples motion at that time (`Limen::output_due`), so a 144 Hz output and a 60 Hz one each show motion at their own vblanks.
+
+#### Mode, enable, VRR, DPMS
+
+| Call | What it does |
+|---|---|
+| `modes(&output)` | the connector's modes, one per size and refresh rate, progressive ones only (interlaced ones only if there are no others) |
+| `set_mode(&output, request)` | `Preferred`: the default choice (`mode.rs`); `Size`: that size, closest refresh rate or the fastest. A size the connector lacks is an error, and the mode stays. Same size, other timing: a new mode blob; another size: new buffers (and a new test). The modeset comes with the next frame. Returns whether the mode changed |
+| `set_enabled(display, handle, &output, on)` | off: the pipe goes off, the CRTC is freed, the global removed; on: a CRTC again if one is free, and a global |
+| `set_vrr(&output, on)` | `None` if the connector is not `vrr_capable`; else `Some(on)`, and `VRR_ENABLED` follows from the output's next commit: in a flip if the tested modeset controls it, else at the next modeset. `--drm-vrr` keeps it on for every capable output |
+| `vrr_capable(&output)` | the connector's `vrr_capable` property |
+| `set_power(&output, on)` | DPMS of that output: off commits `ACTIVE=0` with its plane off; on is a modeset. Nothing calls it yet (a hook for idle and power settings) |
+
+#### Command line
+
+- `--drm-connector NAME` means "drive only this connector". limen exits at start if it has no monitor (and says which connectors have one); later, other monitors coming and going are ignored, and this one is driven whenever it is connected.
+- `--drm-mode WxH[@HZ]` is a pin of every output's mode (a command-line value wins over `limen.toml`; `wlr-output-management` may still change it while limen runs). An output without a mode of that size takes its default mode at start and logs that it cannot take the pinned one.
+- `--drm-vrr` turns variable refresh on for every capable output.
+
+#### Limits
+
+- No mirroring or cloning: one connector per CRTC, one picture per output.
+- Monitors beyond the CRTCs (or beyond what the encoders can route) stay off until a CRTC is free; limen never takes a CRTC from a driven output.
+- Only primary planes are used, one per CRTC; a CRTC whose primary planes all serve other outputs cannot drive anything.
+- A pipe can only be turned off while limen is master: an output disabled or unplugged while switched away goes off with the next modeset of another output (it is no longer spared), or stays as the other master left it.
 
 ### Session, VT switches, hotplug, power
 
 - Ctrl+Alt+F1..F12 switch VTs (`Session::change_vt`), Ctrl+Alt+Backspace stops limen. They are matched on evdev codes before xkb and before any input hold, and never reach clients.
-- Switched away (`PauseSession`): limen is no longer master; no commits; libinput is suspended; the seat gets releases for every key held (their releases would never come); a flip in flight is forgotten; the tested configuration is forgotten.
-- Back (`ActivateSession`): stale DRM events are drained, libinput resumes, KMS state is re-read (connectors may have changed), the buffers are tested again (`TEST_ONLY`, rebuilt if refused), the damage is reset and a full frame with a full modeset follows.
-- Hotplug: a udev change event of the card re-reads the connectors. The driven one gone: the pipe is turned off and frames stop, or another connected connector is driven. A new one: driven if nothing is, or if it is the `--drm-connector` one. Modes changed: a new modeset. A new mode size changes the output's mode and the scene's output area.
-- Commit failures: retried with a modeset and a fresh test; after three in a row the output waits for a VT switch, hotplug or power change.
-- DPMS: `DrmBackend::set_power(false)` commits `ACTIVE=0` with the plane off; `true` is a modeset. Nothing calls it yet (a hook for idle and power settings).
+- Switched away (`PauseSession`): limen is no longer master; no commits on any output; libinput is suspended; the seat gets releases for every key held (their releases would never come); every flip in flight is forgotten; every tested configuration is forgotten.
+- Back (`ActivateSession`): stale DRM events are drained, libinput resumes, KMS state is re-read and the connectors are followed as on hotplug (monitors may have changed while away), each output's buffers are tested again before its modeset (`TEST_ONLY`, rebuilt if refused), the damage is reset and every output gets a full frame with a full modeset.
+- Hotplug: see [Hotplug](#hotplug).
+- Commit failures, per output: retried with a modeset and a fresh test; after three in a row the output waits for a VT switch, hotplug or power change. The other outputs go on.
 
 ### Input
 
-libinput through smithay (`LibinputInputBackend`, devices opened through the session). Keys, relative and absolute pointer motion, buttons and scrolling become the `InputEvent`s tests inject (`Limen::inject`), so the seat sees one input path. The pointer position is kept by the backend, clamped to the output. Touchpads: tap to click on (`--no-tap`), natural scrolling off (`--natural-scroll`). The keymap is xkbcommon's default, which honours `XKB_DEFAULT_LAYOUT` and friends.
+libinput through smithay (`LibinputInputBackend`, devices opened through the session). Keys, relative and absolute pointer motion, buttons and scrolling become the `InputEvent`s tests inject (`Limen::inject`), so the seat sees one input path. Relative motion is moved and kept inside the layout by the compositor. An absolute pointer device (a tablet, a virtual machine's pointer) spans the bounding box of the whole layout (`Scene::layout_bounds`), clamped to the nearest point an output shows; a touch screen is mapped onto the primary output (`Scene::primary_output`), since limen cannot yet tell which monitor it belongs to. After a pointer move the outputs that showed the cursor or show it now repaint. The cursor itself is drawn by the compositor into each output's frames. Touchpads: tap to click on (`--no-tap`), natural scrolling off (`--natural-scroll`). The keymap is xkbcommon's default, which honours `XKB_DEFAULT_LAYOUT` and friends.
 
 ### Hooks left open
 
-- VRR: `--drm-vrr` sets `VRR_ENABLED` on the CRTC when the connector says `vrr_capable`; the frame clock does not schedule for it yet.
+- VRR: `VRR_ENABLED` is set per output (settings, `wlr-output-management`, `--drm-vrr`) where the connector says `vrr_capable`; the frame clock does not schedule for it yet.
 - HDR: `render::Transfer` has only sRGB; PQ goes there, with `HDR_OUTPUT_METADATA` and `Colorspace` (already reset by every modeset).
 - Cursor plane, overlay planes, direct scanout of client buffers: not used; the cursor is drawn into each frame, so moving the pointer repaints.
-- One output: the scene knows one output; other connectors are turned off.
+- Mirroring, cloning, and mapping a touch screen to its own monitor: not done (see [Limits](#limits)).
 - The cursor is the frame's last quad (`src/cursor.rs`): the client's cursor surface or shape, from the xcursor theme (a built-in arrow without one).
 - `FrameClock::render_deadline` (draw later, closer to the vblank) is not used: frames are drawn as soon as they may be.
 
@@ -105,12 +183,17 @@ Machine: the test machine, RTX 4060, NVIDIA open kernel module and Vulkan driver
 | the sync file covers its own frame while other threads submit to the device | `sync_file_covers_its_own_submission_on_a_shared_device`: three threads submit empty work as fast as they can; 40 frames of 32 clears of 4096² `Rgba16Float` (about 15 ms each); when a frame's sync file signals, its submission must be done | NVIDIA: passes; with the other threads submitting past the lock, it fails on the first frame (an earlier empty submission took the semaphore) |
 | the DRM driver takes the Vulkan dmabuf | `exported_image_becomes_a_framebuffer`, probe: `DRM_IOCTL_PRIME_FD_TO_HANDLE` on the render node | GEM handle for both Vulkan- and GBM-allocated buffers |
 | the right GPU is found | probe | `VK_EXT_physical_device_drm`: primary 226:0, render 226:128 = `card0`/`renderD128` |
-| pure logic | unit tests | mode choice, refresh from timings, `IN_FORMATS` parse (including >64 formats), modifier intersection and format choice, atomic modeset/flip/power-off/disable requests against a fake property table (including turning off a previous master's planes and CRTCs, colour reset, missing `IN_FENCE_FD`), swapchain rotation and ages, frame clock (measured refresh, missed vblanks, wrap of the 32-bit counter, prediction, deadline), session machine (VT switch with a late flip event, start inactive, hotplug while away, power off during a flip, giving up after failures), hotplug diff and plan, VT keys, CRTC and primary plane choice, pixel decoding |
+| pure logic | unit tests | mode choice, refresh from timings, `IN_FORMATS` parse (including >64 formats), modifier intersection and format choice, atomic modeset/flip/power-off/disable requests against a fake property table (including turning off a previous master's planes and CRTCs, colour reset, missing `IN_FENCE_FD`), swapchain rotation and ages, frame clock (measured refresh, missed vblanks, wrap of the 32-bit counter, prediction, deadline), session machine (VT switch with a late flip event, start inactive, hotplug while away, power off during a flip, giving up after failures), hotplug diff, VT keys, primary plane choice, pixel decoding |
+| several outputs: CRTC assignment | `assign::tests` | every monitor gets a CRTC in connector order; the routing found is kept where it costs nobody a CRTC; a driven output is never moved, even for an earlier connector that could only use its CRTC; more monitors than CRTCs leaves the last ones out, and an unplug gives the freed CRTC to the one that waited while the other driven one keeps its own; CRTCs that only some connectors can use: earlier placements move (also along a chain of three) so that all are driven; two connectors limited to one CRTC: the first wins |
+| several outputs: hotplug plan | `hotplug::tests` | an output per usable connector at start, or only the `--drm-connector` one; unplugging one of two removes only it; plugging one in adds only it; same monitor with other modes: `Remodeset` of that output only; other EDID on the same port: `Replace`; an unread EDID is not another monitor; a connector with no modes or vanished (MST) is removed; removals come before additions |
+| several outputs: modesets spare the others | `atomic::tests` | a modeset with the other output's pipe in `others` leaves its connector, CRTC (`ACTIVE`, `MODE_ID`, `VRR_ENABLED`) and primary plane untouched and still turns off what no output drives (a third CRTC, both cursor planes); applied to the table, the other output's modeset then touches only its own three objects; another output's connector or primary plane left on our CRTC is detached, but not by the last rung of the ladder; a flip touches one plane, plus `VRR_ENABLED` of its own CRTC only when the asked value differs |
+| several outputs: modes, primary planes, clocks | `mode::tests`, `kms::tests`, `clock::tests` | the compositor's `ModeRequest` maps to the same choice as `--drm-mode` (and back); offered modes are one per size and rate, progressive; a primary plane serving another output is not taken, and a plane that can serve several CRTCs is left for the others; a predicted vblank in `CLOCK_MONOTONIC` becomes the right motion time, for two outputs at 100 and 60 Hz with their own last flips, never before now |
 | `--backend drm` fails safely without a seat | run over ssh | "cannot open a seat session (... Function not implemented)", exit 1, nothing opened |
 
 Not proven, and why:
 
 - `ADDFB2` on the card, the plane's real `IN_FORMATS`, `IN_FENCE_FD` presence, any `TEST_ONLY` or real commit, page-flip events, VT switching, hotplug, libinput: the card node cannot be opened as the test account (EACCES), and commits need master, which must not be taken on the maintainer's desktop. The probe does the non-master part (`ADDFB2`/`RMFB` included) when run as the desktop user (step 0 below).
+- Several monitors on real hardware: the test machine has one monitor (sysfs: `card0-HDMI-A-1` connected; `DP-1`, `DP-2`, `DP-3` disconnected), and the probe as the test account cannot read the connectors' possible CRTCs. The CRTC assignment, the per-connector hotplug plan and the sparing modesets are proven only on made-up tables; flips of two CRTCs in flight at once, two outputs' modesets after each other on one driver, and hotplug with a second monitor need a person at the machine ([First run with several monitors](#first-run-with-several-monitors)).
 - GBM mapping (`gbm_bo_map`) of NVIDIA block-linear buffers fails (EAGAIN, EEXIST, ENOENT): not a readback path on NVIDIA; the second Vulkan device is.
 - No Vulkan validation layers are installed on the host, so the barriers and the hal wrapping were not run under validation.
 
@@ -132,7 +215,8 @@ It opens `card0` without a seat. niri is master, so the probe is not; it reads K
 
 - `DRM master: not master` (if it says it had become master, nobody was master; it dropped master at once);
 - `atomic modesetting: yes`;
-- the HDMI-A-1 modes and `<- chosen`;
+- the HDMI-A-1 modes and `<- chosen`, and `would be driven by CRTC N with primary plane P` under each connected connector;
+- under "What --backend drm would drive", one `output ... -> CRTC ... -> primary plane ...` line per monitor, and no "not driven" line;
 - the primary plane's formats, `IN_FENCE_FD true`, and `common modifiers` non-empty;
 - `ADDFB2 on the card: ok` for `Vulkan` and for `Gbm`. A `FAILED` with errno 22 for Vulkan only means nvidia-drm refuses Vulkan-allocated memory for scan-out; limen then uses GBM by itself.
 
@@ -172,6 +256,44 @@ The run directory (`~/limen-run-N/`): `environment.txt`, `probe.txt`, `limen.log
 | Ctrl+Alt+F2 does nothing | | keyboard not reaching limen | Ctrl+Alt+Backspace, the timeout, or ssh |
 | niri shows nothing after switching back | | niri did not re-modeset | switch VT once more; niri's log |
 
+## First run with several monitors
+
+This extends the first run above; do it after a good single-monitor run. Connect a second monitor (DisplayPort on the test machine) while niri runs.
+
+### 0. The probe
+
+`/tmp/limen-drm/limen --drm-probe | tee ~/limen-probe-2.txt` inside niri, as in step 0. Look for:
+
+- both connectors `connected`, each with `would be driven by CRTC N with primary plane P`, and the two CRTCs and the two planes different;
+- under "What --backend drm would drive", one line per monitor and no "not driven" line;
+- under "Scan-out buffers", `the first modeset of HDMI-A-1 would set N properties (sparing 1 other pipe(s))` and the same for the other connector.
+
+### 1. The run
+
+From a free VT as in step 1: `/tmp/limen-drm/drm-first-run.sh ~/limen-run-3 --drm-format xrgb8888`. Then, while it runs:
+
+1. Both monitors light up: the first connector in the device's order is the primary output, the other is placed to its right (unless `limen.toml` says otherwise); the windows are where the fallback placement puts them, the rest shows the background. Move the mouse across the edge between the monitors: the cursor passes from one to the other where the layout puts them side by side (`limen.toml` `[[output]] position` changes that).
+2. Unplug the second monitor (if the cable can be reached): the first one keeps its picture without a flicker; the log says `monitor disconnected` and `output removed`. Plug it back in: it lights up again without the first one going dark (`monitor connected`, `output configured`, `output added`).
+3. Ctrl+Alt+F2 to niri and back to limen's VT: both monitors come back.
+
+Then `limen.log` should show, per monitor: `monitor connected`, `output configured` with its own `crtc` and `plane`, a `TEST_ONLY modeset accepted` for each CRTC, and one `modeset` line per output whose request does not turn off the other output's CRTC (no `<other CRTC>.ACTIVE=0` in it). Also collect `limen debug NAME state` (NAME: limen's socket name; its `backend` member is `describe()`) while it runs if possible: `outputs` with two entries, `without_crtc` empty, `commits` and `flips` growing on both.
+
+To check that a monitor without a CRTC is handled: `--drm-connector HDMI-A-1` drives only that one; the log has one `output configured`, and the other monitor stays dark.
+
+### How it can fail with several monitors
+
+| Symptom | Log | Meaning | Next |
+|---|---|---|---|
+| one monitor lights up, the other stays dark | `no free CRTC can drive this connector` | the free CRTCs cannot reach that connector (encoder limits) | report the probe's possible CRTCs; `describe()` `without_crtc` |
+| one monitor stays dark | `cannot drive it: ...` | no buffers or no primary plane for that pipe | the error text; `--drm-allocator gbm` |
+| the first monitor goes dark when the second is set up | a `modeset` request with the first CRTC's `ACTIVE=0` | a pipe limen drives was not spared | report the request line (a bug) |
+| the first monitor flickers when the second is set up, then both run | | the driver re-trains links or shares a clock between CRTCs on a modeset | harmless; report |
+| `TEST_ONLY modeset refused` only for the second CRTC, all rungs | the refused request | the two pipes together exceed what the hardware does (bandwidth, clocks) | try a smaller mode on one: `limen.toml` `[[output]] mode`; report |
+| one monitor freezes, the other runs | `no page-flip event` for one output | flip events of that CRTC lost | the watchdog keeps it going at ~1 frame/s; report |
+| `commit failed` repeatedly on one output, then it stops | | that pipe's commits are refused | it stops after three; a VT switch retries; report the requests |
+| after unplugging, the remaining monitor goes dark | `turning the pipe off` warning | the disable commit touched more than its pipe | report the log |
+| motion stutters on one monitor of two with different refresh rates | | presentation-time sampling or flip routing wrong | report `describe()` `refresh_interval_us` of both |
+
 ## Running it later
 
 ```
@@ -179,4 +301,4 @@ limen --backend drm [--drm-connector HDMI-A-1] [--drm-mode 1920x1080@60] [--drm-
       [--drm-allocator vulkan|gbm] [--drm-no-fence] [--drm-vrr] [--no-tap] [--natural-scroll]
 ```
 
-from a console login, with the usual `--socket`, `--wm-socket` and `--fallback-placement`. `victi-session`'s launcher passes `--backend drm`.
+from a console login, with the usual `--socket`, `--wm-socket` and `--fallback-placement`. `victi-session`'s launcher passes `--backend drm`. Without `--drm-connector` every connected monitor is driven; per-monitor settings go in `limen.toml` `[[output]]` entries (matched by connector name or EDID identity) or come from `wlr-output-management` tools.
