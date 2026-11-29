@@ -501,6 +501,11 @@ fn motion_follows_each_outputs_clock() {
         o.outputs = specs("120x600:hz=60,120x600:hz=144");
         o.record_frames = true;
     });
+    // This test measures pacing, not pixels: the damage check
+    // (`LIMEN_VERIFY_DAMAGE`) renders every frame twice and reads four
+    // images back, synchronously, which under a loaded host keeps the
+    // 144 Hz output from its pace.
+    c.state.renderer.verify_damage = false;
     let wm = c.connect_wm();
     c.wm(wm).state.policy = Some(Box::new(|wm, qh| {
         wm.place("a", qh, (60, 0, 120, 20));
