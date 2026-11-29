@@ -458,7 +458,13 @@ impl Limen {
         let xdg_shell_state = XdgShellState::new::<Self>(&dh);
         let xdg_decoration_state = XdgDecorationState::new::<Self>(&dh);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&dh);
-        let layer_shell_state = WlrLayerShellState::new::<Self>(&dh);
+        // Not for sandboxed clients: a layer surface
+        // on the top or overlay layer covers every window, can take the
+        // keyboard (exclusive interactivity) and can imitate system
+        // dialogs, the portal's consent dialog among them.
+        let layer_shell_state = WlrLayerShellState::new_with_filter::<Self, _>(&dh, |client| {
+            !crate::protocol::security::is_restricted(client)
+        });
         let activation_state = XdgActivationState::new::<Self>(&dh);
         let wm = WmState::new(&dh, options.hold_timeouts);
         let presentation_state = PresentationState::new::<Self>(&dh, clock.id() as u32);
