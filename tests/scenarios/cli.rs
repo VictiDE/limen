@@ -328,3 +328,52 @@ fn running_out_of_descriptors_does_not_stop_limen() {
     let status = limen.wait(TIMEOUT);
     assert!(status.success(), "limen exited with {status}");
 }
+
+/// The debug socket (keys in, screenshots out) only in
+/// a directory that is the user's own with mode 0700; the socket itself
+/// is mode 0600.
+#[test]
+fn the_debug_socket_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let runtime_dir = RuntimeDir::new("cli-debug-private");
+    let open_dir = runtime_dir.path().join("shared");
+    std::fs::create_dir(&open_dir).unwrap();
+    std::fs::set_permissions(&open_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let output = limen_command(&runtime_dir)
+        .args([
+            "--backend",
+            "headless",
+            "--socket",
+            "limen-dbg-open",
+            "--debug-socket",
+        ])
+        .arg(open_dir.join("debug"))
+        .output()
+        .expect("running limen");
+    assert!(
+        !output.status.success(),
+        "limen served a debug socket in a shared directory"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("must be the user's own"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let mut command = limen_command(&runtime_dir);
+    command.args([
+        "--backend",
+        "headless",
+        "--socket",
+        "limen-dbg-private",
+        "--debug-socket",
+        "limen-dbg-private-debug",
+    ]);
+    let mut limen = ChildProcess::spawn(command);
+    wait_for(&limen, "WAYLAND_DISPLAY=limen-dbg-private");
+    let socket = runtime_dir.path().join("limen-dbg-private-debug");
+    let mode = std::fs::metadata(&socket).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600, "the debug socket is {mode:o}");
+    limen.terminate();
+    assert!(limen.wait(TIMEOUT).success());
+}
