@@ -46,6 +46,24 @@ pub struct ClientProtocols {
     pub surface: SurfaceGlobals,
     pub cursor_shape: CursorShapeManagerState,
     pub cursor: CursorState,
+    /// The serials of the latest presses (buttons and keys), which popup
+    /// grabs and other requests "in response to user input" must name.
+    pub press_serials: std::collections::VecDeque<smithay::utils::Serial>,
+}
+
+impl ClientProtocols {
+    /// Records the serial of a button or key press.
+    pub fn note_press(&mut self, serial: smithay::utils::Serial) {
+        if self.press_serials.len() >= 16 {
+            self.press_serials.pop_front();
+        }
+        self.press_serials.push_back(serial);
+    }
+
+    /// Whether `serial` is one of the latest presses.
+    pub fn is_press(&self, serial: smithay::utils::Serial) -> bool {
+        self.press_serials.contains(&serial)
+    }
 }
 
 impl ClientProtocols {
@@ -58,6 +76,7 @@ impl ClientProtocols {
                 options.cursor_size,
                 draw_cursor || options.draw_cursor,
             ),
+            press_serials: Default::default(),
         }
     }
 }
@@ -121,6 +140,26 @@ impl Limen {
     pub(crate) fn frame_done_clients(&mut self, output: &Output, time: Time<Monotonic>) {
         for root in self.scene_roots() {
             super::surface::enter_output_tree(&root, output);
+        }
+        // Popups of layer surfaces (windows' popups get theirs with the
+        // window).
+        let layer_popups: Vec<WlSurface> = self
+            .scene
+            .layers()
+            .flat_map(|l| {
+                smithay::desktop::PopupManager::popups_for_surface(l.surface.wl_surface())
+                    .map(|(p, _)| p.wl_surface().clone())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        for popup in layer_popups {
+            smithay::desktop::utils::send_frames_surface_tree(
+                &popup,
+                output,
+                time,
+                None,
+                |_, _| Some(output.clone()),
+            );
         }
         if let Some((surface, _)) = self.clients.cursor.surface(self.input.pointer) {
             super::surface::enter_output_tree(&surface, output);

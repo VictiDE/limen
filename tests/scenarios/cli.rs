@@ -175,8 +175,9 @@ fn debug_socket_reports_the_scene_and_takes_input() {
     let rect = window["rect"].as_array().unwrap();
     assert_eq!(rect[2], window["content"][0].as_f64().unwrap());
     assert_eq!(rect[3], window["content"][1].as_f64().unwrap());
-    // Without a window manager nothing has keyboard focus.
-    assert_eq!(window["focused"], false);
+    // Without a window manager the fallback placement focuses the newest
+    // window.
+    assert_eq!(window["focused"], true);
     assert_eq!(state["wm"]["bound"], false);
 
     let (ok, _) = debug(&["screenshot", screenshot.to_str().unwrap()]);

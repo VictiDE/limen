@@ -1,8 +1,9 @@
-//! xdg-shell (toplevels, minimal popups) and xdg-decoration.
+//! xdg-shell (toplevels, popups) and xdg-decoration. Popup placement and
+//! grabs are in `protocol::popup`.
 
 use smithay::{
     delegate_xdg_decoration, delegate_xdg_shell,
-    desktop::{PopupKind, Window, find_popup_root_surface, get_popup_toplevel_coords},
+    desktop::{PopupKind, Window},
     reexports::{
         wayland_protocols::xdg::{
             decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode,
@@ -145,8 +146,9 @@ impl XdgShellHandler for Limen {
         self.mark_changed();
     }
 
-    fn grab(&mut self, _surface: PopupSurface, _seat: wl_seat::WlSeat, _serial: Serial) {
-        // Popup grabs need input devices; there are none yet.
+    fn grab(&mut self, surface: PopupSurface, seat: wl_seat::WlSeat, serial: Serial) {
+        // See `protocol::popup`.
+        self.popup_grab(surface, seat, serial);
     }
 }
 
@@ -157,27 +159,6 @@ impl Limen {
         }
     }
 
-    /// Keeps a popup inside the output, relative to its parent's window
-    /// geometry.
-    fn unconstrain_popup(&self, popup: &PopupSurface) {
-        let kind = PopupKind::Xdg(popup.clone());
-        let Ok(root) = find_popup_root_surface(&kind) else {
-            return;
-        };
-        let Some(node) = self
-            .scene
-            .node_for_surface(&root)
-            .and_then(|id| self.scene.node(id))
-        else {
-            return;
-        };
-        let mut target = self.scene.output_area;
-        target.loc -= get_popup_toplevel_coords(&kind);
-        target.loc -= node.geometry().loc;
-        popup.with_pending_state(|state| {
-            state.geometry = state.positioner.get_unconstrained_geometry(target);
-        });
-    }
 }
 
 /// xdg-decoration: what the client prefers goes to the window manager as a

@@ -1,0 +1,116 @@
+//! xdg popups: placement against the positioner's constraints, explicit
+//! grabs, popups of layer surfaces.
+//!
+//! - **Placement.** A popup's positioner is resolved by smithay
+//!   (`PositionerState::get_unconstrained_geometry`: flip, slide and resize
+//!   as the client allows) against a constraint rectangle: the usable area
+//!   (the output without the exclusive zones of layer surfaces) for popups
+//!   of windows, the whole output for popups of layer surfaces (a bar's
+//!   menu may cover other bars, but not leave the screen). Nested popups are
+//!   placed relative to their parent popup. This happens when the popup is
+//!   created and on `reposition`.
+//! - **Grabs.** `xdg_popup.grab` in reply to a press or key takes smithay's
+//!   popup grab: keyboard input goes to the topmost grabbing popup, the
+//!   pointer stays with the popup's client, and a press on another client's
+//!   surface (or on nothing) dismisses the whole chain with `popup_done`.
+//!   A grab whose serial is not one of the latest button or key presses
+//!   (`ClientProtocols::press_serials`), or that does not match the seat's
+//!   current grab, dismisses the popup at once, as the protocol asks.
+//! - **Layer surfaces.** `zwlr_layer_surface_v1.get_popup` gives an xdg
+//!   popup a layer surface as parent; it is placed and drawn with the layer.
+
+use smithay::{
+    desktop::{
+        PopupKeyboardGrab, PopupKind, PopupPointerGrab, PopupUngrabStrategy,
+        find_popup_root_surface, get_popup_toplevel_coords,
+    },
+    input::{Seat, pointer::Focus},
+    reexports::wayland_server::protocol::wl_seat::WlSeat,
+    utils::{Logical, Rectangle, Serial},
+    wayland::shell::xdg::PopupSurface,
+};
+
+use crate::Limen;
+
+impl Limen {
+    /// Places a popup inside its constraint rectangle; see the module
+    /// documentation.
+    pub(crate) fn unconstrain_popup(&self, popup: &PopupSurface) {
+        let Some(target) = self.popup_constraint(popup) else {
+            return;
+        };
+        popup.with_pending_state(|state| {
+            state.geometry = state.positioner.get_unconstrained_geometry(target);
+        });
+    }
+
+    /// The constraint rectangle of a popup, relative to its parent's window
+    /// geometry.
+    fn popup_constraint(&self, popup: &PopupSurface) -> Option<Rectangle<i32, Logical>> {
+        let kind = PopupKind::Xdg(popup.clone());
+        let root = find_popup_root_surface(&kind).ok()?;
+        let (mut target, root_origin) = if let Some(node) = self
+            .scene
+            .node_for_surface(&root)
+            .and_then(|id| self.scene.node(id))
+        {
+            (self.scene.usable_area(), node.geometry().loc)
+        } else if let Some(layer) = self
+            .scene
+            .layer_for_surface(&root)
+            .and_then(|id| self.scene.layer(id))
+        {
+            (self.scene.output_area, self.scene.layer_geometry(layer).loc)
+        } else {
+            return None;
+        };
+        target.loc -= root_origin;
+        target.loc -= get_popup_toplevel_coords(&kind);
+        Some(target)
+    }
+
+    /// `xdg_popup.grab`.
+    pub(crate) fn popup_grab(&mut self, surface: PopupSurface, seat: WlSeat, serial: Serial) {
+        let Some(seat) = Seat::<Limen>::from_resource(&seat) else {
+            return;
+        };
+        if !self.clients.is_press(serial) {
+            tracing::debug!(?serial, "popup grab without a press: dismissed");
+            surface.send_popup_done();
+            return;
+        }
+        let kind = PopupKind::Xdg(surface.clone());
+        let Ok(root) = find_popup_root_surface(&kind) else {
+            return;
+        };
+        let mut grab = match self.popups.grab_popup(root, kind, &seat, serial) {
+            Ok(grab) => grab,
+            Err(err) => {
+                tracing::debug!("popup grab denied: {err:?}");
+                surface.send_popup_done();
+                return;
+            }
+        };
+        if let Some(keyboard) = seat.get_keyboard() {
+            if keyboard.is_grabbed()
+                && !(keyboard.has_grab(serial)
+                    || keyboard.has_grab(grab.previous_serial().unwrap_or(serial)))
+            {
+                grab.ungrab(PopupUngrabStrategy::All);
+                return;
+            }
+            keyboard.set_focus(self, grab.current_grab(), serial);
+            keyboard.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
+        }
+        if let Some(pointer) = seat.get_pointer() {
+            if pointer.is_grabbed()
+                && !(pointer.has_grab(serial)
+                    || pointer.has_grab(grab.previous_serial().unwrap_or_else(|| grab.serial())))
+            {
+                grab.ungrab(PopupUngrabStrategy::All);
+                return;
+            }
+            pointer.set_grab(self, PopupPointerGrab::new(&grab), serial, Focus::Keep);
+        }
+    }
+}

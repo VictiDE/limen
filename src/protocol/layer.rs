@@ -40,6 +40,16 @@ impl WlrLayerShellHandler for Limen {
         self.scene.add_layer(layer);
     }
 
+    /// `get_popup`: the popup was tracked when it was created; now that it
+    /// has a parent it can be placed (`protocol::popup`).
+    fn new_popup(
+        &mut self,
+        _parent: WlrLayerSurface,
+        popup: smithay::wayland::shell::xdg::PopupSurface,
+    ) {
+        self.unconstrain_popup(&popup);
+    }
+
     fn layer_destroyed(&mut self, surface: WlrLayerSurface) {
         let Some(id) = self.scene.layer_for_surface(surface.wl_surface()) else {
             return;

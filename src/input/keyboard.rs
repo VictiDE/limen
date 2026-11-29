@@ -70,6 +70,9 @@ impl Limen {
             KeyState::Released
         };
         let serial = SERIAL_COUNTER.next_serial();
+        if pressed {
+            self.clients.note_press(serial);
+        }
         let time = self.input.time_ms();
         let bindings = self.wm_enabled_key_bindings();
         let swallowed = self.input.swallowed_keys.get(&code).copied();
