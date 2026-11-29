@@ -150,6 +150,24 @@ impl FrameClock {
     }
 }
 
+/// A `CLOCK_MONOTONIC` time (a predicted vblank) in another timebase (the
+/// backend's motion time): `monotonic_now` and `base_now` are the same
+/// moment read on both clocks. A time already past is now.
+pub fn rebase(time: Duration, monotonic_now: Duration, base_now: Duration) -> Duration {
+    base_now + time.saturating_sub(monotonic_now)
+}
+
+/// `CLOCK_MONOTONIC` now, the clock of page-flip timestamps.
+pub fn monotonic_now() -> Duration {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: a valid pointer to a timespec; CLOCK_MONOTONIC always exists.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+}
+
 /// The interval of a refresh rate given in millihertz (60 Hz if unknown).
 pub fn interval_from_mhz(refresh_mhz: u32) -> Duration {
     let mhz = if refresh_mhz == 0 {
@@ -240,6 +258,33 @@ mod tests {
         assert_eq!(p.vblanks, 1);
         let p = clock.presented(us(1_050_001), 1);
         assert_eq!(p.sequence, (1 << 32) + 1);
+    }
+
+    #[test]
+    fn predicted_vblanks_in_motion_time() {
+        // Motion time started 2 s after boot: monotonic 2.5 s is motion
+        // 0.5 s. The next vblank of a 100 Hz output that flipped at
+        // monotonic 2.495 s is at 2.505 s: motion 0.505 s.
+        let mut clock = FrameClock::new(100_000);
+        clock.presented(us(2_495_000), 1);
+        let mono_now = us(2_500_000);
+        let motion_now = us(500_000);
+        let next = clock.next_vblank(mono_now).unwrap();
+        assert_eq!(rebase(next, mono_now, motion_now), us(505_000));
+        // Another output of the same backend at 60 Hz, flipped at 2.49 s:
+        // its own next vblank, 2.506667 s.
+        let mut other = FrameClock::new(60_000);
+        other.presented(us(2_490_000), 7);
+        let next = other.next_vblank(mono_now).unwrap();
+        assert_eq!(
+            rebase(next, mono_now, motion_now),
+            us(506_666) + Duration::from_nanos(666)
+        );
+        // Never before now.
+        assert_eq!(rebase(us(1), mono_now, motion_now), motion_now);
+        // The real clock moves forward.
+        let a = monotonic_now();
+        assert!(monotonic_now() >= a);
     }
 
     #[test]

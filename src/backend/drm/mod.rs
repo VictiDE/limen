@@ -3,24 +3,31 @@
 //! - Session: libseat (logind or seatd) through smithay; it opens the card
 //!   and the input devices and says when the VT is switched away
 //!   (`PauseSession`: limen is no longer DRM master) and back.
-//! - Output: one connector, its CRTC and the CRTC's primary plane, atomic
-//!   commits only (`atomic.rs`, `kms.rs`). The mode is the connector's
-//!   preferred one unless `--drm-mode` asks for another.
-//! - Frames: three scan-out images per output (`alloc.rs`, `swapchain.rs`)
+//! - Outputs: one per connected connector (`--drm-connector` drives only
+//!   that one), named after the connector, identified by the monitor's
+//!   EDID. Each has its own pipe: a CRTC (`assign.rs` decides which), the
+//!   CRTC's primary plane, and atomic commits of its own (`atomic.rs`,
+//!   `kms.rs`): a modeset or a flip touches one CRTC and spares the pipes
+//!   of the other outputs. The mode is the connector's preferred one unless
+//!   `--drm-mode`, `limen.toml` or `wlr-output-management` ask for another
+//!   (`set_mode`).
+//! - Frames, per output: three scan-out images (`alloc.rs`, `swapchain.rs`)
 //!   that the normal render pipeline draws into; the present pass encodes
 //!   to the scan-out format. A sync file from the GPU (`sync.rs`) is the
 //!   plane's `IN_FENCE_FD`, or limen waits for the GPU before the commit.
-//!   Page-flip events drive the frame clock (`clock.rs`) and presentation
-//!   feedback.
-//! - Before the first modeset a ladder of `TEST_ONLY` commits finds a
-//!   configuration the driver takes: Vulkan or GBM buffers, 10 or 8 bits,
+//!   Page-flip events, routed by CRTC, drive each output's frame clock
+//!   (`clock.rs`) and presentation feedback.
+//! - Before an output's first modeset a ladder of `TEST_ONLY` commits finds
+//!   a configuration the driver takes: Vulkan or GBM buffers, 10 or 8 bits,
 //!   with or without resetting state left by the previous master.
 //! - Input: libinput through smithay (`input.rs`), into the same path as
 //!   the injected test input. Ctrl+Alt+F1..F12 switch VTs,
 //!   Ctrl+Alt+Backspace stops limen.
-//! - Hotplug: udev change events re-read the connectors (`hotplug.rs`).
+//! - Hotplug: udev change events re-read the connectors; outputs come and
+//!   go per connector (`hotplug.rs`).
 //!
-//! When frames may be drawn is the pure state machine in `session.rs`.
+//! When an output may draw and commit is the pure state machine in
+//! `session.rs`, one per output.
 
 pub mod alloc;
 pub mod assign;
@@ -77,13 +84,15 @@ use smithay::{
 
 use self::{
     alloc::{Allocator, ScanoutImage},
+    assign::assign_crtcs,
     atomic::{
-        ModesetOptions, Pipe, PlaneFrame, build_disable, build_flip, build_modeset, build_power_off,
+        ModesetOptions, ObjectId, Pipe, PlaneFrame, build_disable, build_flip, build_modeset,
+        build_power_off,
     },
     clock::FrameClock,
     formats::{FormatChoice, FormatPreference, ScanoutFormat, choose_format, modifier_name},
     gpu::{AdapterChoice, VulkanCtx, create_gpu},
-    hotplug::{ConnectorState, OutputPlan},
+    hotplug::{Action, ConnectorState},
     input::{BackendKeys, InputConfig, KeyVerdict, Translated},
     kms::{Card, Framebuffer, KmsState, object_id},
     mode::{ModeInfo, ModeRequest, choose_mode, refresh_mhz},
@@ -113,15 +122,19 @@ pub const FLIP_TIMEOUT: Duration = Duration::from_secs(1);
 pub struct DrmOptions {
     /// The card node; default: the seat's primary GPU.
     pub device: Option<PathBuf>,
-    /// The connector to drive (`HDMI-A-1`); default: the first connected.
+    /// Drive only this connector (`HDMI-A-1`); default: every connected
+    /// one.
     pub connector: Option<String>,
+    /// The mode of every output (a pin: it wins over `limen.toml`); an
+    /// output without a mode of that size takes its default one.
     pub mode: Option<ModeRequest>,
     pub format: FormatPreference,
     /// Only this allocator; default: Vulkan, then GBM.
     pub allocator: Option<Allocator>,
     /// Never hand KMS a fence; wait for the GPU before each commit.
     pub no_fence: bool,
-    /// Ask for variable refresh where the monitor can.
+    /// Variable refresh on every output whose monitor can do it, whatever
+    /// the settings say.
     pub vrr: bool,
     pub input: InputConfig,
 }
@@ -140,10 +153,9 @@ impl Slot {
     }
 }
 
-/// The pipe limen drives and its buffers.
+/// The pipe of one output and its buffers.
 struct Surface {
     connector: connector::Handle,
-    name: String,
     crtc: crtc::Handle,
     plane: plane::Handle,
     mode: control::Mode,
@@ -175,8 +187,59 @@ impl Surface {
     }
 }
 
+/// One connected connector limen made an output for: driven (it has a
+/// pipe), waiting for a CRTC, or disabled.
+struct DrmOutput {
+    connector: connector::Handle,
+    name: String,
+    output: Output,
+    /// While it is driven and enabled.
+    global: Option<GlobalId>,
+    /// The monitor's make, model and serial number, from its EDID.
+    identity: edid::Identity,
+    /// The pipe and its buffers, while it has a CRTC.
+    surface: Option<Surface>,
+    /// Why an enabled output has no pipe (no free CRTC, no buffers).
+    waiting: Option<String>,
+    /// `[[output]] enabled`, `wlr-output-management`: a disabled output
+    /// has no CRTC.
+    enabled: bool,
+    /// The mode asked for (`--drm-mode`, `set_mode`); `None`: the default
+    /// choice.
+    mode_request: Option<ModeRequest>,
+    /// Variable refresh asked for (settings, `--drm-vrr`).
+    vrr: bool,
+    machine: OutputMachine,
+    clock: FrameClock,
+    render_state: OutputRenderState,
+    fallback: Option<(wgpu::Texture, wgpu::TextureView)>,
+    feedback: Option<OutputPresentationFeedback>,
+    idle_scheduled: bool,
+    /// Commits made so far; the flip watchdog checks it still waits for
+    /// the same one.
+    commits: u64,
+    /// The commit whose page flip came last (or that the watchdog gave up
+    /// waiting for): the frame on the screen.
+    flipped_commit: u64,
+    flip_watchdog: Option<RegistrationToken>,
+}
+
+impl DrmOutput {
+    fn id(&self) -> ObjectId {
+        object_id(self.connector)
+    }
+
+    /// In `Backend::outputs`: driven, or disabled (a head that can be
+    /// enabled again). An enabled output waiting for a CRTC is not.
+    fn listed(&self) -> bool {
+        self.surface.is_some() || !self.enabled
+    }
+}
+
 pub struct DrmBackend {
     session: LibSeatSession,
+    /// Whether limen is DRM master now (the session is active).
+    session_active: bool,
     card_path: PathBuf,
     card: Card,
     gbm: Option<gbm::Device<Card>>,
@@ -185,39 +248,27 @@ pub struct DrmBackend {
     /// through it (`GpuDevice::submit`).
     gpu: Arc<GpuDevice>,
     device: wgpu::Device,
+    display: DisplayHandle,
     libinput: libinput::Libinput,
     /// The settings' `[input]`, applied to every device
     /// (`apply_input_settings`).
     input_settings: victi_config::InputConfig,
     /// The input devices, to configure again when the settings change.
     input_devices: Vec<libinput::Device>,
-    output: Output,
-    output_global: GlobalId,
-    /// The monitor's make, model and serial number, from its EDID.
-    identity: edid::Identity,
     kms: KmsState,
+    /// The last reading of the connectors.
     connectors: Vec<ConnectorState>,
-    surface: Option<Surface>,
-    machine: OutputMachine,
-    clock: FrameClock,
+    /// In the device's connector order: the order of the layout.
+    outputs: Vec<DrmOutput>,
     start: Instant,
-    render_state: OutputRenderState,
-    fallback: Option<(wgpu::Texture, wgpu::TextureView)>,
     keys: BackendKeys,
+    /// The pointer of absolute devices (tablets, VMs' pointers).
     pointer: [f64; 2],
     sync: Option<SyncFdExporter>,
-    idle_scheduled: bool,
-    feedback: Option<OutputPresentationFeedback>,
     handle: LoopHandle<'static, Limen>,
-    /// Commits made so far; the flip watchdog checks it still waits for
-    /// the same one.
-    commits: u64,
-    /// The commit whose page flip came last (or that the watchdog gave up
-    /// waiting for): the frame on the screen.
-    flipped_commit: u64,
-    flip_watchdog: Option<RegistrationToken>,
-    /// A new mode for the output, to apply to the compositor's state.
-    output_changed: bool,
+    /// Outputs came, went or changed: the compositor's layout follows
+    /// (`apply_output_change`).
+    outputs_dirty: bool,
     options: DrmOptions,
 }
 
@@ -225,8 +276,14 @@ impl std::fmt::Debug for DrmBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DrmBackend")
             .field("card", &self.card_path)
-            .field("surface", &self.surface.as_ref().map(|s| &s.name))
-            .field("machine", &self.machine)
+            .field(
+                "outputs",
+                &self
+                    .outputs
+                    .iter()
+                    .map(|o| (&o.name, &o.machine))
+                    .collect::<Vec<_>>(),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -254,8 +311,8 @@ fn with_drm<R>(state: &mut Limen, f: impl FnOnce(&mut DrmBackend) -> R) -> Optio
 }
 
 impl DrmBackend {
-    /// Opens the session, the card, the GPU and the input devices, picks
-    /// the output and inserts the event sources.
+    /// Opens the session, the card, the GPU and the input devices, makes
+    /// the outputs and inserts the event sources.
     pub fn new(
         display: &DisplayHandle,
         handle: &LoopHandle<'static, Limen>,
@@ -328,35 +385,27 @@ impl DrmBackend {
                 "connector"
             );
         }
-
-        // The output object exists from the start (the scene needs one);
-        // it is named after the first connector it drives.
-        let first = hotplug::pick_connector(&connectors, options.connector.as_deref())
-            .context("no connected monitor")?;
-        let info = kms.connector(first).context("connector vanished")?.clone();
-        let output = Output::new(
-            info.name.clone(),
-            PhysicalProperties {
-                size: info
-                    .size_mm
-                    .map(|(w, h)| (w as i32, h as i32))
-                    .unwrap_or((0, 0))
-                    .into(),
-                subpixel: Subpixel::Unknown,
-                make: info
-                    .identity
-                    .as_ref()
-                    .and_then(|i| i.make.clone())
-                    .unwrap_or_else(|| "Unknown".to_string()),
-                model: info
-                    .identity
-                    .as_ref()
-                    .and_then(|i| i.model.clone())
-                    .unwrap_or_else(|| info.name.clone()),
-            },
-        );
-        let identity = info.identity.clone().unwrap_or_default();
-        let output_global = output.create_global::<Limen>(display);
+        let wanted: Vec<ObjectId> = hotplug::wanted(&connectors, options.connector.as_deref())
+            .map(|c| c.id)
+            .collect();
+        if wanted.is_empty() {
+            let connected: Vec<&str> = connectors
+                .iter()
+                .filter(|c| c.usable())
+                .map(|c| c.name.as_str())
+                .collect();
+            match &options.connector {
+                Some(name) => anyhow::bail!(
+                    "connector {name} (--drm-connector) has no monitor; connected: {}",
+                    if connected.is_empty() {
+                        "none".to_string()
+                    } else {
+                        connected.join(", ")
+                    }
+                ),
+                None => anyhow::bail!("no connected monitor"),
+            }
+        }
 
         let mut libinput =
             libinput::Libinput::new_with_udev(LibinputSessionInterface::from(session.clone()));
@@ -371,41 +420,43 @@ impl DrmBackend {
             device: gpu.device.clone(),
             gpu: Arc::clone(&gpu),
             ctx,
+            display: display.clone(),
             libinput: libinput.clone(),
             input_settings: victi_config::InputConfig::default(),
             input_devices: Vec::new(),
-            output,
-            output_global,
-            identity,
             kms,
             connectors,
-            surface: None,
-            machine: OutputMachine::new(active, true),
-            clock: FrameClock::new(60_000),
+            outputs: Vec::new(),
             start: Instant::now(),
-            render_state: OutputRenderState::default(),
-            fallback: None,
             keys: BackendKeys::default(),
             pointer: [0.0, 0.0],
             sync,
-            idle_scheduled: false,
             handle: handle.clone(),
-            commits: 0,
-            flipped_commit: 0,
-            flip_watchdog: None,
-            feedback: None,
-            output_changed: false,
+            outputs_dirty: false,
             options,
             card,
+            session_active: active,
             session,
         };
-        backend.drive(first)?;
-        let (w, h) = backend
-            .surface
-            .as_ref()
-            .map(Surface::size)
-            .unwrap_or((1920, 1080));
-        backend.pointer = [f64::from(w) / 2.0, f64::from(h) / 2.0];
+        for id in wanted {
+            backend.add_output(id);
+        }
+        backend.assign();
+        if !backend.outputs.iter().any(|o| o.surface.is_some()) {
+            let why: Vec<String> = backend
+                .outputs
+                .iter()
+                .map(|o| format!("{}: {}", o.name, o.waiting.as_deref().unwrap_or("?")))
+                .collect();
+            anyhow::bail!("no monitor can be driven ({})", why.join("; "));
+        }
+        if let Some(s) = backend.outputs.iter().find_map(|o| o.surface.as_ref()) {
+            let (w, h) = s.size();
+            backend.pointer = [f64::from(w) / 2.0, f64::from(h) / 2.0];
+        }
+        // The compositor lays the outputs out (`Limen::outputs_changed`)
+        // when it starts; nothing to tell it now.
+        backend.outputs_dirty = false;
 
         // Event sources.
         handle
@@ -448,144 +499,397 @@ impl DrmBackend {
         Ok((gpu, backend))
     }
 
-    /// The outputs driven now.
+    fn index(&self, output: &Output) -> Option<usize> {
+        self.outputs.iter().position(|o| &o.output == output)
+    }
+
+    fn index_of(&self, connector: ObjectId) -> Option<usize> {
+        self.outputs.iter().position(|o| o.id() == connector)
+    }
+
+    fn get(&self, output: &Output) -> Option<&DrmOutput> {
+        self.outputs.iter().find(|o| &o.output == output)
+    }
+
+    /// The outputs: driven ones and disabled ones, in the device's
+    /// connector order. A connector waiting for a CRTC has none here.
     pub fn outputs(&self) -> Vec<Output> {
-        vec![self.output.clone()]
+        self.outputs
+            .iter()
+            .filter(|o| o.listed())
+            .map(|o| o.output.clone())
+            .collect()
     }
 
     /// The monitor's make, model and serial number, from its EDID.
     pub fn identity(&self, output: &Output) -> Option<&edid::Identity> {
-        (output == &self.output).then_some(&self.identity)
+        self.get(output).map(|o| &o.identity)
     }
 
     pub fn output_global(&self, output: &Output) -> Option<&GlobalId> {
-        (output == &self.output).then_some(&self.output_global)
+        self.get(output).and_then(|o| o.global.as_ref())
     }
 
-    /// What the command line pins: `--drm-mode`.
+    /// What the command line pins: `--drm-mode`, for every output.
     pub fn pins(&self, _output: &Output) -> crate::backend::OutputPins {
         crate::backend::OutputPins {
-            mode: self.options.mode.map(|m| crate::backend::ModeRequest::Size {
-                width: u32::from(m.size.0),
-                height: u32::from(m.size.1),
-                refresh_mhz: m.refresh_hz.map(|hz| (hz * 1000.0).round() as u32),
-            }),
+            mode: self.options.mode.map(ModeRequest::to_backend),
             ..Default::default()
         }
     }
 
-    /// The connector's modes.
+    fn mode_infos(&self, connector: ObjectId) -> (Vec<control::Mode>, Vec<ModeInfo>) {
+        let modes = self
+            .kms
+            .connector(connector)
+            .map(|c| c.modes.clone())
+            .unwrap_or_default();
+        let infos = modes.iter().map(ModeInfo::from_drm).collect();
+        (modes, infos)
+    }
+
+    /// The connector's modes (one per size and refresh rate, progressive).
     pub fn modes(&self, output: &Output) -> Vec<OutputMode> {
-        if output != &self.output {
-            return Vec::new();
-        }
-        let Some(surface) = &self.surface else {
+        let Some(o) = self.get(output) else {
             return Vec::new();
         };
-        self.kms
-            .connector(object_id(surface.connector))
-            .map(|c| c.modes.iter().map(output_mode).collect())
-            .unwrap_or_default()
+        let (modes, infos) = self.mode_infos(o.id());
+        mode::offered(&infos)
+            .into_iter()
+            .map(|i| output_mode(&modes[i]))
+            .collect()
     }
 
+    /// Sets the output's mode: one of the connector's modes (`Preferred`:
+    /// the default choice; a size: that size at the closest refresh rate,
+    /// or the fastest). A new size gets new buffers; the modeset comes with
+    /// the next frame. Returns whether the mode changed. A size the
+    /// connector does not have is an error (the mode stays).
     pub fn set_mode(
         &mut self,
-        _output: &Output,
-        _request: crate::backend::ModeRequest,
+        output: &Output,
+        request: crate::backend::ModeRequest,
     ) -> anyhow::Result<bool> {
-        Ok(false)
+        let Some(i) = self.index(output) else {
+            return Ok(false);
+        };
+        let request = ModeRequest::from_backend(request);
+        let (modes, infos) = self.mode_infos(self.outputs[i].id());
+        anyhow::ensure!(
+            mode::has_size(&infos, request),
+            "{} has no mode {}",
+            self.outputs[i].name,
+            request
+                .map(|r| format!("{}x{}", r.size.0, r.size.1))
+                .unwrap_or_else(|| "at all".to_string())
+        );
+        self.outputs[i].mode_request = request;
+        let Some(surface) = &self.outputs[i].surface else {
+            // Not driven: the mode is chosen when it is.
+            return Ok(false);
+        };
+        let mode = modes[choose_mode(&infos, request).context("no mode")?];
+        if mode == surface.mode {
+            return Ok(false);
+        }
+        tracing::info!(
+            output = self.outputs[i].name,
+            from = ?surface.mode,
+            to = ?mode,
+            "new mode"
+        );
+        if mode.size() == surface.mode.size() {
+            // Same buffers, another timing: a new blob and a modeset.
+            let blob = kms::mode_blob(&self.card, &mode).context("creating the mode blob")?;
+            let o = &mut self.outputs[i];
+            let surface = o.surface.as_mut().unwrap();
+            kms::destroy_blob(&self.card, std::mem::replace(&mut surface.mode_blob, blob));
+            surface.mode = mode;
+            surface.modeset_options = None;
+            o.clock.reset(refresh_mhz(&mode));
+            o.machine.remodeset();
+            o.render_state.reset_damage();
+            o.output
+                .change_current_state(Some(output_mode(&mode)), None, None, None);
+        } else {
+            let crtc = surface.crtc;
+            if let Err(e) = self.drive(i, crtc) {
+                // No buffers of the new size: the output goes until a
+                // rescan finds it a pipe again.
+                self.undrive(i);
+                self.outputs[i].waiting = Some(format!("{e:#}"));
+                self.outputs_dirty = true;
+                self.handle.insert_idle(apply_output_change);
+                return Err(e);
+            }
+        }
+        self.wake(i);
+        Ok(true)
     }
 
+    /// Turns an output on or off. Off: its pipe is turned off, its CRTC
+    /// freed (a connector waiting for one may get it), its global removed.
+    /// On: it is given a CRTC again if one is free (else it waits, and is
+    /// not listed until it has one) and a global. Returns whether anything
+    /// changed.
     pub fn set_enabled(
         &mut self,
         _display: &DisplayHandle,
-        _handle: &LoopHandle<'static, Limen>,
-        _output: &Output,
-        _enabled: bool,
+        handle: &LoopHandle<'static, Limen>,
+        output: &Output,
+        enabled: bool,
     ) -> bool {
-        false
+        let Some(i) = self.index(output) else {
+            return false;
+        };
+        let changed = self.outputs[i].enabled != enabled;
+        self.outputs[i].enabled = enabled;
+        if !enabled {
+            if self.outputs[i].surface.is_some() {
+                tracing::info!(output = self.outputs[i].name, "output disabled");
+                self.undrive(i);
+            }
+            self.outputs[i].waiting = None;
+        } else if self.outputs[i].surface.is_none() {
+            tracing::info!(output = self.outputs[i].name, "output enabled");
+        }
+        // A freed CRTC may drive a connector that waited; an enabled one
+        // wants one.
+        if changed && self.assign() {
+            self.outputs_dirty = true;
+        }
+        let Some(i) = self.index(output) else {
+            return changed;
+        };
+        if enabled && self.outputs[i].surface.is_some() && self.outputs[i].global.is_none() {
+            let global = self.outputs[i].output.create_global::<Limen>(&self.display);
+            self.outputs[i].global = Some(global);
+            self.wake(i);
+        }
+        if self.outputs_dirty {
+            // Other outputs came: the compositor's layout follows, after
+            // the change it is making now.
+            handle.insert_idle(apply_output_change);
+        }
+        changed
     }
 
+    /// Whether the output is enabled and driven: in the layout.
     pub fn is_enabled(&self, output: &Output) -> bool {
-        output == &self.output
+        self.get(output)
+            .is_some_and(|o| o.enabled && o.surface.is_some())
     }
 
-    pub fn set_vrr(&mut self, _output: &Output, _on: bool) -> Option<bool> {
-        None
+    fn vrr_capable_connector(&self, connector: ObjectId) -> bool {
+        self.kms.props.value(connector, "vrr_capable") == Some(1)
     }
 
-    pub fn vrr_capable(&self, _output: &Output) -> bool {
-        false
+    /// Variable refresh: `VRR_ENABLED` on the output's CRTC from its next
+    /// commit (a flip, or the modeset), where the connector is
+    /// `vrr_capable`; `None` where it is not. `--drm-vrr` keeps it on.
+    pub fn set_vrr(&mut self, output: &Output, on: bool) -> Option<bool> {
+        let i = self.index(output)?;
+        if !self.vrr_capable_connector(self.outputs[i].id()) {
+            return None;
+        }
+        let on = on || self.options.vrr;
+        let o = &mut self.outputs[i];
+        if o.vrr != on {
+            tracing::info!(output = o.name, on, "variable refresh");
+            o.vrr = on;
+            o.machine.request_frame();
+            o.render_state.reset_damage();
+            self.wake(i);
+        }
+        Some(on)
     }
 
-    pub fn presentation_time(&self, _output: &Output) -> Duration {
-        self.now()
+    pub fn vrr_capable(&self, output: &Output) -> bool {
+        self.get(output)
+            .is_some_and(|o| self.vrr_capable_connector(o.id()))
     }
 
+    /// Whether the output's next commit asks for variable refresh.
+    fn vrr_wanted(&self, i: usize) -> bool {
+        let o = &self.outputs[i];
+        o.vrr && self.vrr_capable_connector(o.id())
+    }
+
+    /// When the frame the output is about to draw will be shown, in motion
+    /// time (`now`): its CRTC's next vblank, predicted by its frame clock
+    /// from the page flips so far; now before the first flip.
+    pub fn presentation_time(&self, output: &Output) -> Duration {
+        let now = self.now();
+        let Some(o) = self.get(output) else {
+            return now;
+        };
+        let monotonic = clock::monotonic_now();
+        o.clock
+            .next_vblank(monotonic)
+            .map(|vblank| clock::rebase(vblank, monotonic, now))
+            .unwrap_or(now)
+    }
+
+    /// The backend for the debug socket: per output its pipe, mode,
+    /// buffers, power and counters; the connectors left without a CRTC.
     pub fn describe(&self) -> serde_json::Value {
-        serde_json::json!({ "kind": "drm" })
+        let outputs: Vec<serde_json::Value> = self
+            .outputs
+            .iter()
+            .filter(|o| o.listed())
+            .map(|o| {
+                let s = o.surface.as_ref();
+                let crtc = s.map(|s| object_id(s.crtc));
+                serde_json::json!({
+                    "name": o.name,
+                    "connector": o.id(),
+                    "enabled": o.enabled,
+                    "crtc": crtc,
+                    "plane": s.map(|s| object_id(s.plane)),
+                    "mode": s.map(|s| format!(
+                        "{}x{}@{:.3}",
+                        s.mode.size().0,
+                        s.mode.size().1,
+                        f64::from(refresh_mhz(&s.mode)) / 1000.0
+                    )),
+                    "format": s.map(|s| s.format.fourcc.to_string()),
+                    "allocator": s.map(|s| format!("{:?}", s.allocator)),
+                    "modifier": s.map(|s| modifier_name(s.swapchain.buffer(0).image.dmabuf.modifier)),
+                    "fences": s.map(|s| s.in_fence),
+                    "tested": s.map(|s| s.modeset_options.is_some()),
+                    "power": if o.machine.power_on { "on" } else { "off" },
+                    "vrr": {
+                        "capable": self.vrr_capable_connector(o.id()),
+                        "requested": o.vrr,
+                        "enabled": crtc.and_then(|c| self.kms.props.value(c, "VRR_ENABLED")).map(|v| v == 1),
+                    },
+                    "refresh_interval_us": o.clock.interval().as_micros() as u64,
+                    "commits": o.commits,
+                    "flips": o.flipped_commit,
+                    "missed_vblanks": o.clock.missed,
+                    "failures": o.machine.failures,
+                    "needs_modeset": o.machine.needs_modeset,
+                })
+            })
+            .collect();
+        let without_crtc: Vec<serde_json::Value> = self
+            .outputs
+            .iter()
+            .filter(|o| !o.listed())
+            .map(|o| {
+                serde_json::json!({
+                    "name": o.name,
+                    "connector": o.id(),
+                    "reason": o.waiting.as_deref().unwrap_or("no free CRTC"),
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "kind": "drm",
+            "card": self.card_path.display().to_string(),
+            "session_active": self.session_active,
+            "only_connector": self.options.connector,
+            "outputs": outputs,
+            "without_crtc": without_crtc,
+        })
     }
 
     pub fn now(&self) -> Duration {
         self.start.elapsed()
     }
 
+    /// Whether an output that can draw has a frame asked for.
     pub fn frame_pending(&self) -> bool {
-        self.machine.frame_wanted
+        self.outputs.iter().any(|o| {
+            o.enabled
+                && o.surface.is_some()
+                && o.machine.frame_wanted
+                && o.machine.session_active
+                && o.machine.power_on
+        })
     }
 
-    /// Frames committed so far (see `Backend::frames_submitted`).
-    pub fn frames_submitted(&self, _output: &Output) -> u64 {
-        self.commits
+    /// Frames committed to the output so far (see
+    /// `Backend::frames_submitted`).
+    pub fn frames_submitted(&self, output: &Output) -> u64 {
+        self.get(output).map_or(0, |o| o.commits)
     }
 
-    /// The last committed frame that is on the screen.
-    pub fn frames_presented(&self, _output: &Output) -> u64 {
-        self.flipped_commit
+    /// The last committed frame that is on the output's screen.
+    pub fn frames_presented(&self, output: &Output) -> u64 {
+        self.get(output).map_or(0, |o| o.flipped_commit)
     }
 
-    /// Whether a monitor is connected and driven.
-    pub fn output_visible(&self, _output: &Output) -> bool {
-        self.surface.is_some() && self.machine.connected
+    /// Whether the output's monitor is connected and driven.
+    pub fn output_visible(&self, output: &Output) -> bool {
+        self.get(output)
+            .is_some_and(|o| o.enabled && o.surface.is_some() && o.machine.connected)
     }
 
     /// See `Backend::forget_frames`.
     pub fn forget_frames(&mut self) {
-        self.render_state.forget();
+        for o in &mut self.outputs {
+            o.render_state.forget();
+        }
     }
 
-    pub fn schedule_frame(&mut self, handle: &LoopHandle<'static, Limen>) {
-        self.machine.request_frame();
-        self.wake(handle);
+    pub fn schedule_frame(&mut self, _handle: &LoopHandle<'static, Limen>) {
+        for i in 0..self.outputs.len() {
+            self.outputs[i].machine.request_frame();
+            self.wake(i);
+        }
     }
 
-    /// Inserts an idle callback that draws or powers off, if one is due.
-    fn wake(&mut self, handle: &LoopHandle<'static, Limen>) {
-        if self.idle_scheduled || !(self.machine.should_render() || self.machine.should_power_off())
+    /// Inserts an idle callback that draws or powers off output `i`, if
+    /// one is due.
+    fn wake(&mut self, i: usize) {
+        let o = &mut self.outputs[i];
+        if o.idle_scheduled
+            || o.surface.is_none()
+            || !o.enabled
+            || !(o.machine.should_render() || o.machine.should_power_off())
         {
             return;
         }
-        self.idle_scheduled = true;
-        handle.insert_idle(|state| {
-            with_drm(state, |b| b.idle_scheduled = false);
-            frame(state);
+        o.idle_scheduled = true;
+        let connector = o.id();
+        self.handle.insert_idle(move |state| {
+            with_drm(state, |b| {
+                if let Some(i) = b.index_of(connector) {
+                    b.outputs[i].idle_scheduled = false;
+                }
+            });
+            frame(state, connector);
         });
     }
 
-    /// The cursor moved: the next frame must be drawn even if the scene did
-    /// not change.
-    fn cursor_moved(&mut self) {
-        self.render_state.reset_damage();
+    fn wake_all(&mut self) {
+        for i in 0..self.outputs.len() {
+            self.wake(i);
+        }
+    }
+
+    /// The cursor moved from `from` to `to` (global logical coordinates):
+    /// the outputs that showed it or show it now draw their next frame in
+    /// full.
+    fn cursor_moved(&mut self, from: [f64; 2], to: [f64; 2]) {
+        for o in &mut self.outputs {
+            let area = crate::output::logical_area(&o.output);
+            if [from, to]
+                .iter()
+                .any(|p| crate::output::contains(area, (p[0], p[1]).into()))
+            {
+                o.render_state.reset_damage();
+            }
+        }
     }
 
     pub fn frame_parts(
         &mut self,
         output: &Output,
     ) -> Option<(RenderTarget<'_>, &mut OutputRenderState)> {
-        if output != &self.output {
-            return None;
-        }
-        let drawing = self
+        let o = self.outputs.iter_mut().find(|o| &o.output == output)?;
+        let drawing = o
             .surface
             .as_ref()
             .and_then(|s| s.drawing.map(|d| &s.swapchain.buffer(d).image));
@@ -600,18 +904,17 @@ impl DrmBackend {
                         swap_rb: image.format.swap_rb,
                     },
                 },
-                &mut self.render_state,
+                &mut o.render_state,
             ));
         }
         // Not between acquire and submit (a test pokes at it): an image of
         // the output's size that is never shown.
-        let size = self
+        let size = o
             .output
             .current_mode()
             .map(|m| (m.size.w.max(1) as u32, m.size.h.max(1) as u32))
             .unwrap_or((1, 1));
-        if self
-            .fallback
+        if o.fallback
             .as_ref()
             .is_none_or(|(t, _)| (t.width(), t.height()) != size)
         {
@@ -630,9 +933,9 @@ impl DrmBackend {
                 view_formats: &[],
             });
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            self.fallback = Some((texture, view));
+            o.fallback = Some((texture, view));
         }
-        let (texture, view) = self.fallback.as_ref().unwrap();
+        let (texture, view) = o.fallback.as_ref().unwrap();
         Some((
             RenderTarget {
                 view,
@@ -640,26 +943,34 @@ impl DrmBackend {
                 size,
                 encoding: OutputEncoding::default(),
             },
-            &mut self.render_state,
+            &mut o.render_state,
         ))
     }
 
-    /// The frame was drawn into the drawing slot: cursor, fence, commit.
+    /// The frame was drawn into the output's drawing slot: fence, commit.
     pub fn frame_submitted(
         &mut self,
-        _output: &Output,
+        output: &Output,
         mut feedback: OutputPresentationFeedback,
         _time: Time<Monotonic>,
         _refresh: Refresh,
     ) {
-        let Some(slot) = self.surface.as_mut().and_then(|s| s.drawing.take()) else {
+        let Some(i) = self.index(output) else {
+            feedback.discarded();
+            return;
+        };
+        let Some(slot) = self.outputs[i]
+            .surface
+            .as_mut()
+            .and_then(|s| s.drawing.take())
+        else {
             feedback.discarded();
             return;
         };
 
         // The fence over everything submitted so far. The cursor is the
         // frame's last quad (`crate::cursor`).
-        let surface = self.surface.as_ref().unwrap();
+        let surface = self.outputs[i].surface.as_ref().unwrap();
         let use_fence = surface.in_fence;
         // The image goes back to KMS in the same submission.
         let slot_state = &surface.swapchain.buffer(slot);
@@ -685,26 +996,27 @@ impl DrmBackend {
             self.wait_gpu(index);
         }
 
-        match self.commit_frame(slot, fence) {
+        match self.commit_frame(i, slot, fence) {
             Ok(()) => {
-                let surface = self.surface.as_mut().unwrap();
-                surface.swapchain.queue(slot);
-                self.machine.committed();
-                self.arm_flip_watchdog();
-                if let Some(mut old) = self.feedback.replace(feedback) {
+                let o = &mut self.outputs[i];
+                o.surface.as_mut().unwrap().swapchain.queue(slot);
+                o.machine.committed();
+                if let Some(mut old) = o.feedback.replace(feedback) {
                     old.discarded();
                 }
+                self.arm_flip_watchdog(i);
             }
             Err(e) => {
-                tracing::error!("commit failed: {e:#}");
-                if let Some(surface) = self.surface.as_mut() {
+                let o = &mut self.outputs[i];
+                tracing::error!(output = o.name, "commit failed: {e:#}");
+                if let Some(surface) = o.surface.as_mut() {
                     surface.swapchain.commit_failed(slot);
                     // Test again before the next try; maybe another
                     // configuration works.
                     surface.modeset_options = None;
                 }
-                self.machine.commit_failed();
-                self.render_state.reset_damage();
+                o.machine.commit_failed();
+                o.render_state.reset_damage();
                 feedback.discarded();
             }
         }
@@ -716,72 +1028,106 @@ impl DrmBackend {
         }
     }
 
-    /// Commits the drawn slot: a modeset if one is needed, else a flip.
-    fn commit_frame(&mut self, slot: usize, fence: Option<OwnedFd>) -> anyhow::Result<()> {
+    /// The pipes of the driven outputs other than `i`: what its modesets
+    /// spare.
+    fn others(&self, i: usize) -> Vec<Pipe> {
+        self.outputs
+            .iter()
+            .enumerate()
+            .filter(|&(j, _)| j != i)
+            .filter_map(|(_, o)| o.surface.as_ref().map(Surface::pipe))
+            .collect()
+    }
+
+    /// Commits output `i`'s drawn slot: a modeset if one is needed, else a
+    /// flip. One request, touching this output's pipe only (and, in a
+    /// modeset, what no output drives).
+    fn commit_frame(
+        &mut self,
+        i: usize,
+        slot: usize,
+        fence: Option<OwnedFd>,
+    ) -> anyhow::Result<()> {
         use std::os::fd::AsRawFd;
-        let surface = self.surface.as_ref().context("no output")?;
+        let others = self.others(i);
+        let vrr = self.vrr_wanted(i);
+        let o = &self.outputs[i];
+        let name = o.name.clone();
+        let surface = o.surface.as_ref().context("no pipe")?;
         let pipe = surface.pipe();
         let size = surface.size();
         let fb = surface.swapchain.buffer(slot).fb_id();
+        let blob = surface.mode_blob;
+        let refresh = refresh_mhz(&surface.mode);
+        let tested = surface.modeset_options;
         let mut frame = PlaneFrame::full(fb, size);
         frame.in_fence = fence.as_ref().map(|f| f.as_raw_fd());
 
-        if self.machine.needs_modeset {
-            let options = surface.modeset_options.unwrap_or_default();
-            let blob = surface.mode_blob;
+        if o.machine.needs_modeset {
+            let mut options = tested.unwrap_or_default();
+            if options.vrr.is_some() {
+                options.vrr = Some(vrr);
+            }
             let flags = AtomicCommitFlags::ALLOW_MODESET | AtomicCommitFlags::PAGE_FLIP_EVENT;
-            let request = build_modeset(
-                &self.kms.props,
-                &self.kms.objects,
-                pipe,
-                blob,
-                &frame,
-                options,
-            )?;
-            tracing::info!(request = request.describe(), "modeset");
+            let build = |props: &atomic::PropTable, frame: &PlaneFrame| {
+                build_modeset(
+                    props,
+                    &self.kms.objects,
+                    pipe,
+                    &others,
+                    blob,
+                    frame,
+                    options,
+                )
+            };
+            let request = build(&self.kms.props, &frame)?;
+            tracing::info!(output = name, request = request.describe(), "modeset");
             match kms::commit(&self.card, &request, flags) {
                 Ok(()) => {
                     self.kms.props.apply(&request);
-                    self.clock.reset(refresh_mhz(&surface.mode));
+                    self.outputs[i].clock.reset(refresh);
                     return Ok(());
                 }
                 Err(e) if frame.in_fence.is_some() => {
                     tracing::warn!(
+                        output = name,
                         "modeset with IN_FENCE_FD failed ({e}); without fences from now on"
                     );
                 }
                 Err(e) => return Err(e).context("atomic modeset"),
             }
             // Without the fence.
-            self.disable_fences();
             frame.in_fence = None;
+            let request = build(&self.kms.props, &frame)?;
+            self.disable_fences(i);
             self.wait_gpu_idle();
-            let request = build_modeset(
-                &self.kms.props,
-                &self.kms.objects,
-                pipe,
-                blob,
-                &frame,
-                options,
-            )?;
             kms::commit(&self.card, &request, flags).context("atomic modeset")?;
             self.kms.props.apply(&request);
-            self.clock
-                .reset(refresh_mhz(&self.surface.as_ref().unwrap().mode));
+            self.outputs[i].clock.reset(refresh);
             return Ok(());
         }
 
+        // VRR between modesets only where the tested modeset controls it.
+        let vrr = tested.and_then(|t| t.vrr).map(|_| vrr);
         let flags = AtomicCommitFlags::NONBLOCK | AtomicCommitFlags::PAGE_FLIP_EVENT;
-        let request = build_flip(&self.kms.props, pipe, &frame)?;
+        let request = build_flip(&self.kms.props, pipe, &frame, vrr)?;
         match kms::commit(&self.card, &request, flags) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.kms.props.apply(&request);
+                Ok(())
+            }
             Err(e) if frame.in_fence.is_some() => {
-                tracing::warn!("flip with IN_FENCE_FD failed ({e}); without fences from now on");
-                self.disable_fences();
+                tracing::warn!(
+                    output = name,
+                    "flip with IN_FENCE_FD failed ({e}); without fences from now on"
+                );
+                self.disable_fences(i);
                 frame.in_fence = None;
                 self.wait_gpu_idle();
-                let request = build_flip(&self.kms.props, pipe, &frame)?;
-                kms::commit(&self.card, &request, flags).context("atomic page flip")
+                let request = build_flip(&self.kms.props, pipe, &frame, vrr)?;
+                kms::commit(&self.card, &request, flags).context("atomic page flip")?;
+                self.kms.props.apply(&request);
+                Ok(())
             }
             Err(e) => Err(e).context("atomic page flip"),
         }
@@ -793,24 +1139,169 @@ impl DrmBackend {
         }
     }
 
-    fn disable_fences(&mut self) {
-        if let Some(s) = self.surface.as_mut() {
+    fn disable_fences(&mut self, i: usize) {
+        if let Some(s) = self.outputs[i].surface.as_mut() {
             s.in_fence = false;
         }
     }
 
-    /// Makes `connector` the driven one: picks CRTC, plane, mode and format,
-    /// allocates the buffers and, if the session is active, tests the
-    /// configuration with `TEST_ONLY` commits.
-    fn drive(&mut self, connector: atomic::ObjectId) -> anyhow::Result<()> {
-        let old_size = self.surface.as_ref().map(Surface::size);
-        if let Some(old) = self.surface.take() {
+    /// Makes an output for a connected connector, not driven yet (no CRTC,
+    /// no global). Outputs stay in the device's connector order.
+    fn add_output(&mut self, id: ObjectId) {
+        let Some(info) = self.kms.connector(id).cloned() else {
+            return;
+        };
+        let output = Output::new(
+            info.name.clone(),
+            PhysicalProperties {
+                size: info
+                    .size_mm
+                    .map(|(w, h)| (w as i32, h as i32))
+                    .unwrap_or((0, 0))
+                    .into(),
+                subpixel: Subpixel::Unknown,
+                make: info
+                    .identity
+                    .as_ref()
+                    .and_then(|i| i.make.clone())
+                    .unwrap_or_else(|| "Unknown".to_string()),
+                model: info
+                    .identity
+                    .as_ref()
+                    .and_then(|i| i.model.clone())
+                    .unwrap_or_else(|| info.name.clone()),
+            },
+        );
+        // The compositor sets scale, transform and position.
+        output.change_current_state(
+            None,
+            Some(Transform::Normal),
+            Some(Scale::Integer(1)),
+            Some((0, 0).into()),
+        );
+        let infos: Vec<ModeInfo> = info.modes.iter().map(ModeInfo::from_drm).collect();
+        if let Some(preferred) = choose_mode(&infos, None) {
+            output.set_preferred(output_mode(&info.modes[preferred]));
+        }
+        tracing::info!(
+            output = info.name,
+            identity = ?info.identity,
+            "monitor connected"
+        );
+        self.outputs.push(DrmOutput {
+            connector: info.handle,
+            name: info.name.clone(),
+            output,
+            global: None,
+            identity: info.identity.clone().unwrap_or_default(),
+            surface: None,
+            waiting: None,
+            enabled: true,
+            mode_request: self.options.mode,
+            vrr: self.options.vrr,
+            machine: OutputMachine::new(self.session_active, true),
+            clock: FrameClock::new(60_000),
+            render_state: OutputRenderState::default(),
+            fallback: None,
+            feedback: None,
+            idle_scheduled: false,
+            commits: 0,
+            flipped_commit: 0,
+            flip_watchdog: None,
+        });
+        let order: Vec<ObjectId> = self
+            .kms
+            .connectors
+            .iter()
+            .map(|c| object_id(c.handle))
+            .collect();
+        self.outputs.sort_by_key(|o| {
+            order
+                .iter()
+                .position(|&c| c == o.id())
+                .unwrap_or(usize::MAX)
+        });
+        self.outputs_dirty = true;
+    }
+
+    /// Output `i` is unplugged: its pipe goes off, its output goes.
+    fn remove_output(&mut self, i: usize) {
+        tracing::info!(output = self.outputs[i].name, "monitor disconnected");
+        self.undrive(i);
+        self.outputs.remove(i);
+        self.outputs_dirty = true;
+    }
+
+    /// Gives CRTCs to the enabled outputs that have none (`assign.rs`);
+    /// driven ones keep theirs. Returns whether an output got one.
+    fn assign(&mut self) -> bool {
+        let candidates: Vec<(usize, assign::CrtcCandidate)> = self
+            .outputs
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.enabled)
+            .filter_map(|(i, o)| {
+                let info = self.kms.connector(o.id())?;
+                Some((i, info.crtc_candidate(o.surface.as_ref().map(|s| s.crtc))))
+            })
+            .collect();
+        let assignment = assign_crtcs(
+            &candidates
+                .iter()
+                .map(|(_, c)| c.clone())
+                .collect::<Vec<_>>(),
+        );
+        let mut driven = false;
+        for (i, candidate) in candidates {
+            let crtc = assignment.crtc(candidate.connector);
+            let current = self.outputs[i].surface.as_ref().map(|s| object_id(s.crtc));
+            if current.is_some() && current == crtc {
+                continue;
+            }
+            if current.is_some() {
+                // Never the case in a consistent state (its CRTC is no
+                // longer possible for it); set up anew.
+                self.undrive(i);
+            }
+            let Some(crtc) = crtc.and_then(|c| self.kms.crtc(c)) else {
+                if self.outputs[i].waiting.is_none() {
+                    tracing::warn!(
+                        output = self.outputs[i].name,
+                        "no free CRTC can drive this connector (more monitors than CRTCs, or \
+                         the free ones cannot reach it); it stays off until one is free"
+                    );
+                }
+                self.outputs[i].waiting = Some("no free CRTC".to_string());
+                continue;
+            };
+            match self.drive(i, crtc) {
+                Ok(()) => {
+                    self.outputs[i].waiting = None;
+                    driven = true;
+                }
+                Err(e) => {
+                    tracing::error!(output = self.outputs[i].name, "cannot drive it: {e:#}");
+                    self.outputs[i].waiting = Some(format!("{e:#}"));
+                }
+            }
+        }
+        if driven {
+            self.outputs_dirty = true;
+        }
+        driven
+    }
+
+    /// Gives output `i` a pipe on `crtc`: primary plane, mode, format,
+    /// buffers; if the session is active, tests the configuration with
+    /// `TEST_ONLY` commits. The next frame is a modeset.
+    fn drive(&mut self, i: usize, crtc: crtc::Handle) -> anyhow::Result<()> {
+        if let Some(old) = self.outputs[i].surface.take() {
             self.free_surface(old);
         }
-        let surface = self.build_surface(connector)?;
-        let mode = output_mode(&surface.mode);
+        let surface = self.build_surface(i, crtc)?;
+        let o = &mut self.outputs[i];
         tracing::info!(
-            connector = surface.name,
+            output = o.name,
             crtc = object_id(surface.crtc),
             plane = object_id(surface.plane),
             mode = ?surface.mode,
@@ -821,20 +1312,63 @@ impl DrmBackend {
             tested = surface.modeset_options.is_some(),
             "output configured"
         );
-        self.clock.reset(refresh_mhz(&surface.mode));
-        if old_size != Some(surface.size()) || self.output.current_mode() != Some(mode) {
-            self.output.change_current_state(
-                Some(mode),
-                Some(Transform::Normal),
-                Some(Scale::Integer(1)),
-                Some((0, 0).into()),
-            );
-            self.output.set_preferred(mode);
-            self.output_changed = true;
+        o.clock.reset(refresh_mhz(&surface.mode));
+        let mode = output_mode(&surface.mode);
+        if o.output.current_mode() != Some(mode) {
+            o.output.change_current_state(Some(mode), None, None, None);
         }
-        self.surface = Some(surface);
-        self.render_state.reset_damage();
+        o.surface = Some(surface);
+        o.render_state.reset_damage();
+        o.machine.session_active = self.session_active;
+        o.machine.set_connected(true);
         Ok(())
+    }
+
+    /// Takes output `i`'s pipe away: turned off (if limen is master), its
+    /// buffers freed, its global removed. The output itself stays.
+    fn undrive(&mut self, i: usize) {
+        self.disarm_flip_watchdog(i);
+        let o = &mut self.outputs[i];
+        if let Some(mut f) = o.feedback.take() {
+            f.discarded();
+        }
+        if let Some(global) = o.global.take() {
+            self.display.remove_global::<Limen>(global);
+        }
+        let flip_pending = o.machine.flip_pending;
+        o.machine.set_connected(false);
+        o.idle_scheduled = false;
+        if let Some(surface) = o.surface.take() {
+            self.disable_pipe(&surface);
+            if flip_pending && self.session_active {
+                // The blocking commit waited for that flip: its event is
+                // queued now. Taken here, it cannot be mistaken for the
+                // flip of an output this CRTC drives next.
+                self.drain_flips_of(surface.crtc);
+            }
+            self.free_surface(surface);
+        }
+    }
+
+    /// Reads the queued DRM events: page flips of other CRTCs are handled,
+    /// those of `crtc` dropped.
+    fn drain_flips_of(&mut self, crtc: crtc::Handle) {
+        let flips: Vec<(crtc::Handle, u32, Duration)> = match self.card.receive_events() {
+            Ok(events) => events
+                .filter_map(|e| match e {
+                    control::Event::PageFlip(f) => Some((f.crtc, f.frame, f.duration)),
+                    _ => None,
+                })
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        for (c, frame, time) in flips {
+            if c == crtc {
+                tracing::debug!(crtc = object_id(c), "flip event of a pipe turned off");
+            } else {
+                self.flipped(c, frame, time);
+            }
+        }
     }
 
     fn format_choices(&self, plane: &kms::PlaneInfo, size: (u32, u32)) -> Vec<FormatChoice> {
@@ -850,23 +1384,28 @@ impl DrmBackend {
         choices
     }
 
-    fn build_surface(&mut self, connector: atomic::ObjectId) -> anyhow::Result<Surface> {
+    fn build_surface(&mut self, i: usize, crtc: crtc::Handle) -> anyhow::Result<Surface> {
+        let connector = self.outputs[i].id();
         let info = self
             .kms
             .connector(connector)
             .context("no such connector")?
             .clone();
-        let crtc = self
-            .kms
-            .crtc_for(&info, &[])
-            .with_context(|| format!("no CRTC can drive {}", info.name))?;
+        let taken: Vec<plane::Handle> = self
+            .outputs
+            .iter()
+            .enumerate()
+            .filter(|&(j, _)| j != i)
+            .filter_map(|(_, o)| o.surface.as_ref().map(|s| s.plane))
+            .collect();
         let plane = self
             .kms
-            .primary_plane(crtc)
-            .with_context(|| format!("CRTC {} has no primary plane", object_id(crtc)))?
+            .primary_plane(crtc, &taken)
+            .with_context(|| format!("CRTC {} has no free primary plane", object_id(crtc)))?
             .clone();
         let modes: Vec<ModeInfo> = info.modes.iter().map(ModeInfo::from_drm).collect();
-        let mode = info.modes[choose_mode(&modes, self.options.mode).context("no mode")?];
+        let request = self.outputs[i].mode_request;
+        let mode = info.modes[choose_mode(&modes, request).context("no mode")?];
         let size = (u32::from(mode.size().0), u32::from(mode.size().1));
         let mode_blob = kms::mode_blob(&self.card, &mode).context("creating the mode blob")?;
 
@@ -875,13 +1414,17 @@ impl DrmBackend {
             None => vec![Allocator::Vulkan, Allocator::Gbm],
         };
         let choices = self.format_choices(&plane, size);
-        anyhow::ensure!(
-            !choices.is_empty(),
-            "the primary plane of {} has no format limen can render",
-            info.name
-        );
+        if choices.is_empty() {
+            kms::destroy_blob(&self.card, mode_blob);
+            anyhow::bail!(
+                "the primary plane of {} has no format limen can render",
+                info.name
+            );
+        }
         let fences_possible =
             self.sync.is_some() && self.kms.props.has(object_id(plane.handle), "IN_FENCE_FD");
+        let vrr = self.vrr_wanted(i);
+        let others = self.others(i);
 
         let mut first_untested: Option<Surface> = None;
         let mut errors = Vec::new();
@@ -891,6 +1434,7 @@ impl DrmBackend {
                     Ok(s) => s,
                     Err(e) => {
                         tracing::warn!(
+                            output = info.name,
                             format = %choice.format.fourcc,
                             ?allocator,
                             "cannot make scan-out buffers: {e:#}"
@@ -901,7 +1445,6 @@ impl DrmBackend {
                 };
                 let mut surface = Surface {
                     connector: info.handle,
-                    name: info.name.clone(),
                     crtc,
                     plane: plane.handle,
                     mode,
@@ -913,12 +1456,18 @@ impl DrmBackend {
                     in_fence: fences_possible,
                     modeset_options: None,
                 };
-                if !self.session.is_active() {
+                if !self.session_active {
                     // Cannot test without master; the first that allocates.
+                    if let Some(s) = first_untested.take() {
+                        self.free_buffers(s.swapchain);
+                    }
                     return Ok(surface);
                 }
-                if let Some(options) = self.test_modeset(&surface) {
+                if let Some(options) = self.test_modeset(&surface, vrr, &others) {
                     surface.modeset_options = Some(options);
+                    if let Some(s) = first_untested.take() {
+                        self.free_buffers(s.swapchain);
+                    }
                     return Ok(surface);
                 }
                 errors.push(format!(
@@ -934,6 +1483,7 @@ impl DrmBackend {
         match first_untested {
             Some(surface) => {
                 tracing::error!(
+                    output = info.name,
                     "the driver refused every tested configuration ({}); trying the first anyway",
                     errors.join("; ")
                 );
@@ -989,14 +1539,14 @@ impl DrmBackend {
     }
 
     /// The `TEST_ONLY` ladder: the full modeset first, then without
-    /// resetting colour state, then touching only the pipe.
-    fn test_modeset(&self, surface: &Surface) -> Option<ModesetOptions> {
-        let vrr = self.options.vrr
-            && self
-                .kms
-                .props
-                .value(object_id(surface.connector), "vrr_capable")
-                == Some(1);
+    /// resetting colour state, then touching only the pipe. The other
+    /// outputs' pipes are spared throughout (`others`).
+    fn test_modeset(
+        &self,
+        surface: &Surface,
+        vrr: bool,
+        others: &[Pipe],
+    ) -> Option<ModesetOptions> {
         let ladder = [
             ModesetOptions {
                 vrr: Some(vrr),
@@ -1019,6 +1569,7 @@ impl DrmBackend {
                 &self.kms.props,
                 &self.kms.objects,
                 surface.pipe(),
+                others,
                 surface.mode_blob,
                 &frame,
                 options,
@@ -1032,10 +1583,17 @@ impl DrmBackend {
             let flags = AtomicCommitFlags::TEST_ONLY | AtomicCommitFlags::ALLOW_MODESET;
             match kms::commit(&self.card, &request, flags) {
                 Ok(()) => {
-                    tracing::info!(?options, format = %surface.format.fourcc, allocator = ?surface.allocator, "TEST_ONLY modeset accepted");
+                    tracing::info!(
+                        crtc = object_id(surface.crtc),
+                        ?options,
+                        format = %surface.format.fourcc,
+                        allocator = ?surface.allocator,
+                        "TEST_ONLY modeset accepted"
+                    );
                     return Some(options);
                 }
                 Err(e) => tracing::warn!(
+                    crtc = object_id(surface.crtc),
                     ?options,
                     format = %surface.format.fourcc,
                     allocator = ?surface.allocator,
@@ -1060,32 +1618,38 @@ impl DrmBackend {
         self.free_buffers(surface.swapchain);
     }
 
-    /// Turns the driven pipe off (its connector went away).
-    fn disable_pipe(&mut self) {
-        let Some(surface) = &self.surface else {
-            return;
-        };
-        if !self.machine.session_active {
+    /// Turns a pipe off (its connector went away, or its output was
+    /// disabled). Without master nothing can be committed: the next
+    /// modeset of another output turns it off (it is no longer spared).
+    fn disable_pipe(&mut self, surface: &Surface) {
+        if !self.session_active {
             return;
         }
         match build_disable(&self.kms.props, surface.pipe()) {
             Ok(request) => {
                 match kms::commit(&self.card, &request, AtomicCommitFlags::ALLOW_MODESET) {
                     Ok(()) => self.kms.props.apply(&request),
-                    Err(e) => tracing::warn!("turning the output off: {e}"),
+                    Err(e) => tracing::warn!("turning the pipe off: {e}"),
                 }
             }
-            Err(e) => tracing::warn!("turning the output off: {e}"),
+            Err(e) => tracing::warn!("turning the pipe off: {e}"),
         }
     }
 
-    /// Reads back the frame shown last (or about to be), cursor included.
+    /// Reads back the frame `output` shows last (or is about to), cursor
+    /// included.
     pub fn read_last_frame(
         &self,
-        _output: &Output,
+        output: &Output,
     ) -> anyhow::Result<crate::render::capture::RgbaImage> {
         use swapchain::SlotState;
-        let surface = self.surface.as_ref().context("no output")?;
+        let o = self
+            .get(output)
+            .with_context(|| format!("no DRM output {}", output.name()))?;
+        let surface = o
+            .surface
+            .as_ref()
+            .with_context(|| format!("{} is not driven", o.name))?;
         let slot = surface
             .swapchain
             .find(SlotState::Queued)
@@ -1095,174 +1659,213 @@ impl DrmBackend {
         readback::read_texture(&self.gpu, &image.texture, image.format.swap_rb)
     }
 
-    /// DPMS: turns the output off or back on. A hook for the idle and
-    /// power settings; nothing calls it yet.
-    pub fn set_power(&mut self, on: bool, handle: &LoopHandle<'static, Limen>) {
-        self.machine.set_power(on);
+    /// DPMS: turns `output` off or back on. A hook for the idle and power
+    /// settings; nothing calls it yet.
+    pub fn set_power(&mut self, output: &Output, on: bool) {
+        let Some(i) = self.index(output) else {
+            return;
+        };
+        let o = &mut self.outputs[i];
+        o.machine.set_power(on);
         if on {
-            self.render_state.reset_damage();
+            o.render_state.reset_damage();
         }
-        self.wake(handle);
+        self.wake(i);
     }
 
-    fn power_off(&mut self) {
-        if let Some(surface) = &self.surface {
-            match build_power_off(&self.kms.props, surface.pipe()) {
+    fn power_off(&mut self, i: usize) {
+        if let Some(pipe) = self.outputs[i].surface.as_ref().map(Surface::pipe) {
+            match build_power_off(&self.kms.props, pipe) {
                 Ok(request) => {
                     match kms::commit(&self.card, &request, AtomicCommitFlags::ALLOW_MODESET) {
                         Ok(()) => self.kms.props.apply(&request),
-                        Err(e) => tracing::warn!("power off: {e}"),
+                        Err(e) => tracing::warn!(output = self.outputs[i].name, "power off: {e}"),
                     }
                 }
-                Err(e) => tracing::warn!("power off: {e}"),
+                Err(e) => tracing::warn!(output = self.outputs[i].name, "power off: {e}"),
             }
         }
-        if let Some(s) = self.surface.as_mut() {
+        let o = &mut self.outputs[i];
+        if let Some(s) = o.surface.as_mut() {
             s.swapchain.reset_states();
         }
-        self.machine.powered_off();
+        o.machine.powered_off();
     }
 
-    /// After each commit: if its page-flip event never comes (a driver that
-    /// does not send it for some commits), the output would wait forever.
-    fn arm_flip_watchdog(&mut self) {
-        self.commits += 1;
-        let commit = self.commits;
-        if let Some(token) = self.flip_watchdog.take() {
+    /// After each commit of output `i`: if its page-flip event never comes
+    /// (a driver that does not send it for some commits), the output would
+    /// wait forever.
+    fn arm_flip_watchdog(&mut self, i: usize) {
+        let o = &mut self.outputs[i];
+        o.commits += 1;
+        let commit = o.commits;
+        let connector = o.id();
+        if let Some(token) = o.flip_watchdog.take() {
             self.handle.remove(token);
         }
         let token = self.handle.insert_source(
             Timer::from_duration(FLIP_TIMEOUT),
             move |_, _, state| {
-                let handle = state.loop_handle.clone();
                 with_drm(state, |b| {
-                    b.flip_watchdog = None;
-                    if b.machine.flip_pending && b.commits == commit {
+                    let Some(i) = b.index_of(connector) else {
+                        return;
+                    };
+                    let o = &mut b.outputs[i];
+                    o.flip_watchdog = None;
+                    if o.machine.flip_pending && o.commits == commit {
                         tracing::warn!(
+                            output = o.name,
                             "no page-flip event {FLIP_TIMEOUT:?} after a commit; going on without it"
                         );
-                        b.machine.flip_done();
-                        b.flipped_commit = commit;
-                        if let Some(s) = b.surface.as_mut() {
+                        o.machine.flip_done();
+                        o.flipped_commit = commit;
+                        if let Some(s) = o.surface.as_mut() {
                             s.swapchain.flipped();
                         }
-                        if let Some(mut f) = b.feedback.take() {
+                        if let Some(mut f) = o.feedback.take() {
                             f.discarded();
                         }
-                        b.wake(&handle);
+                        b.wake(i);
                     }
                 });
                 TimeoutAction::Drop
             },
         );
-        self.flip_watchdog = token.ok();
+        self.outputs[i].flip_watchdog = token.ok();
     }
 
-    fn disarm_flip_watchdog(&mut self) {
-        if let Some(token) = self.flip_watchdog.take() {
+    fn disarm_flip_watchdog(&mut self, i: usize) {
+        if let Some(token) = self.outputs[i].flip_watchdog.take() {
             self.handle.remove(token);
         }
     }
 
+    /// A page-flip event of `crtc`: the output it drives shows its frame.
     fn flipped(&mut self, crtc: crtc::Handle, frame: u32, time: Duration) {
-        let Some(surface) = self.surface.as_mut() else {
+        let Some(i) = self
+            .outputs
+            .iter()
+            .position(|o| o.surface.as_ref().is_some_and(|s| s.crtc == crtc))
+        else {
+            tracing::debug!(crtc = object_id(crtc), "flip event of no output");
             return;
         };
-        if surface.crtc != crtc || !self.machine.flip_done() {
+        let o = &mut self.outputs[i];
+        if !o.machine.flip_done() {
             tracing::debug!(crtc = object_id(crtc), "flip event ignored");
             return;
         }
-        surface.swapchain.flipped();
-        self.flipped_commit = self.commits;
-        if let Some(token) = self.flip_watchdog.take() {
+        if let Some(s) = o.surface.as_mut() {
+            s.swapchain.flipped();
+        }
+        o.flipped_commit = o.commits;
+        if let Some(token) = o.flip_watchdog.take() {
             self.handle.remove(token);
         }
-        let presented = self.clock.presented(time, frame);
+        let presented = o.clock.presented(time, frame);
         if presented.vblanks > 1 {
-            tracing::trace!(vblanks = presented.vblanks, "frame missed vblanks");
+            tracing::trace!(
+                output = o.name,
+                vblanks = presented.vblanks,
+                "frame missed vblanks"
+            );
         }
-        if let Some(mut feedback) = self.feedback.take() {
+        if let Some(mut feedback) = o.feedback.take() {
             use wp_presentation_feedback::Kind;
             feedback.presented::<_, Monotonic>(
                 time,
-                Refresh::fixed(self.clock.interval()),
+                Refresh::fixed(o.clock.interval()),
                 presented.sequence,
                 Kind::Vsync | Kind::HwClock | Kind::HwCompletion,
             );
         }
+        self.wake(i);
     }
-}
 
-/// Draws and commits a frame if one is due.
-fn frame(state: &mut Limen) {
-    let ready = with_drm(state, |b| {
-        if b.machine.should_power_off() {
-            b.power_off();
+    /// Output `connector` is due a frame: powers off if that is due, tests
+    /// the configuration if it must, acquires a buffer. Returns the output
+    /// to render, if a frame is to be drawn now.
+    fn begin_frame(&mut self, connector: ObjectId) -> Option<Output> {
+        let i = self.index_of(connector)?;
+        if self.outputs[i].surface.is_none() || !self.outputs[i].enabled {
+            return None;
         }
-        if !b.machine.should_render() {
-            return false;
+        if self.outputs[i].machine.should_power_off() {
+            self.power_off(i);
         }
-        if b.machine.needs_modeset
-            && b.machine.session_active
-            && let Some(s) = &b.surface
+        if !self.outputs[i].machine.should_render() {
+            return None;
+        }
+        let o = &self.outputs[i];
+        if o.machine.needs_modeset
+            && o.machine.session_active
+            && let Some(s) = &o.surface
             && s.modeset_options.is_none()
         {
-            // Not tested yet (started while switched away, or after a
-            // resume): test the buffers there are; if the driver refuses
-            // them now, pick another configuration.
-            let connector = object_id(s.connector);
-            match b.test_modeset(s) {
-                Some(options) => b.surface.as_mut().unwrap().modeset_options = Some(options),
+            // Not tested yet (made while switched away, or after a resume
+            // or a failed commit): test the buffers there are; if the
+            // driver refuses them now, pick another configuration.
+            let crtc = s.crtc;
+            match self.test_modeset(s, self.vrr_wanted(i), &self.others(i)) {
+                Some(options) => {
+                    self.outputs[i].surface.as_mut().unwrap().modeset_options = Some(options)
+                }
                 None => {
-                    if let Err(e) = b.drive(connector) {
-                        tracing::error!("cannot drive the output: {e:#}");
-                        b.machine.commit_failed();
-                        return false;
+                    if let Err(e) = self.drive(i, crtc) {
+                        tracing::error!(
+                            output = self.outputs[i].name,
+                            "cannot drive the output: {e:#}"
+                        );
+                        self.outputs[i].machine.commit_failed();
+                        return None;
                     }
                 }
             }
         }
-        let Some(surface) = b.surface.as_mut() else {
-            return false;
-        };
-        let Some(slot) = surface.swapchain.acquire() else {
-            return false;
-        };
+        let o = &mut self.outputs[i];
+        let surface = o.surface.as_mut()?;
+        let slot = surface.swapchain.acquire()?;
         let buffer = surface.swapchain.buffer(slot);
         if buffer.released.replace(false) {
             // Back from KMS before wgpu draws into it.
             let acquire = alloc::ownership_barriers(
-                &b.ctx,
-                &b.device,
+                &self.ctx,
+                &self.device,
                 &[buffer.image.raw],
                 alloc::Ownership::Acquire,
             );
-            b.gpu.submit([acquire]);
+            self.gpu.submit([acquire]);
         }
         surface.drawing = Some(slot);
-        b.machine.begin_frame();
-        true
-    });
-    if ready != Some(true) {
-        apply_output_change(state);
-        return;
+        o.machine.begin_frame();
+        Some(o.output.clone())
     }
-    let output = state.backend.output();
-    state.output_due(&output);
-    with_drm(state, |b| {
-        // Unchanged: nothing was submitted; the buffer goes back.
-        if let Some(surface) = b.surface.as_mut()
+
+    /// After the compositor rendered (or found nothing changed): an
+    /// unsubmitted buffer goes back.
+    fn end_frame(&mut self, connector: ObjectId) {
+        if let Some(i) = self.index_of(connector)
+            && let Some(surface) = self.outputs[i].surface.as_mut()
             && let Some(slot) = surface.drawing.take()
         {
             surface.swapchain.release(slot);
         }
-    });
+    }
+}
+
+/// Draws and commits a frame of the output on `connector` if one is due.
+fn frame(state: &mut Limen, connector: ObjectId) {
+    let output = with_drm(state, |b| b.begin_frame(connector)).flatten();
+    if let Some(output) = output {
+        state.output_due(&output);
+        with_drm(state, |b| b.end_frame(connector));
+    }
     apply_output_change(state);
 }
 
-/// A new mode on the output: the compositor's output area follows.
+/// Outputs came, went or changed mode: the compositor's layout follows.
 fn apply_output_change(state: &mut Limen) {
-    let changed = with_drm(state, |b| std::mem::replace(&mut b.output_changed, false));
+    let changed = with_drm(state, |b| std::mem::replace(&mut b.outputs_dirty, false));
     if changed != Some(true) {
         return;
     }
@@ -1278,7 +1881,8 @@ fn apply_output_change(state: &mut Limen) {
                 f64::from(area.size.w),
                 f64::from(area.size.h),
             ),
-        )
+        );
+        b.wake_all();
     });
     state.mark_changed();
 }
@@ -1302,31 +1906,34 @@ fn drm_events(state: &mut Limen) {
     if flips.is_empty() {
         return;
     }
-    let handle = state.loop_handle.clone();
     with_drm(state, |b| {
         for (crtc, frame, time) in flips {
             b.flipped(crtc, frame, time);
         }
-        b.wake(&handle);
     });
 }
 
 fn pause(state: &mut Limen) {
     tracing::info!("session paused (VT switched away)");
     let keys = with_drm(state, |b| {
-        b.machine.pause();
-        b.disarm_flip_watchdog();
+        b.session_active = false;
         b.libinput.suspend();
-        if let Some(mut f) = b.feedback.take() {
-            f.discarded();
-        }
-        if let Some(s) = b.surface.as_mut() {
-            s.swapchain.reset_states();
-            if let Some(slot) = s.drawing.take() {
-                s.swapchain.release(slot);
+        for i in 0..b.outputs.len() {
+            b.disarm_flip_watchdog(i);
+            let o = &mut b.outputs[i];
+            o.machine.pause();
+            if let Some(mut f) = o.feedback.take() {
+                f.discarded();
             }
-            // Tested again on resume: the next master may change anything.
-            s.modeset_options = None;
+            if let Some(s) = o.surface.as_mut() {
+                s.swapchain.reset_states();
+                if let Some(slot) = s.drawing.take() {
+                    s.swapchain.release(slot);
+                }
+                // Tested again on resume: the next master may change
+                // anything.
+                s.modeset_options = None;
+            }
         }
         b.keys.release_all()
     })
@@ -1342,7 +1949,6 @@ fn pause(state: &mut Limen) {
 
 fn resume(state: &mut Limen) {
     tracing::info!("session active");
-    let handle = state.loop_handle.clone();
     with_drm(state, |b| {
         // Flip events of frames committed before the pause would be taken
         // for the next frame's.
@@ -1354,27 +1960,33 @@ fn resume(state: &mut Limen) {
         if b.libinput.resume().is_err() {
             tracing::error!("libinput cannot resume its devices");
         }
-        b.machine.resume();
-        b.render_state.reset_damage();
+        b.session_active = true;
+        for o in &mut b.outputs {
+            o.machine.resume();
+            o.render_state.reset_damage();
+        }
         // Connectors may have changed while away; the state certainly did.
+        // Every output is tested again before its modeset.
         b.rescan();
-        b.wake(&handle);
+        b.wake_all();
     });
     apply_output_change(state);
 }
 
 fn hotplug(state: &mut Limen) {
     tracing::info!("DRM device changed (hotplug)");
-    let handle = state.loop_handle.clone();
     with_drm(state, |b| {
         b.rescan();
-        b.wake(&handle);
+        b.wake_all();
     });
     apply_output_change(state);
 }
 
 impl DrmBackend {
-    /// Re-reads the device and follows connector changes.
+    /// Re-reads the device and follows the connectors: outputs for new
+    /// monitors, none for unplugged ones, a new setup for new modes, CRTCs
+    /// for outputs that wait for one. The compositor's layout follows
+    /// (`apply_output_change`).
     fn rescan(&mut self) {
         let new_state = match kms::read_state(&self.card, true) {
             Ok(s) => s,
@@ -1385,45 +1997,51 @@ impl DrmBackend {
         };
         let new = new_state.connector_states();
         let changes = hotplug::diff(&self.connectors, &new);
-        let current = self.surface.as_ref().map(|s| object_id(s.connector));
-        let plan = hotplug::plan(current, &new, &changes, self.options.connector.as_deref());
-        if !changes.is_empty() {
-            tracing::info!(?changes, ?plan, "connectors changed");
+        let known: Vec<ObjectId> = self.outputs.iter().map(DrmOutput::id).collect();
+        let actions = hotplug::plan(
+            &known,
+            &self.connectors,
+            &new,
+            self.options.connector.as_deref(),
+        );
+        if !changes.is_empty() || !actions.is_empty() {
+            tracing::info!(?changes, ?actions, "connectors changed");
+        }
+        // Pipes go off while the old state (where their connectors still
+        // are) is current.
+        for action in &actions {
+            if let Action::Remove(id) | Action::Replace(id) = *action
+                && let Some(i) = self.index_of(id)
+            {
+                self.remove_output(i);
+            }
         }
         self.kms = new_state;
         self.connectors = new;
-        match plan {
-            OutputPlan::Keep => {}
-            OutputPlan::Remodeset | OutputPlan::Move(_) => {
-                let target = match plan {
-                    OutputPlan::Move(id) => id,
-                    _ => current.unwrap_or_default(),
-                };
-                if matches!(plan, OutputPlan::Move(_)) && current.is_some() {
-                    self.disable_pipe();
-                }
-                match self.drive(target) {
-                    Ok(()) => {
-                        if matches!(plan, OutputPlan::Move(_)) {
-                            self.machine.set_connected(true);
-                        } else {
-                            self.machine.remodeset();
-                        }
+        for action in &actions {
+            match *action {
+                Action::Add(id) | Action::Replace(id) => self.add_output(id),
+                Action::Remodeset(id) => {
+                    let Some(i) = self.index_of(id) else {
+                        continue;
+                    };
+                    let Some(crtc) = self.outputs[i].surface.as_ref().map(|s| s.crtc) else {
+                        continue;
+                    };
+                    if let Err(e) = self.drive(i, crtc) {
+                        tracing::error!(output = self.outputs[i].name, "cannot drive it: {e:#}");
+                        self.undrive(i);
+                        self.outputs[i].waiting = Some(format!("{e:#}"));
                     }
-                    Err(e) => {
-                        tracing::error!("cannot drive the new connector: {e:#}");
-                        self.machine.set_connected(false);
-                    }
+                    self.outputs_dirty = true;
                 }
-            }
-            OutputPlan::Disable => {
-                self.disable_pipe();
-                if let Some(old) = self.surface.take() {
-                    self.free_surface(old);
-                }
-                self.machine.set_connected(false);
+                Action::Remove(_) => {}
             }
         }
+        self.assign();
+        // The compositor looks at every output again in any case (a new
+        // session state, a mode it may want to set again).
+        self.outputs_dirty = true;
     }
 }
 
@@ -1451,6 +2069,15 @@ impl DeviceAlive for libinput::Device {
     }
 }
 
+fn rect(area: smithay::utils::Rectangle<i32, smithay::utils::Logical>) -> (f64, f64, f64, f64) {
+    (
+        f64::from(area.loc.x),
+        f64::from(area.loc.y),
+        f64::from(area.size.w),
+        f64::from(area.size.h),
+    )
+}
+
 fn input_event(state: &mut Limen, event: RawInput<LibinputInputBackend>) {
     if let RawInput::DeviceAdded { device } = &event {
         with_drm(state, |b| {
@@ -1473,13 +2100,6 @@ fn input_event(state: &mut Limen, event: RawInput<LibinputInputBackend>) {
         }
         _ => 1.0,
     };
-    let area = state.scene.output_area();
-    let area = (
-        f64::from(area.loc.x),
-        f64::from(area.loc.y),
-        f64::from(area.size.w),
-        f64::from(area.size.h),
-    );
     match input::translate(&event) {
         Translated::Key { code, pressed } => {
             let verdict =
@@ -1513,7 +2133,9 @@ fn input_event(state: &mut Limen, event: RawInput<LibinputInputBackend>) {
             dy_unaccel,
         } => {
             // The seat moves the pointer (relative motion for clients,
-            // pointer constraints: `protocol::pointer_ext`).
+            // pointer constraints: `protocol::pointer_ext`) and keeps it
+            // in the layout.
+            let before = state.input.pointer;
             state.inject(InputEvent::PointerRelative {
                 dx,
                 dy,
@@ -1523,10 +2145,12 @@ fn input_event(state: &mut Limen, event: RawInput<LibinputInputBackend>) {
             let pointer = state.input.pointer;
             with_drm(state, |b| {
                 b.pointer = pointer;
-                b.cursor_moved();
+                b.cursor_moved(before, pointer);
             });
         }
         Translated::TouchAt { down, slot, x, y } => {
+            // A touch screen is the primary output.
+            let area = rect(state.scene.output_area());
             let (x, y) = (area.0 + x * area.2, area.1 + y * area.3);
             state.inject(InputEvent::Touch(if down {
                 crate::protocol::pointer_ext::Touch::Down { slot, x, y }
@@ -1535,13 +2159,15 @@ fn input_event(state: &mut Limen, event: RawInput<LibinputInputBackend>) {
             }));
         }
         Translated::PointerAbsolute { x, y } => {
+            // An absolute device spans the whole layout.
+            let area = rect(state.scene.layout_bounds());
+            let at =
+                input::move_pointer([area.0 + x * area.2, area.1 + y * area.3], (0.0, 0.0), area);
+            let inside = state.scene.nearest_in_layout((at[0], at[1]).into());
+            let before = state.input.pointer;
             let pos = with_drm(state, |b| {
-                b.pointer = input::move_pointer(
-                    [area.0 + x * area.2, area.1 + y * area.3],
-                    (0.0, 0.0),
-                    area,
-                );
-                b.cursor_moved();
+                b.pointer = [inside.x, inside.y];
+                b.cursor_moved(before, b.pointer);
                 b.pointer
             });
             if let Some([x, y]) = pos {
@@ -1574,8 +2200,15 @@ impl Drop for DrmBackend {
         if let Err(e) = wait_for_gpu(&self.device, None, GPU_WAIT) {
             tracing::error!("{e:#}");
         }
-        if let Some(surface) = self.surface.take() {
-            self.free_surface(surface);
+        for o in &mut self.outputs {
+            if let Some(surface) = o.surface.take() {
+                kms::destroy_blob(&self.card, surface.mode_blob);
+                for slot in surface.swapchain.into_buffers() {
+                    if let Some(fb) = slot.fb {
+                        kms::remove_framebuffer(&self.card, fb);
+                    }
+                }
+            }
         }
     }
 }

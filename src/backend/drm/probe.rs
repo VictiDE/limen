@@ -26,6 +26,7 @@ use smithay::reexports::drm::control::{Device as _, PlaneType};
 
 use super::{
     alloc::{self, Allocator, ScanoutImage},
+    assign::assign_crtcs,
     atomic::{ModesetOptions, PlaneFrame, build_modeset},
     formats::{
         FormatPreference, PlaneFormats, choose_format, fourcc_name, modifier_name, scanout_format,
@@ -143,7 +144,7 @@ fn probe(options: &ProbeOptions, out: &mut String) -> anyhow::Result<()> {
     }
 
     let state = match &card {
-        Some(card) => Some(probe_kms(card, out)?),
+        Some(card) => Some(probe_kms(card, options, out)?),
         None => None,
     };
 
@@ -171,9 +172,12 @@ fn probe(options: &ProbeOptions, out: &mut String) -> anyhow::Result<()> {
         can_export_sync_fd(&ctx)
     )?;
 
-    // The pipe and mode the backend would choose.
-    let pipe = state.as_ref().and_then(|s| choose_pipe(s, options));
-    let size = match &pipe {
+    // The pipes and modes the backend would choose; buffers are tried at
+    // the first one's size.
+    let chosen = state.as_ref().map(|s| choose_pipes(s, options));
+    let pipes = chosen.as_ref().map(|c| c.pipes.clone()).unwrap_or_default();
+    let pipe = pipes.first();
+    let size = match pipe {
         Some(p) => (u32::from(p.mode.size().0), u32::from(p.mode.size().1)),
         None => options
             .mode
@@ -214,7 +218,7 @@ fn probe(options: &ProbeOptions, out: &mut String) -> anyhow::Result<()> {
 
     // The format choice against the plane (or, without the card, against
     // Vulkan alone).
-    let plane_formats = match (&state, &pipe) {
+    let plane_formats = match (&state, pipe) {
         (Some(state), Some(p)) => state
             .planes
             .iter()
@@ -337,23 +341,36 @@ fn probe(options: &ProbeOptions, out: &mut String) -> anyhow::Result<()> {
                             )?;
                             // Would the plane take it? Only a TEST_ONLY
                             // commit could say, and that needs master.
-                            if let (Some(state), Some(p)) = (&state, &pipe) {
+                            if let Some(state) = &state {
                                 let frame = PlaneFrame::full(kms::object_id(fb.fb), size);
-                                match build_modeset(
-                                    &state.props,
-                                    &state.objects,
-                                    p.ids(),
-                                    1,
-                                    &frame,
-                                    ModesetOptions::default(),
-                                ) {
-                                    Ok(r) => writeln!(
-                                        out,
-                                        "    the first modeset would set {} properties",
-                                        r.len()
-                                    )?,
-                                    Err(e) => {
-                                        writeln!(out, "    the modeset cannot be built: {e}")?
+                                for p in &pipes {
+                                    let others: Vec<_> = pipes
+                                        .iter()
+                                        .filter(|o| o.connector != p.connector)
+                                        .map(ChosenPipe::ids)
+                                        .collect();
+                                    match build_modeset(
+                                        &state.props,
+                                        &state.objects,
+                                        p.ids(),
+                                        &others,
+                                        1,
+                                        &frame,
+                                        ModesetOptions::default(),
+                                    ) {
+                                        Ok(r) => writeln!(
+                                            out,
+                                            "    the first modeset of {} would set {} properties \
+                                             (sparing {} other pipe(s))",
+                                            p.name,
+                                            r.len(),
+                                            others.len()
+                                        )?,
+                                        Err(e) => writeln!(
+                                            out,
+                                            "    the modeset of {} cannot be built: {e}",
+                                            p.name
+                                        )?,
                                     }
                                 }
                             }
@@ -380,9 +397,11 @@ fn probe(options: &ProbeOptions, out: &mut String) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The connector, CRTC, primary plane and mode the backend would use.
+/// The connector, CRTC, primary plane and mode the backend would use for
+/// one output.
 #[derive(Debug, Clone)]
 pub struct ChosenPipe {
+    pub name: String,
     pub connector: smithay::reexports::drm::control::connector::Handle,
     pub crtc: smithay::reexports::drm::control::crtc::Handle,
     pub plane: smithay::reexports::drm::control::plane::Handle,
@@ -399,23 +418,59 @@ impl ChosenPipe {
     }
 }
 
-pub fn choose_pipe(state: &KmsState, options: &ProbeOptions) -> Option<ChosenPipe> {
-    let states = state.connector_states();
-    let id = super::hotplug::pick_connector(&states, options.connector.as_deref())?;
-    let connector = state.connector(id)?;
-    let crtc = state.crtc_for(connector, &[])?;
-    let plane = state.primary_plane(crtc)?;
-    let modes: Vec<ModeInfo> = connector.modes.iter().map(ModeInfo::from_drm).collect();
-    let mode = connector.modes[choose_mode(&modes, options.mode)?];
-    Some(ChosenPipe {
-        connector: connector.handle,
-        crtc,
-        plane: plane.handle,
-        mode,
-    })
+/// What the backend would drive at start: a pipe per connected connector
+/// that gets a CRTC (`assign.rs`, nothing driven yet), and the connectors
+/// left out, with why.
+#[derive(Debug, Clone, Default)]
+pub struct Chosen {
+    pub pipes: Vec<ChosenPipe>,
+    pub left_out: Vec<(String, &'static str)>,
 }
 
-fn probe_kms(card: &Card, out: &mut String) -> anyhow::Result<KmsState> {
+pub fn choose_pipes(state: &KmsState, options: &ProbeOptions) -> Chosen {
+    let states = state.connector_states();
+    let wanted: Vec<&kms::ConnectorInfo> =
+        super::hotplug::wanted(&states, options.connector.as_deref())
+            .filter_map(|c| state.connector(c.id))
+            .collect();
+    let candidates: Vec<_> = wanted.iter().map(|c| c.crtc_candidate(None)).collect();
+    let assignment = assign_crtcs(&candidates);
+    let mut chosen = Chosen::default();
+    let mut planes = Vec::new();
+    for connector in wanted {
+        let Some(crtc) = assignment
+            .crtc(kms::object_id(connector.handle))
+            .and_then(|c| state.crtc(c))
+        else {
+            chosen
+                .left_out
+                .push((connector.name.clone(), "no free CRTC"));
+            continue;
+        };
+        let Some(plane) = state.primary_plane(crtc, &planes) else {
+            chosen
+                .left_out
+                .push((connector.name.clone(), "no free primary plane"));
+            continue;
+        };
+        planes.push(plane.handle);
+        let modes: Vec<ModeInfo> = connector.modes.iter().map(ModeInfo::from_drm).collect();
+        let Some(mode) = choose_mode(&modes, options.mode).map(|i| connector.modes[i]) else {
+            chosen.left_out.push((connector.name.clone(), "no mode"));
+            continue;
+        };
+        chosen.pipes.push(ChosenPipe {
+            name: connector.name.clone(),
+            connector: connector.handle,
+            crtc,
+            plane: plane.handle,
+            mode,
+        });
+    }
+    chosen
+}
+
+fn probe_kms(card: &Card, options: &ProbeOptions, out: &mut String) -> anyhow::Result<KmsState> {
     writeln!(out, "  driver:      {}", card.driver_name())?;
     writeln!(
         out,
@@ -432,8 +487,7 @@ fn probe_kms(card: &Card, out: &mut String) -> anyhow::Result<KmsState> {
         Err(e) => writeln!(out, "  atomic modesetting:   NO ({e}); limen needs it")?,
     }
     let state = kms::read_state(card, false)?;
-    let options = ProbeOptions::default();
-    let chosen = choose_pipe(&state, &options);
+    let chosen = choose_pipes(&state, options);
 
     writeln!(out, "\nConnectors")?;
     for c in &state.connectors {
@@ -455,7 +509,7 @@ fn probe_kms(card: &Card, out: &mut String) -> anyhow::Result<KmsState> {
             continue;
         }
         let modes: Vec<ModeInfo> = c.modes.iter().map(ModeInfo::from_drm).collect();
-        let pick = choose_mode(&modes, None);
+        let pick = choose_mode(&modes, options.mode);
         for (i, m) in modes.iter().enumerate() {
             writeln!(
                 out,
@@ -477,6 +531,21 @@ fn probe_kms(card: &Card, out: &mut String) -> anyhow::Result<KmsState> {
                 .map(|h| kms::object_id(*h))
                 .collect::<Vec<_>>()
         )?;
+        let pipe = chosen.pipes.iter().find(|p| p.connector == c.handle);
+        let left_out = chosen.left_out.iter().find(|(n, _)| n == &c.name);
+        match (pipe, left_out) {
+            (Some(p), _) => writeln!(
+                out,
+                "    would be driven by CRTC {} with primary plane {}",
+                kms::object_id(p.crtc),
+                kms::object_id(p.plane)
+            )?,
+            (None, Some((_, why))) => writeln!(out, "    would NOT be driven: {why}")?,
+            (None, None) => writeln!(
+                out,
+                "    would not be driven (--drm-connector names another, or no modes)"
+            )?,
+        }
         for name in [
             "vrr_capable",
             "max bpc",
@@ -549,24 +618,30 @@ fn probe_kms(card: &Card, out: &mut String) -> anyhow::Result<KmsState> {
     }
 
     writeln!(out, "\nWhat --backend drm would drive")?;
-    match &chosen {
-        Some(c) => writeln!(
+    for c in &chosen.pipes {
+        writeln!(
             out,
-            "  connector {} -> CRTC {} -> primary plane {}, mode {}x{}@{:.3}",
-            state
-                .connector(kms::object_id(c.connector))
-                .map(|c| c.name.clone())
-                .unwrap_or_default(),
+            "  output {} (connector {}) -> CRTC {} -> primary plane {}, mode {}x{}@{:.3}",
+            c.name,
+            kms::object_id(c.connector),
             kms::object_id(c.crtc),
             kms::object_id(c.plane),
             c.mode.size().0,
             c.mode.size().1,
             f64::from(super::mode::refresh_mhz(&c.mode)) / 1000.0
-        )?,
-        None => writeln!(
+        )?;
+    }
+    for (name, why) in &chosen.left_out {
+        writeln!(
+            out,
+            "  {name}: not driven ({why}); driven once a CRTC is free"
+        )?;
+    }
+    if chosen.pipes.is_empty() {
+        writeln!(
             out,
             "  nothing: no connected connector with a CRTC and a primary plane"
-        )?,
+        )?;
     }
     Ok(state)
 }

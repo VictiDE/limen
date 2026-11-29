@@ -107,6 +107,66 @@ impl FromStr for ModeRequest {
     }
 }
 
+impl ModeRequest {
+    /// The compositor's request (`backend::ModeRequest`): `Preferred` is
+    /// the default choice (`None`), a size keeps its refresh rate.
+    pub fn from_backend(request: crate::backend::ModeRequest) -> Option<Self> {
+        match request {
+            crate::backend::ModeRequest::Preferred => None,
+            crate::backend::ModeRequest::Size {
+                width,
+                height,
+                refresh_mhz,
+            } => Some(Self {
+                size: (
+                    u16::try_from(width).unwrap_or(u16::MAX),
+                    u16::try_from(height).unwrap_or(u16::MAX),
+                ),
+                refresh_hz: refresh_mhz.map(|mhz| f64::from(mhz) / 1000.0),
+            }),
+        }
+    }
+
+    /// As the compositor's request (a command-line pin).
+    pub fn to_backend(self) -> crate::backend::ModeRequest {
+        crate::backend::ModeRequest::Size {
+            width: u32::from(self.size.0),
+            height: u32::from(self.size.1),
+            refresh_mhz: self.refresh_hz.map(|hz| (hz * 1000.0).round() as u32),
+        }
+    }
+}
+
+/// Whether `modes` has a mode of the requested size (a `None` request, the
+/// default choice, is always there if any mode is).
+pub fn has_size(modes: &[ModeInfo], request: Option<ModeRequest>) -> bool {
+    match request {
+        None => !modes.is_empty(),
+        Some(r) => modes.iter().any(|m| m.size == r.size),
+    }
+}
+
+/// The modes a connector offers to clients (`wlr-output-management`), as
+/// indices into `modes`: the progressive ones (every one if there are only
+/// interlaced modes), one per size and refresh rate, in the connector's
+/// order (DRM lists modes of the same size and rate with other timings).
+pub fn offered(modes: &[ModeInfo]) -> Vec<usize> {
+    let any_progressive = modes.iter().any(|m| !m.interlaced);
+    let mut seen: Vec<((u16, u16), u32)> = Vec::new();
+    let mut out = Vec::new();
+    for (i, m) in modes.iter().enumerate() {
+        if any_progressive && m.interlaced {
+            continue;
+        }
+        if seen.contains(&(m.size, m.refresh_mhz)) {
+            continue;
+        }
+        seen.push((m.size, m.refresh_mhz));
+        out.push(i);
+    }
+    out
+}
+
 /// Index of the mode to use in `modes`.
 ///
 /// With a request: the modes of that size, the refresh rate closest to the
@@ -246,6 +306,61 @@ mod tests {
         assert_eq!(choose_mode(&modes, None), Some(1));
         assert_eq!(choose_mode(&[interlaced], None), Some(0));
         assert_eq!(choose_mode(&[], None), None);
+    }
+
+    #[test]
+    fn maps_the_compositors_requests() {
+        use crate::backend::ModeRequest as Backend;
+        assert_eq!(ModeRequest::from_backend(Backend::Preferred), None);
+        let size = Backend::Size {
+            width: 2560,
+            height: 1440,
+            refresh_mhz: Some(143_912),
+        };
+        let r = ModeRequest::from_backend(size).unwrap();
+        assert_eq!(r.size, (2560, 1440));
+        assert!((r.refresh_hz.unwrap() - 143.912).abs() < 1e-9);
+        assert_eq!(r.to_backend(), size);
+        let fastest = Backend::Size {
+            width: 1920,
+            height: 1080,
+            refresh_mhz: None,
+        };
+        assert_eq!(
+            ModeRequest::from_backend(fastest).unwrap().to_backend(),
+            fastest
+        );
+        // The same choice as the command line's `--drm-mode`.
+        let modes = [
+            mode(2560, 1440, 59_951, true),
+            mode(2560, 1440, 143_912, false),
+            mode(1920, 1080, 60_000, false),
+        ];
+        assert_eq!(choose_mode(&modes, Some(r)), Some(1));
+        assert_eq!(
+            choose_mode(&modes, ModeRequest::from_backend(Backend::Preferred)),
+            Some(0)
+        );
+        assert!(has_size(&modes, Some(r)));
+        assert!(has_size(&modes, None));
+        assert!(!has_size(&modes, "800x600".parse().ok()));
+        assert!(!has_size(&[], None));
+    }
+
+    #[test]
+    fn offers_each_mode_once() {
+        let mut interlaced = mode(1920, 1080, 60_000, false);
+        interlaced.interlaced = true;
+        let modes = [
+            mode(1920, 1080, 60_000, true),
+            interlaced,
+            mode(1920, 1080, 60_000, false),
+            mode(1920, 1080, 50_000, false),
+            mode(1280, 720, 60_000, false),
+        ];
+        assert_eq!(offered(&modes), vec![0, 3, 4]);
+        assert_eq!(offered(&[interlaced]), vec![0]);
+        assert!(offered(&[]).is_empty());
     }
 
     #[test]

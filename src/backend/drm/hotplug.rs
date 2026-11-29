@@ -1,11 +1,13 @@
 //! Connectors coming and going.
 //!
-//! On a udev change event of the card limen re-reads its connectors and
-//! compares them with what it knew. limen drives one output for now; the
-//! comparison says whether that output keeps its connector, loses it, or
-//! moves to another connected one.
+//! On a udev change event of the card (and when the session comes back)
+//! limen re-reads its connectors and compares them with what it knew. The
+//! plan is per connector: an output for each connected connector with
+//! modes, so a monitor plugged in gets an output, one unplugged loses it,
+//! and one whose modes changed is set up again; every other output is left
+//! alone. Which outputs then get a CRTC is `assign.rs`.
 
-use super::{atomic::ObjectId, mode::ModeInfo};
+use super::{atomic::ObjectId, edid::Identity, mode::ModeInfo};
 
 /// What limen knows about one connector.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,6 +17,16 @@ pub struct ConnectorState {
     pub name: String,
     pub connected: bool,
     pub modes: Vec<ModeInfo>,
+    /// Make, model and serial number from the EDID, if it could be read.
+    pub identity: Option<Identity>,
+}
+
+impl ConnectorState {
+    /// Connected and with modes (a connector whose EDID could not be read
+    /// may say connected and list nothing).
+    pub fn usable(&self) -> bool {
+        self.connected && !self.modes.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,62 +61,75 @@ pub fn diff(old: &[ConnectorState], new: &[ConnectorState]) -> Vec<Change> {
     changes
 }
 
-/// The connector to drive: the requested one (by name) if it is connected,
-/// else the first connected one.
-pub fn pick_connector(connectors: &[ConnectorState], requested: Option<&str>) -> Option<ObjectId> {
-    let usable = |c: &&ConnectorState| c.connected && !c.modes.is_empty();
-    if let Some(name) = requested {
-        if let Some(c) = connectors.iter().filter(usable).find(|c| c.name == name) {
-            return Some(c.id);
-        }
-        tracing::warn!("connector {name} is not connected; taking the first connected one");
-    }
-    connectors.iter().find(usable).map(|c| c.id)
+/// The connectors limen makes outputs for, in the device's order: every
+/// usable one, or with `only` (`--drm-connector`) just that one.
+pub fn wanted<'a>(
+    connectors: &'a [ConnectorState],
+    only: Option<&'a str>,
+) -> impl Iterator<Item = &'a ConnectorState> + 'a {
+    connectors
+        .iter()
+        .filter(move |c| c.usable() && only.is_none_or(|name| c.name == name))
 }
 
-/// What the output does after a reading.
+/// What happens to one connector after a reading.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OutputPlan {
-    /// Nothing changed for it.
-    Keep,
-    /// Same connector, but it needs a modeset (its modes changed).
-    Remodeset,
-    /// Drive this connector (first one, or the old one went away and this
-    /// one is connected).
-    Move(ObjectId),
-    /// No connector is connected: the output shows nothing until one is.
-    Disable,
+pub enum Action {
+    /// A monitor appeared: a new output (it gets a CRTC if one is free).
+    Add(ObjectId),
+    /// Its monitor went away (or lost its modes): the pipe is turned off,
+    /// the output goes.
+    Remove(ObjectId),
+    /// Another monitor on the same port (another EDID identity): the old
+    /// output goes and a new one comes, so the new monitor's settings
+    /// apply.
+    Replace(ObjectId),
+    /// The same monitor with other modes: the output stays and is set up
+    /// again (mode chosen again, buffers if the size changed, a modeset).
+    Remodeset(ObjectId),
 }
 
+/// The plan for a new reading: `known` are the connectors limen has an
+/// output for (driven, waiting for a CRTC, or disabled), `old` the reading
+/// before, `new` this one. Connectors not named in the plan stay as they
+/// are. Removals come first, so that the CRTCs they free are there for the
+/// additions.
 pub fn plan(
-    current: Option<ObjectId>,
+    known: &[ObjectId],
+    old: &[ConnectorState],
     new: &[ConnectorState],
-    changes: &[Change],
-    requested: Option<&str>,
-) -> OutputPlan {
-    let still_there = current.is_some_and(|id| new.iter().any(|c| c.id == id && c.connected));
-    match current {
-        Some(id) if still_there => {
-            // The requested connector came back while another is driven.
-            if let Some(name) = requested
-                && let Some(wanted) = new.iter().find(|c| c.name == name && c.connected)
-                && wanted.id != id
-                && changes.contains(&Change::Connected(wanted.id))
+    only: Option<&str>,
+) -> Vec<Action> {
+    let mut removes = Vec::new();
+    let mut others = Vec::new();
+    for &id in known {
+        let now = new.iter().find(|c| c.id == id);
+        let Some(now) = now.filter(|c| c.usable()) else {
+            removes.push(Action::Remove(id));
+            continue;
+        };
+        let before = old.iter().find(|c| c.id == id);
+        if let Some(before) = before {
+            // A missing identity (an EDID read that failed once) is not
+            // another monitor.
+            if let (Some(a), Some(b)) = (&before.identity, &now.identity)
+                && a != b
             {
-                return OutputPlan::Move(wanted.id);
+                removes.push(Action::Replace(id));
+                continue;
             }
-            if changes.contains(&Change::ModesChanged(id)) {
-                OutputPlan::Remodeset
-            } else {
-                OutputPlan::Keep
+            if before.modes != now.modes {
+                others.push(Action::Remodeset(id));
             }
         }
-        _ => match pick_connector(new, requested) {
-            Some(id) => OutputPlan::Move(id),
-            None if current.is_some() => OutputPlan::Disable,
-            None => OutputPlan::Keep,
-        },
     }
+    for c in wanted(new, only) {
+        if !known.contains(&c.id) {
+            others.push(Action::Add(c.id));
+        }
+    }
+    removes.extend(others);
+    removes
 }
 
 #[cfg(test)]
@@ -126,6 +151,11 @@ mod tests {
             } else {
                 vec![]
             },
+            identity: connected.then(|| Identity {
+                make: Some("DEL".into()),
+                model: Some(format!("{name} monitor")),
+                serial: None,
+            }),
         }
     }
 
@@ -149,51 +179,87 @@ mod tests {
     }
 
     #[test]
-    fn picks_connectors() {
+    fn wants_every_usable_connector_or_the_named_one() {
         let list = [
             conn(1, "DP-1", false, 0),
             conn(2, "HDMI-A-1", true, 1920),
             conn(3, "DP-2", true, 2560),
         ];
-        assert_eq!(pick_connector(&list, None), Some(2));
-        assert_eq!(pick_connector(&list, Some("DP-2")), Some(3));
-        assert_eq!(pick_connector(&list, Some("DP-1")), Some(2));
+        let ids = |only| wanted(&list, only).map(|c| c.id).collect::<Vec<_>>();
+        assert_eq!(ids(None), vec![2, 3]);
+        assert_eq!(ids(Some("DP-2")), vec![3]);
+        // Named but not connected: nothing (it is driven once it is).
+        assert_eq!(ids(Some("DP-1")), Vec::<ObjectId>::new());
         // Connected but no modes (a broken EDID read): not usable.
         let mut broken = conn(4, "DP-3", true, 1920);
         broken.modes.clear();
-        assert_eq!(pick_connector(&[broken], None), None);
+        assert!(!broken.usable());
+        assert_eq!(wanted(&[broken], None).count(), 0);
     }
 
     #[test]
-    fn plans_the_output() {
+    fn plans_per_connector() {
         let both = [conn(1, "HDMI-A-1", true, 1920), conn(2, "DP-1", true, 2560)];
         let only_dp = [conn(1, "HDMI-A-1", false, 0), conn(2, "DP-1", true, 2560)];
         let none = [conn(1, "HDMI-A-1", false, 0), conn(2, "DP-1", false, 0)];
 
-        // Unplug the driven monitor while another is connected: move.
-        let changes = diff(&both, &only_dp);
-        assert_eq!(plan(Some(1), &only_dp, &changes, None), OutputPlan::Move(2));
-        // Unplug the last one: disable; plug it back: move to it.
-        let changes = diff(&only_dp, &none);
-        assert_eq!(plan(Some(2), &none, &changes, None), OutputPlan::Disable);
-        let changes = diff(&none, &only_dp);
-        assert_eq!(plan(None, &only_dp, &changes, None), OutputPlan::Move(2));
-        // Another monitor appears: keep the driven one.
-        let changes = diff(&only_dp, &both);
-        assert_eq!(plan(Some(2), &both, &changes, None), OutputPlan::Keep);
-        // ...unless it is the requested one.
+        // Start: an output for every connected monitor.
         assert_eq!(
-            plan(Some(2), &both, &changes, Some("HDMI-A-1")),
-            OutputPlan::Move(1)
+            plan(&[], &[], &both, None),
+            vec![Action::Add(1), Action::Add(2)]
         );
-        // A different monitor on the same port.
-        let swapped = [conn(1, "HDMI-A-1", true, 3840), conn(2, "DP-1", true, 2560)];
-        let changes = diff(&both, &swapped);
+        // Unplug one of two: only it goes; the other is not touched.
         assert_eq!(
-            plan(Some(1), &swapped, &changes, None),
-            OutputPlan::Remodeset
+            plan(&[1, 2], &both, &only_dp, None),
+            vec![Action::Remove(1)]
         );
-        // Nothing at all, nothing driven.
-        assert_eq!(plan(None, &none, &[], None), OutputPlan::Keep);
+        // Unplug the last one, plug it back.
+        assert_eq!(plan(&[2], &only_dp, &none, None), vec![Action::Remove(2)]);
+        assert_eq!(plan(&[], &none, &only_dp, None), vec![Action::Add(2)]);
+        // Another monitor appears: added, the driven one stays.
+        assert_eq!(plan(&[2], &only_dp, &both, None), vec![Action::Add(1)]);
+        // ...unless only another connector is to be driven.
+        assert_eq!(plan(&[2], &only_dp, &both, Some("DP-1")), vec![]);
+        assert_eq!(
+            plan(&[], &only_dp, &both, Some("HDMI-A-1")),
+            vec![Action::Add(1)]
+        );
+        // Nothing changed.
+        assert_eq!(plan(&[1, 2], &both, &both, None), vec![]);
+        // Nothing at all.
+        assert_eq!(plan(&[], &none, &none, None), vec![]);
+    }
+
+    #[test]
+    fn new_modes_and_other_monitors() {
+        let both = [conn(1, "HDMI-A-1", true, 1920), conn(2, "DP-1", true, 2560)];
+        // The same monitor with other modes: set up again.
+        let mut remoded = both.clone();
+        remoded[0].modes[0].size = (3840, 2160);
+        assert_eq!(
+            plan(&[1, 2], &both, &remoded, None),
+            vec![Action::Remodeset(1)]
+        );
+        // Another monitor on the same port (other EDID): a new output.
+        let mut swapped = remoded.clone();
+        swapped[0].identity.as_mut().unwrap().serial = Some("2".into());
+        assert_eq!(
+            plan(&[1, 2], &both, &swapped, None),
+            vec![Action::Replace(1)]
+        );
+        // An EDID that could not be read this time is not another monitor.
+        let mut unread = both.clone();
+        unread[1].identity = None;
+        assert_eq!(plan(&[1, 2], &both, &unread, None), vec![]);
+        // Connected but its modes are gone: removed. The connector
+        // vanishing (DP MST) too. Removals come before additions.
+        let mut gone = both.clone();
+        gone[1].modes.clear();
+        assert_eq!(plan(&[1, 2], &both, &gone, None), vec![Action::Remove(2)]);
+        let mst = [conn(3, "DP-1-1", true, 1920), both[1].clone()];
+        assert_eq!(
+            plan(&[1, 2], &both, &mst, None),
+            vec![Action::Remove(1), Action::Add(3)]
+        );
     }
 }
