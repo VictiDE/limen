@@ -100,6 +100,11 @@ impl Limen {
         }
         match open_render_node(&support.render_node) {
             Ok(device) if supports_syncobj_eventfd(&device) => {
+                // The clients' buffers signal their release points through
+                // it when they go, also when the display goes at exit.
+                self.keep_until_display_gone
+                    .borrow_mut()
+                    .push(device.clone());
                 self.dmabuf.syncobj =
                     Some(DrmSyncobjState::new::<Self>(&self.display_handle, device));
                 tracing::info!("explicit sync (linux-drm-syncobj-v1) available");
