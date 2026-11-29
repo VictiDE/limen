@@ -469,7 +469,7 @@ fn copy_shm_rect(
     }
     let row = w * 4;
     out.clear();
-    out.resize(row * h, 0);
+    out.reserve(row * h);
     for r in 0..h {
         let from = offset + (y + r) * stride + x * 4;
         // SAFETY: smithay keeps the pool mapped while this closure runs and
@@ -480,9 +480,14 @@ fn copy_shm_rect(
         // `with_buffer_contents` warn that a slice would be undefined
         // behaviour); the bytes are copied out with a raw copy instead, and
         // a torn read only gives wrong pixels.
+        // `out` has room for `row * h` bytes (reserved above) and row `r`
+        // lies inside that; the bytes are written before the length
+        // covers them.
         unsafe {
-            std::ptr::copy_nonoverlapping(ptr.add(from), out[r * row..].as_mut_ptr(), row);
+            std::ptr::copy_nonoverlapping(ptr.add(from), out.as_mut_ptr().add(r * row), row);
         }
     }
+    // SAFETY: every byte up to `row * h` was written by the loop.
+    unsafe { out.set_len(row * h) };
     Ok(())
 }
