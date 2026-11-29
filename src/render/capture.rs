@@ -1,7 +1,12 @@
 //! Reading frames back: screenshots for tests now, screencopy and the portal
 //! later (those will hand out GPU images instead of copying through memory).
 
-use std::{fs::File, io::BufWriter, path::Path};
+use std::{
+    fs::File,
+    io::BufWriter,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use anyhow::Context;
 
@@ -26,10 +31,32 @@ impl RgbaImage {
         self.pixels[i..i + 4].try_into().unwrap()
     }
 
+    /// Writes the image as a PNG. The file appears whole or not at all
+    /// (written beside it under a unique name, then renamed), so a reader,
+    /// or another process saving to the same path, never sees half of it.
     pub fn save_png(&self, path: &Path) -> anyhow::Result<()> {
+        static SAVES: AtomicU64 = AtomicU64::new(0);
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         }
+        let mut partial = path.as_os_str().to_owned();
+        partial.push(format!(
+            ".{}-{}.partial",
+            std::process::id(),
+            SAVES.fetch_add(1, Ordering::Relaxed)
+        ));
+        let partial = PathBuf::from(partial);
+        let written = self.write_png(&partial).and_then(|()| {
+            std::fs::rename(&partial, path)
+                .with_context(|| format!("renaming {} to {}", partial.display(), path.display()))
+        });
+        if written.is_err() {
+            let _ = std::fs::remove_file(&partial);
+        }
+        written
+    }
+
+    fn write_png(&self, path: &Path) -> anyhow::Result<()> {
         let file = File::create(path).with_context(|| format!("creating {}", path.display()))?;
         let mut encoder = png::Encoder::new(BufWriter::new(file), self.width, self.height);
         encoder.set_color(png::ColorType::Rgba);
