@@ -390,6 +390,15 @@ impl Shm {
         }
     }
 
+    /// The GPU device was replaced: the staging buffer was on the old one.
+    /// The shm buffers are the host's and stay.
+    pub fn device_replaced(&mut self) {
+        if let Some((buffer, _, _)) = self.staging.take() {
+            // A lost device may never finish mapping it.
+            std::mem::forget(buffer);
+        }
+    }
+
     fn resize(&mut self, size: (u32, u32)) {
         self.size = size;
         // Free buffers of the old size go now, busy ones when released.
