@@ -53,6 +53,12 @@ use wayland_client::{
         wl_surface::WlSurface,
     },
 };
+use wayland_protocols::xdg::shell::client::{
+    xdg_popup::{self, XdgPopup},
+    xdg_positioner::{self, XdgPositioner},
+    xdg_surface::{self, XdgSurface},
+    xdg_wm_base::{self, XdgWmBase},
+};
 
 pub use limen_node_v1::Property;
 
@@ -66,6 +72,14 @@ pub struct WmWindow {
     pub app_id: Option<String>,
     pub title: Option<String>,
     pub dimensions: Option<(i32, i32)>,
+    /// `current_node`: x, y, width, height, scale, opacity, shown.
+    pub current: Option<(i32, i32, i32, i32, f64, f64, u32)>,
+    /// `current_clip`: x, y, width, height and the four radii.
+    pub current_clip: Option<(i32, i32, i32, i32, [f64; 4])>,
+    /// `activation_requested` events, with whether a seat came with them.
+    pub activation_requests: Vec<bool>,
+    /// The last `urgent`.
+    pub urgent: Option<u32>,
     pub closed: bool,
     pub node: Option<LimenNodeV1>,
 }
@@ -74,6 +88,9 @@ pub struct WmWindow {
 pub struct WmOutput {
     pub object: LimenOutputV1,
     pub wl_output: Option<u32>,
+    pub name: Option<String>,
+    /// make, model, serial number
+    pub identity: Option<[Option<String>; 3]>,
     pub geometry: Option<(i32, i32, i32, i32)>,
     pub usable_area: Option<(i32, i32, i32, i32)>,
     pub scale: Option<f64>,
@@ -92,6 +109,10 @@ pub struct WmLayer {
 pub struct WmSeat {
     pub object: LimenSeatV1,
     pub wl_seat: Option<u32>,
+    /// `focused_window`, once it came.
+    pub focused_window: Option<Option<LimenWindowV1>>,
+    /// Every `pointer_window`, in order.
+    pub pointer_windows: Vec<Option<LimenWindowV1>>,
 }
 
 #[derive(Debug)]
@@ -106,6 +127,8 @@ pub struct WmPointerBinding {
     pub object: LimenPointerBindingV1,
     pub pressed: u32,
     pub released: u32,
+    /// What the last `pressed` said: the window under the pointer, x, y.
+    pub pressed_on: Option<(Option<LimenWindowV1>, f64, f64)>,
 }
 
 /// The window manager's view of the world.
@@ -120,6 +143,12 @@ pub struct WmState {
     pub compositor: Option<WlCompositor>,
     pub shm: Option<WlShm>,
     pub materials: Option<LimenMaterialManagerV1>,
+    pub wm_base: Option<XdgWmBase>,
+    /// Popups waiting for their first configure, with the buffer they
+    /// commit then.
+    pub popups_pending: Vec<(XdgSurface, WlSurface, WlBuffer)>,
+    /// Every `xdg_popup.configure`: x, y, width, height.
+    pub popup_configures: Vec<(i32, i32, i32, i32)>,
     pub windows: Vec<WmWindow>,
     pub outputs: Vec<WmOutput>,
     pub seats: Vec<WmSeat>,
@@ -183,6 +212,9 @@ impl TestWm {
                 compositor: None,
                 shm: None,
                 materials: None,
+                wm_base: None,
+                popups_pending: Vec::new(),
+                popup_configures: Vec::new(),
                 windows: Vec::new(),
                 outputs: Vec::new(),
                 seats: Vec::new(),
@@ -229,6 +261,7 @@ impl TestWm {
         let compositor = find("wl_compositor");
         let shm = find("wl_shm");
         let materials = find("limen_material_manager_v1");
+        let wm_base = find("xdg_wm_base");
         if let Some((name, _)) = manager {
             state.manager = Some(state.registry.bind(name, 1, &qh, ()));
         }
@@ -240,6 +273,9 @@ impl TestWm {
         }
         if let Some((name, _)) = materials {
             state.materials = Some(state.registry.bind(name, 1, &qh, ()));
+        }
+        if let Some((name, _)) = wm_base {
+            state.wm_base = Some(state.registry.bind(name, 1, &qh, ()));
         }
     }
 
@@ -392,6 +428,37 @@ impl WmState {
         buffer
     }
 
+    /// An xdg_popup of `size` in one opaque colour, made without a parent:
+    /// `parent` gives it one (a decoration's or shell surface's
+    /// `get_popup`). Placed below-right of the anchor point `anchor` (an
+    /// anchor rectangle of 1x1 there) in the parent's coordinates. It is
+    /// committed at once and gets its buffer with its first configure.
+    #[allow(dead_code, reason = "used by the popup tests only")]
+    pub fn popup(
+        &mut self,
+        qh: &QueueHandle<WmState>,
+        size: (i32, i32),
+        anchor: (i32, i32),
+        rgb: [u8; 3],
+        parent: impl FnOnce(&XdgPopup),
+    ) -> XdgPopup {
+        let wm_base = self.wm_base.as_ref().expect("limen has no xdg_wm_base");
+        let surface = self.compositor.as_ref().unwrap().create_surface(qh, Tag);
+        let xdg_surface = wm_base.get_xdg_surface(&surface, qh, Tag);
+        let positioner = wm_base.create_positioner(qh, ());
+        positioner.set_size(size.0, size.1);
+        positioner.set_anchor_rect(anchor.0, anchor.1, 1, 1);
+        positioner.set_anchor(xdg_positioner::Anchor::TopLeft);
+        positioner.set_gravity(xdg_positioner::Gravity::BottomRight);
+        let popup = xdg_surface.get_popup(None, &positioner, qh, Tag);
+        positioner.destroy();
+        parent(&popup);
+        surface.commit();
+        let buffer = self.solid_buffer(qh, size, rgb);
+        self.popups_pending.push((xdg_surface, surface, buffer));
+        popup
+    }
+
     /// Gives `surface` a material object with one region per `glass`, bottom
     /// to top; the regions apply with the surface's next commit.
     #[allow(dead_code, reason = "used by the materials tests only")]
@@ -423,8 +490,9 @@ impl WmState {
 #[allow(dead_code, reason = "used by the materials tests only")]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Glass {
-    pub rect: (i32, i32, i32, i32),
+    pub rect: (f64, f64, f64, f64),
     pub radius: f64,
+    pub opacity: f64,
     pub blur: f64,
     /// sRGB colour (straight alpha) and amount.
     pub tint: Option<([u8; 4], f64)>,
@@ -437,9 +505,11 @@ pub struct Glass {
 #[allow(dead_code, reason = "used by the materials tests only")]
 impl Glass {
     pub fn new(rect: (i32, i32, i32, i32), blur: f64) -> Self {
+        let (x, y, w, h) = rect;
         Self {
-            rect,
+            rect: (f64::from(x), f64::from(y), f64::from(w), f64::from(h)),
             radius: 0.0,
+            opacity: 1.0,
             blur,
             tint: None,
             refraction: (0.0, 0.0),
@@ -451,6 +521,9 @@ impl Glass {
         let (x, y, w, h) = self.rect;
         let r = self.radius;
         region.set_rounded_rect(x, y, w, h, r, r, r, r);
+        if self.opacity != 1.0 {
+            region.set_opacity(self.opacity);
+        }
         region.set_blur(self.blur);
         if let Some((c, amount)) = self.tint {
             let channel = |c: u8| u32::from(c) * 0x0101_0101;
@@ -524,6 +597,10 @@ impl Dispatch<LimenWindowManagerV1, ()> for WmState {
                     app_id: None,
                     title: None,
                     dimensions: None,
+                    current: None,
+                    current_clip: None,
+                    activation_requests: Vec::new(),
+                    urgent: None,
                     closed: false,
                     node: None,
                 });
@@ -533,6 +610,8 @@ impl Dispatch<LimenWindowManagerV1, ()> for WmState {
                 state.outputs.push(WmOutput {
                     object: id,
                     wl_output: None,
+                    name: None,
+                    identity: None,
                     geometry: None,
                     usable_area: None,
                     scale: None,
@@ -543,6 +622,8 @@ impl Dispatch<LimenWindowManagerV1, ()> for WmState {
                 state.seats.push(WmSeat {
                     object: id,
                     wl_seat: None,
+                    focused_window: None,
+                    pointer_windows: Vec::new(),
                 });
             }
             Event::Layer { id } => {
@@ -601,6 +682,40 @@ impl Dispatch<LimenWindowV1, ()> for WmState {
             Event::AppId { app_id } => window.app_id = app_id,
             Event::Title { title } => window.title = title,
             Event::Dimensions { width, height } => window.dimensions = Some((width, height)),
+            Event::CurrentNode {
+                x,
+                y,
+                width,
+                height,
+                scale,
+                opacity,
+                shown,
+            } => window.current = Some((x, y, width, height, scale, opacity, shown)),
+            Event::CurrentClip {
+                x,
+                y,
+                width,
+                height,
+                radius_top_left,
+                radius_top_right,
+                radius_bottom_right,
+                radius_bottom_left,
+            } => {
+                window.current_clip = Some((
+                    x,
+                    y,
+                    width,
+                    height,
+                    [
+                        radius_top_left,
+                        radius_top_right,
+                        radius_bottom_right,
+                        radius_bottom_left,
+                    ],
+                ))
+            }
+            Event::ActivationRequested { seat } => window.activation_requests.push(seat.is_some()),
+            Event::Urgent { urgent } => window.urgent = Some(urgent),
             Event::Closed => window.closed = true,
             _ => {}
         }
@@ -623,6 +738,12 @@ impl Dispatch<LimenOutputV1, ()> for WmState {
         };
         match event {
             Event::WlOutput { name } => output.wl_output = Some(name),
+            Event::Name { name } => output.name = Some(name),
+            Event::Identity {
+                make,
+                model,
+                serial_number,
+            } => output.identity = Some([make, model, serial_number]),
             Event::Geometry {
                 x,
                 y,
@@ -687,6 +808,16 @@ impl Dispatch<LimenSeatV1, ()> for WmState {
                     seat.wl_seat = Some(name);
                 }
             }
+            Event::FocusedWindow { window } => {
+                if let Some(seat) = state.seats.iter_mut().find(|s| &s.object == object) {
+                    seat.focused_window = Some(window);
+                }
+            }
+            Event::PointerWindow { window } => {
+                if let Some(seat) = state.seats.iter_mut().find(|s| &s.object == object) {
+                    seat.pointer_windows.push(window);
+                }
+            }
             Event::PointerOpMotion { dx, dy } => state.pointer_op_motion = Some((dx, dy)),
             Event::PointerOpRelease {
                 velocity_x,
@@ -737,7 +868,10 @@ impl Dispatch<LimenPointerBindingV1, Tag> for WmState {
             return;
         };
         match event {
-            limen_pointer_binding_v1::Event::Pressed => binding.pressed += 1,
+            limen_pointer_binding_v1::Event::Pressed { window, x, y } => {
+                binding.pressed += 1;
+                binding.pressed_on = Some((window, x, y));
+            }
             limen_pointer_binding_v1::Event::Released => binding.released += 1,
             _ => {}
         }
@@ -859,3 +993,66 @@ impl Dispatch<LimenDecorationV1, Tag> for WmState {
     ) {
     }
 }
+
+impl Dispatch<XdgWmBase, ()> for WmState {
+    fn event(
+        _: &mut Self,
+        wm_base: &XdgWmBase,
+        event: xdg_wm_base::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            wm_base.pong(serial);
+        }
+    }
+}
+
+impl Dispatch<XdgSurface, Tag> for WmState {
+    fn event(
+        state: &mut Self,
+        xdg_surface: &XdgSurface,
+        event: xdg_surface::Event,
+        _: &Tag,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            xdg_surface.ack_configure(serial);
+            if let Some(index) = state
+                .popups_pending
+                .iter()
+                .position(|(x, _, _)| x == xdg_surface)
+            {
+                let (_, surface, buffer) = state.popups_pending.remove(index);
+                surface.attach(Some(&buffer), 0, 0);
+                surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+                surface.commit();
+            }
+        }
+    }
+}
+
+impl Dispatch<XdgPopup, Tag> for WmState {
+    fn event(
+        state: &mut Self,
+        _: &XdgPopup,
+        event: xdg_popup::Event,
+        _: &Tag,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_popup::Event::Configure {
+            x,
+            y,
+            width,
+            height,
+        } = event
+        {
+            state.popup_configures.push((x, y, width, height));
+        }
+    }
+}
+
+wayland_client::delegate_noop!(WmState: ignore XdgPositioner);

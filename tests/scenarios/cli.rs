@@ -141,7 +141,12 @@ fn debug_socket_reports_the_scene_and_takes_input() {
 
     let mut client = Command::new(env!("CARGO_BIN_EXE_stub-client"));
     client
-        .args(["--window", "dbg=00ff00"])
+        .args([
+            "--window",
+            "dbg=00ff00",
+            "--material",
+            "rect=10,20.5,100,50;opacity=0.5;blur=4",
+        ])
         .env("XDG_RUNTIME_DIR", runtime_dir.path())
         .env("WAYLAND_DISPLAY", "limen-dbg")
         .stderr(std::process::Stdio::null());
@@ -184,6 +189,12 @@ fn debug_socket_reports_the_scene_and_takes_input() {
     assert_eq!(rect[3], window["content"][1].as_f64().unwrap());
     // Without a window manager nothing has keyboard focus.
     assert_eq!(window["focused"], false);
+    // Its glass, as committed.
+    assert_eq!(
+        window["glass"],
+        serde_json::json!([{ "rect": [10.0, 20.5, 100.0, 50.0], "opacity": 0.5 }])
+    );
+    assert_eq!(state["high_contrast"], false);
     assert_eq!(state["wm"]["bound"], false);
 
     let (ok, _) = debug(&["screenshot", screenshot.to_str().unwrap()]);

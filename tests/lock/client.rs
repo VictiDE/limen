@@ -250,7 +250,7 @@ impl LockClient {
             {
                 let materials = manager.get_surface_materials(&surface, &self.qh, ());
                 let region = materials.get_region(&self.qh, ());
-                region.set_rounded_rect(0, 0, w as i32, h as i32, 0.0, 0.0, 0.0, 0.0);
+                region.set_rounded_rect(0.0, 0.0, f64::from(w), f64::from(h), 0.0, 0.0, 0.0, 0.0);
                 region.set_blur(24.0);
             }
             surface.attach(Some(&buffer), 0, 0);

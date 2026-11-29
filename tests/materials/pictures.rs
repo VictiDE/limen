@@ -266,8 +266,9 @@ fn refraction_bends_the_edge_only() {
     assert_untouched(&frame, 868, 170);
 }
 
-/// (f) High contrast: regions are opaque fills in their tint colour (dark
-/// grey without a tint), and no backdrop is captured at all.
+/// (f) High contrast: every region is an opaque fill of the one
+/// high-contrast colour (sRGB #202020, what the `contrast` event says),
+/// whatever its tint, and no backdrop is captured at all.
 #[test]
 fn high_contrast_draws_opaque_fills() {
     let mut compositor = stripes_scene("glass-high-contrast", true);
@@ -281,9 +282,9 @@ fn high_contrast_draws_opaque_fills() {
     assert_eq!(stats.blur_passes, 0);
     assert!(stats.fills >= 6);
 
-    // TINTED: its red tint, opaque.
-    crate::harness::assert_pixel(&frame, 375, 495, [255, 0, 0], 1);
-    // STRONG has no tint: dark grey, everywhere inside, no stripes.
+    // TINTED: not its red tint but the fill.
+    crate::harness::assert_pixel(&frame, 375, 495, [0x20, 0x20, 0x20], 1);
+    // STRONG has no tint: the same fill, everywhere inside, no stripes.
     crate::harness::assert_pixel(&frame, 140, 110, [0x20, 0x20, 0x20], 1);
     assert!(row_contrast(&frame, 110, 41, 239) < 0.001);
     // Outside: the backdrop.
@@ -296,6 +297,57 @@ fn high_contrast_draws_opaque_fills() {
     let g = grey(&frame, 140, 110);
     assert!((g - 0.5).abs() < 0.02, "glass after high contrast: {g}");
     assert!(compositor.state.renderer.material_stats().captures > 0);
+}
+
+/// Region shapes are fixed point: an edge at x = 300.5 covers half of pixel
+/// 300 (antialiased coverage 0.5), and a region with opacity 0.5 is half
+/// its material over the backdrop. Both over the green block, with an
+/// opaque red tint, so the expected values are exact mixes in linear
+/// light.
+#[test]
+fn fractional_regions_and_region_opacity() {
+    check_fractional_regions_and_region_opacity("glass-fixed-opacity", &[]);
+}
+
+/// The scene and the checks of [`fractional_regions_and_region_opacity`],
+/// with `client_args` for the stub client (`--dmabuf`).
+pub(crate) fn check_fractional_regions_and_region_opacity(name: &str, client_args: &[&str]) {
+    let compositor = glass_scene_with_client_args(
+        name,
+        SIZE,
+        |_| {},
+        &[
+            SceneWindow::backdrop("stripes", SIZE),
+            SceneWindow::glass(
+                "glass",
+                rect(0, 0, SIZE.0 as i32, SIZE.1 as i32),
+                &[
+                    "rect=300.5,380,100,40;tint=ff0000,1",
+                    "rect=300,440,100,40;opacity=0.5;tint=ff0000,1",
+                    "rect=300,500.25,100,40;opacity=0;tint=ff0000,1",
+                ],
+            ),
+        ],
+        client_args,
+    );
+    let frame = compositor.frame();
+    compositor.save(&frame, "frame");
+    let close = |p: [f32; 3], e: [f32; 3]| p.iter().zip(e).all(|(a, b)| (a - b).abs() < 0.015);
+
+    // The fractional left edge: half of pixel 300, all of 301, none of 299.
+    let half = linear(&frame, 300, 400);
+    assert!(close(half, [0.5, 0.5, 0.0]), "edge pixel {half:?}");
+    assert!(close(linear(&frame, 301, 400), [1.0, 0.0, 0.0]));
+    assert_untouched(&frame, 299, 400);
+    // The right edge is at 400.5 too.
+    assert!(close(linear(&frame, 400, 400), [0.5, 0.5, 0.0]));
+    assert_untouched(&frame, 401, 400);
+
+    // Opacity 0.5: half red over green, everywhere inside.
+    let faded = linear(&frame, 350, 460);
+    assert!(close(faded, [0.5, 0.5, 0.0]), "faded region {faded:?}");
+    // Opacity 0: nothing at all.
+    assert_untouched(&frame, 350, 520);
 }
 
 /// (h) Moving what is behind the glass re-renders the glass, and the blur

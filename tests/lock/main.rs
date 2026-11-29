@@ -279,6 +279,9 @@ fn input_goes_only_to_the_lock() {
                     .object
                     .get_key_binding(0x61, limen_seat_v1::Modifiers::Mod4, qh, Tag);
             object.enable();
+            wm.seats[0]
+                .object
+                .set_pointer_tracking(limen_seat_v1::PointerTracking::Windows);
             wm.key_bindings.push(WmKeyBinding {
                 object,
                 pressed: 0,
@@ -292,6 +295,10 @@ fn input_goes_only_to_the_lock() {
         c.client(client).has_line("keyboard-enter red")
     });
     c.state.pointer_to(100.0, 100.0);
+    c.run_until("the window under the pointer reported", |c| {
+        !c.wm(wm).state.seats[0].pointer_windows.is_empty()
+    });
+    let pointer_windows_before = c.wm(wm).state.seats[0].pointer_windows.len();
 
     let mut lock = lock_and_draw(&mut c, LOCK_BLUE);
     c.run_until("keyboard-leave red", |c| {
@@ -340,6 +347,11 @@ fn input_goes_only_to_the_lock() {
         c.wm(wm).state.pointer_position,
         position_at_lock,
         "the window manager heard the pointer while locked"
+    );
+    assert_eq!(
+        c.wm(wm).state.seats[0].pointer_windows.len(),
+        pointer_windows_before,
+        "the window manager heard which window is under the pointer while locked"
     );
 
     lock.unlock();
