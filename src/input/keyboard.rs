@@ -343,10 +343,12 @@ mod tests {
     const PRINT: u32 = 0xff61;
     const SHIFT_L: u32 = 0xffe1;
     const PERIOD: u32 = 0x2e;
+    const SEMICOLON: u32 = 0x3b;
 
     // Linux key codes.
     const KEY_1: u32 = 2;
     const KEY_3: u32 = 4;
+    const KEY_4: u32 = 5;
     const KEY_S: u32 = 31;
     const KEY_SEMICOLON: u32 = 39;
     const KEY_LEFTSHIFT: u32 = 42;
@@ -429,20 +431,35 @@ mod tests {
         }
     }
 
-    /// Two Latin layouts: the current one says which key is S.
+    /// A binding stays on its physical key whatever layout is active: the
+    /// first layout of the keymap that has the keysym says which key.
     #[test]
-    fn the_current_layout_decides_between_latin_layouts() {
+    fn the_first_layout_decides_between_latin_layouts() {
         let km = keymap("us,us", ",dvorak", "");
-        assert!(fires(&km, 0, MOD4, KEY_S, S, MOD4));
-        assert!(!fires(&km, 0, MOD4, KEY_SEMICOLON, S, MOD4));
-        assert!(fires(&km, 1, MOD4, KEY_SEMICOLON, S, MOD4));
-        assert!(!fires(&km, 1, MOD4, KEY_S, S, MOD4));
+        for group in 0..2 {
+            assert!(fires(&km, group, MOD4, KEY_S, S, MOD4));
+            assert!(!fires(&km, group, MOD4, KEY_SEMICOLON, S, MOD4));
+        }
+        // Dvorak first: Dvorak positions in both layouts.
+        let km = keymap("us,us", "dvorak,", "");
+        for group in 0..2 {
+            assert!(fires(&km, group, MOD4, KEY_SEMICOLON, S, MOD4));
+            assert!(!fires(&km, group, MOD4, KEY_S, S, MOD4));
+        }
+    }
 
-        // Punctuation too: ru has period, on the key that is slash in us.
+    /// Punctuation the Russian layout has elsewhere stays on its US key.
+    #[test]
+    fn punctuation_stays_on_its_key() {
         let km = keymap("us,ru", "", "");
-        assert!(fires(&km, 1, MOD4, KEY_SLASH, PERIOD, MOD4));
-        assert!(!fires(&km, 1, MOD4, KEY_DOT, PERIOD, MOD4));
-        assert!(fires(&km, 0, MOD4, KEY_DOT, PERIOD, MOD4));
+        for group in 0..2 {
+            // ru has period on the key that is slash in us.
+            assert!(fires(&km, group, MOD4, KEY_DOT, PERIOD, MOD4));
+            assert!(!fires(&km, group, MOD4, KEY_SLASH, PERIOD, MOD4));
+            // ru has semicolon on Shift+4.
+            assert!(fires(&km, group, MOD4, KEY_SEMICOLON, SEMICOLON, MOD4));
+            assert!(!fires(&km, group, MOD4 | SHIFT, KEY_4, SEMICOLON, MOD4));
+        }
     }
 
     /// No Latin layout at all: the key that is S on a US keyboard.
