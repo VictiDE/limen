@@ -73,14 +73,12 @@ impl Limen {
         {
             let [x, y] = shell.props.position.value();
             (self.scene.output_area, (x.round() as i32, y.round() as i32).into())
-        } else if let Some(layer) = self
-            .scene
-            .layer_for_surface(&root)
-            .and_then(|id| self.scene.layer(id))
-        {
-            (self.scene.output_area, self.scene.layer_geometry(layer).loc)
         } else {
-            return None;
+            let layer = self
+                .scene
+                .layer_for_surface(&root)
+                .and_then(|id| self.scene.layer(id))?;
+            (self.scene.output_area, self.scene.layer_geometry(layer).loc)
         };
         target.loc -= root_origin;
         target.loc -= get_popup_toplevel_coords(&kind);
