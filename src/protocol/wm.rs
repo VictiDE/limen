@@ -63,6 +63,7 @@
 mod objects;
 
 use std::{
+    os::fd::AsFd,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -165,6 +166,8 @@ pub(crate) struct WindowReport {
     dimensions: Option<(i32, i32)>,
     decoration_hint: u32,
     urgent: bool,
+    modal: bool,
+    icon: Option<super::shell_ext::ToplevelIcon>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -251,6 +254,8 @@ pub(crate) enum OneShot {
     WindowRequest(NodeId, WindowRequest),
     WindowInteraction(NodeId),
     ShellInteraction(NodeId),
+    /// The system bell, for a window or none.
+    Bell(Option<NodeId>),
     /// A pointer operation started, from this point.
     PointerOpStarted([f64; 2]),
     PointerOpRelease([f64; 2]),
@@ -955,6 +960,10 @@ impl Limen {
         self.wm_queue(OneShot::ShellInteraction(id));
     }
 
+    pub(crate) fn wm_bell(&mut self, window: Option<NodeId>) {
+        self.wm_queue(OneShot::Bell(window));
+    }
+
     pub(crate) fn wm_window_request(&mut self, id: NodeId, request: WindowRequest) {
         self.wm_queue(OneShot::WindowRequest(id, request));
     }
@@ -1185,6 +1194,8 @@ impl Limen {
             dimensions: node.latest_size.map(|s| (s.w, s.h)),
             decoration_hint: node.decoration_hint,
             urgent: node.urgent,
+            modal: super::shell_ext::window_extras(toplevel.wl_surface()).modal,
+            icon: super::shell_ext::window_icon(toplevel.wl_surface()),
         })
     }
 
@@ -1327,18 +1338,20 @@ impl Limen {
         let [output_make, output_model, output_serial] = self.backend.output_identity();
         let seat_global = self.seat.global().as_ref().and_then(global_name);
         let windows = self.announceable_windows();
-        let window_reports: Vec<(NodeId, Option<WindowReport>, String, Option<CurrentNode>)> =
-            windows
-                .iter()
-                .map(|id| {
-                    (
-                        *id,
-                        self.window_report(*id),
-                        self.scene.node(*id).unwrap().identifier.clone(),
-                        self.current_node(*id),
-                    )
-                })
-                .collect();
+        type Announced = (NodeId, Option<WindowReport>, String, Option<CurrentNode>, Option<String>);
+        let window_reports: Vec<Announced> = windows
+            .iter()
+            .map(|id| {
+                let node = self.scene.node(*id).unwrap();
+                (
+                    *id,
+                    self.window_report(*id),
+                    node.identifier.clone(),
+                    self.current_node(*id),
+                    node.tag.clone(),
+                )
+            })
+            .collect();
         let focused = match self.input.wm_focus {
             FocusTarget::Window(id) => Some(id),
             _ => None,
@@ -1475,7 +1488,7 @@ impl Limen {
         session
             .windows
             .retain(|w| !w.closed || w.object.is_alive() || windows.contains(&w.id));
-        for (id, report, identifier, current) in &window_reports {
+        for (id, report, identifier, current, tag) in &window_reports {
             if report.is_none() {
                 continue;
             }
@@ -1508,6 +1521,9 @@ impl Limen {
                         );
                     }
                 }
+                if let Some(tag) = tag {
+                    object.tag(tag.clone());
+                }
                 session.windows.push(WindowEntry {
                     id: *id,
                     object,
@@ -1525,7 +1541,7 @@ impl Limen {
             .filter(|w| !w.closed)
             .map(|w| (w.id, w.object.clone()))
             .collect();
-        for (id, report, _, _) in &window_reports {
+        for (id, report, ..) in &window_reports {
             let Some(report) = report else { continue };
             let Some(entry) = session.window_mut(*id).filter(|w| !w.closed) else {
                 continue;
@@ -1566,6 +1582,19 @@ impl Limen {
             }
             if old.urgent != report.urgent {
                 object.urgent(u32::from(report.urgent));
+            }
+            if old.modal != report.modal {
+                object.modal(u32::from(report.modal));
+            }
+            if old.icon != report.icon {
+                let icon = report.icon.clone().unwrap_or_default();
+                object.icon(icon.name.clone());
+                for image in &icon.images {
+                    match super::shell_ext::icon_image_fd(image) {
+                        Ok(fd) => object.icon_image(fd.as_fd(), image.size, image.scale),
+                        Err(err) => tracing::warn!("cannot hand over an icon image: {err}"),
+                    }
+                }
             }
             entry.reported = Some(report.clone());
         }
@@ -1760,6 +1789,13 @@ impl Limen {
                     }
                 }
                 OneShot::PointerOpStarted(_) => {}
+                OneShot::Bell(window) => {
+                    let window = window
+                        .and_then(|w| session.window(w))
+                        .filter(|w| !w.closed)
+                        .map(|w| w.object.clone());
+                    manager.bell(window.as_ref());
+                }
                 OneShot::PointerOpRelease([vx, vy]) => {
                     if let Some(seat) = &session.seat {
                         seat.pointer_op_release(vx, vy);

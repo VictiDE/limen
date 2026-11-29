@@ -9,9 +9,10 @@
 //! - **Parents.** A parent set through xdg-foreign is the toplevel's parent
 //!   like `xdg_toplevel.set_parent`, so the window manager gets it with
 //!   `limen_window_v1.parent` in the next update.
-//! - **Modality, icons, the bell.** Kept per window ([`window_extras`]) and
-//!   shown in the debug state; `limen_window_management_v1` has no events
-//!   for them yet.
+//! - **Modality, icons, the bell.** Kept per window ([`window_extras`]),
+//!   shown in the debug state and told to the window manager:
+//!   `limen_window_v1.modal`, `icon` and `icon_image` (the copied pixels in
+//!   a memfd), `limen_window_manager_v1.bell`.
 //! - **Icons** are served here, not by smithay: smithay's implementation
 //!   keeps the client's buffers and posts `no_buffer` when one is destroyed
 //!   after its icon, because the icon's destructor runs only after the
@@ -100,6 +101,24 @@ pub fn window_extras(surface: &WlSurface) -> WindowExtras {
             icon_buffers: icon.images.iter().map(|i| i.scale).collect(),
         }
     })
+}
+
+/// A toplevel's icon as it last committed it; `None` if it has none (never
+/// set, or removed).
+pub fn window_icon(surface: &WlSurface) -> Option<ToplevelIcon> {
+    with_states(surface, |states| {
+        let mut icon = states.cached_state.get::<ToplevelIcon>();
+        let icon = icon.current();
+        (icon.name.is_some() || !icon.images.is_empty()).then(|| icon.clone())
+    })
+}
+
+/// The pixels of an icon image in a sealed-size memfd, for `icon_image`.
+pub fn icon_image_fd(image: &IconImage) -> std::io::Result<std::os::fd::OwnedFd> {
+    let fd = rustix::fs::memfd_create("limen-icon", rustix::fs::MemfdFlags::CLOEXEC)?;
+    let mut file = std::fs::File::from(fd);
+    std::io::Write::write_all(&mut file, &image.pixels)?;
+    Ok(std::os::fd::OwnedFd::from(file))
 }
 
 impl XdgDialogHandler for Limen {
@@ -279,7 +298,9 @@ impl XdgSystemBellHandler for Limen {
     fn ring(&mut self, surface: Option<WlSurface>) {
         tracing::debug!(surface = ?surface.as_ref().map(|s| s.id()), "system bell");
         self.clients.shell.bells += 1;
+        let window = surface.as_ref().and_then(|s| self.scene.node_for_surface(s));
         self.clients.shell.last_bell = surface;
+        self.wm_bell(window);
     }
 }
 

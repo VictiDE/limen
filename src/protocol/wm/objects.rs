@@ -322,6 +322,13 @@ impl Dispatch<LimenWindowV1, ObjectData> for Limen {
                     },
                 );
             }
+            Request::SetTag { tag } => {
+                if tag.len() > 1024 {
+                    window.post_error(limen_window_v1::Error::InvalidTag, "a tag of more than 1024 bytes");
+                } else if let Some(node) = state.scene.node_mut(id) {
+                    node.tag = (!tag.is_empty()).then_some(tag);
+                }
+            }
             Request::GetView { id: new } => {
                 let view = state.scene.add_view(id);
                 data_init.init(new, ObjectData::new(session, view));

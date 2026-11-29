@@ -230,6 +230,7 @@ impl Scene {
             urgent: false,
             decoration_mode: None,
             decorations: Vec::new(),
+            tag: None,
         });
         self.stacking.push(id);
         id
