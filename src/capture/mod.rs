@@ -74,6 +74,7 @@ use crate::{
     render::{
         Renderer,
         color::LinearRgba,
+        damage::{Rect, Region},
         frame::{FrameOutcome, OutputRenderState, render_working},
     },
     scene::{NodeId, Scene},
@@ -157,6 +158,8 @@ struct Session {
     stopped: bool,
     /// The window drawn alone (toplevel sources).
     window: Option<OutputRenderState>,
+    /// What changed in the window since the session's last frame.
+    window_damage: Region,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,11 +215,67 @@ enum JobTag {
 }
 
 /// What a finished frame tells the client.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct FrameMeta {
     transform: Transform,
-    size: (u32, u32),
     time: Duration,
+    /// What changed since the client's last frame, in buffer pixels: x,
+    /// y, width, height.
+    damage: Vec<[i32; 4]>,
+}
+
+/// Output frames whose damage is kept for captures.
+const DAMAGE_HISTORY: usize = 32;
+
+/// The whole buffer of `size` as damage.
+fn whole(size: (u32, u32)) -> Vec<[i32; 4]> {
+    vec![[0, 0, size.0 as i32, size.1 as i32]]
+}
+
+impl CaptureState {
+    /// What changed on output `name` after its frame `since` up to frame
+    /// `serial`, in its buffer pixels; all of it (`size`) when `since` is
+    /// unknown or older than the history.
+    fn output_damage(
+        &self,
+        name: &str,
+        since: Option<u64>,
+        serial: u64,
+        size: (u32, u32),
+    ) -> Region {
+        let all = Region::from_rect(Rect::of_size(size));
+        let (Some(since), Some(history)) = (since, self.output_damage.get(name)) else {
+            return all;
+        };
+        if since >= serial {
+            return Region::new();
+        }
+        // Every frame since must be in the history.
+        if !(since + 1..=serial).all(|n| history.iter().any(|(s, _)| *s == n)) {
+            return all;
+        }
+        let mut damage = Region::new();
+        for (_, region) in history.iter().filter(|(s, _)| *s > since && *s <= serial) {
+            damage.add_region(region);
+        }
+        damage.clipped(&Rect::of_size(size))
+    }
+}
+
+/// Where the painted arrow at `position` (buffer pixels) may be drawn.
+fn cursor_rect(position: [i64; 2], scale: f64) -> Rect {
+    let (w, h) = cursor::image_size(scale);
+    let reach = w.max(h) as i32 + 2;
+    let (x, y) = (position[0] as i32, position[1] as i32);
+    Rect::new(x - reach, y - reach, x + reach, y + reach)
+}
+
+fn rects_of(region: &Region) -> Vec<[i32; 4]> {
+    region
+        .rects()
+        .iter()
+        .map(|r| [r.x0, r.y0, r.width() as i32, r.height() as i32])
+        .collect()
 }
 
 /// Capture state: the globals' objects, the toplevel list and the GPU side.
@@ -234,6 +293,9 @@ pub struct CaptureState {
     wlr_active: HashMap<ClientId, (String, Instant)>,
     /// Output frames rendered so far, by output name.
     output_serial: HashMap<String, u64>,
+    /// What each of the last output frames changed (its serial, and the
+    /// region in the output's buffer pixels), by output name.
+    output_damage: HashMap<String, std::collections::VecDeque<(u64, Region)>>,
     last_pointer: Option<[f64; 2]>,
     poll_timer: Option<RegistrationToken>,
     /// The lock as capture last saw it.
@@ -281,6 +343,7 @@ impl CaptureState {
             wlr_last: HashMap::new(),
             wlr_active: HashMap::new(),
             output_serial: HashMap::new(),
+            output_damage: HashMap::new(),
             last_pointer: None,
             poll_timer: None,
             locked: false,
@@ -390,6 +453,11 @@ pub fn frame_rendered(
     let serial = capture.output_serial.entry(name.clone()).or_insert(0);
     if info.outcome == FrameOutcome::Rendered || *serial == 0 {
         *serial += 1;
+        if info.outcome == FrameOutcome::Rendered {
+            let history = capture.output_damage.entry(name.clone()).or_default();
+            history.push_front((*serial, output_state.last_damage().clone()));
+            history.truncate(DAMAGE_HISTORY);
+        }
     }
     let serial = *serial;
     if !capture.any_waiting() {
@@ -439,10 +507,22 @@ pub fn frame_rendered(
                 if session.last.is_some_and(|l| l == delivered) {
                     continue;
                 }
+                // What changed since the session's last frame: the output's
+                // damage, and the painted arrow where it was and is.
+                let mut damage =
+                    capture.output_damage(&name, session.last.map(|l| l.serial), serial, last.size);
+                if let Some(l) = session.last
+                    && l.cursor != delivered.cursor
+                {
+                    for c in [l.cursor, delivered.cursor].into_iter().flatten() {
+                        damage.add(cursor_rect(c, scale));
+                    }
+                }
+                let damage = rects_of(&damage.clipped(&Rect::of_size(last.size)));
                 let meta = FrameMeta {
                     transform: output.current_transform(),
-                    size: last.size,
                     time: info.time,
+                    damage,
                 };
                 start_ext_frame(
                     capture,
@@ -507,11 +587,32 @@ pub fn frame_rendered(
                     serial: 0,
                     cursor: cursor.map(|c| [c[0] as i64, c[1] as i64]),
                 };
+                if outcome == FrameOutcome::Rendered
+                    && let Some(state) = session.window.as_ref()
+                {
+                    let changed = state.last_damage().clone();
+                    session.window_damage.add_region(&changed);
+                }
                 let due = outcome == FrameOutcome::Rendered
                     || session.last.is_none_or(|l| l != delivered);
                 if !due {
                     continue;
                 }
+                // What changed since the session's last frame: the window's
+                // own damage, and the painted arrow where it was and is.
+                let damage = match session.last {
+                    None => whole(size),
+                    Some(l) => {
+                        let mut damage = std::mem::take(&mut session.window_damage);
+                        if l.cursor != delivered.cursor {
+                            for c in [l.cursor, delivered.cursor].into_iter().flatten() {
+                                damage.add(cursor_rect(c, scale));
+                            }
+                        }
+                        rects_of(&damage.clipped(&Rect::of_size(size)))
+                    }
+                };
+                session.window_damage.clear();
                 // The working image lives in the session: take what the
                 // pass reads (shared handles) before borrowing the rest.
                 let Some(input) = capture.sessions[&session_id]
@@ -524,8 +625,8 @@ pub fn frame_rendered(
                 };
                 let meta = FrameMeta {
                     transform: Transform::Normal,
-                    size,
                     time: info.time,
+                    damage,
                 };
                 let Some(target) = target_for(capture, renderer, frame_id, size, true) else {
                     continue;
@@ -681,8 +782,10 @@ fn serve_cursor_frame(capture: &mut CaptureState, frame_id: u64, session_id: u64
                 &frame.resource,
                 FrameMeta {
                     transform: Transform::Normal,
-                    size,
                     time: now_monotonic(),
+                    // The image never changes: this is the session's first
+                    // frame.
+                    damage: whole(size),
                 },
             );
         }

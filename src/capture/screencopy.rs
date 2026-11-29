@@ -31,7 +31,7 @@ use super::{
 };
 use crate::{
     Limen,
-    render::{Renderer, frame::OutputRenderState},
+    render::{Renderer, damage::Rect, frame::OutputRenderState},
 };
 
 pub fn create_global(dh: &DisplayHandle) {
@@ -270,10 +270,39 @@ pub fn serve(
         } else {
             None
         };
+        // With damage: what changed since the client's last
+        // `copy_with_damage`, inside the region, from its corner.
+        let damage = if frame_with_damage {
+            let since = client
+                .as_ref()
+                .and_then(|c| capture.wlr_last.get(c).copied());
+            let region = capture.output_damage(&name, since, serial, last.size);
+            let crop_rect = Rect::new(
+                crop.x as i32,
+                crop.y as i32,
+                (crop.x + crop.width) as i32,
+                (crop.y + crop.height) as i32,
+            );
+            region
+                .clipped(&crop_rect)
+                .rects()
+                .iter()
+                .map(|r| {
+                    [
+                        r.x0 - crop_rect.x0,
+                        r.y0 - crop_rect.y0,
+                        r.width() as i32,
+                        r.height() as i32,
+                    ]
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let meta = FrameMeta {
             transform: info.output.current_transform(),
-            size,
             time: info.time,
+            damage,
         };
         let target = match capture.gpu.target(&renderer.gpu, &buffer, size, full) {
             Ok(target) => target,
@@ -335,7 +364,11 @@ pub fn finish_frame(capture: &mut CaptureState, id: u64, meta: FrameMeta, result
                 .resource
                 .flags(zwlr_screencopy_frame_v1::Flags::empty());
             if frame.with_damage {
-                frame.resource.damage(0, 0, meta.size.0, meta.size.1);
+                for [x, y, w, h] in &meta.damage {
+                    frame
+                        .resource
+                        .damage(*x as u32, *y as u32, *w as u32, *h as u32);
+                }
             }
             let secs = meta.time.as_secs();
             frame

@@ -213,8 +213,29 @@ fn wlr_screencopy_equals_the_screenshot() {
     move_window(&mut c, "green", rect(100, 0, 160, 240));
     let events = client.wait_wlr(&mut c, &frame);
     assert!(events.ready);
-    assert_eq!(events.damage, vec![[0, 0, SIZE.0, SIZE.1]]);
+    // The damage is where the window was and is: from x 100 to the right
+    // edge, not the red window's part left of it.
+    let damage: Vec<[i32; 4]> = events.damage.iter().map(|d| d.map(|v| v as i32)).collect();
+    assert_damage(&damage, [100, 0, SIZE.0 as i32, SIZE.1 as i32]);
     assert_same(&buffer.read_rgba(), &c.frame(), "wlr after a change");
+}
+
+/// The damage rectangles (x, y, width, height) cover exactly the pixels of
+/// `expected` (x0, y0, x1, y1).
+pub fn assert_damage(damage: &[[i32; 4]], expected: [i32; 4]) {
+    let (w, h) = (SIZE.0 as i32, SIZE.1 as i32);
+    for y in 0..h {
+        for x in 0..w {
+            let damaged = damage
+                .iter()
+                .any(|d| x >= d[0] && x < d[0] + d[2] && y >= d[1] && y < d[1] + d[3]);
+            let inside = x >= expected[0] && x < expected[2] && y >= expected[1] && y < expected[3];
+            assert_eq!(
+                damaged, inside,
+                "pixel ({x}, {y}) in {damage:?}, expected {expected:?}"
+            );
+        }
+    }
 }
 
 pub fn crop(image: &RgbaImage, x: u32, y: u32, w: u32, h: u32) -> RgbaImage {
@@ -376,6 +397,8 @@ fn frames_come_only_after_a_change() {
     let events = client.wait_frame(&mut c, &frame);
     assert!(events.ready);
     assert_same(&buffer.read_rgba(), &c.frame(), "after the change");
+    // The damage since the first frame: where the green window was and is.
+    assert_damage(&events.damage, [120, 0, SIZE.0 as i32, SIZE.1 as i32]);
     frame.destroy();
 
     // A window of the test client's own, so its content can change.
