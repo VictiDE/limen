@@ -111,6 +111,15 @@ impl Limen {
     /// Offers a gesture to the window manager's gesture bindings. Returns
     /// true when a binding holds it (the gesture is not for clients).
     pub(crate) fn gesture_for_bindings(&mut self, gesture: Gesture) -> bool {
+        // While locked the window manager hears nothing of the touchpad: a
+        // gesture a binding held when the lock began goes on being withheld
+        // without events, and its `end` (cancelled) comes after the unlock.
+        if self.scene.lock.is_locked()
+            && let Some(held) = &mut self.input.gesture
+            && let Some(id) = held.binding.take()
+        {
+            self.input.gesture_cancelled_by_lock = Some(id);
+        }
         let begin = match gesture {
             Gesture::SwipeBegin { fingers } => Some((GestureKind::Swipe, fingers)),
             Gesture::PinchBegin { fingers } => Some((GestureKind::Pinch, fingers)),
@@ -195,6 +204,16 @@ impl Limen {
             self.wm_gesture_update(id, totals);
         }
         true
+    }
+
+    /// After an unlock: the end of a gesture the lock cut off.
+    pub(crate) fn gesture_after_unlock(&mut self) {
+        if self.scene.lock.is_locked() {
+            return;
+        }
+        if let Some(id) = self.input.gesture_cancelled_by_lock.take() {
+            self.wm_gesture_end(id, true, [0.0, 0.0]);
+        }
     }
 
     /// The held gesture ends: `end` with the velocity of its last moments.
