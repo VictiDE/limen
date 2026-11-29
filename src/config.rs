@@ -104,7 +104,10 @@ pub fn apply_to_options(options: &mut Options, config: &LimenConfig) {
     }
     // `[[output]] mode` is applied per output (`output::management`), not
     // here: `--drm-mode` pins every output's mode, the file only its own.
+    // The DRM backend gets the entries so that an output's first modeset
+    // already has its mode (`--drm-mode` still wins there).
     let _ = pinned.drm_mode;
+    options.drm.outputs = config.outputs.clone();
     match &mut options.clients.xwayland {
         Some(_) if !config.xwayland.enabled => {
             tracing::info!("[xwayland] enabled = false: not starting xwayland-satellite");
@@ -154,9 +157,10 @@ impl Limen {
             }
             keyboard.change_repeat_info(k.repeat_rate as i32, k.repeat_delay as i32);
         }
-        // Libinput devices.
+        // Libinput devices; the outputs that come later.
         if let crate::backend::Backend::Drm(drm) = &mut self.backend {
             drm.apply_input_settings(&config.input);
+            drm.set_output_config(&config.outputs);
         }
         // Cursor.
         self.clients
@@ -247,6 +251,10 @@ mod tests {
         apply_to_options(&mut options, &config);
         assert!(options.software_gpu);
         assert_eq!(options.drm.mode, None, "the file's mode is per output");
+        assert_eq!(
+            options.drm.outputs, config.outputs,
+            "the DRM backend starts each output with its entry's mode"
+        );
         assert_eq!(options.clients.xwayland.unwrap().command, "/opt/satellite");
         assert_eq!(options.clients.cursor_theme.as_deref(), Some("Adwaita"));
         assert_eq!(options.clients.cursor_size, Some(32));
