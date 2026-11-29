@@ -262,7 +262,7 @@ impl Limen {
             .input
             .keyboard_focus
             .clone()
-            .filter(|s| smithay::reexports::wayland_server::Resource::is_alive(s));
+            .filter(smithay::reexports::wayland_server::Resource::is_alive);
         if keyboard.current_focus() != wanted {
             let serial = smithay::utils::SERIAL_COUNTER.next_serial();
             keyboard.set_focus(self, wanted, serial);
