@@ -1,12 +1,12 @@
 //! Backends: where frames go, and when an output is due a new one.
 //!
-//! Only the headless backend exists. The DRM backend will own the session
-//! (libseat), the KMS device and its connectors; it will create the GPU device
-//! on the render node that matches the KMS device (instead of
-//! `GpuDevice::new_headless`), allocate scan-out images that wgpu renders into,
-//! and call [`Limen::output_due`](crate::Limen::output_due) from page-flip
-//! events instead of a timer.
+//! Only the headless backend runs yet. The DRM backend (`drm/`) will own the
+//! session (libseat), the KMS device and its connectors; it will create the
+//! GPU device that drives the KMS device, allocate scan-out images that wgpu
+//! renders into, and call [`Limen::output_due`](crate::Limen::output_due)
+//! from page-flip events instead of a timer.
 
+pub mod drm;
 pub mod headless;
 
 use std::{fmt, str::FromStr};
