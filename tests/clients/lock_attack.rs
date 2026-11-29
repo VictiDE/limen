@@ -655,3 +655,27 @@ fn a_sandboxed_client_cannot_inhibit_shortcuts() {
     app.roundtrip(&mut c).unwrap();
     assert!(!app.state.has("inhibitor-active"), "{:?}", app.state.log);
 }
+
+/// A virtual keyboard's keymap of size 0, or larger than its file,
+/// is a protocol error for that client; limen goes on.
+#[test]
+fn a_virtual_keyboard_keymap_larger_than_its_file_is_refused() {
+    use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1;
+    let mut c = start("attack-keymap");
+    for size in [0u32, 1 << 16] {
+        let mut typist = TestClient::connect(&mut c);
+        let seat: WlSeat = typist.bind(9);
+        let manager: ZwpVirtualKeyboardManagerV1 = typist.bind(1);
+        let keyboard = manager.create_virtual_keyboard(&seat, &typist.qh, ());
+        let fd = rustix::fs::memfd_create("short", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+        rustix::fs::ftruncate(&fd, 16).unwrap();
+        keyboard.keymap(1, std::os::fd::AsFd::as_fd(&fd), size);
+        keyboard.key(1, 30, 1);
+        assert!(
+            typist.roundtrip(&mut c).is_err(),
+            "a keymap of {size} bytes in a 16-byte file was taken"
+        );
+    }
+    let mut other = TestClient::connect(&mut c);
+    other.window(&mut c, "still-served", 0x00ff00);
+}
