@@ -1,8 +1,21 @@
 //! The wgpu instance, adapter and device.
 //!
+//! The device is opened through wgpu-hal (`open_with_callback`) so that limen
+//! can enable Vulkan extensions wgpu does not ask for itself:
+//! `VK_EXT_queue_family_foreign`, for handing client dmabufs back and forth
+//! between the client's driver and ours (see `render::dmabuf`), and
+//! `VK_KHR_external_semaphore_fd`, for the sync files the DRM backend hands
+//! KMS (see `backend::drm::sync`). The DRM nodes
+//! of the device come from `VK_EXT_physical_device_drm`; a device without
+//! them (lavapipe) cannot take part in dmabuf sharing.
+//!
 //! Device-loss recovery is not handled yet: a lost device is logged.
 
+use std::ffi::CStr;
+
 use anyhow::Context;
+use ash::vk;
+use wgpu::hal::{api::Vulkan, vulkan as hal_vk};
 
 #[derive(Debug)]
 pub struct GpuDevice {
@@ -11,7 +24,48 @@ pub struct GpuDevice {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub info: wgpu::AdapterInfo,
+    /// The DRM device nodes of the GPU, if the driver names them.
+    pub drm: Option<DrmNodes>,
+    /// `VK_EXT_queue_family_foreign` is enabled: ownership of external
+    /// images moves to and from `VK_QUEUE_FAMILY_FOREIGN_EXT`; otherwise
+    /// `VK_QUEUE_FAMILY_EXTERNAL` is used.
+    pub foreign_queue_family: bool,
 }
+
+/// `major:minor` numbers of a GPU's DRM nodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrmNodes {
+    pub primary: Option<(u32, u32)>,
+    pub render: Option<(u32, u32)>,
+}
+
+impl DrmNodes {
+    /// Whether `dev` (an `st_rdev`) is one of these nodes.
+    pub fn contains(&self, dev: libc::dev_t) -> bool {
+        let ids = (libc::major(dev) as u32, libc::minor(dev) as u32);
+        self.primary == Some(ids) || self.render == Some(ids)
+    }
+
+    /// The render node, as a device number (`dev_t`).
+    pub fn render_dev(&self) -> Option<libc::dev_t> {
+        self.render
+            .map(|(major, minor)| libc::makedev(major, minor))
+    }
+
+    /// The render node's path in `/dev/dri`.
+    pub fn render_path(&self) -> Option<std::path::PathBuf> {
+        // Render nodes are /dev/dri/renderD<minor>; the minor number is the
+        // name, by the kernel's convention.
+        self.render
+            .map(|(_, minor)| format!("/dev/dri/renderD{minor}").into())
+    }
+}
+
+/// Extensions limen enables when the device supports them.
+const OPTIONAL_EXTENSIONS: &[&CStr] = &[
+    ash::ext::queue_family_foreign::NAME,
+    ash::khr::external_semaphore_fd::NAME,
+];
 
 impl GpuDevice {
     /// Creates a device without any surface. `software` asks for a CPU
@@ -35,6 +89,12 @@ impl GpuDevice {
                 "no Vulkan adapter found"
             }
         })?;
+        Self::from_adapter(instance, adapter)
+    }
+
+    /// Opens a device on `adapter` (the DRM backend picks the adapter that
+    /// drives its card).
+    pub fn from_adapter(instance: wgpu::Instance, adapter: wgpu::Adapter) -> anyhow::Result<Self> {
         let info = adapter.get_info();
         tracing::info!(
             adapter = %info.name,
@@ -44,13 +104,14 @@ impl GpuDevice {
             "using GPU"
         );
 
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        let descriptor = wgpu::DeviceDescriptor {
             label: Some("limen"),
-            required_features: wgpu::Features::empty(),
+            // dmabuf import (`texture_from_dmabuf_fd`), where the driver has it.
+            required_features: adapter.features() & wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF,
             required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
             ..Default::default()
-        }))
-        .context("creating the GPU device")?;
+        };
+        let (device, queue, extras) = open_device(&adapter, &descriptor)?;
 
         device.on_uncaptured_error(std::sync::Arc::new(|error| {
             tracing::error!("GPU error: {error}");
@@ -58,6 +119,7 @@ impl GpuDevice {
         device.set_device_lost_callback(|reason, message| {
             tracing::error!(?reason, "GPU device lost: {message}");
         });
+        tracing::info!(drm = ?extras.drm, foreign_queue_family = extras.foreign, "GPU device opened");
 
         Ok(Self {
             instance,
@@ -65,6 +127,111 @@ impl GpuDevice {
             device,
             queue,
             info,
+            drm: extras.drm,
+            foreign_queue_family: extras.foreign,
         })
     }
+
+    /// The wgpu-hal Vulkan device, for calls wgpu does not make.
+    ///
+    /// # Safety
+    ///
+    /// The caller must not destroy anything wgpu owns through it, and must
+    /// keep Vulkan's external synchronisation rules (limen calls Vulkan from
+    /// one thread only).
+    pub unsafe fn hal_device(&self) -> impl std::ops::Deref<Target = hal_vk::Device> + '_ {
+        // SAFETY: the device was created on the Vulkan backend (the only
+        // backend limen enables), so the downcast succeeds; the caller keeps
+        // the rules above.
+        unsafe { self.device.as_hal::<Vulkan>() }.expect("the device runs on Vulkan")
+    }
+}
+
+struct DeviceExtras {
+    drm: Option<DrmNodes>,
+    foreign: bool,
+}
+
+/// Opens the device through wgpu-hal with the optional extensions added.
+fn open_device(
+    adapter: &wgpu::Adapter,
+    descriptor: &wgpu::DeviceDescriptor<'_>,
+) -> anyhow::Result<(wgpu::Device, wgpu::Queue, DeviceExtras)> {
+    // SAFETY: the adapter is a Vulkan adapter (only that backend is
+    // enabled); nothing is destroyed through the hal handle.
+    let hal_adapter =
+        unsafe { adapter.as_hal::<Vulkan>() }.context("the adapter is not a Vulkan adapter")?;
+    let capabilities = hal_adapter.physical_device_capabilities();
+    let extra: Vec<&'static CStr> = OPTIONAL_EXTENSIONS
+        .iter()
+        .copied()
+        .filter(|name| capabilities.supports_extension(name))
+        .collect();
+    let foreign = extra.contains(&ash::ext::queue_family_foreign::NAME);
+    let drm = if capabilities.supports_extension(ash::ext::physical_device_drm::NAME) {
+        drm_nodes(&hal_adapter)
+    } else {
+        None
+    };
+
+    let callback = {
+        let extra = extra.clone();
+        Box::new(move |args: hal_vk::CreateDeviceCallbackArgs<'_, '_, '_>| {
+            for name in extra {
+                if !args.extensions.contains(&name) {
+                    args.extensions.push(name);
+                }
+            }
+        })
+    };
+    // SAFETY: the callback only adds extensions the physical device
+    // supports; the features and limits are the ones `descriptor` asks for.
+    let open = unsafe {
+        hal_adapter.open_with_callback(
+            descriptor.required_features,
+            &descriptor.required_limits,
+            &descriptor.memory_hints,
+            Some(callback),
+        )
+    }
+    .map_err(|e| anyhow::anyhow!("opening the Vulkan device: {e}"))?;
+    drop(hal_adapter);
+    // SAFETY: `open` was created from this adapter's hal adapter with the
+    // features `descriptor` asks for.
+    let (device, queue) = unsafe { adapter.create_device_from_hal(open, descriptor) }
+        .context("creating the GPU device")?;
+    Ok((device, queue, DeviceExtras { drm, foreign }))
+}
+
+/// The DRM nodes of an adapter, if its driver names them.
+pub fn adapter_drm_nodes(adapter: &wgpu::Adapter) -> Option<DrmNodes> {
+    // SAFETY: only queries are made through the hal adapter.
+    let hal_adapter = unsafe { adapter.as_hal::<Vulkan>() }?;
+    if !hal_adapter
+        .physical_device_capabilities()
+        .supports_extension(ash::ext::physical_device_drm::NAME)
+    {
+        return None;
+    }
+    drm_nodes(&hal_adapter)
+}
+
+/// Reads `VkPhysicalDeviceDrmPropertiesEXT`.
+fn drm_nodes(adapter: &hal_vk::Adapter) -> Option<DrmNodes> {
+    let instance = adapter.shared_instance().raw_instance();
+    let mut drm = vk::PhysicalDeviceDrmPropertiesEXT::default();
+    let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut drm);
+    // SAFETY: the physical device belongs to this instance and supports
+    // VK_EXT_physical_device_drm, so the structure may be chained.
+    unsafe {
+        instance.get_physical_device_properties2(adapter.raw_physical_device(), &mut properties)
+    };
+    let node = |has: vk::Bool32, major: i64, minor: i64| {
+        (has == vk::TRUE).then_some((major as u32, minor as u32))
+    };
+    let nodes = DrmNodes {
+        primary: node(drm.has_primary, drm.primary_major, drm.primary_minor),
+        render: node(drm.has_render, drm.render_major, drm.render_minor),
+    };
+    (nodes.primary.is_some() || nodes.render.is_some()).then_some(nodes)
 }

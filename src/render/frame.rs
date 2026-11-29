@@ -9,6 +9,7 @@ use super::{
     RenderTarget, Renderer, WORKING_FORMAT,
     color::LinearRgba,
     damage::{Damage, DamageTracker, DrawnSurface, FrameDescription},
+    dmabuf::{DmabufTexture, Ownership},
     import::{ImportedFrom, Importer, SurfaceTextureSlot},
     passes::{
         compose::{Quad, QuadClip},
@@ -54,6 +55,8 @@ struct Prepared {
     opaque: bool,
     uv: [f32; 4],
     drawn: DrawnSurface,
+    /// The client dmabuf it samples, which needs ownership barriers.
+    dmabuf: Option<std::sync::Arc<DmabufTexture>>,
 }
 
 /// Renders `surfaces` (back to front) over `background` into `target`,
@@ -62,7 +65,7 @@ pub fn render_frame(
     renderer: &mut Renderer,
     state: &mut OutputRenderState,
     target: RenderTarget<'_>,
-    scale: i32,
+    scale: f64,
     background: LinearRgba,
     surfaces: &[SceneSurface],
 ) -> FrameOutcome {
@@ -70,6 +73,8 @@ pub fn render_frame(
         gpu: &renderer.gpu,
         layout: &renderer.compose.texture_layout,
         sampler: &renderer.compose.sampler,
+        dmabuf: renderer.dmabuf.as_ref(),
+        retirement: &renderer.retirement,
     };
     let high_contrast = renderer.material.high_contrast;
     let prepared: Vec<Prepared> = surfaces
@@ -130,8 +135,28 @@ pub fn render_frame(
         &working.present_input,
         target.view,
         target.format,
+        target.encoding,
     );
-    renderer.gpu.queue.submit([encoder.finish()]);
+
+    // Client dmabufs come from the client's driver before the frame and go
+    // back after it, in the same submission (see `render::dmabuf`).
+    let mut dmabufs: Vec<&DmabufTexture> = Vec::new();
+    for texture in prepared.iter().filter_map(|p| p.dmabuf.as_deref()) {
+        if !dmabufs.iter().any(|t| std::ptr::eq(*t, texture)) {
+            dmabufs.push(texture);
+        }
+    }
+    let mut buffers = Vec::with_capacity(3);
+    let barriers = renderer.dmabuf.as_ref().filter(|_| !dmabufs.is_empty());
+    if let Some(importer) = barriers {
+        buffers.push(importer.encode_barriers(&renderer.gpu.device, &dmabufs, Ownership::Acquire));
+    }
+    buffers.push(encoder.finish());
+    if let Some(importer) = barriers {
+        buffers.push(importer.encode_barriers(&renderer.gpu.device, &dmabufs, Ownership::Release));
+    }
+    renderer.gpu.queue.submit(buffers);
+    renderer.retirement.frame_submitted(&renderer.gpu.queue);
     FrameOutcome::Rendered
 }
 
@@ -171,7 +196,7 @@ fn create_working_image(renderer: &Renderer, size: (u32, u32)) -> WorkingImage {
 fn prepare_surface(
     importer: &Importer<'_>,
     surface: &SceneSurface,
-    scale: i32,
+    scale: f64,
     high_contrast: bool,
 ) -> Option<Prepared> {
     with_states(&surface.surface, |states| {
@@ -208,7 +233,6 @@ fn prepare_surface(
         let texture = slot.as_ref()?;
 
         // Logical to physical pixels of the output.
-        let scale = f64::from(scale);
         let physical = |v: f64| (v * scale) as f32;
         let dst = surface.dst.map(physical);
         let clip = surface.clip.map(|c| QuadClip {
@@ -216,15 +240,21 @@ fn prepare_surface(
             radii: c.radii.map(physical),
         });
         let (bw, bh) = (f64::from(buffer_size.w), f64::from(buffer_size.h));
-        let uv = [
+        let mut uv = [
             (view.src.loc.x / bw) as f32,
             (view.src.loc.y / bh) as f32,
             (view.src.size.w / bw) as f32,
             (view.src.size.h / bh) as f32,
         ];
+        if texture.y_inverted {
+            // Rows are stored bottom to top: walk v the other way.
+            uv[1] = 1.0 - uv[1];
+            uv[3] = -uv[3];
+        }
         Some(Prepared {
             bind_group: texture.bind_group.clone(),
             opaque: texture.opaque,
+            dmabuf: texture.dmabuf().cloned(),
             uv,
             drawn: DrawnSurface {
                 contents: texture.source.clone(),
