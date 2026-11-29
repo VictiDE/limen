@@ -34,9 +34,10 @@
 //! Ownership: the texture is created in wgpu's `RESOURCE` state (shader
 //! read), so wgpu never adds a barrier for it. Around every frame that
 //! samples it, limen records its own barriers ([`DmabufImporter::encode_barriers`]):
-//! acquire from `VK_QUEUE_FAMILY_FOREIGN_EXT` (layout `GENERAL`, or
-//! `UNDEFINED` the first time) to `SHADER_READ_ONLY_OPTIMAL` before the
-//! frame, release back to the foreign queue family in `GENERAL` after it.
+//! acquire from `VK_QUEUE_FAMILY_FOREIGN_EXT` (layout `GENERAL`, also the
+//! first time: a transition from `UNDEFINED` may discard the client's
+//! pixels) to `SHADER_READ_ONLY_OPTIMAL` before the frame, release back to
+//! the foreign queue family in `GENERAL` after it.
 //! Between frames the client's driver owns the image.
 
 use std::{
@@ -344,7 +345,8 @@ pub struct DmabufTexture {
     pub modifier: u64,
     /// The image wgpu owns, for the ownership barriers.
     image: vk::Image,
-    /// Acquired at least once: before that the layout is `UNDEFINED`.
+    /// An acquire barrier has been recorded for it (the frame's first
+    /// acquires are forgotten again when the frame fails).
     acquired: AtomicBool,
 }
 
@@ -356,7 +358,7 @@ impl DmabufTexture {
 
     /// The submission that held its first acquire was rejected (the frame
     /// failed, `render::errors`): the barrier never ran, so the next
-    /// acquire is again the first, from `UNDEFINED`.
+    /// acquire is again the first.
     pub(crate) fn forget_acquire(&self) {
         self.acquired.store(false, Ordering::Relaxed);
     }
@@ -722,15 +724,16 @@ impl DmabufImporter {
                     });
                 match direction {
                     Ownership::Acquire => {
-                        let first = !texture.acquired.swap(true, Ordering::Relaxed);
+                        // `GENERAL` every time, also the first:
+                        // what the producer's release to the foreign
+                        // queue family leaves, as limen's own release does.
+                        // A transition from `UNDEFINED` may discard the
+                        // contents, which here are the client's frame.
+                        texture.acquired.store(true, Ordering::Relaxed);
                         barrier
                             .src_queue_family_index(self.foreign_queue_family)
                             .dst_queue_family_index(self.queue_family)
-                            .old_layout(if first {
-                                vk::ImageLayout::UNDEFINED
-                            } else {
-                                vk::ImageLayout::GENERAL
-                            })
+                            .old_layout(vk::ImageLayout::GENERAL)
                             .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
                             .src_access_mask(vk::AccessFlags::empty())
                             .dst_access_mask(vk::AccessFlags::SHADER_READ)
