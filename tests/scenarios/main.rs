@@ -6,6 +6,7 @@ mod cli;
 mod gestures;
 mod harness;
 mod kiosk;
+mod launcher;
 mod outputs;
 mod reference;
 mod scanout;

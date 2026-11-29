@@ -394,6 +394,38 @@ impl Compositor {
         self.launcher.is_some()
     }
 
+    /// The launcher's end of the launcher channel.
+    #[allow(dead_code)]
+    pub fn launcher_channel(&self) -> &std::os::unix::net::UnixStream {
+        self.launcher
+            .as_ref()
+            .expect("started without a launcher channel")
+    }
+
+    /// The replies the compositor sent on the launcher channel since the
+    /// last call (`protocol::launcher`), after a turn of its loop.
+    #[allow(dead_code)]
+    pub fn launcher_replies(&mut self) -> Vec<u8> {
+        self.dispatch(Duration::ZERO);
+        let channel = self.launcher_channel();
+        let mut replies = Vec::new();
+        let mut buffer = [0u8; 256];
+        loop {
+            match rustix::net::recv(channel, &mut buffer, rustix::net::RecvFlags::DONTWAIT) {
+                Ok((0, _)) => break,
+                Ok((n, _)) => replies.extend_from_slice(&buffer[..n]),
+                Err(_) => break,
+            }
+        }
+        replies
+    }
+
+    /// The launcher goes away: its end of the channel closes.
+    #[allow(dead_code)]
+    pub fn close_launcher(&mut self) {
+        self.launcher = None;
+    }
+
     /// Starts `stub-client` with `args`; returns its index for [`Self::client`].
     pub fn spawn_client(&mut self, args: &[&str]) -> usize {
         let mut command = Command::new(env!("CARGO_BIN_EXE_stub-client"));
