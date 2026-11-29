@@ -40,7 +40,9 @@ use smithay::{
 };
 
 use crate::{
-    backend::{Backend, BackendKind, DrmBackend, DrmOptions, HeadlessBackend},
+    backend::{
+        Backend, BackendKind, DrmBackend, DrmOptions, HeadlessBackend, NestedBackend, NestedOptions,
+    },
     input::InputState,
     motion::{Motion, property},
     protocol::{
@@ -71,7 +73,8 @@ pub struct Options {
     pub socket: Option<String>,
     /// Where sockets go; `None` means `$XDG_RUNTIME_DIR`.
     pub runtime_dir: Option<PathBuf>,
-    /// Size of the headless output in pixels.
+    /// Size of the headless output in pixels; the nested window's size
+    /// when the host leaves it to limen.
     pub size: (u32, u32),
     /// Refresh rate of the headless output in millihertz.
     pub refresh_mhz: u32,
@@ -96,6 +99,8 @@ pub struct Options {
     pub high_contrast: bool,
     /// Settings of the DRM backend.
     pub drm: DrmOptions,
+    /// Settings of the nested backend.
+    pub nested: NestedOptions,
     /// Offer `zwp_linux_dmabuf_v1` where the GPU can import dmabufs.
     pub dmabuf: bool,
     /// Offer `wp_linux_drm_syncobj_manager_v1` (explicit sync) with dmabufs.
@@ -119,6 +124,7 @@ impl Default for Options {
             record_frames: false,
             high_contrast: false,
             drm: DrmOptions::default(),
+            nested: NestedOptions::default(),
             dmabuf: true,
             explicit_sync: true,
         }
@@ -263,8 +269,15 @@ impl Limen {
                 let (gpu, backend) = DrmBackend::new(&dh, &loop_handle, options.drm.clone())?;
                 (gpu, Backend::Drm(backend))
             }
-            kind @ BackendKind::Nested => {
-                anyhow::bail!("the {kind} backend is not implemented yet")
+            BackendKind::Nested => {
+                let (gpu, backend) = NestedBackend::new(
+                    &dh,
+                    &loop_handle,
+                    options.nested.clone(),
+                    options.size,
+                    options.software_gpu,
+                )?;
+                (gpu, Backend::Nested(backend))
             }
         };
         let mut renderer = Renderer::new(gpu, options.dmabuf);
@@ -518,7 +531,7 @@ impl Limen {
         let moving = self.scene.advance(motion_time);
         self.evaluated_generation = self.generation;
         let output = self.backend.output().clone();
-        let scale = output.current_scale().integer_scale();
+        let scale = output.current_scale().fractional_scale();
         let surfaces = self.scene.visible_surfaces();
         let locked = self.scene.lock.is_locked();
         let background = if locked {
@@ -661,7 +674,12 @@ fn socket_display_name(option: &Option<String>, path: &Path) -> String {
 fn output_area(output: &smithay::output::Output) -> Rectangle<i32, Logical> {
     let size = output
         .current_mode()
-        .map(|m| m.size.to_logical(output.current_scale().integer_scale()))
+        .map(|m| {
+            m.size
+                .to_f64()
+                .to_logical(output.current_scale().fractional_scale())
+                .to_i32_round()
+        })
         .unwrap_or_default();
     Rectangle::new(output.current_location(), size)
 }

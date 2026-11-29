@@ -20,7 +20,7 @@ Milestone 1: the window-manager protocol, motion, layer-shell and materials, hea
 - Materials: `limen_materials_v1` and `ext-background-effect-v1`, on any surface: windows and their subsurfaces and popups, decorations, shell surfaces, layer surfaces. Glass is drawn under its surface in the same frame: blur at each region's own Gaussian σ (a half-octave ladder built once per capture), refraction through a rounded bevel, frost, tint, rim light, rounded corners; glass on glass. Glass follows its node: position, box fitting, scale, opacity, clip, show and hide, stacking; region changes are held with the buffer they were committed with. High contrast (`--high-contrast`, or `Limen::set_high_contrast` live) draws opaque fills. See [docs/architecture.md](docs/architecture.md#materials).
 - DRM backend (`--backend drm`): a session on a VT through libseat, one monitor with atomic KMS, scan-out images allocated with Vulkan (GBM as fallback) and drawn by the normal pipeline, `IN_FENCE_FD` sync files, page-flip timing, VT switches (Ctrl+Alt+Fn), hotplug, libinput keyboard, pointer and touchpad, a software cursor. Its GPU side is proven on the RTX 4060 without a display; the first run on the display is still to be done. `--drm-probe` reports what it would do without taking the screen. See [docs/drm.md](docs/drm.md).
 - Session lock (`ext-session-lock-v1`): while locked only lock surfaces are drawn, on black, in every frame; `locked` once such a frame is on screen; input only to the lock; only the lock that holds the session can unlock; the session stays locked and black if the lock client dies, and a new one can take over; the window manager hears `session_locked`/`session_unlocked`. `ext-idle-notify-v1` and idle inhibitors. See [docs/architecture.md](docs/architecture.md#the-session-lock); the lock program is `victi-lock` in `victi-shell/lock`.
-- Not yet: the nested backend.
+- Nested backend (`--backend nested`, the default inside a Wayland session): limen as one window in another Wayland compositor. Frames through Vulkan's Wayland WSI (`wl_shm` as the fallback), paced by the host's frame callbacks; the window's size and fractional scale are the output's mode and scale; the host's keyboard (with its keymap) and pointer go into limen's input path; Ctrl+Alt+G grabs the host's input (shortcuts inhibited, pointer confined) so Super bindings reach limen. Tested inside limen, KWin and niri, on lavapipe and the RTX 4060. See [docs/nested.md](docs/nested.md).
 
 ## Running
 
@@ -49,7 +49,16 @@ Every buffer from the GPU instead of wl_shm (a dmabuf allocated and filled with 
 WAYLAND_DISPLAY=limen-0 stub-client --window red=ff0000 --dmabuf [--dmabuf-format AB24]
 ```
 
-`--no-dmabuf` and `--no-explicit-sync` leave the dmabuf and syncobj globals out. `--backend nested` exits with "not implemented yet".
+`--no-dmabuf` and `--no-explicit-sync` leave the dmabuf and syncobj globals out.
+
+As a window on your desktop, inside any Wayland session (see [docs/nested.md](docs/nested.md#try-it-on-your-desktop); Ctrl+Alt+G grabs and releases the keyboard and pointer, closing the window stops limen):
+
+```
+limen --backend nested --socket limen-nested --fallback-placement
+WAYLAND_DISPLAY=limen-nested stub-client --window red=ff0000 --window blue=0000ff
+```
+
+Without `--backend`, limen runs nested when `WAYLAND_DISPLAY` is set and on DRM otherwise; tests and the session launcher always name the backend.
 
 On a real console (a VT login, not ssh, not inside another compositor), see [docs/drm.md](docs/drm.md) first:
 

@@ -350,6 +350,7 @@ impl Limen {
             "time_ms": self.backend.now().as_secs_f64() * 1000.0,
             "settled": self.is_settled(),
             "frames": self.stats.rendered,
+            "backend": self.backend.describe(),
             "output": {
                 "name": output.name(),
                 "rect": rect_json(self.scene.output_area),
