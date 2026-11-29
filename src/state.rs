@@ -665,18 +665,51 @@ impl Limen {
 
         let capture_policy = self.capture_policy();
         let capture_windows = self.capture_windows_for(output);
+        // Direct scan-out (DRM, `--drm-direct-scanout`): a full-screen
+        // client buffer on the primary plane, nothing composed.
+        let mut direct = false;
+        if let Backend::Drm(b) = &self.backend
+            && b.direct_scanout_enabled()
+            && !locked
+            && !self.renderer.verify_damage
+            && !self.capture_counts().outputs.contains_key(&output.name())
+            && let Some((formats, size)) = b.primary_plane_formats(output)
+        {
+            let quads =
+                crate::render::frame::scanout_quads(&self.renderer, &surfaces, &cursors, view);
+            let shapes: Vec<_> = quads.iter().map(|(q, _)| q.clone()).collect();
+            let turned = view.transform != smithay::utils::Transform::Normal;
+            if let Ok(d) = crate::backend::drm::planes::direct_scanout(
+                &shapes, size, turned, false, false, &formats,
+            ) && let Some((dmabuf, buffer)) = quads[d.quad].1.clone()
+                && let Backend::Drm(b) = &mut self.backend
+            {
+                match b.present_direct(output, &dmabuf, d.fourcc, buffer, feedback) {
+                    Ok(()) => {
+                        direct = true;
+                        feedback = OutputPresentationFeedback::new(output);
+                    }
+                    Err(f) => feedback = f,
+                }
+            }
+        }
         let Some((target, render_state)) = self.backend.frame_parts(output) else {
             return;
         };
-        let outcome = render_frame_with_cursor(
-            &mut self.renderer,
-            render_state,
-            target,
-            view,
-            background,
-            &surfaces,
-            &cursors,
-        );
+        let outcome = if direct {
+            // Nothing composed: captures and the rest see no new frame.
+            FrameOutcome::Unchanged
+        } else {
+            render_frame_with_cursor(
+                &mut self.renderer,
+                render_state,
+                target,
+                view,
+                background,
+                &surfaces,
+                &cursors,
+            )
+        };
         // Captures that are due, while this frame's working image is current.
         crate::capture::frame_rendered(
             &mut self.capture,
@@ -720,6 +753,11 @@ impl Limen {
                 self.backend
                     .frame_submitted(output, feedback, frame_time, refresh);
                 self.lock_record_frame(output, locked);
+            }
+            FrameOutcome::Unchanged if direct => {
+                // Shown on the primary plane; its feedback went with it.
+                self.stats.rendered += 1;
+                feedback.discarded();
             }
             FrameOutcome::Unchanged => {
                 self.stats.unchanged += 1;

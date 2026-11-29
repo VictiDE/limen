@@ -572,6 +572,98 @@ fn check_against_full_repaint(
     );
 }
 
+/// The client buffer a quad shows, for direct scan-out: its dmabuf and the
+/// buffer to hold while it is on the screen.
+pub type ScanoutBuffer = (
+    smithay::backend::allocator::dmabuf::Dmabuf,
+    smithay::backend::renderer::utils::Buffer,
+);
+
+/// The frame's quads as direct scan-out sees them (`backend::drm::planes`),
+/// in the frame's pixels, with the client dmabuf of each that shows one.
+pub fn scanout_quads(
+    renderer: &Renderer,
+    surfaces: &[SceneSurface],
+    cursors: &[crate::cursor::CursorDraw],
+    view: FrameView,
+) -> Vec<(
+    crate::backend::drm::planes::ScanoutQuad,
+    Option<ScanoutBuffer>,
+)> {
+    use crate::backend::drm::planes::ScanoutQuad;
+    use smithay::backend::allocator::Buffer as _;
+    let importer = Importer {
+        gpu: &renderer.gpu,
+        layout: &renderer.compose.texture_layout,
+        sampler: &renderer.compose.sampler,
+        dmabuf: renderer.dmabuf.as_ref(),
+        retirement: &renderer.retirement,
+        uploaded: &renderer.uploaded,
+        scratch: &renderer.upload_scratch,
+    };
+    let offset = [f64::from(view.pad[0]), f64::from(view.pad[1])];
+    let local = |dst: [f32; 4]| {
+        [
+            dst[0] - view.pad[0] as f32,
+            dst[1] - view.pad[1] as f32,
+            dst[2],
+            dst[3],
+        ]
+    };
+    let mut out = Vec::with_capacity(surfaces.len() + cursors.len());
+    for surface in surfaces {
+        let key = SurfaceKey::Surface(surface.surface.id(), 0);
+        let Some(p) = prepare_surface(&importer, surface, key, None, &view, offset, false) else {
+            continue;
+        };
+        let buffer = with_states(&surface.surface, |states| {
+            let state = states.data_map.get::<RendererSurfaceStateUserData>()?;
+            let state = state.lock().unwrap();
+            let buffer = state.buffer()?.clone();
+            let dmabuf = smithay::wayland::dmabuf::get_dmabuf(&buffer).ok()?.clone();
+            Some((dmabuf, buffer))
+        });
+        let d = p.drawn;
+        let covered = p.cover.iter().any(|c| c.contains(&Rect::around(d.dst)));
+        out.push((
+            ScanoutQuad {
+                dst: local(d.dst),
+                cursor: false,
+                dmabuf: buffer.as_ref().map(|(b, _)| {
+                    let size = b.size();
+                    (
+                        b.format().code as u32,
+                        u64::from(b.format().modifier),
+                        (size.w as u32, size.h as u32),
+                    )
+                }),
+                opaque: d.opaque || covered,
+                opacity: d.opacity,
+                clipped: d.clip.is_some(),
+                glass: !d.glass.is_empty(),
+                plain: d.uv == UvMap::rect([0.0, 0.0, 1.0, 1.0]),
+            },
+            buffer,
+        ));
+    }
+    for cursor in cursors {
+        out.push((
+            ScanoutQuad {
+                dst: local(working_rect(cursor.dst, &view, offset)),
+                cursor: true,
+                dmabuf: None,
+                opaque: false,
+                opacity: 1.0,
+                clipped: false,
+                glass: false,
+                plain: false,
+            },
+            None,
+        ));
+    }
+    out
+}
+
 fn create_working_image(
     renderer: &Renderer,
     size: (u32, u32),

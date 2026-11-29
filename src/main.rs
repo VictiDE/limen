@@ -63,6 +63,8 @@ DRM backend (see docs/drm.md):
   --drm-vrr             variable refresh rate where the monitor supports it
   --drm-draw-at-once    draw each frame as soon as it is asked for, not as late
                         before the vblank as the measured frame time allows
+  --drm-direct-scanout  show an opaque full-screen client buffer on the primary plane
+                        without composing (off until proven on a display)
   --no-tap              no tap to click on touchpads
   --natural-scroll      natural scrolling
 
@@ -155,6 +157,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
             "--drm-no-fence" => options.drm.no_fence = true,
             "--drm-vrr" => options.drm.vrr = true,
             "--drm-draw-at-once" => options.drm.draw_at_once = true,
+            "--drm-direct-scanout" => options.drm.direct_scanout = true,
             "--no-tap" => {
                 options.drm.input.tap = false;
                 options.drm.input.pin_tap = true;
