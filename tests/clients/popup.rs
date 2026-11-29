@@ -395,6 +395,158 @@ fn layer_input_regions_let_clicks_through() {
     );
 }
 
+/// An overlay layer surface with exclusive keyboard interactivity (the
+/// session menu) of another client, mapped at a centred 400x300; returns
+/// its surface.
+fn exclusive_menu(client: &mut TestClient, c: &mut Compositor) -> WlSurface {
+    use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::KeyboardInteractivity;
+    let shell: ZwlrLayerShellV1 = client.bind(4);
+    let surface = client.surface();
+    let layer = shell.get_layer_surface(
+        &surface,
+        None,
+        Layer::Overlay,
+        "session-menu".into(),
+        &client.qh,
+        (),
+    );
+    layer.set_size(400, 300);
+    layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+    surface.commit();
+    let key = format!("layer-configure {}", pid(&layer));
+    client.pump_until(c, "the menu's configure", |s, _| {
+        s.values.contains_key(&key)
+    });
+    let serial: u32 = client.state.values[&key].parse().unwrap();
+    layer.ack_configure(serial);
+    let buffer = client.solid(400, 300, 0x40a040);
+    surface.attach(Some(&buffer), 0, 0);
+    surface.commit();
+    client.roundtrip(c).unwrap();
+    c.settle();
+    // The layer object lives as long as the client.
+    std::mem::forget(layer);
+    surface
+}
+
+/// The real keyboard focus in limen's debug state: (the surface `focused`
+/// is true for, whether a popup has the keyboard, whether it is grabbed).
+fn debug_focus(c: &Compositor) -> (Vec<String>, bool, bool) {
+    let state = c.state.debug_state();
+    let mut focused = Vec::new();
+    for (list, name) in [("windows", "app_id"), ("layers", "namespace")] {
+        for item in state[list].as_array().into_iter().flatten() {
+            if item["focused"] == true {
+                focused.push(item[name].as_str().unwrap_or("?").to_string());
+            }
+        }
+    }
+    (
+        focused,
+        state["keyboard"]["popup"] == true,
+        state["keyboard"]["grabbed"] == true,
+    )
+}
+
+/// A popup grab of another client (the bar's
+/// tooltip, opened under the pointer that had clicked the bar) took the
+/// keyboard from the session menu, an overlay layer surface with exclusive
+/// keyboard interactivity: keys went to the bar while the debug state said
+/// the menu had them. Now a grab made while such a layer surface is mapped
+/// is refused (`popup_done`), one made before it maps loses the keyboard
+/// to it, and the debug state reports where keys really go.
+#[test]
+fn a_popup_grab_does_not_take_the_keyboard_from_an_exclusive_layer() {
+    const KEY_A: u32 = 30;
+    let mut c = Compositor::start_fallback("popup-exclusive-layer");
+    let mut bar = TestClient::connect(&mut c);
+    let (seat, _pointer, _keyboard) = bar.seat();
+    let window = bar.window(&mut c, "bar", 0x303030);
+    let g = c.window_geometry("bar");
+    let mut menu_client = TestClient::connect(&mut c);
+    let (_menu_seat, _menu_pointer, _menu_keyboard) = menu_client.seat();
+    let open_grabbing_popup = |bar: &mut TestClient, c: &mut Compositor| {
+        // Pressed at a corner of the window the menu does not cover.
+        c.state
+            .pointer_to(f64::from(g.loc.x + 5), f64::from(g.loc.y + 5));
+        c.state.button(BTN_LEFT, true);
+        bar.roundtrip(c).unwrap();
+        let serial = bar.state.input_serial;
+        let positioner = bar.positioner((100, 40), (5, 5, 1, 1));
+        let popup = bar.popup(c, Some(&window.xdg), &positioner, 0xff0000, |p| {
+            p.grab(&seat, serial)
+        });
+        c.state.button(BTN_LEFT, false);
+        bar.roundtrip(c).unwrap();
+        popup
+    };
+    let keys_to = |client: &TestClient| client.state.with_prefix(&format!("key {KEY_A} ")).len();
+
+    // The menu first, then a grabbing popup: refused.
+    let menu = exclusive_menu(&mut menu_client, &mut c);
+    menu_client.roundtrip(&mut c).unwrap();
+    assert!(
+        menu_client
+            .state
+            .has(&format!("keyboard-enter {}", pid(&menu))),
+        "{:?}",
+        menu_client.state.log
+    );
+    let tooltip = open_grabbing_popup(&mut bar, &mut c);
+    assert!(
+        bar.state
+            .has(&format!("popup-done {}", pid(&tooltip.popup))),
+        "the grab was not refused: {:?}",
+        bar.state.log
+    );
+    let (bar_keys, menu_keys) = (keys_to(&bar), keys_to(&menu_client));
+    c.state.tap(KEY_A);
+    bar.roundtrip(&mut c).unwrap();
+    menu_client.roundtrip(&mut c).unwrap();
+    assert_eq!(keys_to(&bar), bar_keys, "a key went to the bar");
+    assert_eq!(keys_to(&menu_client), menu_keys + 2, "the menu lost a key");
+    assert_eq!(
+        debug_focus(&c),
+        (vec!["session-menu".to_string()], false, false)
+    );
+    drop(menu_client);
+    c.run_until("the menu to go", |c| c.state.scene.layers().count() == 0);
+    bar.roundtrip(&mut c).unwrap();
+
+    // A grabbing popup first: it has the keyboard, and the debug state
+    // says so; then the menu maps and takes it.
+    let popup = open_grabbing_popup(&mut bar, &mut c);
+    assert!(
+        bar.state
+            .has(&format!("keyboard-enter {}", pid(&popup.surface))),
+        "{:?}",
+        bar.state.log
+    );
+    assert_eq!(debug_focus(&c), (vec!["bar".to_string()], true, true));
+    let mut menu_client = TestClient::connect(&mut c);
+    let (_menu_seat, _menu_pointer, _menu_keyboard) = menu_client.seat();
+    let menu = exclusive_menu(&mut menu_client, &mut c);
+    menu_client.roundtrip(&mut c).unwrap();
+    bar.roundtrip(&mut c).unwrap();
+    assert!(
+        menu_client
+            .state
+            .has(&format!("keyboard-enter {}", pid(&menu))),
+        "{:?}",
+        menu_client.state.log
+    );
+    let (bar_keys, menu_keys) = (keys_to(&bar), keys_to(&menu_client));
+    c.state.tap(KEY_A);
+    bar.roundtrip(&mut c).unwrap();
+    menu_client.roundtrip(&mut c).unwrap();
+    assert_eq!(keys_to(&bar), bar_keys, "a key went to the popup");
+    assert_eq!(keys_to(&menu_client), menu_keys + 2, "the menu lost a key");
+    assert_eq!(
+        debug_focus(&c),
+        (vec!["session-menu".to_string()], false, false)
+    );
+}
+
 impl Dispatch<ZwlrLayerSurfaceV1, ()> for ClientState {
     fn event(
         state: &mut Self,

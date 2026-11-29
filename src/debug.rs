@@ -43,7 +43,10 @@
 //! only for a change, and nothing stays "moving" without one. `glass` lists
 //! a surface's committed material regions (`limen_materials_v1`: rect in
 //! surface-local logical pixels, opacity);
-//! `high_contrast` says whether they are drawn as fills.
+//! `high_contrast` says whether they are drawn as fills. `focused` is where
+//! keys go now (the seat keyboard's own focus, a popup counting for the
+//! surface it belongs to); `keyboard.grabbed` and `keyboard.popup` say
+//! whether a grab holds the keyboard and whether a popup has it.
 
 use std::{
     io::{self, BufRead, BufReader, Write},
@@ -503,8 +506,21 @@ impl Limen {
 
     /// The scene as JSON.
     pub fn debug_state(&self) -> Value {
-        let focus_surface = self.input.keyboard_focus.as_ref();
-        let has_focus = |surface: &WlSurface| focus_surface == Some(surface);
+        // The keyboard's real focus, where keys go now: a popup that grabbed
+        // the keyboard counts for the window, shell or layer surface it
+        // belongs to.
+        let real_focus = self
+            .seat
+            .get_keyboard()
+            .and_then(|k| k.current_focus())
+            .map(|f| f.0);
+        let focus_root = real_focus.as_ref().map(|s| {
+            self.popups
+                .find_popup(s)
+                .and_then(|p| smithay::desktop::find_popup_root_surface(&p).ok())
+                .unwrap_or_else(|| s.clone())
+        });
+        let has_focus = |surface: &WlSurface| focus_root.as_ref() == Some(surface);
         let stacking = self.scene.stacking();
         let stack_index = |id: NodeId| stacking.iter().position(|n| *n == id);
 
@@ -667,6 +683,8 @@ impl Limen {
             },
             "pointer": self.input.pointer,
             "keyboard": {
+                "grabbed": self.seat.get_keyboard().is_some_and(|k| k.is_grabbed()),
+                "popup": real_focus.as_ref().is_some_and(|s| self.popups.find_popup(s).is_some()),
                 "layouts": self.keyboard_layouts().0,
                 "active": self.keyboard_layouts().1,
                 "keymap_source": self.clients.keymap_source,

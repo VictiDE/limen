@@ -241,15 +241,8 @@ impl Limen {
             }
             return Vec::new();
         }
-        let exclusive_layer = self.scene.layers().rev().find(|l| {
-            use smithay::wayland::shell::wlr_layer::{KeyboardInteractivity, Layer};
-            l.mapped
-                && matches!(l.surface.layer(), Layer::Top | Layer::Overlay)
-                && l.surface.cached_state().keyboard_interactivity
-                    == KeyboardInteractivity::Exclusive
-        });
-        let (surface, activated) = if let Some(layer) = exclusive_layer {
-            (Some(layer.surface.wl_surface().clone()), None)
+        let (surface, activated) = if let Some(layer) = self.exclusive_keyboard_layer() {
+            (Some(layer), None)
         } else {
             match self.input.wm_focus {
                 FocusTarget::None => (None, None),
@@ -303,6 +296,50 @@ impl Limen {
             changed.push(node.id);
         }
         changed
+    }
+
+    /// The topmost mapped layer surface on the top or overlay layer with
+    /// exclusive keyboard interactivity: while there is one, it has the
+    /// keyboard, whatever the window manager focuses and whatever grabs.
+    pub(crate) fn exclusive_keyboard_layer(&self) -> Option<WlSurface> {
+        use smithay::wayland::shell::wlr_layer::{KeyboardInteractivity, Layer};
+        self.scene
+            .layers()
+            .rev()
+            .find(|l| {
+                l.mapped
+                    && matches!(l.surface.layer(), Layer::Top | Layer::Overlay)
+                    && l.surface.cached_state().keyboard_interactivity
+                        == KeyboardInteractivity::Exclusive
+            })
+            .map(|l| l.surface.wl_surface().clone())
+            .filter(|s| s.is_alive())
+    }
+
+    /// While a layer surface has the keyboard exclusively, nothing else
+    /// does: a keyboard grab made before it mapped (a popup's) ends, and a
+    /// focus smithay moved on its own (a popup grab that ended hands the
+    /// keyboard back to the popup's root) goes back to it. Called after
+    /// every dispatch and before every key, like the lock's guard.
+    pub(crate) fn exclusive_guard_keyboard(&mut self) {
+        if self.scene.lock.is_locked() {
+            return;
+        }
+        let Some(layer) = self.exclusive_keyboard_layer() else {
+            return;
+        };
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        if keyboard.is_grabbed() {
+            tracing::debug!("a keyboard grab while a layer surface has the keyboard: ended");
+            keyboard.unset_grab(self);
+        }
+        if keyboard.current_focus().map(|f| f.0).as_ref() != Some(&layer) {
+            self.input.keyboard_focus = Some(layer.clone());
+            let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+            keyboard.set_focus(self, Some(layer.into()), serial);
+        }
     }
 
     /// Keyboard focus may have to move because a surface went away or a
