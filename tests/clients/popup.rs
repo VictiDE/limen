@@ -3,9 +3,7 @@
 //! reposition, popups of layer surfaces.
 
 use limen::backend::TestInput;
-use wayland_client::{
-    Connection, Dispatch, Proxy, QueueHandle, protocol::wl_surface::WlSurface,
-};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, protocol::wl_surface::WlSurface};
 use wayland_protocols::xdg::shell::client::{
     xdg_popup::XdgPopup,
     xdg_positioner::{Anchor, ConstraintAdjustment, Gravity, XdgPositioner},
@@ -52,7 +50,9 @@ impl TestClient {
         before_commit(&popup);
         surface.commit();
         let id = popup.id();
-        self.pump_until(c, "the popup's configure", |s, _| s.configure.contains_key(&id));
+        self.pump_until(c, "the popup's configure", |s, _| {
+            s.configure.contains_key(&id)
+        });
         self.ack(&xdg);
         let (w, h) = {
             let c = &self.state.configure[&id];
@@ -100,7 +100,10 @@ fn popups_stay_in_the_usable_area() {
     let window = client.window(&mut c, "menus", 0x303030);
     let g = c.window_geometry("menus");
     let usable = c.state.scene.usable_area();
-    assert!(g.loc.y + g.size.h <= usable.loc.y + usable.size.h, "{g:?} {usable:?}");
+    assert!(
+        g.loc.y + g.size.h <= usable.loc.y + usable.size.h,
+        "{g:?} {usable:?}"
+    );
 
     // Anchored 20 px above the window's bottom edge, 300 tall, may flip.
     let positioner = client.positioner((200, 300), (10, g.size.h - 20, 1, 1));
@@ -120,7 +123,11 @@ fn popups_stay_in_the_usable_area() {
     let slid = client.popup(&mut c, Some(&window.xdg), &positioner, 0x0000ff, |_| {});
     let [x, y, _, _] = client.popup_configure(&slid.popup);
     let right = usable.loc.x + usable.size.w;
-    assert_eq!(g.loc.x + x + 200, right, "the popup did not slide to the edge");
+    assert_eq!(
+        g.loc.x + x + 200,
+        right,
+        "the popup did not slide to the edge"
+    );
     assert_eq!(y, 10);
 
     // Both are drawn where they were put.
@@ -144,10 +151,15 @@ fn grabs_nested_popups_and_dismissal() {
     let g = c.window_geometry("grabby");
     // The fallback placement focuses the newest window.
     client.roundtrip(&mut c).unwrap();
-    assert!(client.state.has(&format!("keyboard-enter {}", pid(&window.surface))));
+    assert!(
+        client
+            .state
+            .has(&format!("keyboard-enter {}", pid(&window.surface)))
+    );
 
     // A press on the window opens a menu with a grab.
-    c.state.pointer_to(f64::from(g.loc.x + 50), f64::from(g.loc.y + 50));
+    c.state
+        .pointer_to(f64::from(g.loc.x + 50), f64::from(g.loc.y + 50));
     c.state.button(BTN_LEFT, true);
     client.roundtrip(&mut c).unwrap();
     let serial = client.state.input_serial;
@@ -160,7 +172,9 @@ fn grabs_nested_popups_and_dismissal() {
     c.state.button(BTN_LEFT, false);
     client.roundtrip(&mut c).unwrap();
     assert!(
-        client.state.has(&format!("keyboard-enter {}", pid(&menu.surface))),
+        client
+            .state
+            .has(&format!("keyboard-enter {}", pid(&menu.surface))),
         "{:?}",
         client.state.log
     );
@@ -182,7 +196,9 @@ fn grabs_nested_popups_and_dismissal() {
     c.state.button(BTN_LEFT, false);
     client.roundtrip(&mut c).unwrap();
     assert!(
-        client.state.has(&format!("keyboard-enter {}", pid(&submenu.surface))),
+        client
+            .state
+            .has(&format!("keyboard-enter {}", pid(&submenu.surface))),
         "{:?}",
         client.state.log
     );
@@ -231,7 +247,9 @@ fn a_grab_without_a_press_is_dismissed() {
     });
     client.roundtrip(&mut c).unwrap();
     assert!(
-        client.state.has(&format!("popup-done {}", pid(&menu.popup))),
+        client
+            .state
+            .has(&format!("popup-done {}", pid(&menu.popup))),
         "{:?}",
         client.state.log
     );
@@ -254,7 +272,9 @@ fn reposition_moves_the_popup() {
     menu.popup.reposition(&positioner, 7);
     client.roundtrip(&mut c).unwrap();
     assert!(
-        client.state.has(&format!("popup-repositioned {} 7", pid(&menu.popup))),
+        client
+            .state
+            .has(&format!("popup-repositioned {} 7", pid(&menu.popup))),
         "{:?}",
         client.state.log
     );
@@ -276,7 +296,8 @@ fn layer_surfaces_have_popups() {
     bar_surface.commit();
     let id = bar.id();
     client.pump_until(&mut c, "the bar's configure", |s, _| {
-        s.values.contains_key(&format!("layer-configure {}", id.protocol_id()))
+        s.values
+            .contains_key(&format!("layer-configure {}", id.protocol_id()))
     });
     let serial: u32 = client.state.values[&format!("layer-configure {}", id.protocol_id())]
         .parse()
@@ -298,7 +319,13 @@ fn layer_surfaces_have_popups() {
     let frame = c.frame();
     c.save(&frame, "frame");
     assert_pixel(&frame, 1100, 140, rgb(0xffff00), 1);
-    assert_pixel(&frame, 900, 140, limen::state::DEFAULT_BACKGROUND.to_array(), 1);
+    assert_pixel(
+        &frame,
+        900,
+        140,
+        limen::state::DEFAULT_BACKGROUND.to_array(),
+        1,
+    );
 }
 
 impl Dispatch<ZwlrLayerSurfaceV1, ()> for ClientState {
@@ -311,9 +338,10 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for ClientState {
         _: &QueueHandle<Self>,
     ) {
         if let zwlr_layer_surface_v1::Event::Configure { serial, .. } = event {
-            state
-                .values
-                .insert(format!("layer-configure {}", pid(surface)), serial.to_string());
+            state.values.insert(
+                format!("layer-configure {}", pid(surface)),
+                serial.to_string(),
+            );
         }
     }
 }
@@ -329,7 +357,8 @@ fn input_returns_after_the_client_closes_a_grabbing_popup() {
     let (seat, _pointer, _keyboard) = client.seat();
     let window = client.window(&mut c, "menus", 0x303030);
     let g = c.window_geometry("menus");
-    c.state.pointer_to(f64::from(g.loc.x + 50), f64::from(g.loc.y + 50));
+    c.state
+        .pointer_to(f64::from(g.loc.x + 50), f64::from(g.loc.y + 50));
     c.state.button(0x111, true);
     client.roundtrip(&mut c).unwrap();
     let serial = client.state.input_serial;
@@ -346,19 +375,21 @@ fn input_returns_after_the_client_closes_a_grabbing_popup() {
     menu.surface.destroy();
     client.roundtrip(&mut c).unwrap();
     client.state.log.clear();
-    c.state.pointer_to(f64::from(g.loc.x + 400), f64::from(g.loc.y + 300));
+    c.state
+        .pointer_to(f64::from(g.loc.x + 400), f64::from(g.loc.y + 300));
     c.state.button(BTN_LEFT, true);
     c.state.button(BTN_LEFT, false);
     client.roundtrip(&mut c).unwrap();
     assert!(
-        client
-            .state
-            .log
-            .iter()
-            .any(|l| l == &format!("pointer-enter {} 400 300", pid(&window.surface))
-                || l == "pointer-motion 400 300"),
+        client.state.log.iter().any(|l| l
+            == &format!("pointer-enter {} 400 300", pid(&window.surface))
+            || l == "pointer-motion 400 300"),
         "{:?}",
         client.state.log
     );
-    assert!(client.state.has("button 272 pressed"), "{:?}", client.state.log);
+    assert!(
+        client.state.has("button 272 pressed"),
+        "{:?}",
+        client.state.log
+    );
 }

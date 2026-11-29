@@ -103,7 +103,10 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
             "--config-dir" => config_dir = Some(PathBuf::from(value("--config-dir")?)),
             "--no-config" => config_dir = None,
             "--xwayland" => {
-                options.clients.xwayland.get_or_insert_with(Default::default);
+                options
+                    .clients
+                    .xwayland
+                    .get_or_insert_with(Default::default);
             }
             "--xwayland-command" => {
                 options

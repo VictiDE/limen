@@ -1361,7 +1361,8 @@ impl DrmBackend {
     pub fn apply_input_settings(&mut self, settings: &victi_config::InputConfig) {
         self.input_settings = settings.clone();
         let config = self.options.input;
-        self.input_devices.retain(|d| d.is_initialized_and_available());
+        self.input_devices
+            .retain(|d| d.is_initialized_and_available());
         for device in &mut self.input_devices {
             input::configure_device(device, config, settings);
         }

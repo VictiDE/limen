@@ -125,7 +125,9 @@ pub fn apply_to_options(options: &mut Options, config: &LimenConfig) {
             tracing::info!("[xwayland] enabled = false: not starting xwayland-satellite");
             options.clients.xwayland = None;
         }
-        Some(xwayland) if xwayland.command == crate::xwayland::XwaylandOptions::default().command => {
+        Some(xwayland)
+            if xwayland.command == crate::xwayland::XwaylandOptions::default().command =>
+        {
             xwayland.command = config.xwayland.command.clone();
         }
         _ => {}
@@ -205,8 +207,7 @@ impl Limen {
                     .to_i32_round()
             })
             .unwrap_or_default();
-        self.scene.output_area =
-            smithay::utils::Rectangle::new(output.current_location(), size);
+        self.scene.output_area = smithay::utils::Rectangle::new(output.current_location(), size);
         smithay::desktop::layer_map_for_output(&output).arrange();
         for root in self.scene_roots() {
             smithay::wayland::compositor::with_surface_tree_downward(
@@ -304,7 +305,10 @@ mod tests {
         options.clients.cursor_theme = Some("breeze_cursors".into());
         apply_to_options(&mut options, &config);
         assert!(!options.software_gpu);
-        assert_eq!(options.clients.cursor_theme.as_deref(), Some("breeze_cursors"));
+        assert_eq!(
+            options.clients.cursor_theme.as_deref(),
+            Some("breeze_cursors")
+        );
         assert!(options.clients.xwayland.is_none(), "not asked for");
     }
 

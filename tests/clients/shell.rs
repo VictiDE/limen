@@ -83,7 +83,11 @@ fn toplevel_icons_apply_on_commit() {
     buffer.destroy();
     client.roundtrip(&mut c).unwrap();
     let server = server_surface(&c, "app");
-    assert_eq!(window_extras(&server).icon_name, None, "applied before the commit");
+    assert_eq!(
+        window_extras(&server).icon_name,
+        None,
+        "applied before the commit"
+    );
     window.surface.commit();
     client.roundtrip(&mut c).unwrap();
     let extras = window_extras(&server);
@@ -101,7 +105,9 @@ fn xdg_foreign_parents_across_clients() {
     let exporter: ZxdgExporterV2 = owner.bind(1);
     let main = owner.window(&mut c, "main", 0x404040);
     let exported = exporter.export_toplevel(&main.surface, &owner.qh, ());
-    owner.pump_until(&mut c, "the handle", |s, _| s.values.contains_key("exported"));
+    owner.pump_until(&mut c, "the handle", |s, _| {
+        s.values.contains_key("exported")
+    });
     let handle = owner.state.values["exported"].clone();
     let _ = exported;
 
@@ -164,18 +170,16 @@ fn security_contexts_hide_privileged_globals() {
     let mut c = Compositor::start_fallback("security");
     let mut sandbox = TestClient::connect(&mut c);
     for global in PRIVILEGED {
-        assert!(sandbox.has_global(global), "an ordinary client lacks {global}");
+        assert!(
+            sandbox.has_global(global),
+            "an ordinary client lacks {global}"
+        );
     }
     let manager: WpSecurityContextManagerV1 = sandbox.bind(1);
     let path = c.state.socket_path.with_file_name("flatpak-app");
     let listener = UnixListener::bind(&path).expect("binding the app's socket");
     let (close_ours, close_theirs) = UnixStream::pair().unwrap();
-    let context = manager.create_listener(
-        listener.as_fd(),
-        close_theirs.as_fd(),
-        &sandbox.qh,
-        (),
-    );
+    let context = manager.create_listener(listener.as_fd(), close_theirs.as_fd(), &sandbox.qh, ());
     context.set_sandbox_engine("org.flatpak".into());
     context.set_app_id("org.example.App".into());
     context.set_instance_id("1".into());
@@ -187,7 +191,12 @@ fn security_contexts_hide_privileged_globals() {
     for global in PRIVILEGED {
         assert!(!app.has_global(global), "a sandboxed client sees {global}");
     }
-    for global in ["wl_compositor", "xdg_wm_base", "wl_seat", "wl_data_device_manager"] {
+    for global in [
+        "wl_compositor",
+        "xdg_wm_base",
+        "wl_seat",
+        "wl_data_device_manager",
+    ] {
         assert!(app.has_global(global), "a sandboxed client lacks {global}");
     }
     // It is an ordinary client otherwise: it can show a window.

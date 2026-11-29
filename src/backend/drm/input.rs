@@ -11,10 +11,9 @@
 use std::collections::BTreeSet;
 
 use smithay::backend::input::{
-    AbsolutePositionEvent, Axis, AxisSource, ButtonState, GestureBeginEvent,
-    GestureEndEvent, GesturePinchUpdateEvent, GestureSwipeUpdateEvent, InputBackend,
-    InputEvent as Raw, KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
-    PointerMotionEvent, TouchEvent,
+    AbsolutePositionEvent, Axis, AxisSource, ButtonState, GestureBeginEvent, GestureEndEvent,
+    GesturePinchUpdateEvent, GestureSwipeUpdateEvent, InputBackend, InputEvent as Raw, KeyState,
+    KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent, TouchEvent,
 };
 
 use crate::protocol::pointer_ext::{Gesture, Touch};
@@ -150,10 +149,20 @@ pub fn configure_device(
     let touchpad = is_touchpad(device);
     let (speed, profile, natural, left) = if touchpad {
         let t = &settings.touchpad;
-        (t.accel_speed, t.accel_profile, t.natural_scroll, t.left_handed)
+        (
+            t.accel_speed,
+            t.accel_profile,
+            t.natural_scroll,
+            t.left_handed,
+        )
     } else {
         let p = &settings.pointer;
-        (p.accel_speed, p.accel_profile, p.natural_scroll, p.left_handed)
+        (
+            p.accel_speed,
+            p.accel_profile,
+            p.natural_scroll,
+            p.left_handed,
+        )
     };
     let natural = if config.pin_natural_scroll {
         config.natural_scroll

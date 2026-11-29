@@ -42,7 +42,8 @@ fn assert_cursor_drawn(
                 continue;
             }
             let same = |dx: i32, dy: i32| {
-                let j = (((y as i32 + dy) as u32 * image.width + (x as i32 + dx) as u32) * 4) as usize;
+                let j =
+                    (((y as i32 + dy) as u32 * image.width + (x as i32 + dx) as u32) * 4) as usize;
                 &image.pixels[j..j + 4] == p
             };
             if f != 1.0 && !(same(-1, 0) && same(1, 0) && same(0, -1) && same(0, 1)) {
@@ -54,7 +55,10 @@ fn assert_cursor_drawn(
             checked += 1;
         }
     }
-    assert!(checked > 10, "only {checked} pixels of the cursor were checked");
+    assert!(
+        checked > 10,
+        "only {checked} pixels of the cursor were checked"
+    );
 }
 
 fn theme_icon(icon: CursorIcon, wanted: u32) -> limen::cursor::CursorImage {
@@ -86,7 +90,13 @@ fn cursor_shapes_are_drawn_from_the_theme() {
     let size = c.state.clients.cursor.size();
     let frame = c.frame();
     c.save(&frame, "default");
-    assert_cursor_drawn(&frame, &theme_icon(CursorIcon::Default, size), at, 1.0, size);
+    assert_cursor_drawn(
+        &frame,
+        &theme_icon(CursorIcon::Default, size),
+        at,
+        1.0,
+        size,
+    );
 
     device.set_shape(client.state.enter_serial, Shape::Text);
     client.roundtrip(&mut c).unwrap();
@@ -111,7 +121,10 @@ fn cursor_shapes_are_drawn_from_the_theme() {
     // Off the window: the compositor's default again.
     c.state.pointer_to(2.0, 2.0);
     client.roundtrip(&mut c).unwrap();
-    assert_eq!(c.state.clients.cursor.status, CursorImageStatus::default_named());
+    assert_eq!(
+        c.state.clients.cursor.status,
+        CursorImageStatus::default_named()
+    );
 }
 
 /// At output scale 2 the cursor is twice as many pixels, from a bigger image

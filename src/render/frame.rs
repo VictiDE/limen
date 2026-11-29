@@ -142,7 +142,9 @@ pub fn render_working(
     background: LinearRgba,
     surfaces: &[SceneSurface],
 ) -> FrameOutcome {
-    render(renderer, state, size, None, scale, background, surfaces, None)
+    render(
+        renderer, state, size, None, scale, background, surfaces, None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -400,7 +402,10 @@ fn surface_uv(
     let down = map(x, y + h);
     UvMap {
         origin: [origin[0] as f32, origin[1] as f32],
-        x: [(across[0] - origin[0]) as f32, (across[1] - origin[1]) as f32],
+        x: [
+            (across[0] - origin[0]) as f32,
+            (across[1] - origin[1]) as f32,
+        ],
         y: [(down[0] - origin[0]) as f32, (down[1] - origin[1]) as f32],
     }
 }
@@ -431,12 +436,24 @@ mod tests {
 
     #[test]
     fn edges_round_to_pixels() {
-        assert_eq!(physical_rect([10.0, 20.0, 30.0, 40.0], 1.0), [10.0, 20.0, 30.0, 40.0]);
-        assert_eq!(physical_rect([10.0, 20.0, 30.0, 40.0], 2.0), [20.0, 40.0, 60.0, 80.0]);
+        assert_eq!(
+            physical_rect([10.0, 20.0, 30.0, 40.0], 1.0),
+            [10.0, 20.0, 30.0, 40.0]
+        );
+        assert_eq!(
+            physical_rect([10.0, 20.0, 30.0, 40.0], 2.0),
+            [20.0, 40.0, 60.0, 80.0]
+        );
         // 1.5: 15, 30 to 60, 90.
-        assert_eq!(physical_rect([10.0, 20.0, 30.0, 40.0], 1.5), [15.0, 30.0, 45.0, 60.0]);
+        assert_eq!(
+            physical_rect([10.0, 20.0, 30.0, 40.0], 1.5),
+            [15.0, 30.0, 45.0, 60.0]
+        );
         // 1.25: 12.5 rounds to 13 (half away from zero), 50 to 50.
-        assert_eq!(physical_rect([10.0, 0.0, 30.0, 8.0], 1.25), [13.0, 0.0, 37.0, 10.0]);
+        assert_eq!(
+            physical_rect([10.0, 0.0, 30.0, 8.0], 1.25),
+            [13.0, 0.0, 37.0, 10.0]
+        );
     }
 
     #[test]

@@ -229,7 +229,8 @@ impl Dispatch<XdgToplevelIconV1, IconBuilder> for Limen {
                     if d.width != d.height || d.width <= 0 {
                         return Err("the buffer must be a square");
                     }
-                    let (w, stride, offset) = (d.width as usize, d.stride as usize, d.offset as usize);
+                    let (w, stride, offset) =
+                        (d.width as usize, d.stride as usize, d.offset as usize);
                     let need = offset + stride * (w - 1) + w * 4;
                     if stride < w * 4 || need > len {
                         return Err("the buffer does not fit its pool");
@@ -252,7 +253,8 @@ impl Dispatch<XdgToplevelIconV1, IconBuilder> for Limen {
                     Ok(Ok((size, pixels))) => {
                         let mut icon = data.icon.lock().unwrap();
                         // A buffer of the same size and scale replaces the old one.
-                        icon.images.retain(|i| !(i.size == size && i.scale == scale));
+                        icon.images
+                            .retain(|i| !(i.size == size && i.scale == scale));
                         icon.images.push(IconImage {
                             size,
                             scale,

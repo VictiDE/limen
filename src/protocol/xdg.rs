@@ -158,7 +158,6 @@ impl Limen {
             self.wm_window_request(id, request);
         }
     }
-
 }
 
 /// xdg-decoration: what the client prefers goes to the window manager as a

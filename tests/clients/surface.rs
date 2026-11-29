@@ -3,9 +3,7 @@
 //! content type and tearing hints, subsurface synchronisation.
 
 use limen::{
-    protocol::surface::presentation_hints,
-    scene::tree::opaque_regions,
-    state::DEFAULT_BACKGROUND,
+    protocol::surface::presentation_hints, scene::tree::opaque_regions, state::DEFAULT_BACKGROUND,
 };
 use smithay::reexports::wayland_protocols::wp::content_type::v1::server::wp_content_type_v1::Type as ServerContentType;
 use wayland_client::{
@@ -117,13 +115,19 @@ fn viewport_crops_and_scales() {
     });
     let geometry = c.window_geometry("crop");
     let (w, h) = client.configured_size(&window.toplevel);
-    assert_eq!((geometry.size.w, geometry.size.h), (w, h), "the destination is the size");
+    assert_eq!(
+        (geometry.size.w, geometry.size.h),
+        (w, h),
+        "the destination is the size"
+    );
     let frame = c.frame();
     c.save(&frame, "frame");
-    for ((x, y), colour) in quadrant_centres(geometry).into_iter().zip([RED, GREEN, BLUE, YELLOW]) {
+    for ((x, y), colour) in quadrant_centres(geometry)
+        .into_iter()
+        .zip([RED, GREEN, BLUE, YELLOW])
+    {
         assert_pixel(&frame, x, y, rgb(colour), 1);
     }
-
 }
 
 /// `wl_surface.set_buffer_scale`: a buffer twice the size at scale 2 is the
@@ -193,7 +197,10 @@ fn fractional_scale_draws_pixel_exact() {
         o.clients.scale = 1.5;
     });
     assert_eq!(
-        (c.state.scene.output_area.size.w, c.state.scene.output_area.size.h),
+        (
+            c.state.scene.output_area.size.w,
+            c.state.scene.output_area.size.h
+        ),
         (853, 480),
         "1280x720 at 1.5 is 853x480 logical"
     );
@@ -211,7 +218,11 @@ fn fractional_scale_draws_pixel_exact() {
         client.state.log
     );
     let id = pid(&window.surface);
-    assert!(client.state.has(&format!("buffer-scale {id} 2")), "{:?}", client.state.log);
+    assert!(
+        client.state.has(&format!("buffer-scale {id} 2")),
+        "{:?}",
+        client.state.log
+    );
     assert!(client.state.has("output-scale 2"), "{:?}", client.state.log);
 
     let (w, h) = client.configured_size(&window.toplevel);
@@ -220,7 +231,11 @@ fn fractional_scale_draws_pixel_exact() {
         (f64::from(h) * 1.5).round() as i32,
     );
     let buffer = client.buffer(pw, ph, |x, _| {
-        if x % 2 == 0 { [0, 0, 0, 255] } else { [255, 255, 255, 255] }
+        if x % 2 == 0 {
+            [0, 0, 0, 255]
+        } else {
+            [255, 255, 255, 255]
+        }
     });
     let viewport = viewporter.get_viewport(&window.surface, &client.qh, ());
     viewport.set_destination(w, h);
@@ -234,10 +249,18 @@ fn fractional_scale_draws_pixel_exact() {
     let x0 = (f64::from(g.loc.x) * 1.5).round() as u32;
     let y = (f64::from(g.loc.y + g.size.h / 2) * 1.5) as u32;
     for i in 0..64 {
-        let expected = if i % 2 == 0 { [0, 0, 0] } else { [255, 255, 255] };
+        let expected = if i % 2 == 0 {
+            [0, 0, 0]
+        } else {
+            [255, 255, 255]
+        };
         assert_pixel(&frame, x0 + i, y, expected, 2);
     }
-    assert!(client.state.has(&format!("surface-enter {id}")), "{:?}", client.state.log);
+    assert!(
+        client.state.has(&format!("surface-enter {id}")),
+        "{:?}",
+        client.state.log
+    );
 }
 
 /// The pointer goes to a surface only inside its input region; elsewhere
@@ -271,19 +294,27 @@ fn input_regions_decide_hit_testing() {
     c.state.pointer_to(x, y);
     client.roundtrip(&mut c).unwrap();
     assert!(
-        client.state.has(&format!("pointer-enter {parent_id} 50 40")),
+        client
+            .state
+            .has(&format!("pointer-enter {parent_id} 50 40")),
         "{:?}",
         client.state.log
     );
     assert!(
-        !client.state.log.iter().any(|l| l.starts_with(&format!("pointer-enter {child_id}"))),
+        !client
+            .state
+            .log
+            .iter()
+            .any(|l| l.starts_with(&format!("pointer-enter {child_id}"))),
         "the subsurface without input took the pointer: {:?}",
         client.state.log
     );
     // The right half is outside the window's input region: nothing has the
     // pointer there.
-    c.state
-        .pointer_to(f64::from(g.loc.x + g.size.w * 3 / 4), f64::from(g.loc.y + 40));
+    c.state.pointer_to(
+        f64::from(g.loc.x + g.size.w * 3 / 4),
+        f64::from(g.loc.y + 40),
+    );
     client.roundtrip(&mut c).unwrap();
     assert!(
         client.state.has(&format!("pointer-leave {parent_id}")),
@@ -308,7 +339,12 @@ fn opaque_regions_are_kept() {
     let regions = opaque_regions(&server);
     assert_eq!(regions.len(), 1, "{regions:?}");
     assert_eq!(
-        (regions[0].loc.x, regions[0].loc.y, regions[0].size.w, regions[0].size.h),
+        (
+            regions[0].loc.x,
+            regions[0].loc.y,
+            regions[0].size.w,
+            regions[0].size.h
+        ),
         (10, 20, 30, 40)
     );
 }
@@ -323,14 +359,18 @@ fn single_pixel_buffers_fill_their_viewport() {
     let viewporter: WpViewporter = client.bind(1);
     window_with(&mut client, &mut c, "pixel", |client, surface, (w, h)| {
         // Premultiplied 32-bit channels: opaque teal.
-        let buffer = manager.create_u32_rgba_buffer(0, u32::MAX / 2, u32::MAX, u32::MAX, &client.qh, ());
+        let buffer =
+            manager.create_u32_rgba_buffer(0, u32::MAX / 2, u32::MAX, u32::MAX, &client.qh, ());
         let viewport = viewporter.get_viewport(surface, &client.qh, ());
         viewport.set_destination(w, h);
         surface.attach(Some(&buffer), 0, 0);
     });
     let frame = c.frame();
     let g = c.window_geometry("pixel");
-    let (x, y) = ((g.loc.x + g.size.w / 2) as u32, (g.loc.y + g.size.h / 2) as u32);
+    let (x, y) = (
+        (g.loc.x + g.size.w / 2) as u32,
+        (g.loc.y + g.size.h / 2) as u32,
+    );
     assert_pixel(&frame, x, y, [0, 127, 255], 1);
     assert_pixel(&frame, g.loc.x as u32, g.loc.y as u32, [0, 127, 255], 1);
 }
@@ -350,11 +390,14 @@ fn alpha_modifier_fades_the_surface() {
     c.settle();
     let frame = c.frame();
     let g = c.window_geometry("faded");
-    let (x, y) = ((g.loc.x + g.size.w / 2) as u32, (g.loc.y + g.size.h / 2) as u32);
+    let (x, y) = (
+        (g.loc.x + g.size.w / 2) as u32,
+        (g.loc.y + g.size.h / 2) as u32,
+    );
     use limen::render::color::{linear_to_srgb, srgb_to_linear};
-    let expected = DEFAULT_BACKGROUND
-        .to_array()
-        .map(|b| (linear_to_srgb(0.5 + 0.5 * srgb_to_linear(f32::from(b) / 255.0)) * 255.0).round() as u8);
+    let expected = DEFAULT_BACKGROUND.to_array().map(|b| {
+        (linear_to_srgb(0.5 + 0.5 * srgb_to_linear(f32::from(b) / 255.0)) * 255.0).round() as u8
+    });
     assert_pixel(&frame, x, y, expected, 2);
 
     // Without the modifier object the surface is opaque again (on commit).
@@ -381,7 +424,11 @@ fn content_type_and_tearing_hints_apply_on_commit() {
     control.set_presentation_hint(wp_tearing_control_v1::PresentationHint::Async);
     client.roundtrip(&mut c).unwrap();
     let hints = presentation_hints(&server);
-    assert_eq!(hints.content_type, ServerContentType::None, "applied before the commit");
+    assert_eq!(
+        hints.content_type,
+        ServerContentType::None,
+        "applied before the commit"
+    );
     assert!(!hints.allow_tearing);
     window.surface.commit();
     client.roundtrip(&mut c).unwrap();
@@ -393,7 +440,10 @@ fn content_type_and_tearing_hints_apply_on_commit() {
 
     // A second tearing control for the same surface is an error.
     let _again = tearing.get_tearing_control(&window.surface, &client.qh, ());
-    assert!(client.roundtrip(&mut c).is_err(), "a second tearing control was accepted");
+    assert!(
+        client.roundtrip(&mut c).is_err(),
+        "a second tearing control was accepted"
+    );
 }
 
 /// Same, without the protocol error, for destroying the object.
