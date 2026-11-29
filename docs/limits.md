@@ -27,6 +27,9 @@ Where the protocol has no way to refuse, a client that goes beyond a limit is di
 | configures a toplevel leaves unacked | 64 | requests that ask for one (maximize, fullscreen and their opposites) get none |
 | events queued for the window manager during an update (bells, move, maximize, bindings) | 4096 | further ones are dropped |
 | an output's position (wlr-output-management) | 2^20 from the origin | the configuration `failed`s |
+| events not yet written to a connection of the window manager's process (its socket full) | 4 MiB (`wm::WM_BUFFER_SIZE`; other clients: wayland-backend's 4 KiB) | the connection is closed |
+| one update of a window manager that keeps showing signs of life (requests, CPU time) | 6 times the unresponsive timeout (`wm::UNRESPONSIVE_CAP`; 10 s without a sign of life) | `unresponsive` |
+| a motion towards one target | 10 s (`motion::target::MAX_MOTION`); 30 frames in a row that show no change (`state::UNSEEN_MOTION_FRAMES`) | it ends on its target |
 | live dmabuf `wl_buffer`s per client | 256 (`MAX_DMABUFS`; each holds the client's dmabuf fds and a `VkImage` on its memory; some drivers allow only 4096 memory objects per device) | `create` answers `failed`; `create_immed` gets `invalid_wl_buffer` (smithay's) |
 | commits queued behind a buffer that is not ready (an explicit-sync acquire point or a dmabuf's fences not signalled), per client | 128 (`MAX_HELD_COMMITS`; smithay keeps every later commit of such a surface, with its state and buffer, until the wait ends; at most 8 of them wait with an fd of their own, `dmabuf::MAX_WAITS`) | `wl_display.no_memory` |
 | objects of any kind per client | 65536 (`MAX_OBJECTS`), counted every 4096 requests of the client (`OBJECT_COUNT_EVERY`; a count walks them all), so a client may be up to that many past it before it is noticed | `wl_display.no_memory` |
