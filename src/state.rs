@@ -98,6 +98,11 @@ pub struct Options {
     pub record_frames: bool,
     /// High-contrast mode: materials are opaque fills.
     pub high_contrast: bool,
+    /// A GPU device to render with instead of creating one. Tests that run
+    /// many compositors in one process share one device: the NVIDIA driver
+    /// can deadlock when one thread destroys a device while others use
+    /// theirs. `software_gpu` is ignored then.
+    pub gpu: Option<Arc<GpuDevice>>,
     /// Settings of the DRM backend.
     pub drm: DrmOptions,
     /// Settings of the nested backend.
@@ -126,6 +131,7 @@ impl Default for Options {
             manual_clock: false,
             record_frames: false,
             high_contrast: false,
+            gpu: None,
             drm: DrmOptions::default(),
             nested: NestedOptions::default(),
             dmabuf: true,
@@ -158,6 +164,9 @@ pub struct ClientState {
     /// Connected through a `wp_security_context_v1` listener (a sandbox):
     /// sees no privileged globals (`protocol::security::is_restricted`).
     pub security_context: Option<smithay::wayland::security_context::SecurityContext>,
+    /// The compositor's flag for a client gone
+    /// (`SelectionGlobals::client_gone`).
+    pub gone: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl ClientData for ClientState {
@@ -167,7 +176,9 @@ impl ClientData for ClientState {
 
     fn disconnected(&self, client_id: ClientId, reason: DisconnectReason) {
         tracing::debug!(?client_id, ?reason, "client disconnected");
-        crate::protocol::selection::note_disconnect();
+        if let Some(gone) = &self.gone {
+            gone.store(true, std::sync::atomic::Ordering::Release);
+        }
     }
 }
 
@@ -268,7 +279,10 @@ impl Limen {
 
         let (gpu, backend) = match options.backend {
             BackendKind::Headless => {
-                let gpu = GpuDevice::new_headless(options.software_gpu)?;
+                let gpu = match &options.gpu {
+                    Some(gpu) => Arc::clone(gpu),
+                    None => Arc::new(GpuDevice::new_headless_bounded(options.software_gpu)?),
+                };
                 let backend = HeadlessBackend::new(
                     &gpu,
                     &dh,
@@ -321,12 +335,15 @@ impl Limen {
                     move |_, socket, state| {
                         while let Some(stream) = socket.accept()? {
                             if privileged {
-                                // One client at a time on the window
+                                // One process at a time on the window
                                 // manager's socket (`protocol::wm`).
                                 state.wm_socket_accepted(stream);
                                 continue;
                             }
-                            let data = ClientState::default();
+                            let data = ClientState {
+                                gone: Some(Arc::clone(&state.clients.selection.client_gone)),
+                                ..ClientState::default()
+                            };
                             if let Err(err) =
                                 state.display_handle.insert_client(stream, Arc::new(data))
                             {

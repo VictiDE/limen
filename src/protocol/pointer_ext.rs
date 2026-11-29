@@ -47,14 +47,34 @@ use crate::Limen;
 /// A touchpad gesture, as libinput reports it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Gesture {
-    SwipeBegin { fingers: u32 },
-    SwipeUpdate { dx: f64, dy: f64 },
-    SwipeEnd { cancelled: bool },
-    PinchBegin { fingers: u32 },
-    PinchUpdate { dx: f64, dy: f64, scale: f64, rotation: f64 },
-    PinchEnd { cancelled: bool },
-    HoldBegin { fingers: u32 },
-    HoldEnd { cancelled: bool },
+    SwipeBegin {
+        fingers: u32,
+    },
+    SwipeUpdate {
+        dx: f64,
+        dy: f64,
+    },
+    SwipeEnd {
+        cancelled: bool,
+    },
+    PinchBegin {
+        fingers: u32,
+    },
+    PinchUpdate {
+        dx: f64,
+        dy: f64,
+        scale: f64,
+        rotation: f64,
+    },
+    PinchEnd {
+        cancelled: bool,
+    },
+    HoldBegin {
+        fingers: u32,
+    },
+    HoldEnd {
+        cancelled: bool,
+    },
 }
 
 /// A touch event; positions are global logical coordinates.
@@ -179,7 +199,10 @@ impl Limen {
                 return;
             }
             let inside = constraint.region().is_none_or(|region| {
-                region.contains(Point::from((local.x.floor() as i32, local.y.floor() as i32)))
+                region.contains(Point::from((
+                    local.x.floor() as i32,
+                    local.y.floor() as i32,
+                )))
             });
             if inside {
                 constraint.activate();
@@ -220,7 +243,10 @@ impl Limen {
         let point: Point<f64, Logical> = (self.input.pointer[0], self.input.pointer[1]).into();
         let area = self.scene.output_area;
         let clamp = |v: f64, lo: i32, len: i32| {
-            v.clamp(f64::from(lo), f64::from(lo) + (f64::from(len) - 1.0).max(0.0))
+            v.clamp(
+                f64::from(lo),
+                f64::from(lo) + (f64::from(len) - 1.0).max(0.0),
+            )
         };
         let mut next = [
             clamp(point.x + delta[0], area.loc.x, area.size.w),

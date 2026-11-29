@@ -95,11 +95,7 @@ fn pipe() -> (OwnedFd, UnixStream) {
 }
 
 /// Reads `read` to its end while both clients and the compositor run.
-fn read_all(
-    c: &mut Compositor,
-    clients: &mut [&mut TestClient],
-    mut read: UnixStream,
-) -> String {
+fn read_all(c: &mut Compositor, clients: &mut [&mut TestClient], mut read: UnixStream) -> String {
     let mut out = Vec::new();
     let deadline = Instant::now() + TIMEOUT;
     loop {
@@ -141,12 +137,16 @@ fn clipboard_between_two_clients_and_the_source_dying() {
 
     let source = dm_a.create_data_source(&a.qh, ());
     source.offer(TEXT.into());
-    a.state.offered.insert(source.id(), b"hello, clipboard".to_vec());
+    a.state
+        .offered
+        .insert(source.id(), b"hello, clipboard".to_vec());
     device_a.set_selection(Some(&source), a.state.input_serial);
     a.roundtrip(&mut c).unwrap();
     manager_client.roundtrip(&mut c).unwrap();
     assert!(
-        manager_client.state.has(&format!("control-selection {TEXT}")),
+        manager_client
+            .state
+            .has(&format!("control-selection {TEXT}")),
         "{:?}",
         manager_client.state.log
     );
@@ -169,7 +169,10 @@ fn clipboard_between_two_clients_and_the_source_dying() {
     offer.receive(TEXT.into(), write.as_fd());
     b.conn.flush().unwrap();
     drop(write);
-    assert_eq!(read_all(&mut c, &mut [&mut a, &mut b], read), "hello, clipboard");
+    assert_eq!(
+        read_all(&mut c, &mut [&mut a, &mut b], read),
+        "hello, clipboard"
+    );
 
     // The source's client goes away: the selection with it.
     // SAFETY: shuts down the connection's socket, which stays open.
@@ -184,7 +187,11 @@ fn clipboard_between_two_clients_and_the_source_dying() {
         s.has("selection none")
     });
     manager_client.roundtrip(&mut c).unwrap();
-    assert!(manager_client.state.has("control-selection none"), "{:?}", manager_client.state.log);
+    assert!(
+        manager_client.state.has("control-selection none"),
+        "{:?}",
+        manager_client.state.log
+    );
 }
 
 /// The primary selection works the same way, through its own protocol.
@@ -200,7 +207,9 @@ fn primary_selection_between_two_clients() {
     a.roundtrip(&mut c).unwrap();
     let source = manager_a.create_source(&a.qh, ());
     source.offer(TEXT.into());
-    a.state.offered.insert(source.id(), b"middle click".to_vec());
+    a.state
+        .offered
+        .insert(source.id(), b"middle click".to_vec());
     device_a.set_selection(Some(&source), a.state.input_serial);
     a.roundtrip(&mut c).unwrap();
 
@@ -218,7 +227,10 @@ fn primary_selection_between_two_clients() {
     offer.receive(TEXT.into(), write.as_fd());
     b.conn.flush().unwrap();
     drop(write);
-    assert_eq!(read_all(&mut c, &mut [&mut a, &mut b], read), "middle click");
+    assert_eq!(
+        read_all(&mut c, &mut [&mut a, &mut b], read),
+        "middle click"
+    );
 }
 
 /// Drag and drop from one client's window to another's: the target gets
@@ -253,19 +265,27 @@ fn drag_and_drop_with_an_icon() {
 
     // Press on the source window and start the drag with an icon whose
     // centre is at the pointer.
-    c.state.pointer_to(f64::from(ga.loc.x + 100), f64::from(ga.loc.y + 100));
+    c.state
+        .pointer_to(f64::from(ga.loc.x + 100), f64::from(ga.loc.y + 100));
     c.state.button(BTN_LEFT, true);
     a.roundtrip(&mut c).unwrap();
     let source = dm_a.create_data_source(&a.qh, ());
     source.offer(TEXT.into());
     source.set_actions(DndAction::Copy | DndAction::Move);
-    a.state.offered.insert(source.id(), b"dropped text".to_vec());
+    a.state
+        .offered
+        .insert(source.id(), b"dropped text".to_vec());
     let icon = a.surface();
     let icon_buffer = a.solid(32, 32, 0xff00ff);
     icon.attach(Some(&icon_buffer), 0, 0);
     icon.offset(-16, -16);
     icon.commit();
-    device_a.start_drag(Some(&source), &wa.surface, Some(&icon), a.state.input_serial);
+    device_a.start_drag(
+        Some(&source),
+        &wa.surface,
+        Some(&icon),
+        a.state.input_serial,
+    );
     a.roundtrip(&mut c).unwrap();
 
     // Over the target: enter and motion with the offer.
@@ -274,7 +294,8 @@ fn drag_and_drop_with_an_icon() {
     c.state.pointer_to(f64::from(tx), f64::from(ty));
     b.roundtrip(&mut c).unwrap();
     assert!(
-        b.state.has(&format!("dnd-enter {} 180 150", pid(&wb.surface))),
+        b.state
+            .has(&format!("dnd-enter {} 180 150", pid(&wb.surface))),
         "{:?}",
         b.state.log
     );
@@ -295,7 +316,13 @@ fn drag_and_drop_with_an_icon() {
     c.save(&frame, "dragging");
     assert_pixel(&frame, (tx - 15) as u32, (ty - 15) as u32, rgb(0xff00ff), 1);
     assert_pixel(&frame, (tx + 15) as u32, (ty + 15) as u32, rgb(0xff00ff), 1);
-    assert_pixel(&frame, (tx + 17) as u32, (ty + 17) as u32, [0x20, 0x20, 0x20], 1);
+    assert_pixel(
+        &frame,
+        (tx + 17) as u32,
+        (ty + 17) as u32,
+        [0x20, 0x20, 0x20],
+        1,
+    );
 
     // Drop: the target reads the data and finishes.
     c.state.button(BTN_LEFT, false);
@@ -305,15 +332,26 @@ fn drag_and_drop_with_an_icon() {
     offer.receive(TEXT.into(), write.as_fd());
     b.conn.flush().unwrap();
     drop(write);
-    assert_eq!(read_all(&mut c, &mut [&mut a, &mut b], read), "dropped text");
+    assert_eq!(
+        read_all(&mut c, &mut [&mut a, &mut b], read),
+        "dropped text"
+    );
     offer.finish();
     b.roundtrip(&mut c).unwrap();
-    a.pump_until(&mut c, "the source to finish", |s, _| s.has("source-finished"));
+    a.pump_until(&mut c, "the source to finish", |s, _| {
+        s.has("source-finished")
+    });
     assert!(a.state.has("source-dropped"), "{:?}", a.state.log);
     c.settle();
     let frame = c.frame();
     c.save(&frame, "dropped");
-    assert_pixel(&frame, (tx - 15) as u32, (ty - 15) as u32, [0x20, 0x20, 0x20], 1);
+    assert_pixel(
+        &frame,
+        (tx - 15) as u32,
+        (ty - 15) as u32,
+        [0x20, 0x20, 0x20],
+        1,
+    );
 }
 
 /// A locked pointer stays where it is and the client gets relative motion
@@ -332,7 +370,14 @@ fn pointer_lock_and_confinement_with_relative_motion() {
     c.state.pointer_to(start.0, start.1);
     client.roundtrip(&mut c).unwrap();
 
-    let lock = constraints.lock_pointer(&window.surface, &pointer, None, Lifetime::Persistent, &client.qh, ());
+    let lock = constraints.lock_pointer(
+        &window.surface,
+        &pointer,
+        None,
+        Lifetime::Persistent,
+        &client.qh,
+        (),
+    );
     client.roundtrip(&mut c).unwrap();
     assert!(client.state.has("locked"), "{:?}", client.state.log);
     client.state.log.clear();
@@ -343,10 +388,22 @@ fn pointer_lock_and_confinement_with_relative_motion() {
         dy_unaccel: -8.0,
     });
     client.roundtrip(&mut c).unwrap();
-    assert_eq!(c.state.input.pointer, [start.0, start.1], "the locked pointer moved");
-    assert!(client.state.has("relative 25 -10 20 -8"), "{:?}", client.state.log);
+    assert_eq!(
+        c.state.input.pointer,
+        [start.0, start.1],
+        "the locked pointer moved"
+    );
     assert!(
-        !client.state.log.iter().any(|l| l.starts_with("pointer-motion")),
+        client.state.has("relative 25 -10 20 -8"),
+        "{:?}",
+        client.state.log
+    );
+    assert!(
+        !client
+            .state
+            .log
+            .iter()
+            .any(|l| l.starts_with("pointer-motion")),
         "{:?}",
         client.state.log
     );
@@ -365,7 +422,14 @@ fn pointer_lock_and_confinement_with_relative_motion() {
 
     // Confined to a 100x100 region at (250, 150): motion stops at its edge.
     let region = client.region(&[(250, 150, 100, 100)]);
-    let _confine = constraints.confine_pointer(&window.surface, &pointer, Some(&region), Lifetime::Persistent, &client.qh, ());
+    let _confine = constraints.confine_pointer(
+        &window.surface,
+        &pointer,
+        Some(&region),
+        Lifetime::Persistent,
+        &client.qh,
+        (),
+    );
     client.roundtrip(&mut c).unwrap();
     assert!(client.state.has("confined"), "{:?}", client.state.log);
     c.state.inject(InputEvent::PointerRelative {
@@ -375,7 +439,11 @@ fn pointer_lock_and_confinement_with_relative_motion() {
         dy_unaccel: 0.0,
     });
     client.roundtrip(&mut c).unwrap();
-    assert_eq!(c.state.input.pointer, [start.0 + 10.0, start.1], "left the region");
+    assert_eq!(
+        c.state.input.pointer,
+        [start.0 + 10.0, start.1],
+        "left the region"
+    );
     c.state.inject(InputEvent::PointerRelative {
         dx: 30.0,
         dy: 20.0,
@@ -398,7 +466,8 @@ fn gestures_pass_through() {
     let _hold = gestures.get_hold_gesture(&pointer, &client.qh, ());
     client.window(&mut c, "touchpad", 0x102030);
     let g = c.window_geometry("touchpad");
-    c.state.pointer_to(f64::from(g.loc.x + 100), f64::from(g.loc.y + 100));
+    c.state
+        .pointer_to(f64::from(g.loc.x + 100), f64::from(g.loc.y + 100));
     for gesture in [
         Gesture::SwipeBegin { fingers: 3 },
         Gesture::SwipeUpdate { dx: 12.0, dy: 0.0 },
@@ -443,9 +512,14 @@ fn touch_goes_to_the_surface_under_it() {
     let window = client.window(&mut c, "tablet", 0x102030);
     let g = c.window_geometry("tablet");
     let (x, y) = (f64::from(g.loc.x + 40), f64::from(g.loc.y + 30));
-    c.state.inject(InputEvent::Touch(Touch::Down { slot: 0, x, y }));
+    c.state
+        .inject(InputEvent::Touch(Touch::Down { slot: 0, x, y }));
     c.state.inject(InputEvent::Touch(Touch::Frame));
-    c.state.inject(InputEvent::Touch(Touch::Motion { slot: 0, x: x + 5.0, y }));
+    c.state.inject(InputEvent::Touch(Touch::Motion {
+        slot: 0,
+        x: x + 5.0,
+        y,
+    }));
     c.state.inject(InputEvent::Touch(Touch::Frame));
     c.state.inject(InputEvent::Touch(Touch::Up { slot: 0 }));
     c.state.inject(InputEvent::Touch(Touch::Frame));
@@ -482,7 +556,8 @@ fn input_method_commits_text_to_the_focused_client() {
     let window = app.window(&mut c, "editor", 0xffffff);
     app.roundtrip(&mut c).unwrap();
     assert!(
-        app.state.has(&format!("text-input-enter {}", pid(&window.surface))),
+        app.state
+            .has(&format!("text-input-enter {}", pid(&window.surface))),
         "{:?}",
         app.state.log
     );
@@ -558,9 +633,10 @@ fn shortcut_inhibitors_get_bound_keys() {
             wm.seats[0].object.focus_window(&window);
         }
         if wm.key_bindings.is_empty() {
-            let object = wm.seats[0]
-                .object
-                .get_key_binding(0x61, limen_seat_v1::Modifiers::Mod4, qh, Tag);
+            let object =
+                wm.seats[0]
+                    .object
+                    .get_key_binding(0x61, limen_seat_v1::Modifiers::Mod4, qh, Tag);
             object.enable();
             wm.key_bindings.push(WmKeyBinding {
                 object,
@@ -578,7 +654,11 @@ fn shortcut_inhibitors_get_bound_keys() {
     let manager: ZwpKeyboardShortcutsInhibitManagerV1 = client.bind(1);
     let _inhibitor = manager.inhibit_shortcuts(&window.surface, &seat, &client.qh, ());
     client.roundtrip(&mut c).unwrap();
-    assert!(client.state.has("inhibitor-active"), "{:?}", client.state.log);
+    assert!(
+        client.state.has("inhibitor-active"),
+        "{:?}",
+        client.state.log
+    );
 
     const KEY_LEFTMETA: u32 = 125;
     const KEY_A: u32 = 30;
@@ -589,7 +669,11 @@ fn shortcut_inhibitors_get_bound_keys() {
     c.run_for(Duration::from_millis(50));
     client.roundtrip(&mut c).unwrap();
     assert!(client.state.has("key 30 pressed"), "{:?}", client.state.log);
-    assert_eq!(c.wm(wm).state.key_bindings[0].pressed, 0, "the binding fired");
+    assert_eq!(
+        c.wm(wm).state.key_bindings[0].pressed,
+        0,
+        "the binding fired"
+    );
 }
 
 // Client sides of the protocols.
@@ -635,7 +719,9 @@ impl Dispatch<WlDataDevice, ()> for ClientState {
                 ));
             }
             wl_data_device::Event::Motion { x, y, .. } => {
-                state.log.push(format!("dnd-motion {} {}", x.round(), y.round()))
+                state
+                    .log
+                    .push(format!("dnd-motion {} {}", x.round(), y.round()))
             }
             wl_data_device::Event::Drop => state.log.push("dnd-drop".into()),
             wl_data_device::Event::Leave => state.log.push("dnd-leave".into()),
@@ -713,7 +799,9 @@ impl Dispatch<ZwpPrimarySelectionDeviceV1, ()> for ClientState {
         match event {
             zwp_primary_selection_device_v1::Event::Selection { id } => {
                 state.primary_offer = id;
-                state.log.push(format!("primary {}", state.primary_offer.is_some()));
+                state
+                    .log
+                    .push(format!("primary {}", state.primary_offer.is_some()));
             }
             zwp_primary_selection_device_v1::Event::DataOffer { .. } => {}
             _ => {}
@@ -768,7 +856,9 @@ impl Dispatch<ZwlrDataControlDeviceV1, ()> for ClientState {
             zwlr_data_control_device_v1::Event::Selection { id } => match id {
                 Some(offer) => {
                     let mimes = state.offers.get(&offer.id()).cloned().unwrap_or_default();
-                    state.log.push(format!("control-selection {}", mimes.join(",")));
+                    state
+                        .log
+                        .push(format!("control-selection {}", mimes.join(",")));
                 }
                 None => state.log.push("control-selection none".into()),
             },
@@ -935,7 +1025,12 @@ impl Dispatch<WlTouch, ()> for ClientState {
         state.log.push(match event {
             wl_touch::Event::Down {
                 surface, id, x, y, ..
-            } => format!("touch-down {} {id} {} {}", pid(&surface), x.round(), y.round()),
+            } => format!(
+                "touch-down {} {id} {} {}",
+                pid(&surface),
+                x.round(),
+                y.round()
+            ),
             wl_touch::Event::Motion { id, x, y, .. } => {
                 format!("touch-motion {id} {} {}", x.round(), y.round())
             }

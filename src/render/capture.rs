@@ -1,11 +1,16 @@
 //! Reading frames back: screenshots for tests now, screencopy and the portal
 //! later (those will hand out GPU images instead of copying through memory).
 
-use std::{fs::File, io::BufWriter, path::Path};
+use std::{
+    fs::File,
+    io::BufWriter,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use anyhow::Context;
 
-use super::GpuDevice;
+use super::{GpuDevice, device::GPU_WAIT};
 
 /// An 8-bit RGBA image, rows top to bottom, no padding. Colour values are
 /// sRGB-encoded, alpha is straight.
@@ -26,10 +31,32 @@ impl RgbaImage {
         self.pixels[i..i + 4].try_into().unwrap()
     }
 
+    /// Writes the image as a PNG. The file appears whole or not at all
+    /// (written beside it under a unique name, then renamed), so a reader,
+    /// or another process saving to the same path, never sees half of it.
     pub fn save_png(&self, path: &Path) -> anyhow::Result<()> {
+        static SAVES: AtomicU64 = AtomicU64::new(0);
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         }
+        let mut partial = path.as_os_str().to_owned();
+        partial.push(format!(
+            ".{}-{}.partial",
+            std::process::id(),
+            SAVES.fetch_add(1, Ordering::Relaxed)
+        ));
+        let partial = PathBuf::from(partial);
+        let written = self.write_png(&partial).and_then(|()| {
+            std::fs::rename(&partial, path)
+                .with_context(|| format!("renaming {} to {}", partial.display(), path.display()))
+        });
+        if written.is_err() {
+            let _ = std::fs::remove_file(&partial);
+        }
+        written
+    }
+
+    fn write_png(&self, path: &Path) -> anyhow::Result<()> {
         let file = File::create(path).with_context(|| format!("creating {}", path.display()))?;
         let mut encoder = png::Encoder::new(BufWriter::new(file), self.width, self.height);
         encoder.set_color(png::ColorType::Rgba);
@@ -68,13 +95,43 @@ impl RgbaImage {
 }
 
 /// Copies an `Rgba8Unorm` or `Rgba8UnormSrgb` texture into memory. Blocks
-/// until the GPU is done.
+/// until the GPU is done, at most [`GPU_WAIT`]; fails after that.
 pub fn read_rgba_texture(gpu: &GpuDevice, texture: &wgpu::Texture) -> anyhow::Result<RgbaImage> {
     anyhow::ensure!(
         matches!(
             texture.format(),
             wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb
         ),
+        "cannot read back a {:?} texture",
+        texture.format()
+    );
+    let (width, height) = (texture.width(), texture.height());
+    let row_bytes = (width * 4) as usize;
+    let rows = read_texture_rows(gpu, texture)?;
+    let mut pixels = Vec::with_capacity(row_bytes * height as usize);
+    for row in rows.data.chunks_exact(rows.stride) {
+        pixels.extend_from_slice(&row[..row_bytes]);
+    }
+    Ok(RgbaImage {
+        width,
+        height,
+        pixels,
+    })
+}
+
+/// The rows of a texture with 4-byte texels, as copied out of the GPU.
+#[derive(Debug, Clone)]
+pub struct TextureRows {
+    pub data: Vec<u8>,
+    /// Bytes from one row to the next (padded to wgpu's copy alignment).
+    pub stride: usize,
+}
+
+/// Copies a texture with 4-byte texels (`COPY_SRC` usage) into memory.
+/// Blocks until the GPU is done, at most [`GPU_WAIT`]; fails after that.
+pub fn read_texture_rows(gpu: &GpuDevice, texture: &wgpu::Texture) -> anyhow::Result<TextureRows> {
+    anyhow::ensure!(
+        texture.format().block_copy_size(None) == Some(4),
         "cannot read back a {:?} texture",
         texture.format()
     );
@@ -115,33 +172,33 @@ pub fn read_rgba_texture(gpu: &GpuDevice, texture: &wgpu::Texture) -> anyhow::Re
             depth_or_array_layers: 1,
         },
     );
-    gpu.queue.submit([encoder.finish()]);
+    let copy = gpu.submit([encoder.finish()]);
 
     let (sender, receiver) = std::sync::mpsc::channel();
+    // `map_async` submits only to flush pending writes to this buffer
+    // (`Queue::write_buffer`), which a readback buffer never has, so it
+    // needs no submission lock.
     buffer.map_async(wgpu::MapMode::Read, .., move |result| {
         let _ = sender.send(result);
     });
-    gpu.device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .context("waiting for the GPU")?;
+    let started = std::time::Instant::now();
+    gpu.wait_for(Some(copy), GPU_WAIT)
+        .context("reading a frame back")?;
+    // The wait usually runs the map callback itself, but on a device that
+    // other threads poll too (tests share one), one of them may have taken
+    // the callback and not called it yet.
     receiver
-        .recv()
+        .recv_timeout(GPU_WAIT.saturating_sub(started.elapsed()))
         .context("the readback callback did not run")?
         .context("mapping the readback buffer")?;
 
-    let mut pixels = Vec::with_capacity((row_bytes * height) as usize);
-    {
-        let mapped = buffer
-            .get_mapped_range(..)
-            .map_err(|e| anyhow::anyhow!("reading the mapped buffer: {e}"))?;
-        for row in mapped.chunks_exact(padded_row as usize) {
-            pixels.extend_from_slice(&row[..row_bytes as usize]);
-        }
-    }
+    let data = buffer
+        .get_mapped_range(..)
+        .map_err(|e| anyhow::anyhow!("reading the mapped buffer: {e}"))?
+        .to_vec();
     buffer.unmap();
-    Ok(RgbaImage {
-        width,
-        height,
-        pixels,
+    Ok(TextureRows {
+        data,
+        stride: padded_row as usize,
     })
 }

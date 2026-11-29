@@ -178,7 +178,9 @@ impl Limen {
             surfaces.extend(plain_surface_tree(&surface, origin, Owner::Cursor));
             return None;
         }
-        self.clients.cursor.draw_named(&self.renderer, pointer, scale)
+        self.clients
+            .cursor
+            .draw_named(&self.renderer, pointer, scale)
     }
 
     /// After a frame: tells every surface which output it is on and at what
@@ -230,7 +232,7 @@ impl Limen {
     /// Call after every dispatch: client disconnections may have taken the
     /// source of a selection with them.
     pub(crate) fn after_dispatch_clients(&mut self) {
-        if super::selection::take_disconnects() {
+        if self.take_disconnects() {
             self.refresh_selections();
         }
         self.clear_selections_set_while_locked();

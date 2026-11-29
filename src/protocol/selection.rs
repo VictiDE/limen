@@ -22,7 +22,13 @@
 //!   only one with focus) is cleared right away, so nothing typed into the
 //!   lock reaches the session or clipboard managers.
 
-use std::os::fd::OwnedFd;
+use std::{
+    os::fd::OwnedFd,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use smithay::{
     delegate_data_control, delegate_data_device, delegate_ext_data_control,
@@ -42,9 +48,12 @@ use smithay::{
                 set_data_device_focus,
             },
             ext_data_control::{
-                DataControlHandler as ExtDataControlHandler, DataControlState as ExtDataControlState,
+                DataControlHandler as ExtDataControlHandler,
+                DataControlState as ExtDataControlState,
             },
-            primary_selection::{PrimarySelectionHandler, PrimarySelectionState, set_primary_focus},
+            primary_selection::{
+                PrimarySelectionHandler, PrimarySelectionState, set_primary_focus,
+            },
             wlr_data_control::{DataControlHandler, DataControlState},
         },
     },
@@ -64,6 +73,12 @@ pub struct SelectionGlobals {
     pub dnd_icon: Option<WlSurface>,
     /// A selection was set while locked: clear it after this dispatch.
     clear_pending: bool,
+    /// Set when one of this compositor's clients disconnects
+    /// (`ClientState::disconnected`, which cannot reach the compositor's
+    /// state, holds a clone). One per compositor: tests run many in one
+    /// process, and a process-wide flag let one compositor take another's
+    /// disconnect, so the other never refreshed its selections.
+    pub client_gone: Arc<AtomicBool>,
 }
 
 impl SelectionGlobals {
@@ -81,25 +96,21 @@ impl SelectionGlobals {
             ext_data_control,
             dnd_icon: None,
             clear_pending: false,
+            client_gone: Arc::new(AtomicBool::new(false)),
         }
     }
 }
 
-/// Set when any client disconnects (`ClientState::disconnected`, which
-/// cannot reach the compositor's state).
-static CLIENT_GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Records that a client went away.
-pub fn note_disconnect() {
-    CLIENT_GONE.store(true, std::sync::atomic::Ordering::Release);
-}
-
-/// Whether a client went away since the last call.
-pub(crate) fn take_disconnects() -> bool {
-    CLIENT_GONE.swap(false, std::sync::atomic::Ordering::AcqRel)
-}
-
 impl Limen {
+    /// Whether one of this compositor's clients went away since the last
+    /// call.
+    pub(crate) fn take_disconnects(&self) -> bool {
+        self.clients
+            .selection
+            .client_gone
+            .swap(false, Ordering::AcqRel)
+    }
+
     /// A client went away. smithay notices a dead selection source only when
     /// it sends the selection again; moving the focus away and back makes it
     /// send it, so the focused client and data control hear at once that the
@@ -117,7 +128,11 @@ impl Limen {
     }
 
     /// Keyboard focus moved: the newly focused client gets the selections.
-    pub(crate) fn selection_focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
+    pub(crate) fn selection_focus_changed(
+        &mut self,
+        seat: &Seat<Self>,
+        focused: Option<&WlSurface>,
+    ) {
         let client = focused
             .filter(|_| !self.scene.lock.is_locked())
             .and_then(|s| self.display_handle.get_client(s.id()).ok());
@@ -183,7 +198,12 @@ impl DataDeviceHandler for Limen {
 }
 
 impl ClientDndGrabHandler for Limen {
-    fn started(&mut self, _source: Option<WlDataSource>, icon: Option<WlSurface>, _seat: Seat<Self>) {
+    fn started(
+        &mut self,
+        _source: Option<WlDataSource>,
+        icon: Option<WlSurface>,
+        _seat: Seat<Self>,
+    ) {
         self.clients.selection.dnd_icon = icon;
         self.mark_changed();
     }

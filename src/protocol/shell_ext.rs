@@ -248,7 +248,8 @@ impl Dispatch<XdgToplevelIconV1, IconBuilder> for Limen {
                     if d.width != d.height || d.width <= 0 {
                         return Err("the buffer must be a square");
                     }
-                    let (w, stride, offset) = (d.width as usize, d.stride as usize, d.offset as usize);
+                    let (w, stride, offset) =
+                        (d.width as usize, d.stride as usize, d.offset as usize);
                     let need = offset + stride * (w - 1) + w * 4;
                     if stride < w * 4 || need > len {
                         return Err("the buffer does not fit its pool");
@@ -271,7 +272,8 @@ impl Dispatch<XdgToplevelIconV1, IconBuilder> for Limen {
                     Ok(Ok((size, pixels))) => {
                         let mut icon = data.icon.lock().unwrap();
                         // A buffer of the same size and scale replaces the old one.
-                        icon.images.retain(|i| !(i.size == size && i.scale == scale));
+                        icon.images
+                            .retain(|i| !(i.size == size && i.scale == scale));
                         icon.images.push(IconImage {
                             size,
                             scale,
@@ -298,7 +300,9 @@ impl XdgSystemBellHandler for Limen {
     fn ring(&mut self, surface: Option<WlSurface>) {
         tracing::debug!(surface = ?surface.as_ref().map(|s| s.id()), "system bell");
         self.clients.shell.bells += 1;
-        let window = surface.as_ref().and_then(|s| self.scene.node_for_surface(s));
+        let window = surface
+            .as_ref()
+            .and_then(|s| self.scene.node_for_surface(s));
         self.clients.shell.last_bell = surface;
         self.wm_bell(window);
     }

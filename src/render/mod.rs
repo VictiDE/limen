@@ -13,6 +13,8 @@ pub mod frame;
 pub mod import;
 pub mod passes;
 
+use std::sync::Arc;
+
 pub use device::GpuDevice;
 
 use dmabuf::{DmabufImporter, DmabufSupport};
@@ -59,7 +61,9 @@ pub enum Transfer {
 /// Everything that lives as long as the GPU device: pipelines, layouts, samplers.
 #[derive(Debug)]
 pub struct Renderer {
-    pub gpu: GpuDevice,
+    /// Shared only when the caller hands one device to several compositors
+    /// (tests do, see [`crate::Options::gpu`]).
+    pub gpu: Arc<GpuDevice>,
     pub(crate) compose: ComposePass,
     pub(crate) present: PresentPass,
     pub(crate) backdrop: BackdropPass,
@@ -76,7 +80,7 @@ pub struct Renderer {
 impl Renderer {
     /// Creates the passes. `dmabuf: false` leaves dmabuf import off even
     /// where the device could do it.
-    pub fn new(gpu: GpuDevice, dmabuf: bool) -> Self {
+    pub fn new(gpu: Arc<GpuDevice>, dmabuf: bool) -> Self {
         let compose = ComposePass::new(&gpu.device);
         let present = PresentPass::new(&gpu.device);
         let backdrop = BackdropPass::new(&gpu.device);

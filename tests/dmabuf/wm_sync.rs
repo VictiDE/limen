@@ -117,7 +117,8 @@ fn a_synced_decoration_waiting_for_its_acquire_point_keeps_the_window_held() {
     let mut reader = DmabufClient::connect(&mut c);
     let _ = reader.dmabuf(&mut c);
     let modifiers = reader.offered(Fourcc::Xrgb8888);
-    let allocator = GpuAllocator::new().expect("a GPU that exports dmabufs");
+    let allocator =
+        GpuAllocator::with_gpu(crate::harness::second_gpu()).expect("a GPU that exports dmabufs");
 
     let wm = c.connect_wm();
     let qh = c.wm(wm).qh();

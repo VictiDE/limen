@@ -358,9 +358,7 @@ impl Scene {
     }
 
     fn view_is_visible(&self, view: &ViewNode) -> bool {
-        view.placed
-            && !view.props.hidden
-            && self.node(view.window).is_some_and(|w| w.mapped)
+        view.placed && !view.props.hidden && self.node(view.window).is_some_and(|w| w.mapped)
     }
 
     /// The placement properties of a window, shell surface or view.
@@ -826,22 +824,26 @@ impl Scene {
     ) -> Option<(SceneSurface, Point<f64, Logical>)> {
         let surfaces = self.visible_surfaces();
         // Views and the cursor never take input.
-        surfaces.into_iter().rev().filter(|s| !matches!(s.owner, Owner::View(_))).find_map(|s| {
-            let [x, y, w, h] = s.dst;
-            let inside = point.x >= x && point.y >= y && point.x < x + w && point.y < y + h;
-            let in_clip = s.clip.is_none_or(|c| {
-                let [cx, cy, cw, ch] = c.rect;
-                point.x >= cx && point.y >= cy && point.x < cx + cw && point.y < cy + ch
-            });
-            if !inside || !in_clip || w <= 0.0 || h <= 0.0 {
-                return None;
-            }
-            let local = Point::from((
-                (point.x - x) * s.logical_size[0] / w,
-                (point.y - y) * s.logical_size[1] / h,
-            ));
-            accepts_input(&s.surface, local).then_some((s, local))
-        })
+        surfaces
+            .into_iter()
+            .rev()
+            .filter(|s| !matches!(s.owner, Owner::View(_)))
+            .find_map(|s| {
+                let [x, y, w, h] = s.dst;
+                let inside = point.x >= x && point.y >= y && point.x < x + w && point.y < y + h;
+                let in_clip = s.clip.is_none_or(|c| {
+                    let [cx, cy, cw, ch] = c.rect;
+                    point.x >= cx && point.y >= cy && point.x < cx + cw && point.y < cy + ch
+                });
+                if !inside || !in_clip || w <= 0.0 || h <= 0.0 {
+                    return None;
+                }
+                let local = Point::from((
+                    (point.x - x) * s.logical_size[0] / w,
+                    (point.y - y) * s.logical_size[1] / h,
+                ));
+                accepts_input(&s.surface, local).then_some((s, local))
+            })
     }
 }
 

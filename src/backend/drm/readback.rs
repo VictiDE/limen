@@ -2,9 +2,10 @@
 //! through a path independent of the one that drew it) and, later, for
 //! screenshots of a DRM output.
 
-use anyhow::Context;
-
-use crate::render::capture::RgbaImage;
+use crate::render::{
+    GpuDevice,
+    capture::{RgbaImage, read_texture_rows},
+};
 
 /// Turns rows of a scan-out format into 8-bit RGBA (straight alpha 255).
 /// `swap_rb`: the image holds blue where its format says red (see
@@ -57,73 +58,20 @@ pub fn decode_rows(
 }
 
 /// Copies a texture into memory through wgpu and decodes it. Blocks until
-/// the GPU is done.
+/// the GPU is done, at most `GPU_WAIT`.
 pub fn read_texture(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
+    gpu: &GpuDevice,
     texture: &wgpu::Texture,
     swap_rb: bool,
 ) -> anyhow::Result<RgbaImage> {
-    let (width, height) = (texture.width(), texture.height());
-    let row_bytes = width * 4;
-    let padded =
-        row_bytes.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("scan-out readback"),
-        size: u64::from(padded) * u64::from(height),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("readback"),
-    });
-    encoder.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo {
-            texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        wgpu::TexelCopyBufferInfo {
-            buffer: &buffer,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(padded),
-                rows_per_image: Some(height),
-            },
-        },
-        wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-    );
-    queue.submit([encoder.finish()]);
-    let (sender, receiver) = std::sync::mpsc::channel();
-    buffer.map_async(wgpu::MapMode::Read, .., move |r| {
-        let _ = sender.send(r);
-    });
-    device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .context("waiting for the GPU")?;
-    receiver
-        .recv()
-        .context("the readback callback did not run")?
-        .context("mapping the readback buffer")?;
-    let image = {
-        let mapped = buffer
-            .get_mapped_range(..)
-            .map_err(|e| anyhow::anyhow!("reading the mapped buffer: {e}"))?;
-        decode_rows(
-            texture.format(),
-            swap_rb,
-            &mapped,
-            padded as usize,
-            (width, height),
-        )?
-    };
-    buffer.unmap();
-    Ok(image)
+    let rows = read_texture_rows(gpu, texture)?;
+    decode_rows(
+        texture.format(),
+        swap_rb,
+        &rows.data,
+        rows.stride,
+        (texture.width(), texture.height()),
+    )
 }
 
 #[cfg(test)]

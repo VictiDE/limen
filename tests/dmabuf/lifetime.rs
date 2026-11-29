@@ -34,7 +34,8 @@ fn setup(
     }
     let mut client = DmabufClient::connect(&mut compositor);
     let dmabuf = client.dmabuf(&mut compositor);
-    let allocator = GpuAllocator::new().expect("a GPU that exports dmabufs");
+    let allocator =
+        GpuAllocator::with_gpu(crate::harness::second_gpu()).expect("a GPU that exports dmabufs");
     Some((compositor, client, dmabuf, allocator))
 }
 

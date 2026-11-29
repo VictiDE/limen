@@ -20,7 +20,10 @@ mod harness;
 mod lock_client;
 #[path = "../support/mod.rs"]
 mod support;
+// The watchdog's own test, so that this target is shown to be watched too.
 mod tools;
+#[path = "../scenarios/watchdog.rs"]
+mod watchdog;
 
 use std::time::Duration;
 
@@ -34,6 +37,9 @@ use limen::{
 };
 use smithay::utils::{Logical, Rectangle};
 use wayland_client::{Proxy, protocol::wl_shm};
+
+// `gpu` (shared with the stub client) finds it here.
+use support::vram;
 
 /// The test output: small, so that lavapipe is quick.
 pub const SIZE: (u32, u32) = (320, 240);

@@ -371,7 +371,12 @@ fn probe(options: &ProbeOptions, out: &mut String) -> anyhow::Result<()> {
         }
     }
     drop(images);
-    let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+    if let Err(e) = gpu.wait_idle(crate::render::device::GPU_WAIT) {
+        writeln!(
+            out,
+            "  waiting for the GPU before freeing the images: {e:#}"
+        )?;
+    }
     Ok(())
 }
 
@@ -569,16 +574,13 @@ fn probe_kms(card: &Card, out: &mut String) -> anyhow::Result<KmsState> {
 /// Exports a sync file for an empty submission and checks it signals.
 pub fn probe_sync_file(gpu: &crate::render::GpuDevice, ctx: &VulkanCtx) -> anyhow::Result<String> {
     let mut exporter = SyncFdExporter::new(ctx)?;
-    exporter.stage(&gpu.queue);
     let encoder = gpu
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("probe"),
         });
-    gpu.queue.submit([encoder.finish()]);
-    let fd = exporter
-        .export(&gpu.queue)?
-        .context("the submission did not take the semaphore")?;
+    let (_, fd) = exporter.submit(gpu, [encoder.finish()]);
+    let fd = fd?.context("the submission did not take the semaphore, or it signalled already")?;
     let status = sync_file_status(fd.as_fd()).context("SYNC_IOC_FILE_INFO")?;
     let signalled = wait_sync_file(fd.as_fd(), Duration::from_secs(5))?;
     Ok(format!(

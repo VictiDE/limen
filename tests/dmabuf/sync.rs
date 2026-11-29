@@ -89,7 +89,8 @@ fn explicit_sync_waits_and_releases() {
     let mut client = DmabufClient::connect(&mut compositor);
     let dmabuf = client.dmabuf(&mut compositor);
     let manager: WpLinuxDrmSyncobjManagerV1 = client.bind(1);
-    let allocator = GpuAllocator::new().expect("a GPU that exports dmabufs");
+    let allocator =
+        GpuAllocator::with_gpu(crate::harness::second_gpu()).expect("a GPU that exports dmabufs");
     let window = client.toplevel(&mut compositor, "synced");
     let syncobj_surface = manager.get_surface(&window.surface, &client.qh, ());
     let acquire = Timeline::new(&node, &manager, &client);

@@ -14,6 +14,9 @@ mod harness;
 mod reference;
 #[path = "../support/mod.rs"]
 mod support;
+// The watchdog's own test, so that this target is shown to be watched too.
+#[path = "../scenarios/watchdog.rs"]
+mod watchdog;
 
 mod bench;
 mod dmabuf;
