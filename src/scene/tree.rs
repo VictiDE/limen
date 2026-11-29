@@ -38,6 +38,8 @@ pub enum Owner {
     Decoration(NodeId),
     Shell(NodeId),
     Layer(NodeId),
+    /// A lock surface (see `scene::lock`).
+    Lock,
 }
 
 /// A rounded rectangle in global logical coordinates.
@@ -122,7 +124,7 @@ pub fn track_surface_offset(surface: &WlSurface) {
 /// Maps a node's local coordinates (relative to its content's top-left
 /// corner, unscaled) to the screen.
 #[derive(Debug, Clone, Copy)]
-struct NodeTransform {
+pub(super) struct NodeTransform {
     origin: [f64; 2],
     /// Box fitting times scale, per axis.
     factor: [f64; 2],
@@ -130,7 +132,7 @@ struct NodeTransform {
 }
 
 impl NodeTransform {
-    fn identity(origin: Point<i32, Logical>) -> Self {
+    pub(super) fn identity(origin: Point<i32, Logical>) -> Self {
         Self {
             origin: [f64::from(origin.x), f64::from(origin.y)],
             factor: [1.0, 1.0],
@@ -179,6 +181,8 @@ pub struct Scene {
     output: Output,
     /// The output's area in the global space.
     pub output_area: Rectangle<i32, Logical>,
+    /// The session lock: while locked, only lock surfaces are drawn.
+    pub lock: super::lock::SceneLock,
 }
 
 impl Scene {
@@ -192,6 +196,7 @@ impl Scene {
             next_decoration: 1,
             output,
             output_area,
+            lock: super::lock::SceneLock::default(),
         }
     }
 
@@ -592,9 +597,14 @@ impl Scene {
         }
     }
 
-    /// Every surface to draw, back to front.
+    /// Every surface to draw, back to front. While the session is locked,
+    /// only the lock surfaces (see `scene::lock`).
     pub fn visible_surfaces(&self) -> Vec<SceneSurface> {
         let mut out = Vec::new();
+        if self.lock.is_locked() {
+            self.push_lock(&mut out);
+            return out;
+        }
         self.push_layers(&mut out, Layer::Background);
         self.push_layers(&mut out, Layer::Bottom);
         for id in &self.stacking {
@@ -634,6 +644,33 @@ impl Scene {
         self.push_layers(&mut out, Layer::Top);
         self.push_layers(&mut out, Layer::Overlay);
         out
+    }
+
+    /// The output's lock surface and its subsurfaces, at the output's origin,
+    /// clipped to the output.
+    fn push_lock(&self, out: &mut Vec<SceneSurface>) {
+        let Some(lock) = self.lock.surface_for(&self.output) else {
+            return;
+        };
+        let area = self.output_area;
+        let clip = SceneClip {
+            rect: [
+                f64::from(area.loc.x),
+                f64::from(area.loc.y),
+                f64::from(area.size.w),
+                f64::from(area.size.h),
+            ],
+            radii: [0.0; 4],
+        };
+        let transform = NodeTransform::identity(area.loc);
+        push_surface_tree(
+            out,
+            lock.wl_surface(),
+            Point::default(),
+            &transform,
+            Some(clip),
+            Owner::Lock,
+        );
     }
 
     /// The boxes of the visible nodes, bottom to top, as drawn now.
@@ -709,7 +746,7 @@ pub fn surface_size(surface: &WlSurface) -> Size<i32, Logical> {
 
 /// Appends `root` and its subsurfaces in drawing order. Surfaces without a
 /// buffer are skipped together with their children.
-fn push_surface_tree(
+pub(super) fn push_surface_tree(
     out: &mut Vec<SceneSurface>,
     root: &WlSurface,
     origin: Point<i32, Logical>,

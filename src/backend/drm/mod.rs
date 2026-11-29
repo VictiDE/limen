@@ -207,6 +207,9 @@ pub struct DrmBackend {
     /// Commits made so far; the flip watchdog checks it still waits for
     /// the same one.
     commits: u64,
+    /// The commit whose page flip came last (or that the watchdog gave up
+    /// waiting for): the frame on the screen.
+    flipped_commit: u64,
     flip_watchdog: Option<RegistrationToken>,
     /// A new mode for the output, to apply to the compositor's state.
     output_changed: bool,
@@ -383,6 +386,7 @@ impl DrmBackend {
             idle_scheduled: false,
             handle: handle.clone(),
             commits: 0,
+            flipped_commit: 0,
             flip_watchdog: None,
             feedback: None,
             output_changed: false,
@@ -458,6 +462,26 @@ impl DrmBackend {
 
     pub fn frame_pending(&self) -> bool {
         self.machine.frame_wanted
+    }
+
+    /// Frames committed so far (see `Backend::frames_submitted`).
+    pub fn frames_submitted(&self) -> u64 {
+        self.commits
+    }
+
+    /// The last committed frame that is on the screen.
+    pub fn frames_presented(&self) -> u64 {
+        self.flipped_commit
+    }
+
+    /// Whether a monitor is connected and driven.
+    pub fn output_visible(&self) -> bool {
+        self.surface.is_some() && self.machine.connected
+    }
+
+    /// See `Backend::forget_frames`.
+    pub fn forget_frames(&mut self) {
+        self.render_state.forget();
     }
 
     pub fn schedule_frame(&mut self, handle: &LoopHandle<'static, Limen>) {
@@ -1057,6 +1081,7 @@ impl DrmBackend {
                             "no page-flip event {FLIP_TIMEOUT:?} after a commit; going on without it"
                         );
                         b.machine.flip_done();
+                        b.flipped_commit = commit;
                         if let Some(s) = b.surface.as_mut() {
                             s.swapchain.flipped();
                         }
@@ -1087,6 +1112,7 @@ impl DrmBackend {
             return;
         }
         surface.swapchain.flipped();
+        self.flipped_commit = self.commits;
         if let Some(token) = self.flip_watchdog.take() {
             self.handle.remove(token);
         }
@@ -1372,6 +1398,11 @@ fn input_event(state: &mut Limen, event: RawInput<LibinputInputBackend>) {
                             tracing::error!(vt, "cannot switch VT: {e}");
                         }
                     });
+                }
+                // Stopping the compositor would end the lock with it, and
+                // from a console login hand the VT back to the user's shell.
+                KeyVerdict::Quit if state.scene.lock.is_locked() => {
+                    tracing::warn!("Ctrl+Alt+Backspace ignored: the session is locked");
                 }
                 KeyVerdict::Quit => {
                     tracing::info!("Ctrl+Alt+Backspace: stopping");
