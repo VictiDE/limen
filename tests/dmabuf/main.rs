@@ -36,6 +36,9 @@ use harness::Compositor;
 use limen::render::capture::RgbaImage;
 use smithay::backend::allocator::Fourcc;
 
+// `gpu` (shared with the stub client) finds it here.
+use support::vram;
+
 use client::DmabufClient;
 
 /// Held for the whole of a test that uses the GPU: one such test at a time.

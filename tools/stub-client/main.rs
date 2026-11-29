@@ -73,6 +73,8 @@
 // Shared with the dmabuf tests, which use more of it.
 #[allow(dead_code)]
 mod gpu;
+#[path = "../../tests/support/vram.rs"]
+mod vram;
 
 use std::{
     cell::RefCell,
@@ -997,7 +999,8 @@ fn open_gpu(
             .map_err(|e| format!("reading the dmabuf feedback: {e}"))?;
     }
     feedback.destroy();
-    let allocator = gpu::GpuAllocator::new()?;
+    // Less than the tests wait for a window (30 s), so that they see why.
+    let allocator = gpu::GpuAllocator::new(std::time::Duration::from_secs(20))?;
     Ok(GpuBuffers {
         allocator,
         dmabuf,

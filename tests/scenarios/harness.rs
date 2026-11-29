@@ -29,6 +29,7 @@ use limen::{
 };
 
 use crate::support::{
+    vram,
     watchdog::{PhaseOnDrop, Watch},
     wm::TestWm,
 };
@@ -81,16 +82,17 @@ pub fn test_gpu() -> Arc<GpuDevice> {
     hardware_gpu()
 }
 
-/// Opens a device for `cell` once per process. Shared devices are opened
-/// one at a time. A failure is kept: every later test fails at once with
-/// it.
+/// Opens a device for `cell` once per process, waiting for video memory
+/// if other processes hold it ([`vram`]). Shared devices are opened one at
+/// a time. A failure is kept: every later test fails at once with it.
 fn shared_device(cell: &OnceLock<Result<Arc<GpuDevice>, String>>, what: &str) -> Arc<GpuDevice> {
     static OPENING: Mutex<()> = Mutex::new(());
     let device = cell.get_or_init(|| {
         let _one_at_a_time = OPENING.lock().unwrap_or_else(|e| e.into_inner());
-        GpuDevice::new_headless_bounded(false)
-            .map(Arc::new)
-            .map_err(|e| format!("{e:#}"))
+        vram::retry_while_out_of_memory(what, vram::PATIENCE, || {
+            GpuDevice::new_headless_bounded(false)
+        })
+        .map(Arc::new)
     });
     match device {
         Ok(device) => Arc::clone(device),
