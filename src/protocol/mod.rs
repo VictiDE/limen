@@ -42,7 +42,7 @@ mod layer;
 pub mod limits;
 pub mod lock;
 pub mod materials;
-mod output;
+pub mod output;
 pub mod output_management;
 pub mod pointer_ext;
 mod popup;

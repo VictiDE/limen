@@ -2097,7 +2097,7 @@ impl DrmBackend {
             f.discarded();
         }
         if let Some(global) = o.global.take() {
-            self.display.remove_global::<Limen>(global);
+            crate::protocol::output::retire_global(&self.display, &self.handle, global);
         }
         let flip_pending = o.machine.flip_pending;
         o.machine.set_connected(false);

@@ -180,6 +180,84 @@ fn output_globals_come_and_go() {
     });
 }
 
+/// Found in a soak run: an output plugged in right after another was unplugged
+/// got the unplugged one's registry name (wayland-backend reuses the lowest
+/// free name), and a client that matched outputs by name took the new one
+/// for the gone one. Names are never given again now, also after the
+/// removed global is finally dropped, and a bind that crosses the
+/// `global_remove` on the wire still succeeds.
+#[test]
+fn a_new_output_never_gets_a_removed_outputs_name() {
+    use wayland_client::protocol::{wl_output::WlOutput, wl_registry::WlRegistry};
+    let mut c = Compositor::start_with("outputs-names", |o| {
+        o.outputs = limen::output::spec::parse_list("1280x720,1280x720").unwrap();
+    });
+    let mut client = TestClient::connect(&mut c);
+    let outputs = client.bind_outputs();
+    client.roundtrip(&mut c).unwrap();
+    let one = outputs
+        .iter()
+        .find(|(_, o)| client.output_name(o).as_deref() == Some("HEADLESS-1"))
+        .unwrap()
+        .0;
+    let names = |client: &TestClient| -> Vec<u32> {
+        client
+            .state
+            .globals
+            .iter()
+            .filter(|g| g.1 == "wl_output")
+            .map(|g| g.0)
+            .collect()
+    };
+    let mut seen: Vec<u32> = client.state.globals.iter().map(|g| g.0).collect();
+
+    c.state.headless_remove_output("HEADLESS-1").unwrap();
+    c.state
+        .headless_add_output("800x600:name=HEADLESS-7".parse().unwrap())
+        .unwrap();
+    client.pump_until(&mut c, "the new output's global", |st, _| {
+        st.has(&format!("global-remove {one}"))
+            && st.globals.iter().filter(|g| g.1 == "wl_output").count() == 2
+    });
+    let fresh: Vec<u32> = names(&client)
+        .into_iter()
+        .filter(|n| !seen.contains(n))
+        .collect();
+    assert_eq!(fresh.len(), 1, "one new wl_output: {:?}", names(&client));
+    assert_ne!(fresh[0], one, "the new output got the removed one's name");
+    seen.extend(&fresh);
+
+    // A client that had not read the removal yet binds the old name: it
+    // gets an output object, not a protocol error.
+    let registry: &WlRegistry = &client.registry;
+    let late: WlOutput = registry.bind(one, 4, &client.qh, ());
+    client
+        .roundtrip(&mut c)
+        .expect("binding a just-removed output is no error");
+    late.release();
+
+    // Once the removed global is gone for good, its name stays taken.
+    c.run_for(limen::protocol::output::REMOVE_AFTER + std::time::Duration::from_millis(300));
+    c.state.headless_remove_output("HEADLESS-7").unwrap();
+    c.state
+        .headless_add_output("800x600:name=HEADLESS-8".parse().unwrap())
+        .unwrap();
+    client.pump_until(&mut c, "the third output's global", |st, _| {
+        st.globals
+            .iter()
+            .any(|g| g.1 == "wl_output" && !seen.contains(&g.0))
+    });
+    let newest: Vec<u32> = names(&client)
+        .into_iter()
+        .filter(|n| !seen.contains(n))
+        .collect();
+    assert_eq!(newest.len(), 1);
+    assert!(
+        newest[0] > *seen.iter().max().unwrap(),
+        "a name was given again: {newest:?} after {seen:?}"
+    );
+}
+
 /// `xdg_toplevel.set_fullscreen` with an output: the window manager hears
 /// which.
 #[test]
