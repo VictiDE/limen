@@ -946,3 +946,49 @@ fn keyboard_focus_waits_for_the_window_to_map() {
         "keyboard enter before the first configure: {lines:?}"
     );
 }
+
+/// A node is new state for the window manager that makes it: a window the
+/// previous window manager hid is shown again when the next one takes its
+/// node (`get_node` keeps position, size, scale, opacity, clip and
+/// stacking, not the hidden state).
+#[test]
+fn a_new_node_shows_a_window_the_previous_window_manager_hid() {
+    let mut c = Compositor::start("wm-restart-hidden");
+    let first = c.connect_wm();
+    c.wm(first).state.policy = Some(Box::new(|wm, qh| {
+        wm.place("red", qh, (100, 100, 300, 200));
+        wm.place("blue", qh, (600, 100, 300, 200));
+        if let Some(index) = wm.window_index("blue") {
+            wm.node(index, qh).hide();
+        }
+    }));
+    c.spawn_client(&["--window", "red=ff0000", "--window", "blue=0000ff"]);
+    c.wait_for_windows(&["red"]);
+    c.run_until("blue to be hidden", |c| {
+        c.state
+            .scene
+            .toplevels()
+            .any(|n| n.app_id().as_deref() == Some("blue") && n.mapped && n.props.hidden)
+    });
+    c.disconnect_wm(first);
+    c.run_until("limen to notice", |c| !c.state.wm.is_bound());
+    c.settle();
+    assert_pixel(&c.frame(), 750, 200, bg(), 1);
+
+    let second = c.connect_wm();
+    c.wm(second).state.policy = Some(Box::new(|wm, qh| {
+        for index in 0..wm.windows.len() {
+            wm.node(index, qh);
+        }
+    }));
+    c.run_until("the nodes", |c| {
+        let state = &c.wm(second).state;
+        state.windows.len() == 2
+            && state.windows.iter().all(|w| w.node.is_some())
+            && !state.in_update
+    });
+    c.settle();
+    let frame = c.frame();
+    assert_pixel(&frame, 250, 200, RED, 1);
+    assert_pixel(&frame, 750, 200, BLUE, 1);
+}
