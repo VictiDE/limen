@@ -577,6 +577,7 @@ impl Limen {
             "keyboard": {
                 "layouts": self.keyboard_layouts().0,
                 "active": self.keyboard_layouts().1,
+                "keymap_source": self.clients.keymap_source,
             },
             "gesture": self.input.gesture.as_ref().map(|g| json!({
                 "binding": g.binding,

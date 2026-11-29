@@ -503,7 +503,11 @@ impl Limen {
             keep_until_display_gone,
         };
         state.create_dmabuf_globals(options.explicit_sync);
-        state.refresh_keyboard_layouts();
+        // The system's keymap without a settings file (with one, applying
+        // the file loads it).
+        if options.clients.config.dir.is_none() {
+            state.apply_keymap(&crate::config::LimenConfig::default());
+        }
         state.clients.config_pinned.high_contrast |= options.high_contrast;
         if let Some(dir) = options.clients.config.dir.clone() {
             let shared = crate::config::load_shared(&dir);

@@ -67,6 +67,13 @@ pub struct ClientProtocols {
     /// `--scale`: every output's scale when pinned.
     pub default_scale: f64,
     pub config_watch: Option<crate::config::ConfigWatch>,
+    /// Where `limen.toml` is, and where the system's keyboard settings
+    /// are read from (`crate::config::keymap`).
+    pub config_dir: Option<std::path::PathBuf>,
+    pub system_root: Option<std::path::PathBuf>,
+    /// Where the keymap in use came from: `limen.toml`, `localed` or
+    /// `default`.
+    pub keymap_source: &'static str,
     /// `victi.toml`'s watcher.
     pub shared_watch: Option<crate::config::ConfigWatch>,
     /// The shared `[appearance]` last applied.
@@ -117,6 +124,9 @@ impl ClientProtocols {
             config_pinned: options.config.pinned,
             default_scale: options.scale,
             config_watch: None,
+            config_dir: options.config.dir.clone(),
+            system_root: options.config.system_root.clone(),
+            keymap_source: "default",
             shared_watch: None,
             appearance: Default::default(),
             motion: Default::default(),
