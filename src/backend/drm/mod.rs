@@ -38,6 +38,7 @@ pub mod clock;
 pub mod edid;
 pub mod formats;
 pub mod gpu;
+pub mod handover;
 pub mod hotplug;
 pub mod input;
 pub mod kms;
@@ -155,6 +156,9 @@ pub struct DrmOptions {
     /// from an output's first modeset on (the compositor applies the same
     /// settings again afterwards, which then changes nothing).
     pub outputs: Vec<victi_config::OutputConfig>,
+    /// Leave the last frame on the monitors when limen exits
+    /// (`--drm-keep-frame-on-exit`, on in kiosk mode; see `handover`).
+    pub keep_frame_on_exit: bool,
 }
 
 struct Slot {
@@ -206,6 +210,10 @@ struct Surface {
     /// What the driver accepted in a `TEST_ONLY` commit; `None` until
     /// tested (needs master).
     modeset_options: Option<ModesetOptions>,
+    /// The CRTC shows this mode on this connector already (another master
+    /// left it so): the first commit takes it over without a modeset
+    /// (`handover`).
+    adopt: bool,
 }
 
 impl Surface {
@@ -1528,7 +1536,68 @@ impl DrmBackend {
             if options.vrr.is_some() {
                 options.vrr = Some(vrr);
             }
+            let adopt = surface.adopt;
+            let mode = surface.mode;
+            let crtc = surface.crtc;
             let flags = AtomicCommitFlags::ALLOW_MODESET | AtomicCommitFlags::PAGE_FLIP_EVENT;
+            if adopt {
+                // Taking the pipe over as it is: no modeset, no blank.
+                let kept = ModesetOptions {
+                    keep_mode: true,
+                    ..options
+                };
+                let request = build_modeset(
+                    &self.kms.props,
+                    &self.kms.objects,
+                    pipe,
+                    &others,
+                    blob,
+                    &frame,
+                    kept,
+                );
+                if let Some(s) = self.outputs[i].surface.as_mut() {
+                    s.adopt = false;
+                }
+                match request.map(|mut request| {
+                    if let Some(c) = &self.outputs[i].cursor
+                        && let Err(e) = planes::set_cursor(
+                            &mut request,
+                            &self.kms.props,
+                            pipe,
+                            c.plane,
+                            c.pending,
+                        )
+                    {
+                        tracing::debug!("cursor plane: {e}");
+                    }
+                    request
+                }) {
+                    Ok(request) => {
+                        tracing::info!(
+                            output = name,
+                            request = request.describe(),
+                            "taking the pipe over"
+                        );
+                        match kms::commit(&self.card, &request, flags) {
+                            Ok(()) => {
+                                self.kms.props.apply(&request);
+                                self.outputs[i].clock.reset(refresh);
+                                self.outputs[i].budget.reset();
+                                return Ok(());
+                            }
+                            Err(e) => tracing::warn!(
+                                output = name,
+                                "taking the pipe over was refused ({e}); a full modeset"
+                            ),
+                        }
+                    }
+                    Err(e) => tracing::warn!(output = name, "cannot take the pipe over: {e}"),
+                }
+            }
+            // From here on the CRTC shows limen's mode.
+            if let Some(entry) = self.kms.crtc_modes.iter_mut().find(|(c, _)| *c == crtc) {
+                entry.1 = Some(mode);
+            }
             let build = |props: &atomic::PropTable, frame: &PlaneFrame| {
                 build_modeset(
                     props,
@@ -1541,7 +1610,7 @@ impl DrmBackend {
                 )
             };
             let mut request = build(&self.kms.props, &frame)?;
-            if let Some(c) = &o.cursor {
+            if let Some(c) = &self.outputs[i].cursor {
                 planes::set_cursor(&mut request, &self.kms.props, pipe, c.plane, c.pending)?;
             }
             tracing::info!(output = name, request = request.describe(), "modeset");
@@ -1576,7 +1645,7 @@ impl DrmBackend {
         let vrr = tested.and_then(|t| t.vrr).map(|_| vrr);
         let flags = AtomicCommitFlags::NONBLOCK | AtomicCommitFlags::PAGE_FLIP_EVENT;
         let mut request = build_flip(&self.kms.props, pipe, &frame, vrr)?;
-        if let Some(c) = &o.cursor {
+        if let Some(c) = &self.outputs[i].cursor {
             planes::set_cursor(&mut request, &self.kms.props, pipe, c.plane, c.pending)?;
         }
         match kms::commit(&self.card, &request, flags) {
@@ -1909,6 +1978,30 @@ impl DrmBackend {
         let mode = info.modes[chosen];
         let size = (u32::from(mode.size().0), u32::from(mode.size().1));
         let mode_blob = kms::mode_blob(&self.card, &mode).context("creating the mode blob")?;
+        // The monitor may show this mode already (the login screen's
+        // limen left it): taken over without a modeset.
+        let current = self
+            .kms
+            .crtc_modes
+            .iter()
+            .find(|(c, _)| *c == crtc)
+            .and_then(|(_, m)| m.as_ref().map(handover::Timings::of));
+        let adopt = handover::adoptable(
+            &self.kms.props,
+            Pipe {
+                connector: object_id(info.handle),
+                crtc: object_id(crtc),
+                plane: object_id(plane.handle),
+            },
+            current,
+            handover::Timings::of(&mode),
+        );
+        if adopt {
+            tracing::info!(
+                output = info.name,
+                "the monitor shows this mode already: taking the pipe over without a modeset"
+            );
+        }
 
         let allocators = match self.options.allocator {
             Some(a) => vec![a],
@@ -1956,6 +2049,7 @@ impl DrmBackend {
                     drawing: None,
                     in_fence: fences_possible,
                     modeset_options: None,
+                    adopt,
                 };
                 if !self.session_active {
                     // Cannot test without master; the first that allocates.
@@ -2057,11 +2151,13 @@ impl DrmBackend {
                 reset_color: false,
                 disable_others: true,
                 vrr: None,
+                keep_mode: false,
             },
             ModesetOptions {
                 reset_color: false,
                 disable_others: false,
                 vrr: None,
+                keep_mode: false,
             },
         ];
         let frame = PlaneFrame::full(surface.swapchain.buffer(0).fb_id(), surface.size());
@@ -2928,14 +3024,50 @@ impl Drop for DrmBackend {
         if let Err(e) = wait_for_gpu(&self.device, None, GPU_WAIT) {
             tracing::error!("{e:#}");
         }
+        // With --drm-keep-frame-on-exit (and only as master: closing
+        // leaves the frame to whoever is master next) the framebuffers the
+        // primary planes show are closed, not removed (`handover`).
+        let keep = self.options.keep_frame_on_exit && self.session_active;
+        let primaries: Vec<ObjectId> = self
+            .outputs
+            .iter()
+            .filter_map(|o| o.surface.as_ref().map(|s| object_id(s.plane)))
+            .collect();
+        let mut framebuffers = Vec::new();
         for o in &mut self.outputs {
             if let Some(surface) = o.surface.take() {
                 kms::destroy_blob(&self.card, surface.mode_blob);
-                for slot in surface.swapchain.into_buffers() {
-                    if let Some(fb) = slot.fb {
+                framebuffers.extend(
+                    surface
+                        .swapchain
+                        .into_buffers()
+                        .into_iter()
+                        .filter_map(|s| s.fb),
+                );
+            }
+            framebuffers.extend(
+                std::mem::take(&mut o.direct)
+                    .into_iter()
+                    .map(|(_, fb, _)| fb),
+            );
+        }
+        let ids: Vec<u32> = framebuffers.iter().map(|f| object_id(f.fb)).collect();
+        let plan = handover::exit_plan(&self.kms.props, &primaries, &ids, keep);
+        for (fb, (_, at_exit)) in framebuffers.into_iter().zip(plan) {
+            match at_exit {
+                handover::AtExit::Close => match kms::close_framebuffer(&self.card, &fb) {
+                    Ok(()) => tracing::info!(
+                        fb = object_id(fb.fb),
+                        "the last frame stays on the monitor (CLOSEFB)"
+                    ),
+                    Err(e) => {
+                        tracing::warn!(
+                            "DRM_IOCTL_MODE_CLOSEFB: {e} (Linux before 6.9?): the monitor goes dark"
+                        );
                         kms::remove_framebuffer(&self.card, fb);
                     }
-                }
+                },
+                handover::AtExit::Remove => kms::remove_framebuffer(&self.card, fb),
             }
         }
     }

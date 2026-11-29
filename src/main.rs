@@ -71,6 +71,9 @@ DRM backend (see docs/drm.md):
                         without composing (off until proven on a display)
   --drm-cursor-plane    draw the cursor on the CRTC's cursor plane where it fits
                         (off until proven on a display)
+  --drm-keep-frame-on-exit  leave the last frame on the monitors when limen exits, for the
+                        next compositor to take over without a blank (Linux 6.9; default
+                        in kiosk mode); --drm-blank-on-exit turns it off
   --no-tap              no tap to click on touchpads
   --natural-scroll      natural scrolling
 
@@ -96,6 +99,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
     let mut probe = false;
     let mut config_dir = limen::config::default_dir();
     let mut backend = None;
+    let mut keep_frame = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let mut value = |name: &str| args.next().ok_or(format!("{name} needs a value"));
@@ -165,6 +169,8 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
             "--drm-draw-at-once" => options.drm.draw_at_once = true,
             "--drm-direct-scanout" => options.drm.direct_scanout = true,
             "--drm-cursor-plane" => options.drm.cursor_plane = true,
+            "--drm-keep-frame-on-exit" => keep_frame = Some(true),
+            "--drm-blank-on-exit" => keep_frame = Some(false),
             "--no-tap" => {
                 options.drm.input.tap = false;
                 options.drm.input.pin_tap = true;
@@ -192,6 +198,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
             other => return Err(format!("unknown argument {other:?}\n{USAGE}")),
         }
     }
+    options.drm.keep_frame_on_exit = keep_frame.unwrap_or(options.kiosk);
     if extras.kiosk.as_ref().is_some_and(Vec::is_empty) {
         return Err("--kiosk needs a program: --kiosk -- COMMAND [ARG...]".to_string());
     }
@@ -438,6 +445,22 @@ mod tests {
         assert_eq!(
             extras.kiosk,
             Some(vec!["foot".to_string(), "-e".into(), "--x".into()])
+        );
+        assert!(
+            options.drm.keep_frame_on_exit,
+            "kiosk mode keeps the last frame"
+        );
+        let blank = parse(&["--drm-blank-on-exit", "--kiosk", "--", "foot"])
+            .unwrap()
+            .0;
+        assert!(!blank.drm.keep_frame_on_exit);
+        assert!(!parse(&[]).unwrap().0.drm.keep_frame_on_exit);
+        assert!(
+            parse(&["--drm-keep-frame-on-exit"])
+                .unwrap()
+                .0
+                .drm
+                .keep_frame_on_exit
         );
         assert!(parse(&["--kiosk"]).is_err(), "no program");
         assert!(parse(&["--kiosk", "--"]).is_err(), "no program");
