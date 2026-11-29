@@ -1148,8 +1148,18 @@ pub fn plan_repaint(
             };
             pieces.clear();
             cover.subtract_from(&x, &mut pieces);
-            if !pieces.is_empty() {
-                out.push(pieces.iter().fold(Rect::default(), |b, p| b.union(p)));
+            if pieces.is_empty() {
+                continue;
+            }
+            // One scissor around what shows, unless that is mostly hidden
+            // (a frame's ring of glass round the window that covers it):
+            // then the pieces, a draw each.
+            let bbox = pieces.iter().fold(Rect::default(), |b, p| b.union(p));
+            let shown: u64 = pieces.iter().map(Rect::area).sum();
+            if pieces.len() <= 8 && bbox.area() > 2 * shown {
+                out.extend(pieces.iter().copied());
+            } else {
+                out.push(bbox);
             }
         }
     };
@@ -1162,11 +1172,13 @@ pub fn plan_repaint(
                     visible(Rect::around(dsts[q]), &cover, &mut scratch);
                     repaint.quads.set(q, scratch.drain(..));
                     // Never merged into bounding boxes: a cover must not
-                    // grow beyond what is opaque. Bounded instead (less
-                    // cover only draws more).
+                    // grow beyond what is opaque. Kept as the opaque
+                    // rectangles themselves, overlapping, so that many
+                    // overlapping windows do not split it into ever more
+                    // pieces. Bounded (less cover only draws more).
                     for c in covers[q].iter() {
                         if cover.rects().len() < 64 && repaint.region.intersects(c) {
-                            cover.add_exact(*c);
+                            cover.add_overlapping(*c);
                         }
                     }
                 }
