@@ -18,8 +18,9 @@
 //!   pointer stays with the popup's client, and a press on another client's
 //!   surface (or on nothing) dismisses the whole chain with `popup_done`.
 //!   A grab whose serial is not one of the latest button or key presses
-//!   (`ClientProtocols::press_serials`), or that does not match the seat's
-//!   current grab, dismisses the popup at once, as the protocol asks.
+//!   that the popup's own client got (`ClientProtocols::press_serials`), or
+//!   that does not match the seat's current grab, or one while the session
+//!   is locked, dismisses the popup at once, as the protocol asks.
 //! - **Layer surfaces.** `zwlr_layer_surface_v1.get_popup` gives an xdg
 //!   popup a layer surface as parent; it is placed and drawn with the layer.
 
@@ -107,8 +108,18 @@ impl Limen {
         let Some(seat) = Seat::<Limen>::from_resource(&seat) else {
             return;
         };
-        if !self.clients.is_press(serial) {
-            tracing::debug!(?serial, "popup grab without a press: dismissed");
+        let client = smithay::reexports::wayland_server::Resource::client(surface.wl_surface())
+            .map(|c| c.id());
+        let pressed = client
+            .as_ref()
+            .is_some_and(|client| self.clients.is_press_of(serial, client));
+        // While locked the keyboard is the lock's (its client's own popups
+        // have no place on screen either).
+        if !pressed || self.scene.lock.is_locked() {
+            tracing::debug!(
+                ?serial,
+                "popup grab without a press of its client: dismissed"
+            );
             surface.send_popup_done();
             return;
         }

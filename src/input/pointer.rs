@@ -218,7 +218,8 @@ impl Limen {
         };
         let serial = SERIAL_COUNTER.next_serial();
         if pressed {
-            self.clients.note_press(serial);
+            let focus = pointer.current_focus();
+            self.clients.note_press(serial, focus.as_ref());
         }
         let event = ButtonEvent {
             serial,
