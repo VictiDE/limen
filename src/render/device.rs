@@ -143,8 +143,11 @@ impl GpuDevice {
 
         let descriptor = wgpu::DeviceDescriptor {
             label: Some("limen"),
-            // dmabuf import (`texture_from_dmabuf_fd`), where the driver has it.
-            required_features: adapter.features() & wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF,
+            // dmabuf import (`texture_from_dmabuf_fd`), where the driver has
+            // it; timestamps for benchmarks (`render::profile`).
+            required_features: adapter.features()
+                & (wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF
+                    | wgpu::Features::TIMESTAMP_QUERY),
             required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
             ..Default::default()
         };

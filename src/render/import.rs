@@ -201,6 +201,8 @@ pub struct Importer<'a> {
     pub sampler: &'a wgpu::Sampler,
     pub dmabuf: Option<&'a DmabufImporter>,
     pub retirement: &'a Retirement,
+    /// Counts the bytes uploaded (`Renderer::stats`).
+    pub uploaded: &'a AtomicU64,
 }
 
 impl Importer<'_> {
@@ -290,6 +292,8 @@ impl Importer<'_> {
         stride: u32,
         previous: Option<wgpu::Texture>,
     ) -> wgpu::Texture {
+        self.uploaded
+            .fetch_add(u64::from(size.0) * u64::from(size.1) * 4, Ordering::Relaxed);
         let texture = previous.unwrap_or_else(|| {
             self.gpu.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("shm surface"),
