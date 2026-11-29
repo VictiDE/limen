@@ -496,52 +496,26 @@ fn windows_survive_a_window_manager_restart() {
     assert_pixel(&frame, 250, 200, bg(), 1);
 }
 
-/// (g) A second client of the window manager's socket waits, unserved, until
-/// the first is gone; binding the global twice is `already_bound`; ordinary
-/// clients do not even see the global.
+/// (g) A second window manager gets `already_bound`; ordinary clients do not
+/// even see the global.
 #[test]
 fn second_window_manager_is_refused() {
     let mut c = Compositor::start("wm-second");
     let first = c.connect_wm();
     c.run_until("the first update", |c| c.wm(first).state.updates >= 1);
-    // A second client of the window manager's socket is not served while
-    // the first is connected: it sees nothing, not even the registry.
-    let mut second = crate::support::wm::TestWm::connect(&c.state.wm_socket_path).unwrap();
-    c.run_for(Duration::from_millis(100));
-    second.pump().unwrap();
-    assert!(!second.state.registry_done, "the second client was served");
-    assert!(c.wm(first).conn.protocol_error().is_none());
-    assert!(c.state.wm.is_bound());
-    // Binding the global twice is already_bound.
-    let qh = c.wm(first).qh();
-    let name = c
-        .wm(first)
-        .state
-        .globals
-        .iter()
-        .find(|(_, i, _)| i == "limen_window_manager_v1")
-        .map(|(n, _, _)| *n)
-        .unwrap();
-    let _again: limen_protocols::window_management::client::limen_window_manager_v1::LimenWindowManagerV1 =
-        c.wm(first).state.registry.bind(name, 1, &qh, ());
-    let _ = c.wm(first).queue.flush();
+    let second = c.connect_wm();
     c.run_until("the protocol error", |c| {
-        c.wm(first).conn.protocol_error().is_some()
+        c.wm(second).conn.protocol_error().is_some()
     });
-    let error = c.wm(first).conn.protocol_error().unwrap();
+    let error = c.wm(second).conn.protocol_error().unwrap();
     assert_eq!(
         error.code,
         limen_window_manager_v1::Error::AlreadyBound as u32
     );
     assert_eq!(error.object_interface, "limen_window_manager_v1");
-    // Once the first is gone, the second is served and binds.
-    c.disconnect_wm(first);
-    c.wms.push(Some(second));
-    let second = c.wms.len() - 1;
-    c.run_until("the second window manager to bind", |c| c.wm(second).is_bound());
-    c.run_until("its first update", |c| c.wm(second).state.updates >= 1);
+    c.run_for(Duration::from_millis(50));
+    assert!(c.wm(first).conn.protocol_error().is_none());
     assert!(c.state.wm.is_bound());
-    let first = second;
 
     // A client on the ordinary socket does not see the global.
     let mut plain = crate::support::wm::TestWm::connect_registry_only(&c.socket_path()).unwrap();
@@ -554,6 +528,31 @@ fn second_window_manager_is_refused() {
     assert!(plain.has_global("wl_compositor"));
     assert!(!plain.has_global("limen_window_manager_v1"));
     assert!(c.wm(first).has_global("limen_window_manager_v1"));
+}
+
+/// The window manager's socket serves one process at a time: a program of
+/// another process that connects while the window manager runs is not
+/// served (it cannot even read the registry) until the window manager is
+/// gone.
+#[test]
+fn another_process_waits_on_the_window_manager_socket() {
+    let mut c = Compositor::start_fallback("wm-socket-process");
+    let wm = c.connect_wm();
+    c.run_until("the first update", |c| c.wm(wm).state.updates >= 1);
+    let wm_display = c.state.wm_socket_name.clone();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_stub-client"));
+    command
+        .args(["--window", "intruder=ff00ff"])
+        .env("XDG_RUNTIME_DIR", c.runtime_dir())
+        .env("WAYLAND_DISPLAY", &wm_display)
+        .env_remove("WAYLAND_SOCKET");
+    c.spawn_process(command);
+    c.run_for(Duration::from_millis(300));
+    assert_eq!(c.state.scene.toplevels().count(), 0, "a program of another process was served");
+    assert!(c.state.wm.is_bound());
+    // The window manager goes: the waiting program is served.
+    c.disconnect_wm(wm);
+    c.run_until("the waiting program's window", |c| c.state.scene.toplevels().count() == 1);
 }
 
 /// (h) Opacity, scale and a rounded clip, at sampled pixels.
