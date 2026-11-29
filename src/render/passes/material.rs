@@ -947,6 +947,8 @@ pub struct Repaint {
     pub glass: Scissors,
     /// Where the background is filled in.
     pub fill: Vec<Rect>,
+    /// The region is the whole image: the background is cleared instead.
+    pub whole: bool,
     /// What the glass state keeps for the next frame.
     pub persisted: Option<Persisted>,
 }
@@ -1119,6 +1121,7 @@ pub fn plan_repaint(
             }
         }
     }
+    repaint.whole = repaint.region.covers(&screen);
     repaint.fill.clear();
     for r in repaint.region.rects() {
         pieces.clear();
@@ -1227,12 +1230,23 @@ pub fn encode_layers(
     for step in &plan.steps {
         match step {
             PlanStep::Compose(range) => {
-                let fill: &[Rect] = if filled { &[] } else { &repaint.fill };
+                let first = !filled;
                 filled = true;
+                // Repainting all of it with some background showing: a
+                // clear, not a fill (cheaper, also for what is drawn over
+                // it).
+                let clear =
+                    (first && repaint.whole && !repaint.fill.is_empty()).then_some(background);
+                let fill: &[Rect] = if first && !repaint.whole {
+                    &repaint.fill
+                } else {
+                    &[]
+                };
                 renderer.compose.draw(
                     encoder,
                     working.view,
                     working.size,
+                    clear,
                     fill,
                     range.clone(),
                     quads,
