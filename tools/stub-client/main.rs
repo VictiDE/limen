@@ -2,14 +2,36 @@
 //! xdg toplevels filled with solid colours through wl_shm.
 //!
 //! ```text
-//! stub-client [--window APP_ID=COLOR ...] [--subsurface COLOR]
+//! stub-client [--window APP_ID=COLOR [--pattern NAME] [--material SPEC]...
+//!             [--background-effect X,Y,W,H] ...] [--subsurface COLOR]
 //!             [--subsurface-offset DX,DY] [--popup COLOR] [--duration SECONDS]
 //!             [--layer NAMESPACE=COLOR [--layer-anchor EDGES] [--layer-size WxH]
-//!              [--layer-exclusive N] [--layer-layer LAYER] [--layer-keyboard MODE]] ...
+//!              [--layer-exclusive N] [--layer-layer LAYER] [--layer-keyboard MODE]
+//!              [--pattern NAME] [--material SPEC]...] ...
 //! ```
 //!
 //! COLOR is `rrggbb` or `aarrggbb` (straight alpha; the client premultiplies).
-//! Opaque colours use `Xrgb8888` buffers, translucent ones `Argb8888`.
+//! Opaque colours use `Xrgb8888` buffers, translucent ones `Argb8888`;
+//! `00000000` gives a fully transparent window, for glass.
+//!
+//! Options after a `--window` apply to that window:
+//!
+//! - `--pattern stripes|showcase` paints a test picture instead of the
+//!   colour: `stripes` has black and white vertical stripes 8 px wide in the
+//!   top half and four colour blocks (red, green, blue, yellow) side by side
+//!   in the bottom half; `showcase` is a colourful wallpaper with sharp
+//!   detail, for looking at glass.
+//! - `--material SPEC` adds a `limen_materials_v1` region, attached with the
+//!   window's first buffer. SPEC is `key=value` pairs separated by `;`:
+//!   `rect=X,Y,W,H` or `inset=N` (one is required), `radius=R` or
+//!   `radius=TL,TR,BR,BL`, `blur=SIGMA`, `refraction=DEPTH,WIDTH`,
+//!   `frost=AMOUNT`, `tint=COLOR,AMOUNT`, `rim=INTENSITY,WIDTH`. `inset=N`
+//!   covers the whole surface but N pixels at each side, and follows the
+//!   surface's size: a new size sends the new shape in the same commit as
+//!   the new buffer.
+//! - `--background-effect X,Y,W,H` sets an `ext-background-effect-v1` blur
+//!   region.
+//!
 //! Every window honours the configured size; a configure of 0x0 gets
 //! 400x300. `--subsurface` puts a 64x64 synchronized subsurface at (16, 16)
 //! of the first window, optionally moved by `wl_surface.offset`; `--popup`
@@ -21,13 +43,17 @@
 //! dimension stretches between anchors), exclusive zone, layer
 //! (`background`, `bottom`, `top`, `overlay`; default `top`) and keyboard
 //! interactivity (`none`, `exclusive`, `on_demand`). It is drawn at the size
-//! the compositor configures.
+//! the compositor configures. `--pattern` and `--material` after a `--layer`
+//! apply to that layer surface as they do to a window (a wallpaper is a
+//! background layer with a pattern, a glass bar a transparent layer with a
+//! region).
 //!
 //! The client prints one line per event on stdout (`configure APP W H`,
 //! `frame APP`, `popup-configure X Y W H`, `closed APP`,
 //! `layer-configure NAMESPACE W H`, `keyboard-enter NAME`,
 //! `keyboard-leave NAME`, `key NAME CODE pressed|released` with the Linux
-//! key code, where NAME is the app id or layer namespace) and exits on
+//! key code, where NAME is the app id or layer namespace, `materials NAME N`
+//! once N regions are committed, `contrast normal|high`) and exits on
 //! SIGTERM or SIGINT, after `--duration`, when every window was closed, or
 //! when the compositor goes away.
 
@@ -42,6 +68,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+use limen_protocols::materials::client::{
+    limen_material_manager_v1::{self, LimenMaterialManagerV1},
+    limen_material_region_v1::LimenMaterialRegionV1,
+    limen_surface_materials_v1::LimenSurfaceMaterialsV1,
+};
+use wayland_client::protocol::wl_region::WlRegion;
 use wayland_client::{
     Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop,
     globals::{GlobalList, GlobalListContents, registry_queue_init},
@@ -58,6 +90,10 @@ use wayland_client::{
         wl_subsurface::WlSubsurface,
         wl_surface::WlSurface,
     },
+};
+use wayland_protocols::ext::background_effect::v1::client::{
+    ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1,
+    ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1,
 };
 use wayland_protocols::xdg::{
     decoration::zv1::client::{
@@ -134,6 +170,133 @@ impl Argb {
     }
 }
 
+/// A test picture for a window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pattern {
+    Stripes,
+    Showcase,
+}
+
+impl Pattern {
+    fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "stripes" => Ok(Self::Stripes),
+            "showcase" => Ok(Self::Showcase),
+            other => Err(format!(
+                "unknown pattern {other:?} (expected stripes or showcase)"
+            )),
+        }
+    }
+}
+
+/// One `--material` region.
+#[derive(Debug, Clone, PartialEq)]
+struct MaterialSpec {
+    rect: (i32, i32, i32, i32),
+    /// Instead of `rect`: the surface's size less this at each side.
+    inset: Option<i32>,
+    radii: [f64; 4],
+    blur: f64,
+    refraction: (f64, f64),
+    frost: f64,
+    tint: Option<(Argb, f64)>,
+    rim: (f64, f64),
+}
+
+impl MaterialSpec {
+    fn parse(spec: &str) -> Result<Self, String> {
+        let bad = |what: &str| format!("bad {what} in material {spec:?}");
+        let numbers = |v: &str, what: &str| -> Result<Vec<f64>, String> {
+            v.split(',')
+                .map(|n| n.trim().parse::<f64>().map_err(|_| bad(what)))
+                .collect()
+        };
+        let mut out = Self {
+            rect: (0, 0, 0, 0),
+            inset: None,
+            radii: [0.0; 4],
+            blur: 0.0,
+            refraction: (0.0, 0.0),
+            frost: 0.0,
+            tint: None,
+            rim: (0.0, 0.0),
+        };
+        let mut has_rect = false;
+        for pair in spec.split(';').filter(|p| !p.trim().is_empty()) {
+            let (key, value) = pair.split_once('=').ok_or_else(|| bad("pair"))?;
+            match key.trim() {
+                "rect" => {
+                    let n = numbers(value, "rect")?;
+                    let [x, y, w, h] = n[..] else {
+                        return Err(bad("rect"));
+                    };
+                    out.rect = (x as i32, y as i32, w as i32, h as i32);
+                    has_rect = true;
+                }
+                "inset" => {
+                    out.inset = Some(numbers(value, "inset")?[0] as i32);
+                    has_rect = true;
+                }
+                "radius" => {
+                    out.radii = match numbers(value, "radius")?[..] {
+                        [r] => [r; 4],
+                        [a, b, c, d] => [a, b, c, d],
+                        _ => return Err(bad("radius")),
+                    }
+                }
+                "blur" => out.blur = numbers(value, "blur")?[0],
+                "frost" => out.frost = numbers(value, "frost")?[0],
+                "refraction" => {
+                    let [d, w] = numbers(value, "refraction")?[..] else {
+                        return Err(bad("refraction"));
+                    };
+                    out.refraction = (d, w);
+                }
+                "rim" => {
+                    let [i, w] = numbers(value, "rim")?[..] else {
+                        return Err(bad("rim"));
+                    };
+                    out.rim = (i, w);
+                }
+                "tint" => {
+                    let (colour, amount) = value.split_once(',').ok_or_else(|| bad("tint"))?;
+                    let amount = amount.trim().parse::<f64>().map_err(|_| bad("tint"))?;
+                    out.tint = Some((Argb::parse(colour.trim())?, amount));
+                }
+                other => return Err(format!("unknown material key {other:?}")),
+            }
+        }
+        if !has_rect {
+            return Err(format!("material {spec:?} has no rect"));
+        }
+        Ok(out)
+    }
+
+    /// The region's rectangle on a surface of `size`.
+    fn rect_on(&self, size: (i32, i32)) -> (i32, i32, i32, i32) {
+        match self.inset {
+            Some(n) => (n, n, (size.0 - 2 * n).max(0), (size.1 - 2 * n).max(0)),
+            None => self.rect,
+        }
+    }
+
+    fn set_shape(&self, region: &LimenMaterialRegionV1, size: (i32, i32)) {
+        let (x, y, w, h) = self.rect_on(size);
+        let [tl, tr, br, bl] = self.radii;
+        region.set_rounded_rect(x, y, w, h, tl, tr, br, bl);
+    }
+}
+
+/// What the arguments say about one window.
+#[derive(Debug, Clone)]
+struct WindowArgs {
+    app_id: String,
+    colour: Argb,
+    pattern: Option<Pattern>,
+    materials: Vec<MaterialSpec>,
+    background_effect: Option<(i32, i32, i32, i32)>,
+}
+
 /// A layer surface to open.
 #[derive(Debug, Clone)]
 struct LayerArgs {
@@ -144,11 +307,13 @@ struct LayerArgs {
     exclusive: i32,
     layer: zwlr_layer_shell_v1::Layer,
     keyboard: zwlr_layer_surface_v1::KeyboardInteractivity,
+    pattern: Option<Pattern>,
+    materials: Vec<MaterialSpec>,
 }
 
 #[derive(Debug, Default)]
 struct Args {
-    windows: Vec<(String, Argb)>,
+    windows: Vec<WindowArgs>,
     subsurface: Option<Argb>,
     subsurface_offset: Option<(i32, i32)>,
     popup: Option<Argb>,
@@ -163,6 +328,9 @@ fn parse_pair<T: std::str::FromStr>(v: &str, separator: char) -> Option<(T, T)> 
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut out = Args::default();
+    // Whether the latest `--window` or `--layer` was a layer: `--material`
+    // applies to that one.
+    let mut layer_last = false;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let mut value = |name: &str| args.next().ok_or(format!("{name} needs a value"));
@@ -172,7 +340,48 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                 let (app_id, colour) = v
                     .split_once('=')
                     .ok_or(format!("--window wants APP_ID=COLOR, got {v:?}"))?;
-                out.windows.push((app_id.to_string(), Argb::parse(colour)?));
+                layer_last = false;
+                out.windows.push(WindowArgs {
+                    app_id: app_id.to_string(),
+                    colour: Argb::parse(colour)?,
+                    pattern: None,
+                    materials: Vec::new(),
+                    background_effect: None,
+                });
+            }
+            "--pattern" => {
+                let pattern = Some(Pattern::parse(&value("--pattern")?)?);
+                let target = if layer_last {
+                    out.layers.last_mut().map(|l| &mut l.pattern)
+                } else {
+                    out.windows.last_mut().map(|w| &mut w.pattern)
+                };
+                *target.ok_or("--pattern comes after a --window or --layer")? = pattern;
+            }
+            "--material" => {
+                let spec = MaterialSpec::parse(&value("--material")?)?;
+                let materials = if layer_last {
+                    out.layers.last_mut().map(|l| &mut l.materials)
+                } else {
+                    out.windows.last_mut().map(|w| &mut w.materials)
+                };
+                materials
+                    .ok_or("--material comes after a --window or --layer")?
+                    .push(spec);
+            }
+            "--background-effect" => {
+                let v = value("--background-effect")?;
+                let n: Vec<i32> = v
+                    .split(',')
+                    .map(|n| n.trim().parse().map_err(|_| format!("bad region {v:?}")))
+                    .collect::<Result<_, _>>()?;
+                let [x, y, w, h] = n[..] else {
+                    return Err(format!("bad region {v:?}"));
+                };
+                out.windows
+                    .last_mut()
+                    .ok_or("--background-effect comes after a --window")?
+                    .background_effect = Some((x, y, w, h));
             }
             "--subsurface" => out.subsurface = Some(Argb::parse(&value("--subsurface")?)?),
             "--subsurface-offset" => {
@@ -193,6 +402,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                 let (namespace, colour) = v
                     .split_once('=')
                     .ok_or(format!("--layer wants NAMESPACE=COLOR, got {v:?}"))?;
+                layer_last = true;
                 out.layers.push(LayerArgs {
                     namespace: namespace.to_string(),
                     colour: Argb::parse(colour)?,
@@ -201,6 +411,8 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                     exclusive: 0,
                     layer: zwlr_layer_shell_v1::Layer::Top,
                     keyboard: zwlr_layer_surface_v1::KeyboardInteractivity::None,
+                    pattern: None,
+                    materials: Vec::new(),
                 });
             }
             option @ ("--layer-anchor" | "--layer-size" | "--layer-exclusive" | "--layer-layer"
@@ -264,6 +476,12 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
 struct Window {
     app_id: String,
     colour: Argb,
+    pattern: Option<Pattern>,
+    materials: Vec<MaterialSpec>,
+    background_effect: Option<(i32, i32, i32, i32)>,
+    /// Set once the regions are created and committed.
+    material_objects: Option<(LimenSurfaceMaterialsV1, Vec<LimenMaterialRegionV1>)>,
+    effect_object: Option<ExtBackgroundEffectSurfaceV1>,
     surface: WlSurface,
     xdg_surface: XdgSurface,
     toplevel: XdgToplevel,
@@ -279,6 +497,8 @@ struct Layer {
     surface: WlSurface,
     layer_surface: ZwlrLayerSurfaceV1,
     size: Option<(i32, i32)>,
+    /// Set once the regions are created and committed.
+    material_objects: Option<(LimenSurfaceMaterialsV1, Vec<LimenMaterialRegionV1>)>,
     closed: bool,
 }
 
@@ -307,6 +527,8 @@ struct App {
     subsurface: Option<Subsurface>,
     popup_colour: Option<Argb>,
     popup: Option<Popup>,
+    material_manager: Option<LimenMaterialManagerV1>,
+    effect_manager: Option<ExtBackgroundEffectManagerV1>,
     layers: Vec<Layer>,
     _keyboard: Option<WlKeyboard>,
     /// Name (app id or namespace) of the surface with keyboard focus.
@@ -360,6 +582,16 @@ fn run(args: Args) -> Result<(), String> {
         .map_err(bind_err("xdg_wm_base"))?;
     let subcompositor: Option<WlSubcompositor> = globals.bind(&qh, 1..=1, ()).ok();
     let decorations: Option<ZxdgDecorationManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
+    let material_manager: Option<LimenMaterialManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
+    let effect_manager: Option<ExtBackgroundEffectManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
+    let wants_materials = args.windows.iter().any(|w| !w.materials.is_empty())
+        || args.layers.iter().any(|l| !l.materials.is_empty());
+    if wants_materials && material_manager.is_none() {
+        return Err("the compositor has no limen_material_manager_v1".to_string());
+    }
+    if args.windows.iter().any(|w| w.background_effect.is_some()) && effect_manager.is_none() {
+        return Err("the compositor has no ext_background_effect_manager_v1".to_string());
+    }
     let seat: Option<WlSeat> = globals.bind(&qh, 1..=7, ()).ok();
     let layer_shell: Option<ZwlrLayerShellV1> = if args.layers.is_empty() {
         None
@@ -378,7 +610,8 @@ fn run(args: Args) -> Result<(), String> {
         .windows
         .iter()
         .enumerate()
-        .map(|(index, (app_id, colour))| {
+        .map(|(index, window)| {
+            let app_id = &window.app_id;
             let surface = compositor.create_surface(&qh, ());
             let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, index);
             let toplevel = xdg_surface.get_toplevel(&qh, index);
@@ -392,7 +625,12 @@ fn run(args: Args) -> Result<(), String> {
             surface.commit();
             Window {
                 app_id: app_id.clone(),
-                colour: *colour,
+                colour: window.colour,
+                pattern: window.pattern,
+                materials: window.materials.clone(),
+                background_effect: window.background_effect,
+                material_objects: None,
+                effect_object: None,
                 surface,
                 xdg_surface,
                 toplevel,
@@ -430,6 +668,7 @@ fn run(args: Args) -> Result<(), String> {
                 surface,
                 layer_surface,
                 size: None,
+                material_objects: None,
                 closed: false,
             }
         })
@@ -448,6 +687,8 @@ fn run(args: Args) -> Result<(), String> {
         subsurface: None,
         popup_colour: args.popup,
         popup: None,
+        material_manager,
+        effect_manager,
         layers,
         _keyboard: keyboard,
         keyboard_focus: None,
@@ -510,26 +751,181 @@ fn solid_buffer(
     colour: Argb,
 ) -> Result<WlBuffer, String> {
     let (w, h) = size;
-    let stride = w * 4;
-    let len = (stride * h) as usize;
-    let fd: OwnedFd = rustix::fs::memfd_create("stub-client", rustix::fs::MemfdFlags::CLOEXEC)
-        .map_err(|e| format!("memfd_create: {e}"))?;
-    let mut file = std::fs::File::from(fd);
     let pixel = colour.pixel_bytes();
     let row: Vec<u8> = pixel
         .iter()
         .copied()
         .cycle()
-        .take(stride as usize)
+        .take((w * 4) as usize)
         .collect();
-    let mut data = Vec::with_capacity(len);
+    let mut data = Vec::with_capacity((w * h * 4) as usize);
     for _ in 0..h {
         data.extend_from_slice(&row);
     }
-    file.write_all(&data)
+    shm_buffer(app, qh, size, &data, colour.opaque())
+}
+
+/// Creates an opaque buffer of `size` showing `pattern`.
+fn pattern_buffer(
+    app: &App,
+    qh: &QueueHandle<App>,
+    size: (i32, i32),
+    pattern: Pattern,
+) -> Result<WlBuffer, String> {
+    let (w, h) = size;
+    let mut data = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let [r, g, b] = match pattern {
+                Pattern::Stripes => stripes_pixel(x, y, w, h),
+                Pattern::Showcase => showcase_pixel(x, y, w, h),
+            };
+            data.extend_from_slice(&[b, g, r, 255]);
+        }
+    }
+    shm_buffer(app, qh, size, &data, true)
+}
+
+/// The `stripes` pattern: black and white stripes 8 px wide over the top
+/// half, red, green, blue and yellow blocks over the bottom half.
+fn stripes_pixel(x: i32, y: i32, w: i32, h: i32) -> [u8; 3] {
+    if y < h / 2 {
+        if x % 16 < 8 {
+            [0, 0, 0]
+        } else {
+            [255, 255, 255]
+        }
+    } else {
+        match (x * 4 / w.max(1)).min(3) {
+            0 => [255, 0, 0],
+            1 => [0, 255, 0],
+            2 => [0, 0, 255],
+            _ => [255, 255, 0],
+        }
+    }
+}
+
+fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn hex_linear(rgb: u32) -> [f32; 3] {
+    [16, 8, 0].map(|s| srgb_to_linear(((rgb >> s) & 0xff) as f32 / 255.0))
+}
+
+/// The `showcase` pattern: a colourful wallpaper (a four-colour gradient
+/// with soft glowing blobs) with sharp things on it: a sun, stripes, a
+/// checkerboard, a thin grid and rows of "text".
+fn showcase_pixel(x: i32, y: i32, w: i32, h: i32) -> [u8; 3] {
+    let (fx, fy) = (x as f32 / w as f32, y as f32 / h as f32);
+    let corners = [0x14_1e_5c, 0xb8_2a_78, 0xf2_9a_38, 0x0f_8f_8a].map(hex_linear);
+    let mut c = [0.0f32; 3];
+    for i in 0..3 {
+        let top = corners[0][i] * (1.0 - fx) + corners[1][i] * fx;
+        let bottom = corners[3][i] * (1.0 - fx) + corners[2][i] * fx;
+        c[i] = top * (1.0 - fy) + bottom * fy;
+    }
+    let scale = h as f32;
+    let mut glow = |cx: f32, cy: f32, radius: f32, colour: u32, strength: f32| {
+        let (dx, dy) = ((fx - cx) * w as f32 / scale, fy - cy);
+        let d2 = (dx * dx + dy * dy) / (radius * radius);
+        let k = strength * (-d2).exp();
+        let colour = hex_linear(colour);
+        for i in 0..3 {
+            c[i] = c[i] * (1.0 - k) + colour[i] * k;
+        }
+    };
+    glow(0.22, 0.30, 0.22, 0x38_d8_ff, 0.85);
+    glow(0.70, 0.68, 0.26, 0xff_4f_9a, 0.75);
+    glow(0.86, 0.22, 0.16, 0xff_e0_4a, 0.9);
+    glow(0.45, 0.85, 0.18, 0x7c_ff_8a, 0.6);
+
+    let mut put = |rgb: [f32; 3], k: f32| {
+        for i in 0..3 {
+            c[i] = c[i] * (1.0 - k) + rgb[i] * k;
+        }
+    };
+    let px = |v: f32| v * scale;
+    let (xf, yf) = (x as f32, y as f32);
+    // A sharp sun.
+    let (sx, sy, sr) = (fx * 0.0 + w as f32 * 0.62, px(0.24), px(0.085));
+    let d = ((xf - sx).powi(2) + (yf - sy).powi(2)).sqrt();
+    put(hex_linear(0xff_f4_d6), (sr - d + 0.5).clamp(0.0, 1.0));
+    // Diagonal black and white stripes in a band.
+    if yf > px(0.56) && yf < px(0.72) && xf > w as f32 * 0.05 && xf < w as f32 * 0.36 {
+        let stripe = ((xf + yf) / px(0.018)).floor() as i32 % 2 == 0;
+        put(if stripe { [0.0; 3] } else { [1.0; 3] }, 0.92);
+    }
+    // A checkerboard.
+    if yf > px(0.08) && yf < px(0.34) && xf > w as f32 * 0.38 && xf < w as f32 * 0.52 {
+        let cell = px(0.03);
+        let on = ((xf / cell).floor() as i32 + (yf / cell).floor() as i32) % 2 == 0;
+        put(if on { [0.9; 3] } else { [0.02; 3] }, 1.0);
+    }
+    // A thin white grid over the right part.
+    if xf > w as f32 * 0.58 && yf > px(0.45) {
+        let cell = px(0.05);
+        if (xf % cell) < 1.0 || (yf % cell) < 1.0 {
+            put([1.0; 3], 0.7);
+        }
+    }
+    // Rows of "text": short bars of varying length.
+    let (tx0, ty0) = (w as f32 * 0.06, px(0.80));
+    if xf > tx0 && xf < w as f32 * 0.40 && yf > ty0 && yf < px(0.97) {
+        let line = px(0.034);
+        let row = ((yf - ty0) / line).floor() as i32;
+        let in_row = (yf - ty0) % line;
+        if in_row > line * 0.25 && in_row < line * 0.7 {
+            let word = ((xf - tx0) / px(0.05)).floor() as i32;
+            let len = 0.35 + 0.6 * hash01(row * 97 + word * 13);
+            let at = ((xf - tx0) % px(0.05)) / px(0.05);
+            if at < len {
+                put([0.97; 3], 0.95);
+            }
+        }
+    }
+    c.map(|v| (linear_to_srgb(v) * 255.0).round() as u8)
+}
+
+fn hash01(n: i32) -> f32 {
+    let mut v = n as u32;
+    v = v.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
+    v = ((v >> ((v >> 28) + 4)) ^ v).wrapping_mul(277_803_737);
+    v = (v >> 22) ^ v;
+    (v % 10_000) as f32 / 10_000.0
+}
+
+/// Creates a wl_shm buffer from B, G, R, A rows without padding.
+fn shm_buffer(
+    app: &App,
+    qh: &QueueHandle<App>,
+    size: (i32, i32),
+    data: &[u8],
+    opaque: bool,
+) -> Result<WlBuffer, String> {
+    let (w, h) = size;
+    let stride = w * 4;
+    let len = (stride * h) as usize;
+    let fd: OwnedFd = rustix::fs::memfd_create("stub-client", rustix::fs::MemfdFlags::CLOEXEC)
+        .map_err(|e| format!("memfd_create: {e}"))?;
+    let mut file = std::fs::File::from(fd);
+    file.write_all(data)
         .map_err(|e| format!("writing the buffer: {e}"))?;
 
-    let format = if colour.opaque() {
+    let format = if opaque {
         wl_shm::Format::Xrgb8888
     } else {
         wl_shm::Format::Argb8888
@@ -552,7 +948,11 @@ impl App {
             window.surface.commit();
             return;
         }
-        let buffer = match solid_buffer(self, qh, (w, h), window.colour) {
+        let buffer = match window.pattern {
+            Some(pattern) => pattern_buffer(self, qh, (w, h), pattern),
+            None => solid_buffer(self, qh, (w, h), window.colour),
+        };
+        let buffer = match buffer {
             Ok(buffer) => buffer,
             Err(message) => {
                 self.failed = Some(message);
@@ -562,17 +962,65 @@ impl App {
         if index == 0 && self.subsurface.is_none() {
             self.create_subsurface(qh);
         }
+        // Materials go with the first buffer, in the same commit; regions
+        // that follow the size get their new shape with every new buffer.
+        let announce = self.attach_materials(index, (w, h), qh);
         let window = &mut self.windows[index];
+        if announce.is_none()
+            && let Some((_, regions)) = &window.material_objects
+        {
+            for (spec, region) in window.materials.iter().zip(regions) {
+                if spec.inset.is_some() {
+                    spec.set_shape(region, (w, h));
+                }
+            }
+        }
         window.surface.attach(Some(&buffer), 0, 0);
         window.surface.damage_buffer(0, 0, w, h);
         window.surface.frame(qh, index);
         window.surface.commit();
         window.size = Some((w, h));
+        if let Some(count) = announce {
+            say(format_args!("materials {} {count}", window.app_id));
+        }
         let first_map = !window.mapped;
         window.mapped = true;
         if index == 0 && first_map {
             self.create_popup(qh);
         }
+    }
+
+    /// Creates the window's material regions and background effect, if it
+    /// asks for them and has none yet; they apply with the next commit.
+    /// Returns the number of regions created.
+    fn attach_materials(
+        &mut self,
+        index: usize,
+        size: (i32, i32),
+        qh: &QueueHandle<App>,
+    ) -> Option<usize> {
+        let window = &self.windows[index];
+        let wanted = window
+            .background_effect
+            .filter(|_| window.effect_object.is_none());
+        if let (Some((x, y, w, h)), Some(manager)) = (wanted, &self.effect_manager) {
+            let effect = manager.get_background_effect(&self.windows[index].surface, qh, ());
+            let region: WlRegion = self.compositor.create_region(qh, ());
+            region.add(x, y, w, h);
+            effect.set_blur_region(Some(&region));
+            region.destroy();
+            self.windows[index].effect_object = Some(effect);
+        }
+        let window = &self.windows[index];
+        if window.materials.is_empty() || window.material_objects.is_some() {
+            return None;
+        }
+        let manager = self.material_manager.as_ref()?;
+        let (materials, regions) =
+            create_regions(manager, &window.surface, &window.materials, size, qh);
+        let count = regions.len();
+        self.windows[index].material_objects = Some((materials, regions));
+        Some(count)
     }
 
     fn draw_layer(&mut self, index: usize, size: (u32, u32), qh: &QueueHandle<App>) {
@@ -593,18 +1041,27 @@ impl App {
             layer.surface.commit();
             return;
         }
-        let buffer = match solid_buffer(self, qh, size, layer.args.colour) {
+        let buffer = match layer.args.pattern {
+            Some(pattern) => pattern_buffer(self, qh, size, pattern),
+            None => solid_buffer(self, qh, size, layer.args.colour),
+        };
+        let buffer = match buffer {
             Ok(buffer) => buffer,
             Err(message) => {
                 self.failed = Some(message);
                 return;
             }
         };
+        // Materials go with the first buffer, in the same commit.
+        let announce = self.attach_layer_materials(index, size, qh);
         let layer = &mut self.layers[index];
         layer.surface.attach(Some(&buffer), 0, 0);
         layer.surface.damage_buffer(0, 0, size.0, size.1);
         layer.surface.commit();
         layer.size = Some(size);
+        if let Some(count) = announce {
+            say(format_args!("materials {} {count}", layer.args.namespace));
+        }
     }
 
     /// The app id or namespace of a surface of this client.
@@ -620,6 +1077,26 @@ impl App {
                     .map(|l| l.args.namespace.clone())
             })
             .unwrap_or_else(|| "unknown".to_string())
+    }
+
+    /// Creates the layer's material regions, if it asks for them and has
+    /// none yet; they apply with the next commit. Returns the number of
+    /// regions created.
+    fn attach_layer_materials(
+        &mut self,
+        index: usize,
+        size: (i32, i32),
+        qh: &QueueHandle<App>,
+    ) -> Option<usize> {
+        let layer = &self.layers[index];
+        if layer.args.materials.is_empty() || layer.material_objects.is_some() {
+            return None;
+        }
+        let manager = self.material_manager.as_ref()?;
+        let objects = create_regions(manager, &layer.surface, &layer.args.materials, size, qh);
+        let count = objects.1.len();
+        self.layers[index].material_objects = Some(objects);
+        Some(count)
     }
 
     fn create_subsurface(&mut self, qh: &QueueHandle<App>) {
@@ -704,6 +1181,41 @@ impl App {
     }
 }
 
+/// Creates a `limen_surface_materials_v1` for `surface` with one region per
+/// spec, bottom to top. The state applies with the surface's next commit.
+fn create_regions(
+    manager: &LimenMaterialManagerV1,
+    surface: &WlSurface,
+    specs: &[MaterialSpec],
+    size: (i32, i32),
+    qh: &QueueHandle<App>,
+) -> (LimenSurfaceMaterialsV1, Vec<LimenMaterialRegionV1>) {
+    let materials = manager.get_surface_materials(surface, qh, ());
+    let channel = |c: u8| u32::from(c) * 0x0101_0101;
+    let regions = specs
+        .iter()
+        .map(|spec| {
+            let region = materials.get_region(qh, ());
+            spec.set_shape(&region, size);
+            region.set_blur(spec.blur);
+            region.set_refraction(spec.refraction.0, spec.refraction.1);
+            region.set_frost(spec.frost);
+            if let Some((colour, amount)) = spec.tint {
+                region.set_tint(
+                    channel(colour.r),
+                    channel(colour.g),
+                    channel(colour.b),
+                    channel(colour.a),
+                    amount,
+                );
+            }
+            region.set_rim_light(spec.rim.0, spec.rim.1);
+            region
+        })
+        .collect();
+    (materials, regions)
+}
+
 fn say(line: std::fmt::Arguments<'_>) {
     let mut out = std::io::stdout().lock();
     let _ = writeln!(out, "{line}");
@@ -776,6 +1288,15 @@ impl Dispatch<XdgToplevel, usize> for App {
                 // Destroy the window; the decoration object has to go first.
                 if let Some(decoration) = window.decoration.take() {
                     decoration.destroy();
+                }
+                if let Some((materials, regions)) = window.material_objects.take() {
+                    for region in regions {
+                        region.destroy();
+                    }
+                    materials.destroy();
+                }
+                if let Some(effect) = window.effect_object.take() {
+                    effect.destroy();
                 }
                 window.toplevel.destroy();
                 window.xdg_surface.destroy();
@@ -868,6 +1389,26 @@ impl Dispatch<ZxdgToplevelDecorationV1, usize> for App {
     }
 }
 
+impl Dispatch<LimenMaterialManagerV1, ()> for App {
+    fn event(
+        _: &mut Self,
+        _: &LimenMaterialManagerV1,
+        event: limen_material_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let limen_material_manager_v1::Event::Contrast { contrast } = event {
+            let contrast = match contrast {
+                WEnum::Value(limen_material_manager_v1::Contrast::High) => "high",
+                WEnum::Value(limen_material_manager_v1::Contrast::Normal) => "normal",
+                _ => "unknown",
+            };
+            say(format_args!("contrast {contrast}"));
+        }
+    }
+}
+
 impl Dispatch<ZwlrLayerSurfaceV1, LayerTag> for App {
     fn event(
         app: &mut Self,
@@ -892,6 +1433,12 @@ impl Dispatch<ZwlrLayerSurfaceV1, LayerTag> for App {
             }
             zwlr_layer_surface_v1::Event::Closed => {
                 let layer = &mut app.layers[tag.0];
+                if let Some((materials, regions)) = layer.material_objects.take() {
+                    for region in regions {
+                        region.destroy();
+                    }
+                    materials.destroy();
+                }
                 layer.layer_surface.destroy();
                 layer.surface.destroy();
                 layer.closed = true;
@@ -950,6 +1497,11 @@ impl Dispatch<WlSeat, ()> for App {
 
 delegate_noop!(App: ignore ZwlrLayerShellV1);
 delegate_noop!(App: ignore WlCompositor);
+delegate_noop!(App: ignore WlRegion);
+delegate_noop!(App: ignore ExtBackgroundEffectManagerV1);
+delegate_noop!(App: ExtBackgroundEffectSurfaceV1);
+delegate_noop!(App: LimenSurfaceMaterialsV1);
+delegate_noop!(App: LimenMaterialRegionV1);
 delegate_noop!(App: ignore WlSurface);
 delegate_noop!(App: ignore WlShm);
 delegate_noop!(App: ignore WlShmPool);
@@ -988,11 +1540,59 @@ mod tests {
         )
         .unwrap();
         assert_eq!(args.windows.len(), 2);
-        assert_eq!(args.windows[1].0, "blue");
+        assert_eq!(args.windows[1].app_id, "blue");
         assert_eq!(args.duration, Some(Duration::from_millis(1500)));
         assert!(parse_args(Vec::<String>::new()).is_err());
         assert!(parse_args(["--window", "nocolour"].map(String::from)).is_err());
+        assert!(parse_args(["--material", "rect=0,0,1,1"].map(String::from)).is_err());
+    }
 
+    #[test]
+    fn parses_materials() {
+        let args = parse_args(
+            [
+                "--window",
+                "glass=00000000",
+                "--pattern",
+                "stripes",
+                "--material",
+                "rect=10,20,300,40;radius=12,12,0,6.5;blur=24.5;refraction=8,16;frost=0.25;tint=80ffffff,0.5;rim=0.75,1.5",
+                "--material",
+                "rect=0,0,5,5",
+            ]
+            .map(String::from),
+        )
+        .unwrap();
+        let window = &args.windows[0];
+        assert_eq!(window.pattern, Some(Pattern::Stripes));
+        assert_eq!(window.materials.len(), 2);
+        let m = &window.materials[0];
+        assert_eq!(m.rect, (10, 20, 300, 40));
+        assert_eq!(m.radii, [12.0, 12.0, 0.0, 6.5]);
+        assert_eq!(m.blur, 24.5);
+        assert_eq!(m.refraction, (8.0, 16.0));
+        assert_eq!(m.frost, 0.25);
+        assert_eq!(m.tint, Some((Argb::parse("80ffffff").unwrap(), 0.5)));
+        assert_eq!(m.rim, (0.75, 1.5));
+        assert_eq!(window.materials[1].radii, [0.0; 4]);
+        assert!(MaterialSpec::parse("blur=3").is_err());
+        assert!(MaterialSpec::parse("rect=1,2,3;").is_err());
+        let inset = MaterialSpec::parse("inset=8;blur=4").unwrap();
+        assert_eq!(inset.rect_on((400, 300)), (8, 8, 384, 284));
+        assert_eq!(inset.rect_on((10, 10)), (8, 8, 0, 0));
+    }
+
+    #[test]
+    fn stripes_pattern() {
+        assert_eq!(stripes_pixel(0, 0, 400, 300), [0, 0, 0]);
+        assert_eq!(stripes_pixel(8, 0, 400, 300), [255, 255, 255]);
+        assert_eq!(stripes_pixel(16, 149, 400, 300), [0, 0, 0]);
+        assert_eq!(stripes_pixel(0, 150, 400, 300), [255, 0, 0]);
+        assert_eq!(stripes_pixel(399, 299, 400, 300), [255, 255, 0]);
+    }
+
+    #[test]
+    fn parses_layers() {
         let args = parse_args(
             [
                 "--layer",
@@ -1003,6 +1603,12 @@ mod tests {
                 "0x32",
                 "--layer-exclusive",
                 "32",
+                "--material",
+                "rect=0,0,1280,32;blur=20",
+                "--window",
+                "w=ff0000",
+                "--material",
+                "rect=0,0,10,10",
             ]
             .map(String::from),
         )
@@ -1012,6 +1618,10 @@ mod tests {
         assert_eq!(layer.size, (0, 32));
         assert_eq!(layer.exclusive, 32);
         assert!(layer.anchor.contains(zwlr_layer_surface_v1::Anchor::Left));
+        // `--material` belongs to the latest window or layer.
+        assert_eq!(layer.materials.len(), 1);
+        assert_eq!(layer.materials[0].rect, (0, 0, 1280, 32));
+        assert_eq!(args.windows[0].materials.len(), 1);
         assert!(parse_args(["--layer-size", "1x1"].map(String::from)).is_err());
     }
 }

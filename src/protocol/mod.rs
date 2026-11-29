@@ -6,11 +6,13 @@
 //! - `output`: wl_output with xdg-output, wp_presentation
 //! - `layer`: wlr-layer-shell
 //! - [`wm`]: `limen_window_management_v1`, the window manager
+//! - [`materials`]: `limen_materials_v1` and `ext-background-effect-v1`
 //!
 //! The seat lives in `input::seat`.
 
 mod compositor;
 mod layer;
+pub mod materials;
 mod output;
 pub mod wm;
 mod xdg;

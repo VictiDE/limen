@@ -10,7 +10,10 @@
 
 use smithay::utils::{Logical, Rectangle};
 
-use super::{import::ImportedFrom, passes::compose::QuadClip};
+use super::{
+    import::ImportedFrom,
+    passes::{compose::QuadClip, material::GlassRegion},
+};
 
 /// One drawn surface, as far as damage is concerned.
 #[derive(Debug, Clone, PartialEq)]
@@ -21,6 +24,11 @@ pub struct DrawnSurface {
     pub src: Rectangle<f64, Logical>,
     pub opacity: f32,
     pub clip: Option<QuadClip>,
+    /// The glass drawn under the surface, if any, with the surface's
+    /// opacity and clip applied. Glass reads what is behind it, so with
+    /// per-region damage a change anywhere in a region's dependency area
+    /// (see `passes::material`) must dirty the region.
+    pub glass: Vec<GlassRegion>,
 }
 
 /// Everything a frame depends on.

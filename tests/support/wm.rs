@@ -10,6 +10,10 @@
 //! Nothing here blocks: the compositor runs on the same thread, so even the
 //! registry is read through [`TestWm::pump`] (a `sync` callback says when
 //! the list of globals is complete, then the globals are bound).
+//!
+//! The window manager also binds `limen_material_manager_v1` when limen has
+//! it, so its own surfaces (decorations, shell surfaces) can have glass, as
+//! the desktop's window frames and panels will.
 
 use std::{
     os::{
@@ -19,6 +23,11 @@ use std::{
     path::Path,
 };
 
+use limen_protocols::materials::client::{
+    limen_material_manager_v1::{self, LimenMaterialManagerV1},
+    limen_material_region_v1::{self, LimenMaterialRegionV1},
+    limen_surface_materials_v1::{self, LimenSurfaceMaterialsV1},
+};
 use limen_protocols::window_management::client::{
     limen_decoration_v1::{self, LimenDecorationV1},
     limen_key_binding_v1::{self, LimenKeyBindingV1},
@@ -110,6 +119,7 @@ pub struct WmState {
     pub manager: Option<LimenWindowManagerV1>,
     pub compositor: Option<WlCompositor>,
     pub shm: Option<WlShm>,
+    pub materials: Option<LimenMaterialManagerV1>,
     pub windows: Vec<WmWindow>,
     pub outputs: Vec<WmOutput>,
     pub seats: Vec<WmSeat>,
@@ -172,6 +182,7 @@ impl TestWm {
                 manager: None,
                 compositor: None,
                 shm: None,
+                materials: None,
                 windows: Vec::new(),
                 outputs: Vec::new(),
                 seats: Vec::new(),
@@ -217,6 +228,7 @@ impl TestWm {
         let manager = find("limen_window_manager_v1");
         let compositor = find("wl_compositor");
         let shm = find("wl_shm");
+        let materials = find("limen_material_manager_v1");
         if let Some((name, _)) = manager {
             state.manager = Some(state.registry.bind(name, 1, &qh, ()));
         }
@@ -225,6 +237,9 @@ impl TestWm {
         }
         if let Some((name, _)) = shm {
             state.shm = Some(state.registry.bind(name, 1, &qh, ()));
+        }
+        if let Some((name, _)) = materials {
+            state.materials = Some(state.registry.bind(name, 1, &qh, ()));
         }
     }
 
@@ -339,13 +354,27 @@ impl WmState {
         size: (i32, i32),
         rgb: [u8; 3],
     ) -> WlBuffer {
+        self.buffer(qh, size, [rgb[0], rgb[1], rgb[2], 255])
+    }
+
+    /// A buffer of `size` in one sRGB colour with straight alpha `rgba[3]`
+    /// (`Argb8888` unless opaque); alpha 0 gives a transparent surface, for
+    /// glass.
+    pub fn buffer(&self, qh: &QueueHandle<WmState>, size: (i32, i32), rgba: [u8; 4]) -> WlBuffer {
         let (w, h) = size;
         let stride = w * 4;
         let len = (stride * h) as usize;
         let fd: OwnedFd = rustix::fs::memfd_create("test-wm", rustix::fs::MemfdFlags::CLOEXEC)
             .expect("memfd_create");
         let mut file = std::fs::File::from(fd);
-        let pixel = [rgb[2], rgb[1], rgb[0], 255];
+        let a = rgba[3];
+        let premultiply = |c: u8| ((u16::from(c) * u16::from(a) + 127) / 255) as u8;
+        let pixel = [
+            premultiply(rgba[2]),
+            premultiply(rgba[1]),
+            premultiply(rgba[0]),
+            a,
+        ];
         let data: Vec<u8> = pixel.iter().copied().cycle().take(len).collect();
         std::io::Write::write_all(&mut file, &data).expect("writing the buffer");
         let pool = self
@@ -353,9 +382,88 @@ impl WmState {
             .as_ref()
             .unwrap()
             .create_pool(file.as_fd(), len as i32, qh, Tag);
-        let buffer = pool.create_buffer(0, w, h, stride, wl_shm::Format::Xrgb8888, qh, Tag);
+        let format = if a == 255 {
+            wl_shm::Format::Xrgb8888
+        } else {
+            wl_shm::Format::Argb8888
+        };
+        let buffer = pool.create_buffer(0, w, h, stride, format, qh, Tag);
         pool.destroy();
         buffer
+    }
+
+    /// Gives `surface` a material object with one region per `glass`, bottom
+    /// to top; the regions apply with the surface's next commit.
+    #[allow(dead_code, reason = "used by the materials tests only")]
+    pub fn glass(
+        &self,
+        qh: &QueueHandle<WmState>,
+        surface: &WlSurface,
+        glass: &[Glass],
+    ) -> (LimenSurfaceMaterialsV1, Vec<LimenMaterialRegionV1>) {
+        let manager = self
+            .materials
+            .as_ref()
+            .expect("limen has no limen_material_manager_v1");
+        let materials = manager.get_surface_materials(surface, qh, Tag);
+        let regions = glass
+            .iter()
+            .map(|g| {
+                let region = materials.get_region(qh, Tag);
+                g.apply(&region);
+                region
+            })
+            .collect();
+        (materials, regions)
+    }
+}
+
+/// A glass region for [`WmState::glass`]: a rounded rectangle in surface
+/// coordinates, a blur, an optional tint, refraction and rim light.
+#[allow(dead_code, reason = "used by the materials tests only")]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Glass {
+    pub rect: (i32, i32, i32, i32),
+    pub radius: f64,
+    pub blur: f64,
+    /// sRGB colour (straight alpha) and amount.
+    pub tint: Option<([u8; 4], f64)>,
+    /// Depth and band width; zero for none.
+    pub refraction: (f64, f64),
+    /// Intensity and width; zero for none.
+    pub rim: (f64, f64),
+}
+
+#[allow(dead_code, reason = "used by the materials tests only")]
+impl Glass {
+    pub fn new(rect: (i32, i32, i32, i32), blur: f64) -> Self {
+        Self {
+            rect,
+            radius: 0.0,
+            blur,
+            tint: None,
+            refraction: (0.0, 0.0),
+            rim: (0.0, 0.0),
+        }
+    }
+
+    pub fn apply(&self, region: &LimenMaterialRegionV1) {
+        let (x, y, w, h) = self.rect;
+        let r = self.radius;
+        region.set_rounded_rect(x, y, w, h, r, r, r, r);
+        region.set_blur(self.blur);
+        if let Some((c, amount)) = self.tint {
+            let channel = |c: u8| u32::from(c) * 0x0101_0101;
+            region.set_tint(
+                channel(c[0]),
+                channel(c[1]),
+                channel(c[2]),
+                channel(c[3]),
+                amount,
+            );
+        }
+        region.set_refraction(self.refraction.0, self.refraction.1);
+        region.set_rim_light(self.rim.0, self.rim.1);
     }
 }
 
@@ -665,6 +773,43 @@ impl Dispatch<WlBuffer, Tag> for WmState {
 }
 
 wayland_client::delegate_noop!(WmState: ignore WlCompositor);
+
+impl Dispatch<LimenMaterialManagerV1, ()> for WmState {
+    fn event(
+        _: &mut Self,
+        _: &LimenMaterialManagerV1,
+        _: limen_material_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        // `contrast`; tests of it live in the materials protocol tests.
+    }
+}
+
+impl Dispatch<LimenSurfaceMaterialsV1, Tag> for WmState {
+    fn event(
+        _: &mut Self,
+        _: &LimenSurfaceMaterialsV1,
+        _: limen_surface_materials_v1::Event,
+        _: &Tag,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<LimenMaterialRegionV1, Tag> for WmState {
+    fn event(
+        _: &mut Self,
+        _: &LimenMaterialRegionV1,
+        _: limen_material_region_v1::Event,
+        _: &Tag,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
 wayland_client::delegate_noop!(WmState: ignore WlShm);
 
 impl Dispatch<WlSurface, Tag> for WmState {

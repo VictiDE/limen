@@ -14,7 +14,9 @@ pub mod passes;
 
 pub use device::GpuDevice;
 
-use passes::{compose::ComposePass, present::PresentPass};
+use passes::{
+    backdrop::BackdropPass, compose::ComposePass, material::MaterialPass, present::PresentPass,
+};
 
 /// The working format frames are blended in: linear light, half floats.
 pub const WORKING_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -33,16 +35,22 @@ pub struct Renderer {
     pub gpu: GpuDevice,
     pub(crate) compose: ComposePass,
     pub(crate) present: PresentPass,
+    pub(crate) backdrop: BackdropPass,
+    pub(crate) material: MaterialPass,
 }
 
 impl Renderer {
     pub fn new(gpu: GpuDevice) -> Self {
         let compose = ComposePass::new(&gpu.device);
         let present = PresentPass::new(&gpu.device);
+        let backdrop = BackdropPass::new(&gpu.device);
+        let material = MaterialPass::new(&gpu.device);
         Self {
             gpu,
             compose,
             present,
+            backdrop,
+            material,
         }
     }
 }

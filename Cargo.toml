@@ -41,6 +41,12 @@ wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 rustix = { version = "1", features = ["fs", "event"] }
 signal-hook = "0.3"
 
+# The stub client (and the protocol tests) also need the client side of
+# limen-protocols. It sits in its own table so that the `limen-protocols`
+# line above stays the same as on other branches; Cargo merges the features.
+[target.'cfg(unix)'.dependencies]
+limen-protocols = { path = "../limen-protocols", features = ["client"] }
+
 [dev-dependencies]
 rustix = { version = "1", features = ["process"] }
 # The in-test window manager speaks the protocol from the client side.

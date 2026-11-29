@@ -7,7 +7,7 @@ use limen::{Options, RunExtras, state::parse_size};
 const USAGE: &str = "\
 usage: limen [--backend headless|drm|nested] [--socket NAME] [--wm-socket NAME]
              [--size WxH] [--fallback-placement] [--screenshot-on-exit FILE.png]
-             [--debug-socket NAME]
+             [--debug-socket NAME] [--high-contrast]
        limen debug NAME REQUEST...
 
   --backend             output backend (default: headless; drm and nested are not implemented yet)
@@ -18,6 +18,7 @@ usage: limen [--backend headless|drm|nested] [--socket NAME] [--wm-socket NAME]
   --size                headless output size in pixels (default: 1280x720)
   --fallback-placement  show windows no window manager has placed, in equal columns
   --screenshot-on-exit  save the last frame as PNG when stopped by SIGINT/SIGTERM
+  --high-contrast       draw materials (glass) as opaque fills
   --debug-socket        serve the debug socket (state as JSON, screenshots, injected input)
                         under this name in $XDG_RUNTIME_DIR, or at this absolute path
 
@@ -44,6 +45,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<(Options, RunExt
             "--screenshot-on-exit" => {
                 extras.screenshot_on_exit = Some(PathBuf::from(value("--screenshot-on-exit")?))
             }
+            "--high-contrast" => options.high_contrast = true,
             "-h" | "--help" => return Err(USAGE.to_string()),
             other => return Err(format!("unknown argument {other:?}\n{USAGE}")),
         }
@@ -124,6 +126,8 @@ mod tests {
         assert_eq!(options.size, (800, 600));
         assert_eq!(extras.screenshot_on_exit, Some(PathBuf::from("/tmp/x.png")));
         assert_eq!(extras.debug_socket.as_deref(), Some("limen-test-debug"));
+        assert!(!options.high_contrast);
+        assert!(parse(&["--high-contrast"]).unwrap().0.high_contrast);
     }
 
     #[test]

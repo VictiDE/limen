@@ -8,7 +8,7 @@ The VictiDE compositor: a Wayland compositor in Rust with its own wgpu renderer.
 
 ## Status
 
-Milestone 1, step 2: the window-manager protocol, motion and layer-shell, headless.
+Milestone 1: the window-manager protocol, motion, layer-shell and materials, headless.
 
 - Headless backend: one output (default 1280x720, scale 1) rendered into an offscreen texture, frames on demand, the last frame readable as RGBA and as PNG; a manual clock and injected keyboard and pointer events for tests.
 - wgpu (Vulkan) renderer: shm import (`Argb8888`, `Xrgb8888`), compose in linear light into `Rgba16Float` with per-node position, box fitting, scale, opacity and rounded clip, present to 8-bit sRGB, no frame when nothing changed.
@@ -16,7 +16,8 @@ Milestone 1, step 2: the window-manager protocol, motion and layer-shell, headle
 - `limen_window_management_v1` for the one window manager, on its own socket: the update sequence, the holds, windows, nodes with springs, timed and direct motion, decorations, shell surfaces, the output, layers, focus, key and pointer bindings, pointer operations. See [docs/architecture.md](docs/architecture.md#window-management).
 - Without a window manager, windows are not shown; `--fallback-placement` puts windows no window manager placed into columns.
 - A debug socket (`--debug-socket NAME`, off by default) for scenario tests and people: the scene as JSON, screenshots, injected keys and pointer. See [Debug socket](#debug-socket).
-- Not yet: DRM/KMS, the nested backend, libinput, dmabuf, `limen_materials_v1` and the material pass, the session lock.
+- Materials: `limen_materials_v1` and `ext-background-effect-v1`, on any surface: windows and their subsurfaces and popups, decorations, shell surfaces, layer surfaces. Glass is drawn under its surface in the same frame: blur at each region's own Gaussian σ (a half-octave ladder built once per capture), refraction through a rounded bevel, frost, tint, rim light, rounded corners; glass on glass. Glass follows its node: position, box fitting, scale, opacity, clip, show and hide, stacking; region changes are held with the buffer they were committed with. High contrast (`--high-contrast`, or `Limen::set_high_contrast` live) draws opaque fills. See [docs/architecture.md](docs/architecture.md#materials).
+- Not yet: DRM/KMS, the nested backend, libinput, dmabuf, the session lock.
 
 ## Running
 
@@ -29,6 +30,15 @@ WAYLAND_DISPLAY=limen-0 stub-client --layer bar=00ff00 --layer-anchor top,left,r
 ```
 
 The window manager connects to `limen-0-wm` (`--wm-socket NAME` to change it); limen prints both names at start (`WAYLAND_DISPLAY=`, `LIMEN_WM_DISPLAY=`).
+
+Glass from the stub client: a transparent window or layer surface with a region (see `tools/stub-client/main.rs` for every key):
+
+```
+WAYLAND_DISPLAY=limen-0 stub-client --window back=000000 --pattern showcase \
+    --window glass=00000000 --material 'rect=40,40,400,240;radius=24;blur=20;refraction=12,24;tint=ffffff,0.1;rim=0.5,1.5'
+WAYLAND_DISPLAY=limen-0 stub-client --layer bar=00000000 --layer-anchor top,left,right \
+    --layer-size 0x40 --layer-exclusive 40 --material 'rect=0,0,1280,40;blur=24;tint=ffffff,0.08'
+```
 
 `--backend drm` and `--backend nested` exit with "not implemented yet".
 
@@ -52,6 +62,7 @@ The window manager connects to `limen-0-wm` (`--wm-socket NAME` to change it); l
 cargo test                            # software Vulkan (lavapipe)
 LIMEN_TEST_GPU=hardware cargo test    # on the GPU
 LIMEN_UPDATE_REFERENCES=1 cargo test  # rewrite tests/references/
+LIMEN_TEST_GPU=hardware cargo test --release --test materials -- --ignored --nocapture bench
 ```
 
-Pictures from the scenario tests are written to `target/scenarios/`.
+Pictures from the scenario and materials tests are written to `target/scenarios/`; glass showcase pictures (1920x1080) to `target/showcase/`: `glass.png` (every material), `desktop.png` (a glass bar over two windows placed by a window manager, one with a glass frame).

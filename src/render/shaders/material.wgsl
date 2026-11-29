@@ -1,0 +1,400 @@
+// Material pass: glass regions into the linear working image, under the
+// surface that declared them.
+//
+// Each instance is one rounded rectangle. The fragment shader works out the
+// signed distance to its edge (per-corner radii; negative inside) for the
+// antialiased coverage, then:
+//
+// 1. refraction: near the edge the glass is a rounded bevel, a circular arc
+//    over the refraction band whose tilt grows from 0 at the band's inner
+//    side to θ_max at the edge (sin θ = sin θ_max · u, u = 0..1 across the
+//    band). A vertical view ray through the bevel bends by Snell's law
+//    (index 1.5) and reaches the backdrop further inside, displaced in
+//    proportion to tan(θ − asin(sin θ / n)), normalized to `depth` at the
+//    edge. θ_max is chosen per region (on the CPU) so that the displacement
+//    never grows faster than 0.8 px per pixel: the edge magnifies what is
+//    behind it, strongly, but never folds it into a mirrored copy. Red,
+//    green and blue use slightly different indices (dispersion). The
+//    direction is the distance field's gradient, which is continuous around
+//    corners. Where the backdrop would still be squeezed (a depth larger
+//    than the band allows), the blur is widened so the edge does not alias;
+// 2. the blurred backdrop at the requested σ (see backdrop.rs): the two
+//    neighbouring ladder steps, mixed to the requested variance, each read
+//    with a cubic B-spline;
+// 3. frost: more blur plus a wide, soft scattering halo, both noise-free;
+// 4. tint: mixed over in linear light;
+// 5. rim light: a thin highlight along the inside of the edge, brighter
+//    where the edge faces the light (from above, slightly left);
+// 6. a static dither of under one 8-bit step (in the output's sRGB
+//    encoding), so smooth dark gradients do not band.
+//
+// Everything is premultiplied: the glass is opaque inside the shape and its
+// coverage fades the edge over what is below. The coverage is also
+// multiplied by the node's opacity and cut by the node's rounded clip, as
+// the compose pass does for the surface the glass belongs to.
+
+struct Globals {
+    output_size: vec2<f32>,
+    // The sharp copy has the output's size; the ladder is padded.
+    base_size: vec2<f32>,
+    pyramid_size: vec2<f32>,
+    _pad: vec2<f32>,
+}
+
+@group(0) @binding(0) var<uniform> globals: Globals;
+@group(0) @binding(1) var backdrop_sampler: sampler;
+@group(0) @binding(2) var base: texture_2d<f32>;
+@group(0) @binding(3) var chain_a: texture_2d<f32>;
+@group(0) @binding(4) var chain_b: texture_2d<f32>;
+
+struct Region {
+    // x, y, width, height in output pixels.
+    @location(0) rect: vec4<f32>,
+    // The quad drawn: x0, y0, x1, y1, already clipped to the surface.
+    @location(1) bounds: vec4<f32>,
+    // Corner radii: top left, top right, bottom right, bottom left.
+    @location(2) radii: vec4<f32>,
+    // Radii of the bevel's distance field (at least the band width).
+    @location(3) bevel_radii: vec4<f32>,
+    // x: blur σ, y: frost σ, z: refraction depth, w: refraction band.
+    @location(4) optics: vec4<f32>,
+    // Linear rgb and the mix factor; in high contrast, the fill colour.
+    @location(5) tint: vec4<f32>,
+    // x: rim intensity, y: rim width, z: opacity, w: highest ladder step.
+    @location(6) light: vec4<f32>,
+    // x: halo σ, y: halo mix, z: sin θ_max of the bevel.
+    @location(7) frost: vec4<f32>,
+    // The node's clip: x, y, width, height (width 0: no clip)...
+    @location(8) clip_rect: vec4<f32>,
+    // ...and its radii, top left, top right, bottom right, bottom left.
+    @location(9) clip_radii: vec4<f32>,
+}
+
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) rect: vec4<f32>,
+    @location(1) @interpolate(flat) radii: vec4<f32>,
+    @location(2) @interpolate(flat) bevel_radii: vec4<f32>,
+    @location(3) @interpolate(flat) optics: vec4<f32>,
+    @location(4) @interpolate(flat) tint: vec4<f32>,
+    @location(5) @interpolate(flat) light: vec4<f32>,
+    @location(6) @interpolate(flat) frost: vec4<f32>,
+    @location(7) @interpolate(flat) clip_rect: vec4<f32>,
+    @location(8) @interpolate(flat) clip_radii: vec4<f32>,
+}
+
+@vertex
+fn vs_main(@builtin(vertex_index) index: u32, region: Region) -> VertexOutput {
+    // Triangle strip: (0,0) (1,0) (0,1) (1,1).
+    let corner = vec2<f32>(f32(index & 1u), f32((index >> 1u) & 1u));
+    let pixel = mix(region.bounds.xy, region.bounds.zw, corner);
+    let ndc = vec2<f32>(
+        pixel.x / globals.output_size.x * 2.0 - 1.0,
+        1.0 - pixel.y / globals.output_size.y * 2.0,
+    );
+    var out: VertexOutput;
+    out.position = vec4<f32>(ndc, 0.0, 1.0);
+    out.rect = region.rect;
+    out.radii = region.radii;
+    out.bevel_radii = region.bevel_radii;
+    out.optics = region.optics;
+    out.tint = region.tint;
+    out.light = region.light;
+    out.frost = region.frost;
+    out.clip_rect = region.clip_rect;
+    out.clip_radii = region.clip_radii;
+    return out;
+}
+
+// ---- Shape ---------------------------------------------------------------
+
+fn corner_distance(p: vec2<f32>, centre: vec2<f32>, radius: f32, fallback: vec2<f32>) -> vec3<f32> {
+    let v = p - centre;
+    let l = length(v);
+    if l < 1e-4 {
+        return vec3<f32>(-radius, fallback);
+    }
+    return vec3<f32>(l - radius, v / l);
+}
+
+// Signed distance to a rectangle with per-corner radii (negative inside) and
+// its gradient (the outward normal of the nearest edge). The radii must fit
+// their sides, so the corner areas do not overlap.
+fn rounded_rect(p: vec2<f32>, rect: vec4<f32>, r: vec4<f32>) -> vec3<f32> {
+    let lo = rect.xy;
+    let hi = rect.xy + rect.zw;
+    let tl = lo + vec2<f32>(r.x, r.x);
+    let tr = vec2<f32>(hi.x - r.y, lo.y + r.y);
+    let br = hi - vec2<f32>(r.z, r.z);
+    let bl = vec2<f32>(lo.x + r.w, hi.y - r.w);
+    if p.x < tl.x && p.y < tl.y {
+        return corner_distance(p, tl, r.x, vec2<f32>(-0.7071, -0.7071));
+    }
+    if p.x > tr.x && p.y < tr.y {
+        return corner_distance(p, tr, r.y, vec2<f32>(0.7071, -0.7071));
+    }
+    if p.x > br.x && p.y > br.y {
+        return corner_distance(p, br, r.z, vec2<f32>(0.7071, 0.7071));
+    }
+    if p.x < bl.x && p.y > bl.y {
+        return corner_distance(p, bl, r.w, vec2<f32>(-0.7071, 0.7071));
+    }
+    var d = lo.x - p.x;
+    var g = vec2<f32>(-1.0, 0.0);
+    if p.x - hi.x > d {
+        d = p.x - hi.x;
+        g = vec2<f32>(1.0, 0.0);
+    }
+    if lo.y - p.y > d {
+        d = lo.y - p.y;
+        g = vec2<f32>(0.0, -1.0);
+    }
+    if p.y - hi.y > d {
+        d = p.y - hi.y;
+        g = vec2<f32>(0.0, 1.0);
+    }
+    return vec3<f32>(d, g);
+}
+
+// How much of the pixel centred at `p` the node's clip lets through: the
+// same signed distance and anti-aliasing as the compose pass uses for the
+// surface, so glass and surface are cut along the same edge.
+fn clip_coverage(p: vec2<f32>, rect: vec4<f32>, radii: vec4<f32>) -> f32 {
+    if rect.z <= 0.0 {
+        return 1.0;
+    }
+    let half = rect.zw * 0.5;
+    let d = p - (rect.xy + half);
+    // y grows downwards: top corners have d.y < 0.
+    var r = select(radii.x, radii.y, d.x > 0.0);
+    if d.y > 0.0 {
+        r = select(radii.w, radii.z, d.x > 0.0);
+    }
+    let q = abs(d) - half + vec2<f32>(r);
+    let distance = min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0))) - r;
+    return clamp(0.5 - distance, 0.0, 1.0);
+}
+
+// ---- Backdrop ------------------------------------------------------------
+
+fn ladder_sigma(k: u32) -> f32 {
+    if k == 0u {
+        return 0.0;
+    }
+    return exp2(f32(k) * 0.5);
+}
+
+// Cubic B-spline reconstruction of mip `level` from four bilinear fetches
+// (Sigg and Hadwiger, GPU Gems 2, chapter 20). `p` is in output pixels.
+fn bspline(t: texture_2d<f32>, p: vec2<f32>, level: u32) -> vec3<f32> {
+    let scale = exp2(f32(level));
+    let size = globals.pyramid_size / scale;
+    let tc = p / scale - 0.5;
+    let i = floor(tc);
+    let f = tc - i;
+    let f2 = f * f;
+    let f3 = f2 * f;
+    let w0 = (1.0 - 3.0 * f + 3.0 * f2 - f3) / 6.0;
+    let w1 = (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0;
+    let w2 = (1.0 + 3.0 * f + 3.0 * f2 - 3.0 * f3) / 6.0;
+    let w3 = f3 / 6.0;
+    let g0 = w0 + w1;
+    let g1 = w2 + w3;
+    let h0 = (i - 0.5 + w1 / g0) / size;
+    let h1 = (i + 1.5 + w3 / g1) / size;
+    let lod = f32(level);
+    let s00 = textureSampleLevel(t, backdrop_sampler, vec2<f32>(h0.x, h0.y), lod).rgb;
+    let s10 = textureSampleLevel(t, backdrop_sampler, vec2<f32>(h1.x, h0.y), lod).rgb;
+    let s01 = textureSampleLevel(t, backdrop_sampler, vec2<f32>(h0.x, h1.y), lod).rgb;
+    let s11 = textureSampleLevel(t, backdrop_sampler, vec2<f32>(h1.x, h1.y), lod).rgb;
+    return g0.y * (g0.x * s00 + g1.x * s10) + g1.y * (g0.x * s01 + g1.x * s11);
+}
+
+fn ladder_step(p: vec2<f32>, k: u32) -> vec3<f32> {
+    if k == 0u {
+        return textureSampleLevel(base, backdrop_sampler, p / globals.base_size, 0.0).rgb;
+    }
+    if (k & 1u) == 1u {
+        return bspline(chain_a, p, (k - 1u) / 2u);
+    }
+    return bspline(chain_b, p, (k - 2u) / 2u);
+}
+
+// The backdrop at `p` blurred with σ = `sigma` output pixels: the two
+// ladder steps around σ, mixed so that the variance is σ².
+fn backdrop(p: vec2<f32>, sigma: f32, top: u32) -> vec3<f32> {
+    if sigma <= 0.001 || top == 0u {
+        return ladder_step(p, 0u);
+    }
+    var lo = 0u;
+    let kf = 2.0 * log2(sigma);
+    if kf >= 1.0 {
+        lo = u32(floor(kf));
+    }
+    if lo >= top {
+        return ladder_step(p, top);
+    }
+    let hi = lo + 1u;
+    let s_lo = ladder_sigma(lo);
+    let s_hi = ladder_sigma(hi);
+    let w = clamp((sigma * sigma - s_lo * s_lo) / (s_hi * s_hi - s_lo * s_lo), 0.0, 1.0);
+    // On a step (within rounding), read that step alone: the ladder only
+    // computes the steps the CPU expects to be read.
+    if w < 0.001 {
+        return ladder_step(p, lo);
+    }
+    if w > 0.999 {
+        return ladder_step(p, hi);
+    }
+    return mix(ladder_step(p, lo), ladder_step(p, hi), w);
+}
+
+// ---- Refraction ----------------------------------------------------------
+
+const IOR: f32 = 1.5;
+// Red bends a little less and blue a little more than green.
+const IOR_RED: f32 = 1.485;
+const IOR_BLUE: f32 = 1.52;
+
+// tan of the deviation of a vertical ray entering a surface tilted by θ
+// (s = sin θ).
+fn deviation(s: f32, ior: f32) -> f32 {
+    return tan(asin(s) - asin(s / ior));
+}
+
+// The displacement profile across the band, 0 at its inner side (u = 0) and
+// 1 at the edge (u = 1) for IOR.
+fn bevel(u: f32, ior: f32, tilt: f32) -> f32 {
+    return deviation(tilt * u, ior) / deviation(tilt, IOR);
+}
+
+// d bevel / d u for IOR.
+fn bevel_slope(u: f32, tilt: f32) -> f32 {
+    let s = min(tilt * u, 0.999);
+    let t = deviation(s, IOR);
+    let d = 1.0 / sqrt(1.0 - s * s) - 1.0 / (IOR * sqrt(1.0 - s * s / (IOR * IOR)));
+    return (1.0 + t * t) * tilt * d / deviation(tilt, IOR);
+}
+
+// ---- Colour --------------------------------------------------------------
+
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    let low = c / 12.92;
+    let high = pow((c + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
+    return select(high, low, c <= vec3<f32>(0.04045));
+}
+
+fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
+    let low = c * 12.92;
+    let high = 1.055 * pow(c, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
+    return select(high, low, c <= vec3<f32>(0.0031308));
+}
+
+// A 32-bit hash of a pixel (PCG-style), the same on every GPU.
+fn hash(p: vec2<u32>, salt: u32) -> f32 {
+    var v = p.x * 1664525u + p.y * 22695477u + salt * 2891336453u;
+    v = v * 747796405u + 2891336453u;
+    v = ((v >> ((v >> 28u) + 4u)) ^ v) * 277803737u;
+    v = (v >> 22u) ^ v;
+    return f32(v) / 4294967295.0;
+}
+
+// Triangular noise in (−1, 1), static per output pixel, scaled to under one
+// step of the 8-bit sRGB encoding at the colour's own level.
+fn dither(c: vec3<f32>, pixel: vec2<f32>) -> vec3<f32> {
+    let p = vec2<u32>(pixel);
+    let n = hash(p, 1u) + hash(p, 2u) - 1.0;
+    let e = linear_to_srgb(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)));
+    let step = 1.0 / 255.0;
+    let up = srgb_to_linear(min(e + vec3<f32>(step), vec3<f32>(1.0)));
+    let down = srgb_to_linear(max(e - vec3<f32>(step), vec3<f32>(0.0)));
+    let lsb = (up - down) * 0.5;
+    return max(c + n * lsb * 0.75, vec3<f32>(0.0));
+}
+
+// ---- Fragment ------------------------------------------------------------
+
+const LIGHT: vec2<f32> = vec2<f32>(-0.371391, -0.928477);
+const RIM_GAIN: f32 = 0.55;
+
+@fragment
+fn fs_glass(in: VertexOutput) -> @location(0) vec4<f32> {
+    let p = in.position.xy;
+    let shape = rounded_rect(p, in.rect, in.radii);
+    let coverage = clamp(0.5 - shape.x, 0.0, 1.0) * in.light.z
+        * clip_coverage(p, in.clip_rect, in.clip_radii);
+    if coverage <= 0.0 {
+        discard;
+    }
+
+    let sigma = in.optics.x;
+    let frost_sigma = in.optics.y;
+    let depth = in.optics.z;
+    let band = in.optics.w;
+    let top = u32(in.light.w);
+
+    var direction = vec2<f32>(0.0);
+    var shift = vec3<f32>(0.0);
+    var squeeze = 0.0;
+    if depth > 0.0 && band > 0.0 {
+        let bevel_field = rounded_rect(p, in.rect, in.bevel_radii);
+        // 1 at the edge (and in the corners beyond the bevel's own shape),
+        // 0 at the inner side of the band and further in.
+        let u = clamp(1.0 + bevel_field.x / band, 0.0, 1.0);
+        let tilt = in.frost.z;
+        direction = bevel_field.yz;
+        shift = depth * vec3<f32>(bevel(u, IOR_RED, tilt), bevel(u, IOR, tilt), bevel(u, IOR_BLUE, tilt));
+        if u > 0.0 && u < 1.0 {
+            // How much faster the sample moves than the pixel, across the
+            // edge: past 1, neighbouring pixels skip backdrop texels.
+            let stretch = abs(1.0 - depth * bevel_slope(u, tilt) / band);
+            squeeze = min(0.5 * sqrt(max(stretch * stretch - 1.0, 0.0)), depth);
+        }
+    }
+
+    let blur = sqrt(sigma * sigma + frost_sigma * frost_sigma + squeeze * squeeze);
+    var colour: vec3<f32>;
+    if shift.g > 0.01 {
+        colour = vec3<f32>(
+            backdrop(p - direction * shift.r, blur, top).r,
+            backdrop(p - direction * shift.g, blur, top).g,
+            backdrop(p - direction * shift.b, blur, top).b,
+        );
+    } else {
+        colour = backdrop(p, blur, top);
+    }
+
+    // Frost: a share of the light scatters widely.
+    let halo_mix = in.frost.y;
+    if halo_mix > 0.0 {
+        let halo = backdrop(p - direction * shift.g, in.frost.x, top);
+        colour = mix(colour, halo, halo_mix);
+    }
+
+    colour = mix(colour, in.tint.rgb, in.tint.a);
+
+    let rim_intensity = in.light.x;
+    let rim_width = in.light.y;
+    if rim_intensity > 0.0 && rim_width > 0.0 {
+        let inside = max(-shape.x, 0.0);
+        let falloff = 1.0 - clamp(inside / rim_width, 0.0, 1.0);
+        let facing = dot(shape.yz, LIGHT);
+        let lit = 0.25 + 0.75 * max(facing, 0.0) + 0.4 * max(-facing, 0.0);
+        colour += vec3<f32>(rim_intensity * RIM_GAIN * lit * falloff * falloff);
+    }
+
+    colour = dither(colour, p);
+    return vec4<f32>(colour * coverage, coverage);
+}
+
+// High contrast: the region as an opaque fill in its tint colour.
+@fragment
+fn fs_fill(in: VertexOutput) -> @location(0) vec4<f32> {
+    let shape = rounded_rect(in.position.xy, in.rect, in.radii);
+    let coverage = clamp(0.5 - shape.x, 0.0, 1.0) * in.light.z
+        * clip_coverage(in.position.xy, in.clip_rect, in.clip_radii);
+    if coverage <= 0.0 {
+        discard;
+    }
+    return vec4<f32>(in.tint.rgb * coverage, coverage);
+}

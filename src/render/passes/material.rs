@@ -1,0 +1,1171 @@
+//! Materials: glass regions drawn under the surfaces that declare them, and
+//! the plan that interleaves them with the compose pass.
+//!
+//! # Where glass is drawn
+//!
+//! Surfaces are composed back to front. The regions of a surface are drawn
+//! right before the surface itself, from a backdrop *capture* (see
+//! [`backdrop`](super::backdrop)) of what has been composed so far: every
+//! region sees exactly what is drawn before its surface in stacking order,
+//! including lower glass.
+//!
+//! # Glass on glass
+//!
+//! Captures are made lazily:
+//!
+//! 1. the first capture is taken right below the lowest surface with glass;
+//! 2. a higher surface with glass reuses the latest capture when nothing
+//!    drawn since that capture (surfaces and glass alike) overlaps the area
+//!    its regions depend on: the regions grown by the refraction depth and
+//!    3.5 σ of their blur. The capture's content there is then exactly what
+//!    is behind the surface now, so the reuse is free and exact;
+//! 3. otherwise a new capture is taken right below that surface. It covers
+//!    only the area its regions sample (plus the blur's reach), so glass
+//!    on a small popup over a glass window costs a small re-capture;
+//! 4. after [`MAX_CAPTURES`] captures in one frame, further surfaces reuse
+//!    the latest one. That is the one inexact case: such glass does not see
+//!    what was drawn between the last capture and its surface.
+//!
+//! Regions of one surface share one capture and do not see each other, as
+//! the protocol says.
+//!
+//! # Glass follows its surface
+//!
+//! The surfaces come from the scene in drawing order (layers below the
+//! nodes, the nodes with their decorations and popups, layers above), each
+//! with where the compose pass draws it, its node's opacity and clip
+//! ([`SurfaceMapping`]). A surface's regions take the same mapping: they
+//! move, fit and scale with it, fade with the node and are cut by the
+//! node's clip; a node that is not drawn has no glass.
+//!
+//! # High contrast
+//!
+//! Every region is an opaque fill in its tint colour (a neutral dark grey
+//! without a tint), no capture is taken and the backdrop is never sampled.
+
+use std::ops::Range;
+
+use bytemuck::{Pod, Zeroable};
+use smithay::wayland::compositor::SurfaceData;
+
+use super::{
+    backdrop::{Capture, MAX_SIGMA, Pyramid, highest_step, ladder_steps_between},
+    compose::{Quad, QuadClip},
+};
+use crate::{
+    protocol::materials::{MaterialRegion, SurfaceBackgroundEffect, SurfaceMaterials},
+    render::{Renderer, WORKING_FORMAT, color::LinearRgba, color::srgb_to_linear},
+};
+
+/// The most backdrop captures in one frame; see the module documentation.
+pub const MAX_CAPTURES: usize = 4;
+/// Blur of `ext-background-effect` regions, in logical pixels (σ).
+pub const BACKGROUND_EFFECT_BLUR: f32 = 14.0;
+/// Extra blur at frost 1, in logical pixels (σ).
+const FROST_BLUR: f32 = 14.0;
+/// Share of the light that frost 1 scatters into the wide halo.
+const FROST_HALO_MIX: f32 = 0.45;
+/// The halo is at least this wide, in logical pixels (σ).
+const FROST_HALO_MIN: f32 = 28.0;
+/// Index of refraction of the glass (the shader uses the same).
+const IOR: f32 = 1.5;
+/// The steepest the displacement may grow across the band, in pixels of
+/// displacement per pixel: below 1 the edge magnifies what is behind it
+/// without folding it over.
+const MAX_BEVEL_SLOPE: f32 = 0.8;
+
+/// tan of the deviation of a vertical ray entering a surface tilted by θ,
+/// for s = sin θ (as in the shader).
+fn deviation(s: f32) -> f32 {
+    (s.asin() - (s / IOR).asin()).tan()
+}
+
+/// The slope of the normalized displacement profile at the edge, for a
+/// bevel whose steepest tilt has sine `tilt`: 1 for a flat bevel (the
+/// profile is then linear), growing without bound as the bevel gets
+/// vertical at the edge.
+fn edge_slope(tilt: f32) -> f32 {
+    let t = deviation(tilt);
+    let d =
+        1.0 / (1.0 - tilt * tilt).sqrt() - 1.0 / (IOR * (1.0 - tilt * tilt / (IOR * IOR)).sqrt());
+    (1.0 + t * t) * tilt * d / t
+}
+
+/// The sine of the steepest tilt of the bevel for a refraction of `depth`
+/// over `band` pixels: as steep as possible (a rounder, more glass-like
+/// edge) while the displacement grows by at most [`MAX_BEVEL_SLOPE`] per
+/// pixel. When even a flat bevel is too steep (depth close to the band),
+/// the bevel is flat and the shader widens the blur where it folds.
+pub fn bevel_tilt(depth: f32, band: f32) -> f32 {
+    const FLAT: f32 = 0.05;
+    const STEEP: f32 = 0.995;
+    if depth <= 0.0 || band <= 0.0 {
+        return 0.0;
+    }
+    let allowed = MAX_BEVEL_SLOPE * band / depth;
+    if allowed <= edge_slope(FLAT) {
+        return FLAT;
+    }
+    if allowed >= edge_slope(STEEP) {
+        return STEEP;
+    }
+    let (mut lo, mut hi) = (FLAT, STEEP);
+    for _ in 0..40 {
+        let mid = 0.5 * (lo + hi);
+        if edge_slope(mid) > allowed {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    lo
+}
+
+/// The high-contrast fill when a region has no tint: dark grey (sRGB 0x20).
+const DEFAULT_FILL: [f32; 3] = [0.014_444, 0.014_444, 0.014_444];
+
+/// One region ready to draw, in output pixels. Compared between frames by
+/// the damage tracker.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GlassRegion {
+    /// x, y, width, height.
+    pub rect: [f32; 4],
+    /// The area drawn: the shape plus one pixel for the antialiased edge,
+    /// clipped to the surface and to the node's clip. x0, y0, x1, y1.
+    pub bounds: [f32; 4],
+    /// Clamped corner radii: top left, top right, bottom right, bottom left.
+    pub radii: [f32; 4],
+    /// Radii of the bevel's distance field: at least the band width.
+    pub bevel_radii: [f32; 4],
+    /// Blur σ.
+    pub sigma: f32,
+    /// Frost, 0..1.
+    pub frost: f32,
+    /// Refraction: largest displacement and band width.
+    pub depth: f32,
+    pub band: f32,
+    /// Linear rgb and mix factor.
+    pub tint: [f32; 4],
+    /// Rim light intensity and width.
+    pub rim: [f32; 2],
+    /// The node's opacity: multiplies the coverage.
+    pub opacity: f32,
+    /// The node's rounded clip in output pixels, if it clips the surface;
+    /// `bounds` are already cut to its rectangle.
+    pub clip: Option<QuadClip>,
+    /// Output pixels per logical pixel.
+    pub scale: f32,
+    /// Draw an opaque fill of this linear colour instead of glass.
+    pub fill: Option<[f32; 3]>,
+}
+
+impl GlassRegion {
+    fn frost_sigma(&self) -> f32 {
+        self.frost * FROST_BLUR * self.scale
+    }
+
+    fn total_sigma(&self) -> f32 {
+        (self.sigma.powi(2) + self.frost_sigma().powi(2)).sqrt()
+    }
+
+    fn halo(&self) -> (f32, f32) {
+        if self.frost <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let sigma = (3.0 * self.total_sigma()).max(FROST_HALO_MIN * self.scale);
+        (sigma.min(MAX_SIGMA), self.frost * FROST_HALO_MIX)
+    }
+
+    /// The most the shader widens the blur at the refracting edge, where
+    /// the backdrop would be squeezed: half the excess of the sample's speed
+    /// over the pixel's. Zero unless the depth is too large for the band
+    /// (see [`bevel_tilt`]); at most the depth.
+    fn edge_widening(&self) -> f32 {
+        if self.depth <= 0.0 || self.band <= 0.0 {
+            return 0.0;
+        }
+        let slope = self.depth * edge_slope(bevel_tilt(self.depth, self.band)) / self.band;
+        let stretch = (slope - 1.0).max(1.0);
+        (0.5 * (stretch * stretch - 1.0).sqrt()).min(self.depth)
+    }
+
+    /// The largest σ the shader may ask for: the blur with frost, the
+    /// widening at the refracting edge, and the frost halo.
+    fn sigma_needed(&self) -> f32 {
+        let blur = (self.total_sigma().powi(2) + self.edge_widening().powi(2)).sqrt();
+        blur.max(self.halo().0).min(MAX_SIGMA)
+    }
+
+    /// The ladder steps the shader may read for this region (bit k for
+    /// step k): around every σ from the plain blur to the blur widened at a
+    /// refracting edge, and around the frost halo.
+    fn steps(&self) -> u32 {
+        let low = self.total_sigma().min(MAX_SIGMA);
+        let high = (self.total_sigma().powi(2) + self.edge_widening().powi(2))
+            .sqrt()
+            .min(MAX_SIGMA);
+        let mut steps = ladder_steps_between(low, high);
+        let (halo, _) = self.halo();
+        if halo > 0.0 {
+            steps |= ladder_steps_between(halo, halo);
+        }
+        steps
+    }
+
+    fn top_step(&self) -> u32 {
+        highest_step(self.steps())
+    }
+
+    /// Where the region reads the backdrop: its bounds grown by the
+    /// refraction depth.
+    fn sample_area(&self) -> [f32; 4] {
+        grow(self.bounds, self.depth + 1.0)
+    }
+
+    /// What the region's pixels depend on: the sample area grown by the
+    /// reach of the blur.
+    fn dependency_area(&self) -> [f32; 4] {
+        grow(self.sample_area(), 3.5 * self.sigma_needed() + 2.0)
+    }
+}
+
+/// Clamps corner radii (top left, top right, bottom right, bottom left) so
+/// that adjacent ones fit their side, by scaling all of them by the same
+/// factor (as CSS does).
+pub fn clamp_radii(radii: [f32; 4], width: f32, height: f32) -> [f32; 4] {
+    let [tl, tr, br, bl] = radii.map(|r| r.max(0.0));
+    let mut factor: f32 = 1.0;
+    for (sum, side) in [
+        (tl + tr, width),
+        (bl + br, width),
+        (tl + bl, height),
+        (tr + br, height),
+    ] {
+        if sum > side && sum > 0.0 {
+            factor = factor.min(side / sum);
+        }
+    }
+    [tl, tr, br, bl].map(|r| r * factor)
+}
+
+fn grow(r: [f32; 4], by: f32) -> [f32; 4] {
+    [r[0] - by, r[1] - by, r[2] + by, r[3] + by]
+}
+
+fn intersect(a: [f32; 4], b: [f32; 4]) -> Option<[f32; 4]> {
+    let r = [
+        a[0].max(b[0]),
+        a[1].max(b[1]),
+        a[2].min(b[2]),
+        a[3].min(b[3]),
+    ];
+    (r[0] < r[2] && r[1] < r[3]).then_some(r)
+}
+
+fn union(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        a[0].min(b[0]),
+        a[1].min(b[1]),
+        a[2].max(b[2]),
+        a[3].max(b[3]),
+    ]
+}
+
+fn srgb_colour(rgb: [f64; 3]) -> [f32; 3] {
+    rgb.map(|c| srgb_to_linear(c.clamp(0.0, 1.0) as f32))
+}
+
+/// Where a surface is drawn, as the compose pass draws it: the material
+/// regions of the surface follow the same mapping.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SurfaceMapping {
+    /// The rectangle the surface covers on the output (x, y, width,
+    /// height), with the node's position, box fitting and scale applied.
+    pub dst: [f32; 4],
+    /// The surface's own size in logical pixels.
+    pub logical: [f64; 2],
+    /// The node's opacity.
+    pub opacity: f32,
+    /// The node's rounded clip, in output pixels, if it clips this surface.
+    pub clip: Option<QuadClip>,
+}
+
+/// The glass of one surface, from its committed material state: first the
+/// `ext-background-effect` blur, then the `limen_materials_v1` regions,
+/// bottom to top.
+///
+/// Regions are in surface-local logical pixels and follow the surface's
+/// mapping onto the output: they move, are fitted and scale with it (blur,
+/// radii, refraction and rim scale too), fade with the node's opacity and
+/// are cut by the node's clip, exactly like the surface itself.
+pub fn surface_glass(
+    states: &SurfaceData,
+    mapping: SurfaceMapping,
+    high_contrast: bool,
+) -> Vec<GlassRegion> {
+    let regions: Vec<MaterialRegion> = if states.cached_state.has::<SurfaceMaterials>() {
+        states
+            .cached_state
+            .get::<SurfaceMaterials>()
+            .current()
+            .regions
+            .clone()
+    } else {
+        Vec::new()
+    };
+    let effect = if states.cached_state.has::<SurfaceBackgroundEffect>() && !high_contrast {
+        states
+            .cached_state
+            .get::<SurfaceBackgroundEffect>()
+            .current()
+            .blur
+            .clone()
+    } else {
+        Vec::new()
+    };
+    let [dx, dy, dw, dh] = mapping.dst;
+    let [lw, lh] = mapping.logical;
+    if (regions.is_empty() && effect.is_empty())
+        || lw <= 0.0
+        || lh <= 0.0
+        || dw <= 0.0
+        || dh <= 0.0
+        || mapping.opacity <= 0.0
+    {
+        return Vec::new();
+    }
+
+    let sx = dw / lw as f32;
+    let sy = dh / lh as f32;
+    let scale = 0.5 * (sx + sy);
+    let (ox, oy) = (dx, dy);
+    let mut clip = [ox, oy, ox + dw, oy + dh];
+    if let Some(c) = mapping.clip {
+        let [cx, cy, cw, ch] = c.rect;
+        match intersect(clip, [cx, cy, cx + cw, cy + ch]) {
+            Some(r) => clip = r,
+            None => return Vec::new(),
+        }
+    }
+    let opacity = mapping.opacity.min(1.0);
+    let node_clip = mapping.clip;
+    let mut out = Vec::new();
+    let mut push = |rect: [f32; 4], make: &dyn Fn([f32; 4], [f32; 4]) -> GlassRegion| {
+        let shape = [rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]];
+        if let Some(bounds) = intersect(grow(shape, 1.0), clip) {
+            out.push(make(rect, bounds));
+        }
+    };
+
+    for r in effect {
+        let rect = [
+            ox + r.loc.x as f32 * sx,
+            oy + r.loc.y as f32 * sy,
+            r.size.w as f32 * sx,
+            r.size.h as f32 * sy,
+        ];
+        push(rect, &|rect, bounds| GlassRegion {
+            rect,
+            bounds,
+            radii: [0.0; 4],
+            bevel_radii: [0.0; 4],
+            sigma: (BACKGROUND_EFFECT_BLUR * scale).min(MAX_SIGMA),
+            frost: 0.0,
+            depth: 0.0,
+            band: 0.0,
+            tint: [0.0; 4],
+            rim: [0.0; 2],
+            opacity,
+            clip: node_clip,
+            scale,
+            fill: None,
+        });
+    }
+
+    for region in regions {
+        let Some(shape) = region.shape else {
+            continue;
+        };
+        if shape.width <= 0 || shape.height <= 0 {
+            continue;
+        }
+        let rect = [
+            ox + shape.x as f32 * sx,
+            oy + shape.y as f32 * sy,
+            shape.width as f32 * sx,
+            shape.height as f32 * sy,
+        ];
+        let radii = clamp_radii(shape.radii.map(|r| r as f32 * scale), rect[2], rect[3]);
+        let (mut depth, mut band) = (
+            region.refraction.0 as f32 * scale,
+            (region.refraction.1 as f32 * scale).min(0.5 * rect[2].min(rect[3])),
+        );
+        if depth <= 0.0 || band <= 0.0 {
+            (depth, band) = (0.0, 0.0);
+        }
+        let bevel_radii = clamp_radii(radii.map(|r| r.max(band)), rect[2], rect[3]);
+        let tint = region.tint;
+        let rgb = srgb_colour([tint.rgba[0], tint.rgba[1], tint.rgba[2]]);
+        let factor = (tint.rgba[3] * tint.amount).clamp(0.0, 1.0) as f32;
+        let fill = high_contrast.then_some(if factor > 0.0 { rgb } else { DEFAULT_FILL });
+        push(rect, &|rect, bounds| GlassRegion {
+            rect,
+            bounds,
+            radii,
+            bevel_radii,
+            sigma: (region.blur as f32 * scale).min(MAX_SIGMA),
+            frost: region.frost.clamp(0.0, 1.0) as f32,
+            depth,
+            band,
+            tint: [rgb[0], rgb[1], rgb[2], factor],
+            rim: [
+                region.rim_light.0.clamp(0.0, 1.0) as f32,
+                region.rim_light.1 as f32 * scale,
+            ],
+            opacity,
+            clip: node_clip,
+            scale,
+            fill,
+        });
+    }
+    out
+}
+
+/// One step of a frame with glass.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PlanStep {
+    /// Compose these quads (the first step clears the working image).
+    Compose(Range<usize>),
+    /// Take this capture.
+    Capture(usize),
+    /// Draw these glass instances.
+    Glass(Range<u32>),
+}
+
+/// The order of work for one frame with glass.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LayerPlan {
+    pub steps: Vec<PlanStep>,
+    pub captures: Vec<Capture>,
+    /// Every glass region, in drawing order.
+    pub regions: Vec<GlassRegion>,
+}
+
+/// Plans a frame: where the compose pass pauses for glass, and which
+/// captures are taken. `quads` are the surfaces' areas (x, y, width, height)
+/// in drawing order and `glass[i]` the regions under surface `i`.
+pub fn plan_layers(
+    quads: &[[f32; 4]],
+    glass: &[&[GlassRegion]],
+    output: (u32, u32),
+    high_contrast: bool,
+) -> LayerPlan {
+    let screen = [0.0, 0.0, output.0 as f32, output.1 as f32];
+    let mut plan = LayerPlan::default();
+    // What was drawn since the latest capture.
+    let mut dirty: Vec<[f32; 4]> = Vec::new();
+    let mut current: Option<usize> = None;
+    let mut next_quad = 0;
+
+    for (i, regions) in glass.iter().enumerate() {
+        if regions.is_empty() {
+            continue;
+        }
+        let first = plan.steps.is_empty();
+        if first || next_quad < i {
+            plan.steps.push(PlanStep::Compose(next_quad..i));
+        }
+        for q in &quads[next_quad..i] {
+            dirty.push([q[0], q[1], q[0] + q[2], q[1] + q[3]]);
+        }
+        next_quad = i;
+
+        if !high_contrast {
+            let mut sample: Option<[f32; 4]> = None;
+            let mut depends: Option<[f32; 4]> = None;
+            let mut steps = 0;
+            for r in regions.iter() {
+                if let Some(a) = intersect(r.sample_area(), screen) {
+                    sample = Some(sample.map_or(a, |s| union(s, a)));
+                }
+                if let Some(a) = intersect(r.dependency_area(), screen) {
+                    depends = Some(depends.map_or(a, |s| union(s, a)));
+                }
+                steps |= r.steps();
+            }
+            let (Some(sample), Some(depends)) = (sample, depends) else {
+                // Entirely off screen: nothing to draw.
+                continue;
+            };
+            let reusable =
+                current.is_some() && !dirty.iter().any(|d| intersect(*d, depends).is_some());
+            match current {
+                Some(c) if reusable || plan.captures.len() >= MAX_CAPTURES => {
+                    let capture = &mut plan.captures[c];
+                    capture.area = union(capture.area, sample);
+                    capture.steps |= steps;
+                }
+                _ => {
+                    plan.captures.push(Capture {
+                        area: sample,
+                        steps,
+                    });
+                    let c = plan.captures.len() - 1;
+                    plan.steps.push(PlanStep::Capture(c));
+                    current = Some(c);
+                    dirty.clear();
+                }
+            }
+        }
+
+        let start = plan.regions.len() as u32;
+        plan.regions.extend(regions.iter().cloned());
+        plan.steps
+            .push(PlanStep::Glass(start..plan.regions.len() as u32));
+        for r in regions.iter() {
+            dirty.push(r.bounds);
+        }
+    }
+    if plan.steps.is_empty() || next_quad < quads.len() {
+        plan.steps.push(PlanStep::Compose(next_quad..quads.len()));
+    }
+    plan
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct Instance {
+    rect: [f32; 4],
+    bounds: [f32; 4],
+    radii: [f32; 4],
+    bevel_radii: [f32; 4],
+    optics: [f32; 4],
+    tint: [f32; 4],
+    light: [f32; 4],
+    frost: [f32; 4],
+    clip_rect: [f32; 4],
+    clip_radii: [f32; 4],
+}
+
+impl Instance {
+    fn new(r: &GlassRegion) -> Self {
+        let (halo_sigma, halo_mix) = r.halo();
+        let tint = match r.fill {
+            Some(fill) => [fill[0], fill[1], fill[2], 1.0],
+            None => r.tint,
+        };
+        Self {
+            rect: r.rect,
+            bounds: r.bounds,
+            radii: r.radii,
+            bevel_radii: r.bevel_radii,
+            optics: [r.sigma, r.frost_sigma(), r.depth, r.band],
+            tint,
+            light: [r.rim[0], r.rim[1], r.opacity, r.top_step() as f32],
+            frost: [halo_sigma, halo_mix, bevel_tilt(r.depth, r.band), 0.0],
+            // A width of 0 means no clip.
+            clip_rect: r.clip.map(|c| c.rect).unwrap_or_default(),
+            clip_radii: r.clip.map(|c| c.radii).unwrap_or_default(),
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct Globals {
+    output_size: [f32; 2],
+    base_size: [f32; 2],
+    pyramid_size: [f32; 2],
+    _pad: [f32; 2],
+}
+
+/// Counters for tests and logs.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MaterialStats {
+    /// Frames that drew any glass or fill.
+    pub frames: u64,
+    /// Backdrop captures taken (copy plus ladder).
+    pub captures: u64,
+    /// Blur passes run by those captures.
+    pub blur_passes: u64,
+    /// Glass regions drawn.
+    pub glass_regions: u64,
+    /// High-contrast fills drawn.
+    pub fills: u64,
+}
+
+/// What the material pass keeps per output: the ladder and the bind group
+/// that reads it.
+#[derive(Debug, Default)]
+pub struct GlassOutputState {
+    pyramid: Option<Pyramid>,
+    bind_group: Option<wgpu::BindGroup>,
+}
+
+/// Pipelines, layouts and buffers of the material pass; one per renderer.
+#[derive(Debug)]
+pub struct MaterialPass {
+    glass_pipeline: wgpu::RenderPipeline,
+    fill_pipeline: wgpu::RenderPipeline,
+    glass_layout: wgpu::BindGroupLayout,
+    globals: wgpu::Buffer,
+    fill_group: wgpu::BindGroup,
+    sampler: wgpu::Sampler,
+    instances: Option<wgpu::Buffer>,
+    /// High-contrast mode: fills instead of glass, no backdrop.
+    pub high_contrast: bool,
+    pub stats: MaterialStats,
+}
+
+impl MaterialPass {
+    pub fn new(device: &wgpu::Device) -> Self {
+        let shader = device.create_shader_module(wgpu::include_wgsl!("../shaders/material.wgsl"));
+        let uniform = wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let texture = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let glass_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("material glass"),
+            entries: &[
+                uniform,
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                texture(2),
+                texture(3),
+                texture(4),
+            ],
+        });
+        let fill_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("material fill"),
+            entries: &[uniform],
+        });
+        let pipeline = |layout: &wgpu::BindGroupLayout, entry: &str| {
+            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("material"),
+                bind_group_layouts: &[Some(layout)],
+                immediate_size: 0,
+            });
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<Instance>() as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &wgpu::vertex_attr_array![
+                            0 => Float32x4,
+                            1 => Float32x4,
+                            2 => Float32x4,
+                            3 => Float32x4,
+                            4 => Float32x4,
+                            5 => Float32x4,
+                            6 => Float32x4,
+                            7 => Float32x4,
+                            8 => Float32x4,
+                            9 => Float32x4,
+                        ],
+                    })],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleStrip,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: WORKING_FORMAT,
+                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let glass_pipeline = pipeline(&glass_layout, "fs_glass");
+        let fill_pipeline = pipeline(&fill_layout, "fs_fill");
+        let globals = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("material globals"),
+            size: std::mem::size_of::<Globals>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let fill_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("material fill"),
+            layout: &fill_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: globals.as_entire_binding(),
+            }],
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("backdrop"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+        Self {
+            glass_pipeline,
+            fill_pipeline,
+            glass_layout,
+            globals,
+            fill_group,
+            sampler,
+            instances: None,
+            high_contrast: false,
+            stats: MaterialStats::default(),
+        }
+    }
+
+    fn upload(
+        &mut self,
+        gpu: &crate::render::GpuDevice,
+        globals: Globals,
+        regions: &[GlassRegion],
+    ) {
+        gpu.queue
+            .write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
+        let instances: Vec<Instance> = regions.iter().map(Instance::new).collect();
+        let bytes: &[u8] = bytemuck::cast_slice(&instances);
+        if bytes.is_empty() {
+            return;
+        }
+        let fits = self
+            .instances
+            .as_ref()
+            .is_some_and(|b| b.size() >= bytes.len() as u64);
+        if !fits {
+            self.instances = Some(gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("material regions"),
+                size: (bytes.len() as u64).next_power_of_two().max(1024),
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        gpu.queue
+            .write_buffer(self.instances.as_ref().unwrap(), 0, bytes);
+    }
+
+    fn draw(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        group: &wgpu::BindGroup,
+        fill: bool,
+        range: Range<u32>,
+    ) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("material"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        pass.set_pipeline(if fill {
+            &self.fill_pipeline
+        } else {
+            &self.glass_pipeline
+        });
+        pass.set_bind_group(0, group, &[]);
+        pass.set_vertex_buffer(0, self.instances.as_ref().unwrap().slice(..));
+        pass.draw(0..4, range);
+    }
+}
+
+impl Renderer {
+    /// Counters of the material pass.
+    pub fn material_stats(&self) -> MaterialStats {
+        self.material.stats
+    }
+}
+
+/// The working image of one frame.
+#[derive(Debug, Clone, Copy)]
+pub struct Working<'a> {
+    pub texture: &'a wgpu::Texture,
+    pub view: &'a wgpu::TextureView,
+    pub size: (u32, u32),
+}
+
+/// Records the composition of one frame: the background, every surface and
+/// the glass under the surfaces that have it. Without any glass this is the
+/// compose pass alone.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_layers(
+    renderer: &mut Renderer,
+    state: &mut GlassOutputState,
+    encoder: &mut wgpu::CommandEncoder,
+    working: Working<'_>,
+    background: LinearRgba,
+    quads: &[Quad<'_>],
+    glass: &[&[GlassRegion]],
+) {
+    if glass.iter().all(|g| g.is_empty()) {
+        renderer.compose.encode(
+            &renderer.gpu,
+            encoder,
+            working.view,
+            working.size,
+            background,
+            quads,
+        );
+        return;
+    }
+    let high_contrast = renderer.material.high_contrast;
+    let areas: Vec<[f32; 4]> = quads.iter().map(|q| q.dst).collect();
+    let plan = plan_layers(&areas, glass, working.size, high_contrast);
+
+    let device = &renderer.gpu.device;
+    if !plan.captures.is_empty()
+        && state
+            .pyramid
+            .as_ref()
+            .is_none_or(|p| p.size != working.size)
+    {
+        let pyramid = renderer.backdrop.pyramid(device, working.size);
+        state.bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("material glass"),
+            layout: &renderer.material.glass_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: renderer.material.globals.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&renderer.material.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&pyramid.base_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&pyramid.a_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&pyramid.b_view),
+                },
+            ],
+        }));
+        state.pyramid = Some(pyramid);
+    }
+    let padded = state.pyramid.as_ref().map_or(working.size, |p| p.padded);
+    let globals = Globals {
+        output_size: [working.size.0 as f32, working.size.1 as f32],
+        base_size: [working.size.0 as f32, working.size.1 as f32],
+        pyramid_size: [padded.0 as f32, padded.1 as f32],
+        _pad: [0.0; 2],
+    };
+    renderer.compose.upload(&renderer.gpu, working.size, quads);
+    renderer
+        .material
+        .upload(&renderer.gpu, globals, &plan.regions);
+
+    let mut cleared = false;
+    let mut stats = renderer.material.stats;
+    stats.frames += 1;
+    for step in &plan.steps {
+        match step {
+            PlanStep::Compose(range) => {
+                let clear = (!cleared).then_some(background);
+                cleared = true;
+                renderer
+                    .compose
+                    .draw(encoder, working.view, clear, range.clone(), quads);
+            }
+            PlanStep::Capture(c) => {
+                let pyramid = state.pyramid.as_ref().expect("allocated above");
+                stats.captures += 1;
+                stats.blur_passes += u64::from(renderer.backdrop.encode_capture(
+                    encoder,
+                    pyramid,
+                    working.texture,
+                    &plan.captures[*c],
+                ));
+            }
+            PlanStep::Glass(range) => {
+                let count = u64::from(range.end - range.start);
+                if high_contrast {
+                    stats.fills += count;
+                    renderer.material.draw(
+                        encoder,
+                        working.view,
+                        &renderer.material.fill_group,
+                        true,
+                        range.clone(),
+                    );
+                } else if let Some(group) = &state.bind_group {
+                    stats.glass_regions += count;
+                    renderer
+                        .material
+                        .draw(encoder, working.view, group, false, range.clone());
+                }
+            }
+        }
+    }
+    renderer.material.stats = stats;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn region(x: f32, y: f32, w: f32, h: f32, sigma: f32) -> GlassRegion {
+        GlassRegion {
+            rect: [x, y, w, h],
+            bounds: [x - 1.0, y - 1.0, x + w + 1.0, y + h + 1.0],
+            radii: [0.0; 4],
+            bevel_radii: [0.0; 4],
+            sigma,
+            frost: 0.0,
+            depth: 0.0,
+            band: 0.0,
+            tint: [0.0; 4],
+            rim: [0.0; 2],
+            opacity: 1.0,
+            clip: None,
+            scale: 1.0,
+            fill: None,
+        }
+    }
+
+    const OUTPUT: (u32, u32) = (1920, 1080);
+
+    fn captures_before(plan: &LayerPlan) -> Vec<usize> {
+        // For each Glass step, the index of the capture in force.
+        let mut current = None;
+        let mut out = Vec::new();
+        for step in &plan.steps {
+            match step {
+                PlanStep::Capture(c) => current = Some(*c),
+                PlanStep::Glass(_) => out.push(current.unwrap()),
+                PlanStep::Compose(_) => {}
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_bevel_never_folds_the_backdrop() {
+        assert_eq!(bevel_tilt(0.0, 20.0), 0.0);
+        for (depth, band) in [(2.0, 40.0), (8.0, 24.0), (12.0, 24.0), (16.0, 30.0)] {
+            let tilt = bevel_tilt(depth, band);
+            assert!(tilt > 0.05 && tilt < 1.0, "{depth}/{band}: {tilt}");
+            // The displacement's slope at the edge, where it is steepest.
+            let slope = depth * edge_slope(tilt) / band;
+            assert!(slope <= MAX_BEVEL_SLOPE + 1e-3, "{depth}/{band}: {slope}");
+            assert!(
+                slope > MAX_BEVEL_SLOPE - 0.02 || tilt > 0.99,
+                "{depth}/{band}: {slope}"
+            );
+        }
+        // Deeper than the band allows: a flat bevel.
+        assert_eq!(bevel_tilt(30.0, 24.0), 0.05);
+    }
+
+    #[test]
+    fn radii_are_clamped_to_fit() {
+        assert_eq!(clamp_radii([10.0; 4], 100.0, 50.0), [10.0; 4]);
+        assert_eq!(clamp_radii([40.0; 4], 100.0, 50.0), [25.0; 4]);
+        let r = clamp_radii([80.0, 40.0, 0.0, 0.0], 100.0, 200.0);
+        assert!((r[0] + r[1] - 100.0).abs() < 1e-4);
+        assert_eq!(clamp_radii([-3.0, 0.0, 0.0, 0.0], 10.0, 10.0), [0.0; 4]);
+    }
+
+    #[test]
+    fn no_glass_is_one_compose_step() {
+        let quads = [[0.0, 0.0, 100.0, 100.0]; 3];
+        let glass: Vec<&[GlassRegion]> = vec![&[], &[], &[]];
+        let plan = plan_layers(&quads, &glass, OUTPUT, false);
+        assert_eq!(plan.steps, vec![PlanStep::Compose(0..3)]);
+    }
+
+    #[test]
+    fn glass_is_drawn_between_what_is_behind_and_its_surface() {
+        let quads = [
+            [0.0, 0.0, 1920.0, 1080.0],
+            [100.0, 100.0, 400.0, 300.0],
+            [0.0; 4],
+        ];
+        let bar = [region(100.0, 100.0, 400.0, 40.0, 20.0)];
+        let glass: Vec<&[GlassRegion]> = vec![&[], &bar, &[]];
+        let plan = plan_layers(&quads, &glass, OUTPUT, false);
+        assert_eq!(
+            plan.steps,
+            vec![
+                PlanStep::Compose(0..1),
+                PlanStep::Capture(0),
+                PlanStep::Glass(0..1),
+                PlanStep::Compose(1..3),
+            ]
+        );
+        assert_eq!(plan.captures[0].steps, ladder_steps_between(20.0, 20.0));
+    }
+
+    #[test]
+    fn glass_at_the_bottom_still_clears_first() {
+        let quads = [[0.0, 0.0, 100.0, 100.0]];
+        let r = [region(0.0, 0.0, 100.0, 100.0, 4.0)];
+        let glass: Vec<&[GlassRegion]> = vec![&r];
+        let plan = plan_layers(&quads, &glass, OUTPUT, false);
+        assert_eq!(plan.steps[0], PlanStep::Compose(0..0));
+        assert_eq!(plan.steps.last(), Some(&PlanStep::Compose(0..1)));
+    }
+
+    #[test]
+    fn glass_far_from_lower_glass_reuses_the_capture() {
+        // Two windows with glass in opposite corners: nothing drawn after
+        // the first capture touches what the second glass depends on.
+        let quads = [
+            [0.0, 0.0, 1920.0, 1080.0],
+            [0.0, 0.0, 300.0, 200.0],
+            [1500.0, 800.0, 300.0, 200.0],
+        ];
+        let a = [region(0.0, 0.0, 300.0, 200.0, 8.0)];
+        let b = [region(1500.0, 800.0, 300.0, 200.0, 8.0)];
+        let glass: Vec<&[GlassRegion]> = vec![&[], &a, &b];
+        let plan = plan_layers(&quads, &glass, OUTPUT, false);
+        assert_eq!(plan.captures.len(), 1);
+        assert_eq!(captures_before(&plan), vec![0, 0]);
+        // The one capture covers both.
+        let area = plan.captures[0].area;
+        assert!(area[0] <= 0.0 && area[2] >= 1800.0);
+    }
+
+    #[test]
+    fn glass_over_glass_is_captured_again_below_it() {
+        // A glass popup over a glass window: the popup sees the window and
+        // its glass, so it gets a capture of its own, limited to its area.
+        let quads = [
+            [0.0, 0.0, 1920.0, 1080.0],
+            [200.0, 200.0, 800.0, 600.0],
+            [400.0, 400.0, 200.0, 100.0],
+        ];
+        let window = [region(200.0, 200.0, 800.0, 600.0, 16.0)];
+        let popup = [region(400.0, 400.0, 200.0, 100.0, 4.0)];
+        let glass: Vec<&[GlassRegion]> = vec![&[], &window, &popup];
+        let plan = plan_layers(&quads, &glass, OUTPUT, false);
+        assert_eq!(plan.captures.len(), 2);
+        assert_eq!(captures_before(&plan), vec![0, 1]);
+        assert_eq!(
+            plan.steps,
+            vec![
+                PlanStep::Compose(0..1),
+                PlanStep::Capture(0),
+                PlanStep::Glass(0..1),
+                PlanStep::Compose(1..2),
+                PlanStep::Capture(1),
+                PlanStep::Glass(1..2),
+                PlanStep::Compose(2..3),
+            ]
+        );
+        let second = plan.captures[1];
+        assert!(second.area[0] >= 390.0 && second.area[2] <= 610.0);
+        assert_eq!(second.steps, ladder_steps_between(4.0, 4.0));
+    }
+
+    #[test]
+    fn a_window_moving_near_the_glass_forces_a_capture() {
+        // Window 2 (no glass) is drawn after the capture for window 1 and
+        // overlaps what window 3's glass depends on.
+        let quads = [
+            [0.0, 0.0, 1920.0, 1080.0],
+            [0.0, 0.0, 300.0, 200.0],
+            [900.0, 500.0, 200.0, 200.0],
+            [1000.0, 600.0, 300.0, 200.0],
+        ];
+        let a = [region(0.0, 0.0, 300.0, 200.0, 8.0)];
+        let c = [region(1000.0, 600.0, 300.0, 200.0, 8.0)];
+        let glass: Vec<&[GlassRegion]> = vec![&[], &a, &[], &c];
+        let plan = plan_layers(&quads, &glass, OUTPUT, false);
+        assert_eq!(plan.captures.len(), 2);
+    }
+
+    #[test]
+    fn captures_are_limited() {
+        let mut quads = vec![[0.0, 0.0, 1920.0, 1080.0]];
+        let regions: Vec<[GlassRegion; 1]> = (0..8)
+            .map(|i| [region(100.0 + i as f32 * 10.0, 100.0, 400.0, 300.0, 8.0)])
+            .collect();
+        let mut glass: Vec<&[GlassRegion]> = vec![&[]];
+        for r in &regions {
+            quads.push([r[0].rect[0], r[0].rect[1], 400.0, 300.0]);
+            glass.push(r);
+        }
+        let plan = plan_layers(&quads, &glass, OUTPUT, false);
+        assert_eq!(plan.captures.len(), MAX_CAPTURES);
+    }
+
+    #[test]
+    fn high_contrast_takes_no_capture() {
+        let quads = [[0.0, 0.0, 1920.0, 1080.0], [0.0, 0.0, 300.0, 200.0]];
+        let mut r = region(0.0, 0.0, 300.0, 200.0, 8.0);
+        r.fill = Some([1.0, 0.0, 0.0]);
+        let r = [r];
+        let glass: Vec<&[GlassRegion]> = vec![&[], &r];
+        let plan = plan_layers(&quads, &glass, OUTPUT, true);
+        assert!(plan.captures.is_empty());
+        assert!(
+            plan.steps
+                .iter()
+                .all(|s| !matches!(s, PlanStep::Capture(_)))
+        );
+        assert!(plan.steps.contains(&PlanStep::Glass(0..1)));
+    }
+
+    #[test]
+    fn frost_and_refraction_raise_the_ladder() {
+        let plain = region(0.0, 0.0, 100.0, 100.0, 8.0);
+        let mut frosted = plain.clone();
+        frosted.frost = 1.0;
+        assert!(frosted.top_step() > plain.top_step());
+        let mut lens = region(0.0, 0.0, 100.0, 100.0, 0.0);
+        assert_eq!(lens.top_step(), 0);
+        // A lens whose bevel does not fold reads the sharp copy only.
+        lens.depth = 12.0;
+        lens.band = 24.0;
+        assert_eq!(lens.steps(), 1);
+        // One that folds (deeper than its band) is blurred where it does.
+        lens.depth = 60.0;
+        assert!(lens.top_step() > 0);
+        assert_eq!(lens.steps().count_ones(), lens.top_step() + 1);
+    }
+}

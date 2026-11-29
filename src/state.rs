@@ -40,7 +40,10 @@ use crate::{
     backend::{Backend, BackendKind, HeadlessBackend},
     input::InputState,
     motion::{Motion, property},
-    protocol::wm::{HoldTimeouts, WmState},
+    protocol::{
+        materials::MaterialsState,
+        wm::{HoldTimeouts, WmState},
+    },
     render::{
         GpuDevice, Renderer,
         capture::RgbaImage,
@@ -83,6 +86,8 @@ pub struct Options {
     pub manual_clock: bool,
     /// Keep a [`FrameRecord`] of every rendered frame in `Limen::frame_log`.
     pub record_frames: bool,
+    /// High-contrast mode: materials are opaque fills.
+    pub high_contrast: bool,
 }
 
 impl Default for Options {
@@ -100,6 +105,7 @@ impl Default for Options {
             hold_timeouts: HoldTimeouts::default(),
             manual_clock: false,
             record_frames: false,
+            high_contrast: false,
         }
     }
 }
@@ -179,6 +185,7 @@ pub struct Limen {
     pub wm: WmState,
     pub input: InputState,
     pub fallback_placement: bool,
+    pub materials: MaterialsState,
 
     pub scene: Scene,
     pub renderer: Renderer,
@@ -229,7 +236,8 @@ impl Limen {
                 anyhow::bail!("the {kind} backend is not implemented yet")
             }
         };
-        let renderer = Renderer::new(gpu);
+        let mut renderer = Renderer::new(gpu);
+        renderer.material.high_contrast = options.high_contrast;
 
         let (socket, socket_path) = bind_socket(&options)?;
         let socket_name = socket_display_name(&options.socket, &socket_path);
@@ -299,6 +307,7 @@ impl Limen {
         seat.add_keyboard(XkbConfig::default(), 600, 25)
             .context("creating the keyboard (xkb keymap)")?;
         seat.add_pointer();
+        let materials = MaterialsState::new(&dh, options.high_contrast);
 
         let output_area = output_area(backend.output());
         let scene = Scene::new(backend.output().clone(), output_area);
@@ -320,6 +329,7 @@ impl Limen {
             seat_state,
             seat,
             popups: PopupManager::default(),
+            materials,
             layer_shell_state,
             wm,
             input: InputState::default(),
