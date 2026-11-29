@@ -40,7 +40,7 @@ use smithay::{
 };
 
 use crate::{
-    backend::{Backend, BackendKind, HeadlessBackend},
+    backend::{Backend, BackendKind, DrmBackend, DrmOptions, HeadlessBackend},
     input::InputState,
     motion::{Motion, property},
     protocol::{
@@ -92,6 +92,8 @@ pub struct Options {
     pub record_frames: bool,
     /// High-contrast mode: materials are opaque fills.
     pub high_contrast: bool,
+    /// Settings of the DRM backend.
+    pub drm: DrmOptions,
     /// Offer `zwp_linux_dmabuf_v1` where the GPU can import dmabufs.
     pub dmabuf: bool,
     /// Offer `wp_linux_drm_syncobj_manager_v1` (explicit sync) with dmabufs.
@@ -114,6 +116,7 @@ impl Default for Options {
             manual_clock: false,
             record_frames: false,
             high_contrast: false,
+            drm: DrmOptions::default(),
             dmabuf: true,
             explicit_sync: true,
         }
@@ -249,7 +252,11 @@ impl Limen {
                 )?;
                 (gpu, Backend::Headless(backend))
             }
-            kind @ (BackendKind::Drm | BackendKind::Nested) => {
+            BackendKind::Drm => {
+                let (gpu, backend) = DrmBackend::new(&dh, &loop_handle, options.drm.clone())?;
+                (gpu, Backend::Drm(backend))
+            }
+            kind @ BackendKind::Nested => {
                 anyhow::bail!("the {kind} backend is not implemented yet")
             }
         };
@@ -538,14 +545,8 @@ impl Limen {
                         nodes: self.scene.node_boxes(),
                     });
                 }
-                let sequence = self.backend.frame_submitted();
-                tracing::trace!(sequence, surfaces = surfaces.len(), "frame rendered");
-                feedback.presented(
-                    frame_time,
-                    refresh,
-                    sequence,
-                    wp_presentation_feedback::Kind::empty(),
-                );
+                tracing::trace!(surfaces = surfaces.len(), "frame rendered");
+                self.backend.frame_submitted(feedback, frame_time, refresh);
             }
             FrameOutcome::Unchanged => {
                 self.stats.unchanged += 1;
@@ -593,9 +594,7 @@ impl Limen {
 
     /// Reads the last rendered frame back as RGBA pixels.
     pub fn read_last_frame(&self) -> anyhow::Result<RgbaImage> {
-        match &self.backend {
-            Backend::Headless(backend) => backend.read_last_frame(&self.renderer.gpu),
-        }
+        self.backend.read_last_frame(&self.renderer.gpu)
     }
 
     /// Asks a toplevel to close.

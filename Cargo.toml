@@ -56,3 +56,14 @@ limen-protocols = { path = "../limen-protocols", features = ["client"] }
 rustix = { version = "1", features = ["process"] }
 # The in-test window manager speaks the protocol from the client side.
 limen-protocols = { path = "../limen-protocols", features = ["client"] }
+
+# The DRM backend (src/backend/drm). Its own table so that the lines above
+# stay the same as on other branches; Cargo merges the smithay features.
+[target.'cfg(target_os = "linux")'.dependencies]
+smithay = { version = "0.7.0", default-features = false, features = [
+    "backend_gbm",
+    "backend_libinput",
+    "backend_udev",
+    "backend_session_libseat",
+] }
+drm-fourcc = "2.2"
