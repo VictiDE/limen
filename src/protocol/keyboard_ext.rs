@@ -141,6 +141,41 @@ impl Limen {
     }
 }
 
+/// The largest virtual-keyboard keymap limen takes.
+const MAX_KEYMAP: u32 = 1 << 20;
+
+/// A sealed memfd with the first `size` bytes of the client's keymap file.
+fn copy_keymap(fd: &std::os::fd::OwnedFd, size: u32) -> Result<std::os::fd::OwnedFd, &'static str> {
+    use rustix::fs::{MemfdFlags, SealFlags};
+    if size == 0 || size > MAX_KEYMAP {
+        return Err("the keymap is empty or larger than 1 MiB");
+    }
+    let mut bytes = vec![0u8; size as usize];
+    let mut read = 0;
+    while read < bytes.len() {
+        match rustix::io::pread(fd, &mut bytes[read..], read as u64) {
+            Ok(0) => return Err("the keymap is larger than its file"),
+            Ok(n) => read += n,
+            Err(rustix::io::Errno::INTR) => {}
+            Err(_) => return Err("the keymap cannot be read"),
+        }
+    }
+    let copy = (|| -> std::io::Result<std::os::fd::OwnedFd> {
+        let fd = rustix::fs::memfd_create(
+            "limen-keymap",
+            MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+        )?;
+        let mut file = std::fs::File::from(fd);
+        std::io::Write::write_all(&mut file, &bytes)?;
+        rustix::fs::fcntl_add_seals(
+            &file,
+            SealFlags::SHRINK | SealFlags::GROW | SealFlags::WRITE | SealFlags::SEAL,
+        )?;
+        Ok(file.into())
+    })();
+    copy.map_err(|_| "the keymap cannot be copied")
+}
+
 /// Whether `surface` belongs to a sandboxed client.
 fn surface_is_restricted(surface: &WlSurface) -> bool {
     smithay::reexports::wayland_server::Resource::client(surface).is_none_or(|c| is_restricted(&c))
@@ -270,6 +305,26 @@ impl Dispatch<ZwpVirtualKeyboardV1, VirtualKeyboardUserData<Limen>> for Limen {
         dh: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
+        // smithay maps the keymap at the size the client claims: one larger
+        // than the file (or a file the client shrinks meanwhile) faults
+        // limen (SIGBUS), a size of 0 underflows. So
+        // smithay gets a sealed copy limen made, of the size it was told.
+        let request = match request {
+            zwp_virtual_keyboard_v1::Request::Keymap { format, fd, size } => {
+                match copy_keymap(&fd, size) {
+                    Ok(fd) => zwp_virtual_keyboard_v1::Request::Keymap { format, fd, size },
+                    Err(why) => {
+                        smithay::reexports::wayland_server::Resource::post_error(
+                            resource,
+                            zwp_virtual_keyboard_v1::Error::NoKeymap,
+                            why,
+                        );
+                        return;
+                    }
+                }
+            }
+            other => other,
+        };
         if state.scene.lock.is_locked()
             && matches!(
                 request,
