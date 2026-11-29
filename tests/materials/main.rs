@@ -16,6 +16,7 @@ mod reference;
 mod support;
 
 mod bench;
+mod dmabuf;
 mod pictures;
 mod protocol;
 mod showcase;
@@ -80,13 +81,25 @@ pub fn glass_scene(
     configure: impl FnOnce(&mut Options),
     windows: &[SceneWindow<'_>],
 ) -> Compositor {
+    glass_scene_with_client_args(name, size, configure, windows, &[])
+}
+
+/// [`glass_scene`], with `client_args` given to the stub client as well
+/// (for example `--dmabuf`).
+pub fn glass_scene_with_client_args(
+    name: &str,
+    size: (u32, u32),
+    configure: impl FnOnce(&mut Options),
+    windows: &[SceneWindow<'_>],
+    client_args: &[&str],
+) -> Compositor {
     // No window manager here: the test places the windows itself.
     let mut compositor = Compositor::start_with(name, |o| {
         o.size = size;
         o.fallback_placement = true;
         configure(o);
     });
-    let mut args: Vec<String> = Vec::new();
+    let mut args: Vec<String> = client_args.iter().map(|a| a.to_string()).collect();
     for w in windows {
         args.push("--window".into());
         args.push(format!("{}={}", w.app_id, w.colour));
