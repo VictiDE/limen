@@ -35,7 +35,6 @@ pub mod atomic;
 pub mod clock;
 /// The arrow, painted into captures by `crate::capture` (the frame's own
 /// cursor is `crate::cursor`).
-pub mod cursor;
 pub mod edid;
 pub mod formats;
 pub mod gpu;

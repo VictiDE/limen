@@ -54,10 +54,7 @@ use smithay::{
 };
 use wgpu::hal::{api::Vulkan, vulkan as hal_vk};
 
-use crate::{
-    backend::drm::cursor::CursorPass,
-    render::{GpuDevice, OutputEncoding, Renderer, frame::LastFrame},
-};
+use crate::render::{GpuDevice, OutputEncoding, Renderer, frame::LastFrame};
 
 /// How long the GPU may take for one capture.
 pub const DEADLINE: Duration = Duration::from_secs(2);
@@ -767,13 +764,9 @@ pub struct Crop {
     pub height: u32,
 }
 
-/// The software cursor drawn into a capture.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct CursorDraw {
-    /// The hotspot, in the source image's pixels.
-    pub position: [f64; 2],
-    pub scale: f32,
-}
+/// The cursor painted into a capture: the screen's picture, laid over the
+/// frame by the present pass as on the screen.
+pub type CursorDraw = crate::render::passes::present::PresentCursor;
 
 /// How a capture went.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -802,11 +795,10 @@ struct Readback {
     height: u32,
 }
 
-/// The GPU state of capture: targets, staging, the cursor pass and the
+/// The GPU state of capture: targets, staging and the
 /// captures in flight.
 pub struct CaptureGpu<T> {
     pub targets: Option<TargetImporter>,
-    cursor: Option<CursorPass>,
     staging: HashMap<(u32, u32), (wgpu::Texture, wgpu::TextureView)>,
     /// Mappable buffers by size, free for reuse.
     readbacks: Vec<wgpu::Buffer>,
@@ -838,7 +830,6 @@ impl<T> CaptureGpu<T> {
         });
         Self {
             targets,
-            cursor: None,
             staging: HashMap::new(),
             readbacks: Vec::new(),
             jobs: Vec::new(),
@@ -887,7 +878,7 @@ impl<T> CaptureGpu<T> {
     }
 
     /// Converts `input` (cut to `crop`, for shm targets) into `target` with
-    /// the software cursor drawn over it if asked, submits, and keeps the
+    /// the screen's cursor laid over it if asked, submits, and keeps the
     /// job until [`Self::poll`] finds it done.
     pub fn submit(
         &mut self,
@@ -911,13 +902,6 @@ impl<T> CaptureGpu<T> {
             deadline: Instant::now() + DEADLINE,
             _target: None,
         };
-        // Disjoint from the fields used below.
-        let cursor = cursor.map(|c| {
-            (
-                c,
-                self.cursor.get_or_insert_with(|| CursorPass::new(device)),
-            )
-        });
         match target {
             Target::Dmabuf(target) => {
                 renderer.present.encode(
@@ -928,19 +912,8 @@ impl<T> CaptureGpu<T> {
                     target.format,
                     target.encoding,
                     None,
+                    cursor.as_ref(),
                 );
-                if let Some((cursor, pass)) = cursor {
-                    pass.encode(
-                        device,
-                        queue,
-                        &mut encoder,
-                        &target.view,
-                        target.format,
-                        input.size,
-                        cursor.position,
-                        cursor.scale,
-                    );
-                }
                 let importer = self
                     .targets
                     .as_ref()
@@ -985,19 +958,8 @@ impl<T> CaptureGpu<T> {
                     SHM_STAGING,
                     OutputEncoding::default(),
                     None,
+                    cursor.as_ref(),
                 );
-                if let Some((cursor, pass)) = cursor {
-                    pass.encode(
-                        device,
-                        queue,
-                        &mut encoder,
-                        &view,
-                        SHM_STAGING,
-                        input.size,
-                        cursor.position,
-                        cursor.scale,
-                    );
-                }
                 let padded_row = (crop.width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
                     * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
                 let size = u64::from(padded_row) * u64::from(crop.height);

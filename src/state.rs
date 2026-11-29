@@ -719,6 +719,24 @@ impl Limen {
 
         let capture_policy = self.capture_policy();
         let capture_windows = self.capture_windows_for(output);
+        // The screen's cursor as captures paint it (also where the screen
+        // does not draw it), when a capture is waiting.
+        let (capture_cursor, window_cursors) = if self.capture.is_waiting() {
+            let pointer = self.input.pointer;
+            let cursor = self
+                .cursor_draw(pointer, scale)
+                .filter(|c| crate::output::overlap(c.dst, reach) > 0.0);
+            let windows: Vec<(NodeId, crate::cursor::CursorDraw)> = capture_windows
+                .iter()
+                .filter_map(|(node, scale)| {
+                    let local = crate::capture::window_cursor_local(&self.scene, *node, pointer)?;
+                    Some((*node, self.cursor_draw(local, *scale)?))
+                })
+                .collect();
+            (cursor, windows)
+        } else {
+            (None, Vec::new())
+        };
         // The cursor plane (DRM, `--drm-cursor-plane`): the cursor is drawn
         // into the plane's image when it changes, moved there, and left out
         // of the frame.
@@ -834,6 +852,9 @@ impl Limen {
                 background,
                 policy: capture_policy,
                 windows: &capture_windows,
+                view,
+                cursor: capture_cursor,
+                window_cursors: &window_cursors,
             },
         );
         let refresh = output

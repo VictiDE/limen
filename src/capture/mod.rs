@@ -140,8 +140,72 @@ struct Constraints {
 struct Delivered {
     /// The output frame it was taken from (output sources).
     serial: u64,
-    /// Where the painted cursor was, in buffer pixels.
-    cursor: Option<[i64; 2]>,
+    /// The painted cursor: its picture and where it was, in the buffer's
+    /// pixels (x0, y0, x1, y1).
+    cursor: Option<(u64, [i32; 4])>,
+}
+
+/// The screen's cursor as a capture paints it: laid over the frame by the
+/// present pass at `rect` of the source's working image (see
+/// `render::frame::present_cursor`), and what that is in the buffer.
+struct Painted {
+    draw: CursorDraw,
+    delivered: (u64, [i32; 4]),
+}
+
+/// The scale of a session's source (an output's, or a captured window's
+/// as last worked out; 1 when gone).
+fn session_scale(session: &Session) -> f64 {
+    match &session.source {
+        SourceKind::Output(output) => output.current_scale().fractional_scale(),
+        SourceKind::Toplevel(_) => session.scale,
+        SourceKind::Gone => 1.0,
+    }
+}
+
+/// A number for the picture a cursor shows (for telling frames apart).
+fn picture_key(contents: &crate::render::import::ImportedFrom) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    contents.buffer.hash(&mut hasher);
+    format!("{:?}", contents.commit).hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The cursor `cursor` (global logical coordinates, or a window's own)
+/// painted into a frame of `view` whose buffer, in the mode's orientation,
+/// is `size`.
+fn painted(
+    cursor: &crate::cursor::CursorDraw,
+    view: &crate::render::frame::FrameView,
+    size: (u32, u32),
+) -> Painted {
+    let offset = [f64::from(view.pad[0]), f64::from(view.pad[1])];
+    let draw = crate::render::frame::present_cursor(cursor, view, offset);
+    // In the upright frame, then turned as the buffer is.
+    let local = Rect::new(
+        draw.rect[0].floor() as i32 - view.pad[0] as i32,
+        draw.rect[1].floor() as i32 - view.pad[1] as i32,
+        draw.rect[2].ceil() as i32 - view.pad[0] as i32,
+        draw.rect[3].ceil() as i32 - view.pad[1] as i32,
+    );
+    let upright = {
+        let s = view.transform.transform_size(
+            smithay::utils::Size::<u32, smithay::utils::Logical>::from(size),
+        );
+        (s.w, s.h)
+    };
+    let clipped = local
+        .intersect(&Rect::of_size(upright))
+        .map(|r| crate::output::frame_rect(view.transform, r, upright))
+        .unwrap_or_default();
+    Painted {
+        draw,
+        delivered: (
+            picture_key(&cursor.contents),
+            [clipped.x0, clipped.y0, clipped.x1, clipped.y1],
+        ),
+    }
 }
 
 /// An `ext_image_copy_capture_session_v1`.
@@ -160,6 +224,8 @@ struct Session {
     window: Option<OutputRenderState>,
     /// What changed in the window since the session's last frame.
     window_damage: Region,
+    /// The scale a window source is captured at, as last worked out.
+    scale: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,6 +257,8 @@ struct CursorSession {
     session: Option<u64>,
     inside: bool,
     position: Option<[i32; 2]>,
+    /// The hotspot last sent.
+    hotspot: Option<(i32, i32)>,
 }
 
 /// A `zwlr_screencopy_frame_v1`.
@@ -262,12 +330,11 @@ impl CaptureState {
     }
 }
 
-/// Where the painted arrow at `position` (buffer pixels) may be drawn.
-fn cursor_rect(position: [i64; 2], scale: f64) -> Rect {
-    let (w, h) = cursor::image_size(scale);
-    let reach = w.max(h) as i32 + 2;
-    let (x, y) = (position[0] as i32, position[1] as i32);
-    Rect::new(x - reach, y - reach, x + reach, y + reach)
+/// Where a painted cursor was drawn (`Delivered::cursor`), grown by a
+/// pixel of filtering.
+fn cursor_rect(cursor: (u64, [i32; 4])) -> Rect {
+    let [x0, y0, x1, y1] = cursor.1;
+    Rect::new(x0, y0, x1, y1).grow(1)
 }
 
 fn rects_of(region: &Region) -> Vec<[i32; 4]> {
@@ -297,6 +364,9 @@ pub struct CaptureState {
     /// region in the output's buffer pixels), by output name.
     output_damage: HashMap<String, std::collections::VecDeque<(u64, Region)>>,
     last_pointer: Option<[f64; 2]>,
+    /// The screen's cursor for cursor sessions, by the scale of their
+    /// source (its bits), as of the last dispatch; `None` while hidden.
+    pictures: Vec<(u64, Option<cursor::Picture>)>,
     poll_timer: Option<RegistrationToken>,
     /// The lock as capture last saw it.
     locked: bool,
@@ -345,6 +415,7 @@ impl CaptureState {
             output_serial: HashMap::new(),
             output_damage: HashMap::new(),
             last_pointer: None,
+            pictures: Vec::new(),
             poll_timer: None,
             locked: false,
             forced_policy: None,
@@ -412,6 +483,11 @@ impl CaptureState {
         self.toplevels.get(&id).map(|e| e.handle.identifier())
     }
 
+    /// Whether a frame waits to be served.
+    pub(crate) fn is_waiting(&self) -> bool {
+        self.any_waiting()
+    }
+
     fn any_waiting(&self) -> bool {
         self.frames.values().any(|f| f.state == FrameState::Waiting)
             || self
@@ -437,6 +513,15 @@ pub struct FrameInfo<'a> {
     /// each is captured at: those it shows most of (or, for windows not
     /// shown, the primary output). See [`Limen::capture_windows_for`].
     pub windows: &'a [(NodeId, f64)],
+    /// Which part of the layout the output's frame shows.
+    pub view: crate::render::frame::FrameView,
+    /// The screen's cursor on this output (global logical coordinates),
+    /// whether the screen draws it or not: what captures that paint the
+    /// cursor lay over the frame.
+    pub cursor: Option<crate::cursor::CursorDraw>,
+    /// The cursor over each of `windows` it is over, in that window's own
+    /// logical coordinates, at the window's capture scale.
+    pub window_cursors: &'a [(NodeId, crate::cursor::CursorDraw)],
 }
 
 /// Serves the frames that are due, after `output` rendered (or found
@@ -463,9 +548,6 @@ pub fn frame_rendered(
     if !capture.any_waiting() {
         return;
     }
-    let scale = info.scale;
-    let output_pointer = output_cursor(info.output, info.pointer, scale);
-
     let waiting: Vec<u64> = capture
         .frames
         .iter()
@@ -491,7 +573,7 @@ pub fn frame_rendered(
             continue;
         }
         if session.cursor.is_some() {
-            serve_cursor_frame(capture, frame_id, session_id, scale);
+            serve_cursor_frame(capture, frame_id, session_id);
             continue;
         }
         match session.source.clone() {
@@ -499,23 +581,27 @@ pub fn frame_rendered(
                 let Some(last) = output_state.last_frame() else {
                     continue;
                 };
-                let cursor = session.paint_cursors.then_some(output_pointer).flatten();
+                let cursor = info
+                    .cursor
+                    .as_ref()
+                    .filter(|_| session.paint_cursors)
+                    .map(|c| painted(c, &info.view, last.size));
                 let delivered = Delivered {
                     serial,
-                    cursor: cursor.map(|c| [c[0] as i64, c[1] as i64]),
+                    cursor: cursor.as_ref().map(|c| c.delivered),
                 };
                 if session.last.is_some_and(|l| l == delivered) {
                     continue;
                 }
                 // What changed since the session's last frame: the output's
-                // damage, and the painted arrow where it was and is.
+                // damage, and the painted cursor where it was and is.
                 let mut damage =
                     capture.output_damage(&name, session.last.map(|l| l.serial), serial, last.size);
                 if let Some(l) = session.last
                     && l.cursor != delivered.cursor
                 {
                     for c in [l.cursor, delivered.cursor].into_iter().flatten() {
-                        damage.add(cursor_rect(c, scale));
+                        damage.add(cursor_rect(c));
                     }
                 }
                 let damage = rects_of(&damage.clipped(&Rect::of_size(last.size)));
@@ -529,10 +615,7 @@ pub fn frame_rendered(
                     renderer,
                     frame_id,
                     last,
-                    cursor.map(|position| CursorDraw {
-                        position,
-                        scale: scale as f32,
-                    }),
+                    cursor.map(|c| c.draw),
                     delivered,
                     meta,
                 );
@@ -580,12 +663,15 @@ pub fn frame_rendered(
                     },
                     &surfaces,
                 );
-                let cursor = (session.paint_cursors && !locked)
-                    .then(|| window_cursor(scene, node, info.pointer, scale))
-                    .flatten();
+                let cursor = info
+                    .window_cursors
+                    .iter()
+                    .find(|(n, _)| *n == node)
+                    .filter(|_| session.paint_cursors && !locked)
+                    .map(|(_, c)| painted(c, &crate::render::frame::FrameView::plain(scale), size));
                 let delivered = Delivered {
                     serial: 0,
-                    cursor: cursor.map(|c| [c[0] as i64, c[1] as i64]),
+                    cursor: cursor.as_ref().map(|c| c.delivered),
                 };
                 if outcome == FrameOutcome::Rendered
                     && let Some(state) = session.window.as_ref()
@@ -606,7 +692,7 @@ pub fn frame_rendered(
                         let mut damage = std::mem::take(&mut session.window_damage);
                         if l.cursor != delivered.cursor {
                             for c in [l.cursor, delivered.cursor].into_iter().flatten() {
-                                damage.add(cursor_rect(c, scale));
+                                damage.add(cursor_rect(c));
                             }
                         }
                         rects_of(&damage.clipped(&Rect::of_size(size)))
@@ -636,10 +722,7 @@ pub fn frame_rendered(
                     input.as_last_frame(),
                     target,
                     None,
-                    cursor.map(|position| CursorDraw {
-                        position,
-                        scale: scale as f32,
-                    }),
+                    cursor.map(|c| c.draw),
                     JobTag::Ext {
                         frame: frame_id,
                         meta,
@@ -651,14 +734,7 @@ pub fn frame_rendered(
         }
     }
 
-    screencopy::serve(
-        capture,
-        renderer,
-        output_state,
-        &info,
-        serial,
-        output_pointer,
-    );
+    screencopy::serve(capture, renderer, output_state, &info, serial);
 }
 
 /// A copy of what the present pass reads, so that the session map can be
@@ -749,14 +825,43 @@ fn started(capture: &mut CaptureState, frame_id: u64, delivered: Delivered) {
     }
 }
 
-/// A cursor session's image: the arrow, written on the CPU at once.
-fn serve_cursor_frame(capture: &mut CaptureState, frame_id: u64, session_id: u64, scale: f64) {
+/// The picture cursor sessions of a source of `scale` show (see
+/// [`CaptureState::pictures`]).
+fn picture_for(capture: &CaptureState, scale: f64) -> Option<&cursor::Picture> {
+    capture
+        .pictures
+        .iter()
+        .find(|(s, _)| *s == scale.to_bits())
+        .and_then(|(_, p)| p.as_ref())
+}
+
+/// A cursor session's image: the screen's cursor, written on the CPU at
+/// once, when it changed since the session's last frame.
+fn serve_cursor_frame(capture: &mut CaptureState, frame_id: u64, session_id: u64) {
     let session = &capture.sessions[&session_id];
-    if session.last.is_some() {
+    let scale = session_scale(session);
+    let Some(picture) = picture_for(capture, scale).cloned() else {
+        // Hidden: no image until it shows again.
+        return;
+    };
+    let shown = (picture.key, [0; 4]);
+    if session.last.is_some_and(|l| l.cursor == Some(shown)) {
         // The image has not changed since.
         return;
     }
-    let size = cursor::image_size(scale);
+    let size = picture.size;
+    if session.sent.map(|c| c.size) != Some(size) {
+        // Another shape or size: new constraints, and this frame's
+        // buffer no longer fits.
+        let session = capture.sessions.get_mut(&session_id).unwrap();
+        copy::send_constraints(session, size, false, &capture.gpu);
+        fail_frame(
+            capture,
+            frame_id,
+            ext_image_copy_capture_frame_v1::FailureReason::BufferConstraints,
+        );
+        return;
+    }
     let Some(buffer) = capture.frames[&frame_id].buffer.clone() else {
         return;
     };
@@ -769,12 +874,11 @@ fn serve_cursor_frame(capture: &mut CaptureState, frame_id: u64, session_id: u64
         );
         return;
     }
-    let pixels = cursor::arrow_argb(size, scale);
-    match gpu::write_shm_pixels(&buffer, size, &pixels) {
+    match gpu::write_shm_pixels(&buffer, size, &picture.pixels) {
         JobResult::Ready => {
             capture.sessions.get_mut(&session_id).unwrap().last = Some(Delivered {
                 serial: 0,
-                cursor: None,
+                cursor: Some(shown),
             });
             let frame = capture.frames.get_mut(&frame_id).unwrap();
             frame.state = FrameState::Done;
@@ -783,8 +887,6 @@ fn serve_cursor_frame(capture: &mut CaptureState, frame_id: u64, session_id: u64
                 FrameMeta {
                     transform: Transform::Normal,
                     time: now_monotonic(),
-                    // The image never changes: this is the session's first
-                    // frame.
                     damage: whole(size),
                 },
             );
@@ -826,21 +928,6 @@ fn buffer_size(
     )
 }
 
-/// The pointer in `output`'s buffer pixels (the mode's orientation), if it
-/// is on the output.
-fn output_cursor(output: &Output, pointer: [f64; 2], scale: f64) -> Option<[f64; 2]> {
-    let size = output.current_mode()?.size;
-    let upright = output.current_transform().transform_size(size);
-    let loc = output.current_location();
-    let p = [
-        (pointer[0] - f64::from(loc.x)) * scale,
-        (pointer[1] - f64::from(loc.y)) * scale,
-    ];
-    let inside =
-        p[0] >= 0.0 && p[1] >= 0.0 && p[0] < f64::from(upright.w) && p[1] < f64::from(upright.h);
-    inside.then(|| output_buffer_point(output, pointer, scale))
-}
-
 /// A global point in `output`'s buffer pixels (the mode's orientation),
 /// inside the output or not.
 fn output_buffer_point(output: &Output, pointer: [f64; 2], scale: f64) -> [f64; 2] {
@@ -859,16 +946,21 @@ fn output_buffer_point(output: &Output, pointer: [f64; 2], scale: f64) -> [f64; 
     [q.x, q.y]
 }
 
-/// The pointer in a captured window's buffer pixels, if the window is
-/// shown and the pointer is over it.
-fn window_cursor(scene: &Scene, node: NodeId, pointer: [f64; 2], scale: f64) -> Option<[f64; 2]> {
+/// The pointer in a captured window's own logical coordinates (its
+/// geometry's corner at 0, 0), if the window is shown and the pointer is
+/// over it.
+pub(crate) fn window_cursor_local(
+    scene: &Scene,
+    node: NodeId,
+    pointer: [f64; 2],
+) -> Option<[f64; 2]> {
     let local = window_local(scene, node, pointer)?;
     let size = scene.node(node)?.committed_size();
     let inside = local[0] >= 0.0
         && local[1] >= 0.0
         && local[0] < f64::from(size.w)
         && local[1] < f64::from(size.h);
-    inside.then_some([local[0] * scale, local[1] * scale])
+    inside.then_some(local)
 }
 
 /// The pointer in a window's logical coordinates (origin: its geometry's
@@ -1129,7 +1221,7 @@ impl Limen {
         }
         for cursor in self.capture.cursor_sessions.values_mut() {
             if matches!(&cursor.source, SourceKind::Output(o) if o == output) {
-                copy::update_cursor_session(cursor, None, (0.0, 0.0), (0, 0));
+                copy::update_cursor_session(cursor, None, (0.0, 0.0), None);
                 cursor.source = SourceKind::Gone;
             }
         }
@@ -1145,11 +1237,47 @@ impl Limen {
     }
 
     /// Sends cursor sessions where the pointer is, and asks for a frame
-    /// when a painted cursor moved under a waiting frame.
+    /// when a painted cursor moved under a waiting frame or a cursor
+    /// session's picture changed.
     fn capture_track_pointer(&mut self) {
         let pointer = self.input.pointer;
-        let moved = self.capture.last_pointer != Some(pointer);
+        let mut moved = self.capture.last_pointer != Some(pointer);
         self.capture.last_pointer = Some(pointer);
+        // The screen's cursor at every scale a cursor session needs.
+        let mut scales: Vec<f64> = self
+            .capture
+            .sessions
+            .values()
+            .filter(|s| s.cursor.is_some())
+            .map(|s| s.source.clone())
+            .chain(
+                self.capture
+                    .cursor_sessions
+                    .values()
+                    .map(|c| c.source.clone()),
+            )
+            .map(|source| match source {
+                SourceKind::Output(output) => output.current_scale().fractional_scale(),
+                SourceKind::Toplevel(node) => self.window_scale(node),
+                SourceKind::Gone => 1.0,
+            })
+            .collect();
+        scales.sort_by(f64::total_cmp);
+        scales.dedup();
+        let pictures: Vec<(u64, Option<cursor::Picture>)> = scales
+            .into_iter()
+            .map(|scale| (scale.to_bits(), self.cursor_picture(scale)))
+            .collect();
+        let keys = |p: &[(u64, Option<cursor::Picture>)]| -> Vec<(u64, Option<u64>)> {
+            p.iter()
+                .map(|(s, p)| (*s, p.as_ref().map(|p| p.key)))
+                .collect()
+        };
+        if keys(&pictures) != keys(&self.capture.pictures) {
+            // A waiting cursor image frame may be due now.
+            moved = true;
+        }
+        self.capture.pictures = pictures;
         // Positions are worked out after every dispatch while cursor
         // sessions exist (a window may move under a still pointer); events
         // go out only when something changed.
@@ -1158,18 +1286,34 @@ impl Limen {
             .capture
             .cursor_sessions
             .values()
-            .filter_map(|s| match s.source {
+            .map(|c| c.source.clone())
+            .chain(self.capture.sessions.values().map(|s| s.source.clone()))
+            .filter_map(|source| match source {
                 SourceKind::Toplevel(node) => Some((node, self.window_scale(node))),
                 _ => None,
             })
             .collect();
+        let scales_by_node = scales.clone();
+        for session in self.capture.sessions.values_mut() {
+            if let SourceKind::Toplevel(node) = session.source
+                && let Some(scale) = scales_by_node.get(&node)
+            {
+                session.scale = *scale;
+            }
+        }
         for cursor in self.capture.cursor_sessions.values_mut() {
             let scale = match &cursor.source {
                 SourceKind::Output(output) => output.current_scale().fractional_scale(),
                 SourceKind::Toplevel(node) => scales.get(node).copied().unwrap_or(1.0),
                 SourceKind::Gone => 1.0,
             };
-            let image = cursor::image_size(scale);
+            let picture = self
+                .capture
+                .pictures
+                .iter()
+                .find(|(s, _)| *s == scale.to_bits())
+                .and_then(|(_, p)| p.as_ref())
+                .map(|p| (p.size, p.hotspot));
             let (position, area) = match &cursor.source {
                 SourceKind::Output(output) => {
                     let size = output.current_mode().map(|m| m.size).unwrap_or_default();
@@ -1190,7 +1334,7 @@ impl Limen {
                 }
                 _ => (None, (0.0, 0.0)),
             };
-            copy::update_cursor_session(cursor, position, area, image);
+            copy::update_cursor_session(cursor, position, area, picture);
         }
         if !moved {
             return;
@@ -1201,7 +1345,7 @@ impl Limen {
                     .capture
                     .sessions
                     .get(&f.session)
-                    .is_some_and(|s| s.paint_cursors)
+                    .is_some_and(|s| s.paint_cursors || s.cursor.is_some())
         }) || self
             .capture
             .wlr_frames
