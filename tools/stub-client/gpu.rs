@@ -12,11 +12,16 @@
 //! are needed.
 //!
 //! The device is opened by `limen::render::GpuDevice`, which enables
-//! `VK_EXT_queue_family_foreign`.
+//! `VK_EXT_queue_family_foreign`. The stub client opens its own; the dmabuf
+//! tests hand in the second device of the test process
+//! ([`GpuAllocator::with_gpu`]), which other test threads may use too:
+//! the raw Vulkan calls here only touch objects this module made, and
+//! submissions go through `GpuDevice::submit`.
 
 use std::{
     os::fd::{FromRawFd, OwnedFd},
     os::unix::fs::FileExt,
+    sync::Arc,
 };
 
 use ash::vk;
@@ -49,7 +54,7 @@ pub struct GpuBuffer {
 
 /// A Vulkan device that makes and fills dmabufs.
 pub struct GpuAllocator {
-    pub gpu: GpuDevice,
+    pub gpu: Arc<GpuDevice>,
     device: ash::Device,
     instance: ash::Instance,
     physical: vk::PhysicalDevice,
@@ -91,9 +96,14 @@ impl GpuAllocator {
     /// Opens the high-performance GPU. Fails on a device that cannot export
     /// dmabufs.
     pub fn new() -> Result<Self, String> {
-        let gpu = GpuDevice::new_headless(false).map_err(|e| format!("{e:#}"))?;
+        let gpu = GpuDevice::new_headless_bounded(false).map_err(|e| format!("{e:#}"))?;
+        Self::with_gpu(Arc::new(gpu))
+    }
+
+    /// Makes dmabufs on `gpu`. Fails on a device that cannot export them.
+    pub fn with_gpu(gpu: Arc<GpuDevice>) -> Result<Self, String> {
         // SAFETY: only function tables and handles are taken; they are used
-        // while `gpu` lives, from one thread.
+        // while `gpu` lives, and only on objects this allocator makes.
         let (device, instance, physical, queue_family) = unsafe {
             let hal = gpu.hal_device();
             for needed in [

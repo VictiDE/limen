@@ -14,6 +14,12 @@
 //! Where the Vulkan driver cannot export dmabufs (some lavapipe builds) the
 //! tests say so on stderr and pass. They never become DRM master and never
 //! commit anything.
+//!
+//! The second device that reads the dmabufs back is the test process's
+//! second shared device (`harness::second_gpu`); tests that draw without a
+//! compositor use the compositors' device (`harness::test_gpu`). No test
+//! here opens or destroys a device of its own on the GPU: that is what
+//! deadlocks the NVIDIA driver.
 
 use std::{
     os::fd::AsFd,
@@ -27,7 +33,7 @@ use limen::{
     backend::drm::{
         alloc::{self, ScanoutImage},
         formats::{MOD_LINEAR, modifier_name, scanout_format},
-        gpu::{AdapterChoice, VulkanCtx, create_gpu},
+        gpu::VulkanCtx,
         kms::{self, Card},
         readback::{decode_rows, read_texture},
         sync::{SyncFdExporter, can_export_sync_fd, sync_file_status, wait_sync_file},
@@ -41,15 +47,7 @@ use limen::{
 };
 use smithay::reexports::{drm::control::Device as _, gbm};
 
-use crate::harness::{Compositor, software_gpu};
-
-fn adapter() -> AdapterChoice {
-    if software_gpu() {
-        AdapterChoice::Software
-    } else {
-        AdapterChoice::Hardware
-    }
-}
+use crate::harness::{Compositor, second_gpu, software_gpu, test_gpu};
 
 /// The first render node, for GBM and PRIME.
 fn render_node() -> Option<PathBuf> {
@@ -223,7 +221,7 @@ fn scanout_image_matches_the_headless_frame() {
         return;
     };
     // An independent device that only reads the dmabuf.
-    let reader = create_gpu(adapter()).expect("a second Vulkan device");
+    let reader = second_gpu();
     let reader_ctx = VulkanCtx::new(&reader).ok();
     let node = render_node();
     eprintln!(
@@ -373,7 +371,7 @@ fn gbm_scanout_image_matches_the_headless_frame() {
     eprintln!("the imported texture through wgpu: max difference {d} at {at:?}");
     assert!(d <= 2, "the GBM image differs by {d} at {at:?}");
     // The dmabuf in a second Vulkan device.
-    let reader = create_gpu(adapter()).expect("a second Vulkan device");
+    let reader = second_gpu();
     let texture = alloc::import_dmabuf(
         &reader.device,
         &image.dmabuf,
@@ -406,7 +404,7 @@ fn gbm_scanout_image_matches_the_headless_frame() {
 /// kernel, and signals; the semaphore serves frame after frame.
 #[test]
 fn sync_file_from_a_wgpu_submission_signals() {
-    let gpu = create_gpu(adapter()).expect("a Vulkan device");
+    let gpu = test_gpu();
     let Some(ctx) = vulkan_ctx(&gpu, "the sync file test") else {
         return;
     };
@@ -485,7 +483,7 @@ fn sync_file_from_a_wgpu_submission_signals() {
 /// own submission must be done.
 #[test]
 fn sync_file_covers_its_own_submission_on_a_shared_device() {
-    let gpu = Arc::new(create_gpu(adapter()).expect("a Vulkan device"));
+    let gpu = test_gpu();
     let Some(ctx) = vulkan_ctx(&gpu, "the shared sync file test") else {
         return;
     };
@@ -584,7 +582,7 @@ fn sync_file_covers_its_own_submission_on_a_shared_device() {
 /// (`ADDFB2` with its modifier) that is removed again. Never takes master.
 #[test]
 fn exported_image_becomes_a_framebuffer() {
-    let gpu = create_gpu(adapter()).expect("a Vulkan device");
+    let gpu = test_gpu();
     let Some(ctx) = vulkan_ctx(&gpu, "the framebuffer test") else {
         return;
     };
@@ -704,7 +702,7 @@ fn swapchain_frames_with_ownership_transfers() {
     }
     let gpu = &c.state.renderer.gpu;
     gpu.wait_idle(GPU_WAIT).unwrap();
-    let reader = create_gpu(adapter()).expect("a second Vulkan device");
+    let reader = second_gpu();
     if !VulkanCtx::new(&reader).is_ok_and(|r| r.dmabuf_import) {
         eprintln!("SKIPPED the read back: the second device cannot import dmabufs");
         return;
