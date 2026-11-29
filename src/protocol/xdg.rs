@@ -2,18 +2,22 @@
 //! grabs are in `protocol::popup`.
 
 use smithay::{
-    delegate_xdg_decoration, delegate_xdg_shell,
+    delegate_xdg_decoration,
     desktop::{PopupKind, Window},
     reexports::{
         wayland_protocols::xdg::{
             decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode,
             shell::server::{
-                xdg_toplevel,
+                xdg_popup::XdgPopup,
+                xdg_positioner::{self, XdgPositioner},
+                xdg_surface::{self, XdgSurface},
+                xdg_toplevel::{self, XdgToplevel},
                 xdg_wm_base::{self, XdgWmBase},
             },
         },
         wayland_server::{
-            DisplayHandle, Resource,
+            Client, DataInit, Dispatch, DisplayHandle, Resource, delegate_dispatch,
+            delegate_global_dispatch,
             protocol::{wl_output, wl_seat, wl_surface::WlSurface},
         },
     },
@@ -22,11 +26,14 @@ use smithay::{
         compositor::{add_pre_commit_hook, get_role, with_states},
         shell::xdg::{
             PopupSurface, PositionerState, ToplevelSurface, XDG_POPUP_ROLE, XDG_TOPLEVEL_ROLE,
-            XdgPopupSurfaceData, XdgShellHandler, XdgShellState, decoration::XdgDecorationHandler,
+            XdgPopupSurfaceData, XdgPositionerUserData, XdgShellHandler, XdgShellState,
+            XdgShellSurfaceUserData, XdgSurfaceUserData, XdgWmBaseUserData,
+            decoration::XdgDecorationHandler,
         },
     },
 };
 
+use super::compositor::COORDINATE_LIMIT;
 use crate::{Limen, protocol::wm::WindowRequest, state::initial_toplevel_states};
 
 impl XdgShellHandler for Limen {
@@ -291,5 +298,163 @@ fn post_on_wm_base(
     }
 }
 
-delegate_xdg_shell!(Limen);
+/// Positions and sizes of the positioner, the window geometry and the
+/// size limits pass through here before smithay sees them: smithay makes
+/// `Size`s of them as they come (a negative one is a debug assertion) and
+/// adds them up when it places a popup (edges near `i32::MAX` overflow).
+/// Sizes the protocol forbids get its error; the others are clamped to
+/// [`COORDINATE_LIMIT`].
+fn clamp(v: i32) -> i32 {
+    v.clamp(-COORDINATE_LIMIT, COORDINATE_LIMIT)
+}
+
+impl Dispatch<XdgPositioner, XdgPositionerUserData> for Limen {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        resource: &XdgPositioner,
+        request: xdg_positioner::Request,
+        data: &XdgPositionerUserData,
+        dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        use xdg_positioner::Request;
+        let request = match request {
+            Request::SetSize { width, height } if width > 0 && height > 0 => Request::SetSize {
+                width: clamp(width),
+                height: clamp(height),
+            },
+            Request::SetAnchorRect {
+                x,
+                y,
+                width,
+                height,
+            } if width >= 0 && height >= 0 => Request::SetAnchorRect {
+                x: clamp(x),
+                y: clamp(y),
+                // A zero size is allowed (smithay refuses it).
+                width: clamp(width).max(1),
+                height: clamp(height).max(1),
+            },
+            Request::SetOffset { x, y } => Request::SetOffset {
+                x: clamp(x),
+                y: clamp(y),
+            },
+            Request::SetParentSize {
+                parent_width,
+                parent_height,
+            } => Request::SetParentSize {
+                parent_width: clamp(parent_width).max(0),
+                parent_height: clamp(parent_height).max(0),
+            },
+            other => other,
+        };
+        <XdgShellState as Dispatch<XdgPositioner, XdgPositionerUserData, Self>>::request(
+            state, client, resource, request, data, dh, data_init,
+        );
+    }
+}
+
+impl Dispatch<XdgSurface, XdgSurfaceUserData> for Limen {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        resource: &XdgSurface,
+        request: xdg_surface::Request,
+        data: &XdgSurfaceUserData,
+        dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        use xdg_surface::Request;
+        let request = match request {
+            Request::SetWindowGeometry { width, height, .. } if width <= 0 || height <= 0 => {
+                resource.post_error(
+                    xdg_surface::Error::InvalidSize,
+                    "the window geometry must have a size",
+                );
+                return;
+            }
+            Request::SetWindowGeometry {
+                x,
+                y,
+                width,
+                height,
+            } => Request::SetWindowGeometry {
+                x: clamp(x),
+                y: clamp(y),
+                width: clamp(width),
+                height: clamp(height),
+            },
+            other => other,
+        };
+        <XdgShellState as Dispatch<XdgSurface, XdgSurfaceUserData, Self>>::request(
+            state, client, resource, request, data, dh, data_init,
+        );
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        client: smithay::reexports::wayland_server::backend::ClientId,
+        resource: &XdgSurface,
+        data: &XdgSurfaceUserData,
+    ) {
+        <XdgShellState as Dispatch<XdgSurface, XdgSurfaceUserData, Self>>::destroyed(
+            state, client, resource, data,
+        );
+    }
+}
+
+impl Dispatch<XdgToplevel, XdgShellSurfaceUserData> for Limen {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        resource: &XdgToplevel,
+        request: xdg_toplevel::Request,
+        data: &XdgShellSurfaceUserData,
+        dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        use xdg_toplevel::Request;
+        let request = match request {
+            Request::SetMaxSize { width, height } | Request::SetMinSize { width, height }
+                if width < 0 || height < 0 =>
+            {
+                resource.post_error(
+                    xdg_toplevel::Error::InvalidSize,
+                    "a size limit cannot be negative",
+                );
+                return;
+            }
+            Request::SetMaxSize { width, height } => Request::SetMaxSize {
+                width: clamp(width),
+                height: clamp(height),
+            },
+            Request::SetMinSize { width, height } => Request::SetMinSize {
+                width: clamp(width),
+                height: clamp(height),
+            },
+            other => other,
+        };
+        <XdgShellState as Dispatch<XdgToplevel, XdgShellSurfaceUserData, Self>>::request(
+            state, client, resource, request, data, dh, data_init,
+        );
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        client: smithay::reexports::wayland_server::backend::ClientId,
+        resource: &XdgToplevel,
+        data: &XdgShellSurfaceUserData,
+    ) {
+        <XdgShellState as Dispatch<XdgToplevel, XdgShellSurfaceUserData, Self>>::destroyed(
+            state, client, resource, data,
+        );
+    }
+}
+
+// smithay's `delegate_xdg_shell!`, without the positioner, xdg_surface and
+// xdg_toplevel (above).
+delegate_global_dispatch!(Limen: [XdgWmBase: ()] => XdgShellState);
+delegate_dispatch!(Limen: [XdgWmBase: XdgWmBaseUserData] => XdgShellState);
+delegate_dispatch!(Limen: [XdgPopup: XdgShellSurfaceUserData] => XdgShellState);
 delegate_xdg_decoration!(Limen);

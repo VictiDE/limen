@@ -223,3 +223,103 @@ fn popups_whose_parents_lead_nowhere() {
     sync(&mut c, &mut f);
     assert!(f.error.is_none(), "{:?}", f.error);
 }
+
+/// Positioner values, the window geometry and size limits near the ends
+/// of i32, or negative: smithay builds `Size`s of them (a debug assertion
+/// when negative) and adds anchor rectangle, offset and size up when it
+/// places a popup (`get_anchor_point` overflows). Negative sizes where the
+/// protocol forbids them are its errors; the rest is placed somewhere.
+#[test]
+fn xdg_shell_numbers_at_the_ends_of_i32() {
+    let (mut c, mut f) = start("regress-xdg-numbers");
+    let wm = f.global("xdg_wm_base").unwrap();
+    let (surface, xdg, toplevel) = mapped_toplevel(&mut c, &mut f, 200, 200);
+    for (rect, offset, parent) in [
+        ((0, i32::MAX, 2, 2), (0, 0), (100, 100)),
+        ((0, 0, 1, 1), (i32::MAX, 0), (100, 100)),
+        (
+            (i32::MIN, i32::MIN, i32::MAX, i32::MAX),
+            (i32::MIN, i32::MIN),
+            (-1, -5),
+        ),
+        ((10, 10, 0, 0), (0, 0), (i32::MAX, i32::MAX)),
+    ] {
+        let p = f.req(wm, "create_positioner", vec![new()]).unwrap();
+        f.req(p, "set_size", vec![I(i32::MAX), I(1)]);
+        f.req(
+            p,
+            "set_anchor_rect",
+            vec![I(rect.0), I(rect.1), I(rect.2), I(rect.3)],
+        );
+        f.req(p, "set_offset", vec![I(offset.0), I(offset.1)]);
+        f.req(p, "set_parent_size", vec![I(parent.0), I(parent.1)]);
+        f.req(p, "set_constraint_adjustment", vec![U(63)]);
+        let s = f.surface().unwrap();
+        let x = f.req(wm, "get_xdg_surface", vec![new(), O(s)]).unwrap();
+        let popup = f.req(x, "get_popup", vec![new(), O(xdg), O(p)]).unwrap();
+        f.req(s, "commit", vec![]);
+        f.req(popup, "reposition", vec![O(p), U(1)]);
+        sync(&mut c, &mut f);
+        assert!(f.error.is_none(), "{rect:?} {offset:?}: {:?}", f.error);
+    }
+    f.req(
+        xdg,
+        "set_window_geometry",
+        vec![I(i32::MIN), I(i32::MAX), I(i32::MAX), I(i32::MAX)],
+    );
+    f.req(toplevel, "set_max_size", vec![I(i32::MAX), I(i32::MAX)]);
+    f.req(toplevel, "set_min_size", vec![I(i32::MAX), I(i32::MAX)]);
+    f.req(surface, "commit", vec![]);
+    sync(&mut c, &mut f);
+    c.settle();
+    assert!(f.error.is_none(), "{:?}", f.error);
+    // What the protocol forbids is its error.
+    for (request, args, interface, name) in [
+        (
+            "set_window_geometry",
+            vec![I(0), I(0), I(-1), I(10)],
+            "xdg_surface",
+            "invalid_size",
+        ),
+        (
+            "set_max_size",
+            vec![I(-1), I(0)],
+            "xdg_toplevel",
+            "invalid_size",
+        ),
+        (
+            "set_min_size",
+            vec![I(0), I(i32::MIN)],
+            "xdg_toplevel",
+            "invalid_size",
+        ),
+    ] {
+        let (mut c, mut f) = start("regress-xdg-numbers-errors");
+        let (_, xdg, toplevel) = mapped_toplevel(&mut c, &mut f, 50, 50);
+        let target = if interface == "xdg_surface" {
+            xdg
+        } else {
+            toplevel
+        };
+        f.req(target, request, args);
+        sync(&mut c, &mut f);
+        let error = f.error.clone().expect("an error");
+        assert_eq!(
+            (error.interface.as_str(), error.name),
+            (interface, Some(name))
+        );
+    }
+    // A zero-sized anchor rectangle is allowed.
+    let (mut c, mut f) = start("regress-xdg-zero-anchor");
+    let (_, xdg, _) = mapped_toplevel(&mut c, &mut f, 50, 50);
+    let wm = f.global("xdg_wm_base").unwrap();
+    let p = f.req(wm, "create_positioner", vec![new()]).unwrap();
+    f.req(p, "set_size", vec![I(10), I(10)]);
+    f.req(p, "set_anchor_rect", vec![I(5), I(5), I(0), I(0)]);
+    let s = f.surface().unwrap();
+    let x = f.req(wm, "get_xdg_surface", vec![new(), O(s)]).unwrap();
+    f.req(x, "get_popup", vec![new(), O(xdg), O(p)]);
+    f.req(s, "commit", vec![]);
+    sync(&mut c, &mut f);
+    assert!(f.error.is_none(), "a zero anchor rectangle: {:?}", f.error);
+}
