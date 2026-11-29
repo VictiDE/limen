@@ -234,11 +234,28 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
     })
 }
 
+/// The log filter: `RUST_LOG`, else `info`. wgpu logs details of the
+/// adapter at info ("Found N cooperative matrix configurations supported by
+/// wgpu") every time a device is made; those targets are
+/// kept at warn unless `RUST_LOG` names one of them.
+fn log_filter() -> tracing_subscriber::EnvFilter {
+    const QUIET: &str = "wgpu_hal=warn,wgpu_core=warn,naga=warn";
+    let spec = std::env::var("RUST_LOG")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "info".into());
+    let spec = if spec.contains("wgpu") || spec.contains("naga") {
+        spec
+    } else {
+        format!("{spec},{QUIET}")
+    };
+    tracing_subscriber::EnvFilter::try_new(&spec)
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(format!("info,{QUIET}")))
+}
+
 fn main() -> ExitCode {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     tracing_subscriber::fmt()
-        .with_env_filter(filter)
+        .with_env_filter(log_filter())
         .with_writer(std::io::stderr)
         .init();
 
