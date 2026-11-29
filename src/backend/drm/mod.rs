@@ -51,8 +51,10 @@ pub mod swapchain;
 pub mod sync;
 
 use std::{
+    cell::RefCell,
     os::fd::OwnedFd,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -66,7 +68,7 @@ use calloop::{
 use smithay::{
     backend::{
         input::InputEvent as RawInput,
-        libinput::{LibinputInputBackend, LibinputSessionInterface},
+        libinput::LibinputInputBackend,
         session::{Event as SessionEvent, Session, libseat::LibSeatSession},
         udev::{UdevBackend, UdevEvent},
     },
@@ -94,7 +96,10 @@ use self::{
     formats::{FormatChoice, FormatPreference, ScanoutFormat, choose_format, modifier_name},
     gpu::{AdapterChoice, VulkanCtx, create_gpu},
     hotplug::{Action, ConnectorState},
-    input::{BackendKeys, InputConfig, KeyVerdict, Translated},
+    input::{
+        BackendKeys, DEVICE_CHECK_DELAY, InputConfig, InputSeat, KeyVerdict, OpenLog, SeatDevices,
+        Translated,
+    },
     kms::{Card, Framebuffer, KmsState, object_id},
     mode::{ModeInfo, ModeRequest, choose_mode, refresh_mhz},
     session::OutputMachine,
@@ -144,6 +149,10 @@ pub struct DrmOptions {
     /// composing (`--drm-direct-scanout`; off until proven on a display).
     pub direct_scanout: bool,
     pub input: InputConfig,
+    /// `limen.toml`'s `[[output]]` entries: their mode and VRR are used
+    /// from an output's first modeset on (the compositor applies the same
+    /// settings again afterwards, which then changes nothing).
+    pub outputs: Vec<victi_config::OutputConfig>,
 }
 
 struct Slot {
@@ -269,6 +278,16 @@ pub struct DrmBackend {
     device: wgpu::Device,
     display: DisplayHandle,
     libinput: libinput::Libinput,
+    /// When libinput holds devices (only while the session is active).
+    input_seat: InputSeat,
+    /// What opening the input devices through the session did.
+    input_log: Rc<RefCell<OpenLog>>,
+    /// The check that the seat has an input device, after an activation.
+    device_check: Option<RegistrationToken>,
+    seat_name: String,
+    /// A udev change of the card waits for the idle callback, so that a
+    /// pause arriving in the same dispatch comes first.
+    rescan_due: bool,
     /// The settings' `[input]`, applied to every device
     /// (`apply_input_settings`).
     input_settings: victi_config::InputConfig,
@@ -426,11 +445,12 @@ impl DrmBackend {
             }
         }
 
-        let mut libinput =
-            libinput::Libinput::new_with_udev(LibinputSessionInterface::from(session.clone()));
-        libinput
-            .udev_assign_seat(&seat)
-            .map_err(|()| anyhow::anyhow!("libinput cannot take the devices of {seat}"))?;
+        // The seat is assigned when the session is active (`InputSeat`).
+        let input_log = Rc::new(RefCell::new(OpenLog::default()));
+        let libinput = libinput::Libinput::new_with_udev(input::SessionInterface::new(
+            session.clone(),
+            Rc::clone(&input_log),
+        ));
 
         let active = session.is_active();
         let mut backend = Self {
@@ -441,6 +461,11 @@ impl DrmBackend {
             ctx,
             display: display.clone(),
             libinput: libinput.clone(),
+            input_seat: InputSeat::default(),
+            input_log,
+            device_check: None,
+            seat_name: seat.clone(),
+            rescan_due: false,
             input_settings: victi_config::InputConfig::default(),
             input_devices: Vec::new(),
             kms,
@@ -514,6 +539,12 @@ impl DrmBackend {
                 },
             )
             .map_err(|e| anyhow::anyhow!("inserting the DRM event source: {e}"))?;
+
+        // Started on the active VT: the input devices now (else with the
+        // activation, `resume`).
+        if backend.session_active {
+            backend.activate_input();
+        }
 
         Ok((gpu, backend))
     }
@@ -607,10 +638,16 @@ impl DrmBackend {
             // Not driven: the mode is chosen when it is.
             return Ok(false);
         };
-        let mode = modes[choose_mode(&infos, request).context("no mode")?];
+        let chosen = choose_mode(&infos, request).context("no mode")?;
+        let mode = modes[chosen];
         if mode == surface.mode {
             return Ok(false);
         }
+        tracing::info!(
+            output = self.outputs[i].name,
+            mode = mode::describe_choice(&infos, request, chosen),
+            "mode chosen"
+        );
         tracing::info!(
             output = self.outputs[i].name,
             from = ?surface.mode,
@@ -808,6 +845,14 @@ impl DrmBackend {
             "kind": "drm",
             "card": self.card_path.display().to_string(),
             "session_active": self.session_active,
+            "input": {
+                "seat": self.seat_name,
+                "active": self.input_seat.active(),
+                "devices": self.input_seat.devices(),
+                "configured": self.input_devices.len(),
+                "opened": self.input_log.borrow().opened,
+                "open_failures": self.input_log.borrow().failed.len(),
+            },
             "only_connector": self.options.connector,
             "outputs": outputs,
             "without_crtc": without_crtc,
@@ -1330,17 +1375,31 @@ impl DrmBackend {
             identity = ?info.identity,
             "monitor connected"
         );
+        // Its `[[output]]` entry from the start: the first modeset is
+        // already the configured mode.
+        let identity = info.identity.clone().unwrap_or_default();
+        let config = crate::output::management::config_for(
+            &self.options.outputs,
+            &info.name,
+            &[
+                identity.make.clone(),
+                identity.model.clone(),
+                identity.serial.clone(),
+            ],
+        );
+        let mode_request = mode::start_request(self.options.mode, config);
+        let vrr = self.options.vrr || config.is_some_and(|c| c.vrr == victi_config::Vrr::On);
         self.outputs.push(DrmOutput {
             connector: info.handle,
             name: info.name.clone(),
             output,
             global: None,
-            identity: info.identity.clone().unwrap_or_default(),
+            identity,
             surface: None,
             waiting: None,
             enabled: true,
-            mode_request: self.options.mode,
-            vrr: self.options.vrr,
+            mode_request,
+            vrr,
             machine: OutputMachine::new(self.session_active, true),
             clock: FrameClock::new(60_000),
             budget: clock::RenderBudget::default(),
@@ -1553,7 +1612,13 @@ impl DrmBackend {
             .clone();
         let modes: Vec<ModeInfo> = info.modes.iter().map(ModeInfo::from_drm).collect();
         let request = self.outputs[i].mode_request;
-        let mode = info.modes[choose_mode(&modes, request).context("no mode")?];
+        let chosen = choose_mode(&modes, request).context("no mode")?;
+        tracing::info!(
+            output = info.name,
+            mode = mode::describe_choice(&modes, request, chosen),
+            "mode chosen"
+        );
+        let mode = info.modes[chosen];
         let size = (u32::from(mode.size().0), u32::from(mode.size().1));
         let mode_blob = kms::mode_blob(&self.card, &mode).context("creating the mode blob")?;
 
@@ -2087,10 +2152,15 @@ fn drm_events(state: &mut Limen) {
 }
 
 fn pause(state: &mut Limen) {
-    tracing::info!("session paused (VT switched away)");
     let keys = with_drm(state, |b| {
+        if !b.session_active {
+            tracing::debug!("session paused again; nothing to do");
+            return Vec::new();
+        }
+        tracing::info!("session paused (VT switched away)");
         b.session_active = false;
-        b.libinput.suspend();
+        // logind revoked the input fds: libinput closes them.
+        b.pause_input();
         for i in 0..b.outputs.len() {
             b.disarm_flip_watchdog(i);
             let o = &mut b.outputs[i];
@@ -2121,8 +2191,14 @@ fn pause(state: &mut Limen) {
 }
 
 fn resume(state: &mut Limen) {
-    tracing::info!("session active");
-    with_drm(state, |b| {
+    let resumed = with_drm(state, |b| {
+        if b.session_active {
+            // Already active (an activation without a pause between): the
+            // flips in flight and the tested configurations still hold.
+            tracing::debug!("session active again; nothing to do");
+            return false;
+        }
+        tracing::info!("session active");
         // Flip events of frames committed before the pause would be taken
         // for the next frame's.
         while let Ok(events) = b.card.receive_events() {
@@ -2130,29 +2206,87 @@ fn resume(state: &mut Limen) {
                 break;
             }
         }
-        if b.libinput.resume().is_err() {
-            tracing::error!("libinput cannot resume its devices");
-        }
         b.session_active = true;
+        // Input first: the devices are there before the first frame.
+        b.activate_input();
         for o in &mut b.outputs {
             o.machine.resume();
             o.render_state.reset_damage();
         }
         // Connectors may have changed while away; the state certainly did.
-        // Every output is tested again before its modeset.
+        // Every output is tested again before its modeset. A udev change
+        // still waiting is covered by this.
+        b.rescan_due = false;
         b.rescan();
         b.wake_all();
+        true
     });
+    if resumed == Some(true) {
+        // No key is held now: whatever the seat still thinks is held goes.
+        release_stuck_keys(state);
+    }
     apply_output_change(state);
 }
 
+/// A udev change of the card: the connectors are read again in an idle
+/// callback, after every other event of this dispatch (a pause that came
+/// with it is handled first, so no commit is tried without master).
+/// Several changes in a row are read once.
 fn hotplug(state: &mut Limen) {
     tracing::info!("DRM device changed (hotplug)");
-    with_drm(state, |b| {
-        b.rescan();
-        b.wake_all();
+    let first = with_drm(state, |b| !std::mem::replace(&mut b.rescan_due, true));
+    if first != Some(true) {
+        return;
+    }
+    state.loop_handle.insert_idle(|state| {
+        let due = with_drm(state, |b| std::mem::replace(&mut b.rescan_due, false));
+        if due != Some(true) {
+            return;
+        }
+        with_drm(state, |b| {
+            b.rescan();
+            b.wake_all();
+        });
+        apply_output_change(state);
     });
-    apply_output_change(state);
+}
+
+/// Keys the seat's keyboard still holds although no key is down (a resume:
+/// every key was released at the pause): released, so that no modifier
+/// sticks.
+fn release_stuck_keys(state: &mut Limen) {
+    let Some(keyboard) = state.seat.get_keyboard() else {
+        return;
+    };
+    // A release queued behind an input hold is on its way already.
+    let queued: Vec<u32> = state
+        .input
+        .queue
+        .iter()
+        .filter_map(|e| match *e {
+            InputEvent::Key {
+                code,
+                pressed: false,
+            } => Some(code),
+            _ => None,
+        })
+        .collect();
+    let mut held: Vec<u32> = keyboard
+        .pressed_keys()
+        .into_iter()
+        .map(|k| k.raw().saturating_sub(8))
+        .filter(|code| !queued.contains(code))
+        .collect();
+    held.sort_unstable();
+    if !held.is_empty() {
+        tracing::warn!(?held, "keys still held after the resume; released");
+    }
+    for code in held {
+        state.inject(InputEvent::Key {
+            code,
+            pressed: false,
+        });
+    }
 }
 
 impl DrmBackend {
@@ -2219,6 +2353,141 @@ impl DrmBackend {
 }
 
 impl DrmBackend {
+    /// The session is active: libinput takes the seat's devices (the
+    /// first time) or opens them again (after a pause), at once.
+    fn activate_input(&mut self) {
+        *self.input_log.borrow_mut() = OpenLog::default();
+        let steps = self.input_seat.activated();
+        self.run_input(steps);
+    }
+
+    /// The session is paused: libinput closes the revoked devices.
+    fn pause_input(&mut self) {
+        let steps = self.input_seat.paused();
+        self.run_input(steps);
+        if let Some(token) = self.device_check.take() {
+            self.handle.remove(token);
+        }
+    }
+
+    fn run_input(&mut self, steps: Vec<input::InputStep>) {
+        let mut seat = std::mem::take(&mut self.input_seat);
+        seat.run(steps, self);
+        self.input_seat = seat;
+    }
+
+    fn add_input_device(&mut self, mut device: libinput::Device) {
+        input::configure_device(&mut device, self.options.input, &self.input_settings);
+        self.input_devices.push(device);
+    }
+
+    fn remove_input_device(&mut self, device: &libinput::Device) {
+        tracing::debug!(name = device.name(), "input device removed");
+        self.input_devices.retain(|d| d != device);
+    }
+
+    /// Still no input device: says why, loudly. limen goes on (the screen
+    /// works; it can be stopped over ssh).
+    fn check_input_devices(&self) {
+        if !self.input_seat.missing_devices() {
+            return;
+        }
+        let nodes = std::fs::read_dir("/dev/input")
+            .map(|dir| {
+                dir.filter_map(Result::ok)
+                    .filter(|e| e.file_name().to_string_lossy().starts_with("event"))
+                    .count()
+            })
+            .unwrap_or(0);
+        let reason = input::no_device_reason(&self.seat_name, &self.input_log.borrow(), nodes);
+        tracing::error!(
+            seat = self.seat_name,
+            "NO INPUT DEVICE {DEVICE_CHECK_DELAY:?} after the session became active: {reason}. \
+             No keyboard or mouse works, Ctrl+Alt+Fn and Ctrl+Alt+Backspace neither; limen \
+             keeps running. Stop it from elsewhere (ssh: pkill -TERM limen)."
+        );
+    }
+}
+
+impl SeatDevices for DrmBackend {
+    fn assign_seat(&mut self) -> bool {
+        let ok = self.libinput.udev_assign_seat(&self.seat_name).is_ok();
+        if !ok {
+            tracing::error!(
+                seat = self.seat_name,
+                "libinput cannot take the seat's devices"
+            );
+        }
+        ok
+    }
+
+    fn suspend(&mut self) {
+        self.libinput.suspend();
+    }
+
+    fn resume(&mut self) -> bool {
+        let ok = self.libinput.resume().is_ok();
+        if !ok {
+            tracing::error!(
+                seat = self.seat_name,
+                "libinput cannot open the seat's devices again"
+            );
+        }
+        ok
+    }
+
+    /// Handles the device events libinput queued in `udev_assign_seat`,
+    /// `suspend` or `resume`. Nothing else is queued then: input events
+    /// come only from `dispatch`, which the event source calls. What else
+    /// is there (the releases libinput makes up when it closes a device on
+    /// suspend) is dropped: the pause releases every key itself.
+    fn pump(&mut self) -> (usize, usize) {
+        use libinput::event::{DeviceEvent, EventTrait};
+        let events: Vec<libinput::Event> = self.libinput.by_ref().collect();
+        let (mut added, mut removed, mut other) = (0, 0, 0);
+        for event in events {
+            match event {
+                libinput::Event::Device(DeviceEvent::Added(e)) => {
+                    self.add_input_device(e.device());
+                    added += 1;
+                }
+                libinput::Event::Device(DeviceEvent::Removed(e)) => {
+                    self.remove_input_device(&e.device());
+                    removed += 1;
+                }
+                _ => other += 1,
+            }
+        }
+        if added + removed + other > 0 {
+            tracing::info!(added, removed, dropped = other, "input devices");
+        }
+        (added, removed)
+    }
+
+    fn arm_device_check(&mut self) {
+        if let Some(token) = self.device_check.take() {
+            self.handle.remove(token);
+        }
+        self.device_check = self
+            .handle
+            .insert_source(Timer::from_duration(DEVICE_CHECK_DELAY), |_, _, state| {
+                with_drm(state, |b| {
+                    b.device_check = None;
+                    b.check_input_devices();
+                });
+                TimeoutAction::Drop
+            })
+            .ok();
+    }
+}
+
+impl DrmBackend {
+    /// New `[[output]]` entries: for outputs that come from now on (the
+    /// compositor applies them to the others itself).
+    pub fn set_output_config(&mut self, outputs: &[victi_config::OutputConfig]) {
+        self.options.outputs = outputs.to_vec();
+    }
+
     /// New `[input]` settings: every device is configured again.
     pub fn apply_input_settings(&mut self, settings: &victi_config::InputConfig) {
         self.input_settings = settings.clone();
@@ -2254,14 +2523,16 @@ fn rect(area: smithay::utils::Rectangle<i32, smithay::utils::Logical>) -> (f64, 
 fn input_event(state: &mut Limen, event: RawInput<LibinputInputBackend>) {
     if let RawInput::DeviceAdded { device } = &event {
         with_drm(state, |b| {
-            let mut device = device.clone();
-            input::configure_device(&mut device, b.options.input, &b.input_settings);
-            b.input_devices.push(device);
+            b.add_input_device(device.clone());
+            b.input_seat.device_added();
         });
         return;
     }
     if let RawInput::DeviceRemoved { device } = &event {
-        with_drm(state, |b| b.input_devices.retain(|d| d != device));
+        with_drm(state, |b| {
+            b.remove_input_device(device);
+            b.input_seat.device_removed();
+        });
         return;
     }
     // Scrolling is multiplied by the device's scroll factor.

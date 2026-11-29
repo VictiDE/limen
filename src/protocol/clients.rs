@@ -67,6 +67,13 @@ pub struct ClientProtocols {
     /// `--scale`: every output's scale when pinned.
     pub default_scale: f64,
     pub config_watch: Option<crate::config::ConfigWatch>,
+    /// `victi.toml`'s watcher.
+    pub shared_watch: Option<crate::config::ConfigWatch>,
+    /// The shared `[appearance]` last applied.
+    pub appearance: victi_config::Appearance,
+    /// `limen.toml`'s `[motion]` last applied (resolved against
+    /// `appearance`).
+    pub motion: victi_config::MotionConfig,
     /// The client hooks last heard of a keyboard focus.
     pub focus_seen: bool,
     /// The serials of the latest presses (buttons and keys), which popup
@@ -110,6 +117,9 @@ impl ClientProtocols {
             config_pinned: options.config.pinned,
             default_scale: options.scale,
             config_watch: None,
+            shared_watch: None,
+            appearance: Default::default(),
+            motion: Default::default(),
         }
     }
 }

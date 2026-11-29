@@ -11,7 +11,7 @@ limen hands frames of an output or of one window to clients, through the standar
 | `ext-image-copy-capture-v1` | 1 | sessions and frames into shm or dmabuf buffers, damage, presentation time, cursors painted in or as cursor sessions |
 | `wlr-screencopy-unstable-v1` | 3 | the older protocol that many tools still speak (wf-recorder 0.6 speaks only it; grim before 1.5): output and region frames on the same core |
 
-All of them are offered to every client, as wlroots compositors do. Sandboxed clients should not get them; that needs `wp-security-context-v1`, which limen does not have yet.
+All of them are offered to every client that is not sandboxed. A client that connected through a `wp-security-context-v1` listener (Flatpak) does not see any of these globals (`protocol::security::is_restricted`, the filter of each global), so a sandboxed application shares the screen only through the portal. X11 programs are toplevels of `xwayland-satellite`, an ordinary client: their windows are in the toplevel list and are captured like any other window, and the satellite itself (not sandboxed) sees the globals.
 
 The code is `src/capture/` (`mod.rs`: state, when frames are due, delivery, policy, counts; `source.rs`; `copy.rs`: ext-image-copy-capture; `screencopy.rs`; `gpu.rs`: targets, conversion, completion; `cursor.rs`) and `src/scene/capture.rs` (a window's surfaces drawn alone).
 
@@ -71,12 +71,12 @@ Every capture is its own submission. Its completion is noticed by polling the de
 
 ## Cursors
 
-limen draws no client cursor surfaces yet: the DRM backend draws its own arrow over every frame, the headless backend none. Captures follow the DRM backend's arrow:
+The screen shows the client's cursor surface or a named shape from the xcursor theme (`src/cursor.rs`, the frame's last quad); the headless backend draws it only when asked. Captures do not follow that yet: they paint limen's built-in arrow (the pass in `backend/drm/cursor.rs`):
 
 - `paint_cursors` (ext) and `overlay_cursor` (wlr): the arrow is drawn into the captured frame by the DRM backend's cursor pass, at the pointer's position (for a window: where the pointer is over the window, through the window manager's placement). Without them, no cursor, also on DRM, where the screen shows one.
 - Cursor sessions: `enter`, `position` (the hotspot, in the source's buffer pixels) and `hotspot` (the arrow's tip, 0,0) when the arrow's image meets the source, `position` when it moves, `leave` when it no longer meets it. The image session's frames are the arrow (14x20 at scale 1, `ARGB8888`, premultiplied), rasterized on the CPU with the shader's outline; it never changes, so after the first frame none is due.
 
-When client cursor surfaces are drawn, both take them from the same place. The DRM backend's `cursor.wgsl` did not compile with the current WGSL rules (a reserved word, `target`, as a field name, and a comparison read as a template list); capture's tests found that, and it is fixed.
+Captures taking the screen's cursor (the client's surface or the theme's shape) is still to do. The DRM backend's `cursor.wgsl` did not compile with the current WGSL rules (a reserved word, `target`, as a field name, and a comparison read as a template list); capture's tests found that, and it is fixed.
 
 ## Privacy and the session lock
 
@@ -117,7 +117,6 @@ Being captured is visible inside limen: `Limen::capture_counts()` counts live se
 ## Not yet
 
 - Per-region damage (with limen's damage tracker).
-- Client cursor surfaces (with the cursor plane).
-- `wp-security-context-v1`, so sandboxed clients do not see the capture globals.
+- The screen's cursor (client surface or theme shape) in captures, instead of the built-in arrow.
 - A notification to the window manager when the counts change, for the shell's indicator.
 - Capturing a window together with its decorations, as an option.

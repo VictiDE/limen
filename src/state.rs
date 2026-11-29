@@ -271,6 +271,25 @@ pub struct Limen {
     /// records the generation its last frame looked at
     /// (`OutputsState::evaluated`).
     generation: u64,
+
+    /// What the clients' buffers need when they go: the render node their
+    /// syncobj release points are signalled through (smithay's timelines
+    /// hold it weakly). Shared with the display's event source, which drops
+    /// the display (and with it the clients' buffers) first and this after,
+    /// so that the release points are still signalled at exit, whether the
+    /// state or the event loop goes first. Last here for the same reason
+    /// (the renderer's retired buffers).
+    pub(crate) keep_until_display_gone: KeepAlive,
+}
+
+/// See [`Limen::keep_until_display_gone`].
+pub(crate) type KeepAlive =
+    std::rc::Rc<std::cell::RefCell<Vec<smithay::backend::drm::DrmDeviceFd>>>;
+
+/// The display in its event source, dropped before what it keeps alive.
+struct DisplaySource {
+    display: Display<Limen>,
+    _keep: KeepAlive,
 }
 
 impl std::fmt::Debug for Limen {
@@ -382,11 +401,16 @@ impl Limen {
             .poll_fd()
             .try_clone_to_owned()
             .context("duplicating the display fd")?;
+        let keep_until_display_gone = KeepAlive::default();
+        let mut source = DisplaySource {
+            display,
+            _keep: keep_until_display_gone.clone(),
+        };
         loop_handle
             .insert_source(
                 Generic::new(display_fd, Interest::READ, PollMode::Level),
                 move |_, _, state| {
-                    display.dispatch_clients(state)?;
+                    source.display.dispatch_clients(state)?;
                     Ok(PostAction::Continue)
                 },
             )
@@ -464,9 +488,14 @@ impl Limen {
             stats: FrameStats::default(),
             frame_log: options.record_frames.then(Vec::new),
             generation: 1,
+            keep_until_display_gone,
         };
         state.create_dmabuf_globals(options.explicit_sync);
+        state.clients.config_pinned.high_contrast |= options.high_contrast;
         if let Some(dir) = options.clients.config.dir.clone() {
+            let shared = crate::config::load_shared(&dir);
+            state.apply_shared_config(&shared);
+            state.watch_shared_config(&dir);
             let config = crate::config::load(&dir);
             state.apply_config_at_start(&config);
             state.watch_config(dir);

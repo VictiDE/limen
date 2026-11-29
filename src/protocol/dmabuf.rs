@@ -98,13 +98,13 @@ impl Limen {
         if !explicit_sync {
             return;
         }
-        let device = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&support.render_node)
-            .map(|file| DrmDeviceFd::new(DeviceFd::from(std::os::fd::OwnedFd::from(file))));
-        match device {
+        match open_render_node(&support.render_node) {
             Ok(device) if supports_syncobj_eventfd(&device) => {
+                // The clients' buffers signal their release points through
+                // it when they go, also when the display goes at exit.
+                self.keep_until_display_gone
+                    .borrow_mut()
+                    .push(device.clone());
                 self.dmabuf.syncobj =
                     Some(DrmSyncobjState::new::<Self>(&self.display_handle, device));
                 tracing::info!("explicit sync (linux-drm-syncobj-v1) available");
@@ -116,6 +116,25 @@ impl Limen {
             ),
         }
     }
+}
+
+/// Opens the render node for syncobj ioctls. smithay's `DrmDeviceFd::new`
+/// tries to become DRM master on whatever it is given and warns ("Unable to
+/// become drm master, assuming unprivileged mode") when that fails, which on
+/// a render node it always does: no master exists there and none is needed.
+/// That one warning is silenced; nothing else happens in that call.
+pub(crate) fn open_render_node(path: &std::path::Path) -> std::io::Result<DrmDeviceFd> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)?;
+    let fd = DeviceFd::from(std::os::fd::OwnedFd::from(file));
+    let device =
+        tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
+            DrmDeviceFd::new(fd)
+        });
+    tracing::debug!(node = %path.display(), "render node opened for explicit sync");
+    Ok(device)
 }
 
 impl DmabufHandler for Limen {
@@ -270,3 +289,67 @@ pub(crate) fn add_dmabuf_pre_commit_hook(surface: &WlSurface) {
 
 delegate_dmabuf!(Limen);
 delegate_drm_syncobj!(Limen);
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use tracing_subscriber::{Layer, layer::SubscriberExt};
+
+    /// Counts warnings and errors.
+    struct Warnings(Arc<AtomicUsize>);
+
+    impl<S: tracing::Subscriber> Layer<S> for Warnings {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if *event.metadata().level() <= tracing::Level::WARN {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn render_node() -> Option<std::path::PathBuf> {
+        let mut nodes: Vec<_> = std::fs::read_dir("/dev/dri")
+            .ok()?
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.to_string_lossy().contains("renderD"))
+            .collect();
+        nodes.sort();
+        nodes.into_iter().next()
+    }
+
+    #[test]
+    fn opening_the_render_node_does_not_warn() {
+        let Some(node) = render_node() else {
+            eprintln!("skipping: no render node");
+            return;
+        };
+        let warnings = |f: &dyn Fn()| {
+            let count = Arc::new(AtomicUsize::new(0));
+            let subscriber = tracing_subscriber::registry().with(Warnings(Arc::clone(&count)));
+            tracing::subscriber::with_default(subscriber, f);
+            count.load(Ordering::Relaxed)
+        };
+        // smithay's own call warns about master on a render node...
+        let plain = warnings(&|| {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&node)
+                .unwrap();
+            let fd = smithay::utils::DeviceFd::from(std::os::fd::OwnedFd::from(file));
+            drop(smithay::backend::drm::DrmDeviceFd::new(fd));
+        });
+        assert_eq!(plain, 1, "smithay no longer warns; the wrapper can go");
+        // ...limen's does not.
+        let ours = warnings(&|| drop(super::open_render_node(&node).unwrap()));
+        assert_eq!(ours, 0);
+    }
+}

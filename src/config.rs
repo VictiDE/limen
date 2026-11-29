@@ -16,7 +16,15 @@
 //! | `[cursor]` theme and size (`XCURSOR_THEME`/`XCURSOR_SIZE` win) | live |
 //! | `[[output]]` mode, scale, position, transform, enabled | live: the outputs are laid out again (`output::management`); `--drm-mode`, `--scale` and a headless spec's values win |
 //! | `[[output]]` vrr | live, DRM backend (`VRR_ENABLED` where the connector is `vrr_capable`); a no-op on the headless and nested backends; `"fullscreen"` counts as off for now (limen does not know which window the window manager made fullscreen) |
-//! | `[motion]` spring stiffness, damping, enabled (and `reduced_motion` of `victi.toml`, not read yet) | live, for motion that starts afterwards |
+//! | `[motion]` spring stiffness, damping, enabled | live, for motion that starts afterwards |
+//!
+//! From the shared `victi.toml` (`[appearance]`), read and watched in the
+//! same directory:
+//!
+//! | Setting | When |
+//! |---|---|
+//! | `reduced_motion` | live: motion the compositor starts by itself (its default motion) becomes a cut, whatever `[motion] enabled` says (`MotionConfig::resolve`); motion a window manager asks for explicitly is its own business |
+//! | `high_contrast` | live: materials become opaque fills, and clients hear it (`limen_material_manager_v1.contrast`, the background-effect capabilities); `--high-contrast` keeps it on |
 //! | `[render]` `gpu = "software"` | at start (headless) |
 //! | `[render]` `max_blur_radius` (largest blur σ, logical pixels) | live |
 //! | `[xwayland]` enabled, command | at start (with `--xwayland`) |
@@ -25,7 +33,7 @@ use std::path::{Path, PathBuf};
 
 use smithay::input::keyboard::XkbConfig;
 pub use victi_config::LimenConfig;
-use victi_config::{ConfigEvent, OutputConfig};
+use victi_config::{Appearance, ConfigEvent, MotionConfig, OutputConfig, SharedConfig};
 
 use crate::{Limen, Options, motion::Motion, motion::spring::Spring};
 
@@ -35,6 +43,8 @@ pub struct Pinned {
     pub scale: bool,
     pub drm_mode: bool,
     pub software_gpu: bool,
+    /// `--high-contrast`: on whatever `victi.toml` says.
+    pub high_contrast: bool,
 }
 
 /// Where the settings come from.
@@ -84,15 +94,34 @@ fn xkb(config: &LimenConfig) -> XkbConfig<'_> {
     }
 }
 
-/// The motion new targets get by default.
-pub fn motion(config: &LimenConfig) -> Motion {
-    if !config.motion.enabled {
+/// Reads `victi.toml` in `dir`; on an error, says so and uses the defaults.
+pub fn load_shared(dir: &Path) -> SharedConfig {
+    match victi_config::load_dir::<SharedConfig>(dir) {
+        Ok(config) => config,
+        Err(err) => {
+            tracing::error!("{err}; using the default shared settings");
+            SharedConfig::default()
+        }
+    }
+}
+
+/// The motion new targets get by default: `[motion]`, cut short by the
+/// shared `reduced_motion`.
+pub fn motion(motion: &MotionConfig, appearance: &Appearance) -> Motion {
+    let motion = motion.resolve(appearance);
+    if !motion.enabled {
         return Motion::Instant;
     }
     Motion::Spring(Spring {
-        stiffness: config.motion.spring_stiffness,
-        damping_ratio: config.motion.damping_ratio,
+        stiffness: motion.spring_stiffness,
+        damping_ratio: motion.damping_ratio,
     })
+}
+
+/// Whether materials are drawn as opaque fills: `--high-contrast`, or the
+/// shared `high_contrast`.
+pub fn high_contrast(pinned: Pinned, appearance: &Appearance) -> bool {
+    pinned.high_contrast || appearance.high_contrast
 }
 
 /// What only applies at start, into the options (command-line values
@@ -104,7 +133,10 @@ pub fn apply_to_options(options: &mut Options, config: &LimenConfig) {
     }
     // `[[output]] mode` is applied per output (`output::management`), not
     // here: `--drm-mode` pins every output's mode, the file only its own.
+    // The DRM backend gets the entries so that an output's first modeset
+    // already has its mode (`--drm-mode` still wins there).
     let _ = pinned.drm_mode;
+    options.drm.outputs = config.outputs.clone();
     match &mut options.clients.xwayland {
         Some(_) if !config.xwayland.enabled => {
             tracing::info!("[xwayland] enabled = false: not starting xwayland-satellite");
@@ -154,16 +186,18 @@ impl Limen {
             }
             keyboard.change_repeat_info(k.repeat_rate as i32, k.repeat_delay as i32);
         }
-        // Libinput devices.
+        // Libinput devices; the outputs that come later.
         if let crate::backend::Backend::Drm(drm) = &mut self.backend {
             drm.apply_input_settings(&config.input);
+            drm.set_output_config(&config.outputs);
         }
         // Cursor.
         self.clients
             .cursor
             .set_theme(&config.cursor.theme, config.cursor.size);
         // Motion for what starts moving from now on.
-        crate::motion::set_default_motion(motion(config));
+        self.clients.motion = config.motion;
+        crate::motion::set_default_motion(motion(&config.motion, &self.clients.appearance));
         // Glass.
         self.renderer.max_blur_sigma = config.render.max_blur_radius.map(|r| r as f32);
         // Outputs: settings and layout. Changes a tool made through
@@ -174,6 +208,47 @@ impl Limen {
         }
         self.outputs_changed();
         self.mark_changed();
+    }
+
+    /// Applies the shared settings of `victi.toml` (at start and on every
+    /// change of the file): reduced motion and high contrast.
+    pub fn apply_shared_config(&mut self, config: &SharedConfig) {
+        let appearance = &config.appearance;
+        if appearance.reduced_motion != self.clients.appearance.reduced_motion {
+            tracing::info!(on = appearance.reduced_motion, "reduced motion");
+        }
+        crate::motion::set_default_motion(motion(&self.clients.motion, appearance));
+        self.set_high_contrast(high_contrast(self.clients.config_pinned, appearance));
+        self.clients.appearance = appearance.clone();
+        self.mark_changed();
+    }
+
+    /// Watches `victi.toml` in `dir`; applies it on every change.
+    pub fn watch_shared_config(&mut self, dir: &Path) {
+        let (sender, channel) = calloop::channel::channel::<ConfigEvent<SharedConfig>>();
+        let inserted = self.loop_handle.insert_source(channel, |event, _, state| {
+            if let calloop::channel::Event::Msg(event) = event {
+                match event {
+                    ConfigEvent::Updated(config) => {
+                        tracing::info!("shared settings applied");
+                        state.apply_shared_config(&config);
+                    }
+                    ConfigEvent::Failed(err) => {
+                        tracing::error!("{err}; keeping the last good shared settings")
+                    }
+                }
+            }
+        });
+        if let Err(err) = inserted {
+            tracing::error!("cannot watch the shared settings: {err}");
+            return;
+        }
+        match victi_config::watch::<SharedConfig>(dir, move |event| {
+            let _ = sender.send(event);
+        }) {
+            Ok(handle) => self.clients.shared_watch = Some(ConfigWatch(handle)),
+            Err(err) => tracing::error!("cannot watch {}: {err}", dir.display()),
+        }
     }
 
     /// Reads the settings and watches the file; applies them now and on
@@ -247,6 +322,10 @@ mod tests {
         apply_to_options(&mut options, &config);
         assert!(options.software_gpu);
         assert_eq!(options.drm.mode, None, "the file's mode is per output");
+        assert_eq!(
+            options.drm.outputs, config.outputs,
+            "the DRM backend starts each output with its entry's mode"
+        );
         assert_eq!(options.clients.xwayland.unwrap().command, "/opt/satellite");
         assert_eq!(options.clients.cursor_theme.as_deref(), Some("Adwaita"));
         assert_eq!(options.clients.cursor_size, Some(32));
@@ -267,8 +346,31 @@ mod tests {
     #[test]
     fn disabled_motion_is_instant() {
         let mut config = LimenConfig::default();
-        assert_eq!(motion(&config), Motion::Spring(Spring::DEFAULT));
+        let appearance = Appearance::default();
+        assert_eq!(
+            motion(&config.motion, &appearance),
+            Motion::Spring(Spring::DEFAULT)
+        );
         config.motion.enabled = false;
-        assert_eq!(motion(&config), Motion::Instant);
+        assert_eq!(motion(&config.motion, &appearance), Motion::Instant);
+    }
+
+    #[test]
+    fn the_shared_settings_reduce_motion_and_raise_contrast() {
+        let reduced = Appearance {
+            reduced_motion: true,
+            high_contrast: true,
+            ..Appearance::default()
+        };
+        // Reduced motion wins over `[motion] enabled = true`.
+        assert_eq!(motion(&MotionConfig::default(), &reduced), Motion::Instant);
+        assert!(high_contrast(Pinned::default(), &reduced));
+        assert!(!high_contrast(Pinned::default(), &Appearance::default()));
+        // `--high-contrast` keeps it on.
+        let pinned = Pinned {
+            high_contrast: true,
+            ..Pinned::default()
+        };
+        assert!(high_contrast(pinned, &Appearance::default()));
     }
 }

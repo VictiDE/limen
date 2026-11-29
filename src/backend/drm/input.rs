@@ -107,6 +107,222 @@ fn toggle(set: &mut BTreeSet<u32>, code: u32, pressed: bool) {
     }
 }
 
+/// How long after an activation the seat may stay without a single input
+/// device before limen says so (loudly; it does not stop).
+pub const DEVICE_CHECK_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// When libinput holds the seat's devices: only while the session is active.
+///
+/// What logind and libinput do, which this follows:
+///
+/// - A device logind hands out while the session is not active is revoked
+///   at once (seatd refuses it); libinput cannot even read its name, so it
+///   never adds it. And `libinput_resume` of a context that was never
+///   suspended does nothing. So the seat is assigned at the first
+///   activation (at start if the session is active then, else when it
+///   becomes active), never before.
+/// - On a pause logind revokes every input fd. libinput is suspended (it
+///   closes them, and releases what was held) and resumed on the next
+///   activation, which opens every device anew through the session.
+/// - `udev_assign_seat`, `suspend` and `resume` queue their device events
+///   without making libinput's fd readable: read at once ([`InputStep::Pump`]),
+///   they would otherwise wait for the first key press or mouse motion.
+/// - `udev_assign_seat` can be called once: if it fails, libinput keeps the
+///   seat name, and a later `resume` tries the devices again.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct InputSeat {
+    active: bool,
+    /// `udev_assign_seat` was called.
+    assigned: bool,
+    /// libinput holds no devices (suspended, or never got them).
+    suspended: bool,
+    /// Devices libinput added and has not removed.
+    devices: usize,
+}
+
+/// One thing to do to the libinput context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputStep {
+    AssignSeat,
+    Suspend,
+    Resume,
+    /// Read the device events libinput queued.
+    Pump,
+    /// Look again after [`DEVICE_CHECK_DELAY`]: still no device is an error.
+    ArmDeviceCheck,
+}
+
+/// The libinput context, as [`InputSeat::run`] drives it.
+pub trait SeatDevices {
+    /// `libinput_udev_assign_seat`; whether it worked.
+    fn assign_seat(&mut self) -> bool;
+    fn suspend(&mut self);
+    /// `libinput_resume`; whether it worked.
+    fn resume(&mut self) -> bool;
+    /// Handles the device events libinput queued: `(added, removed)`.
+    fn pump(&mut self) -> (usize, usize);
+    fn arm_device_check(&mut self);
+}
+
+impl InputSeat {
+    /// The session became active (at start, or back from another VT).
+    pub fn activated(&mut self) -> Vec<InputStep> {
+        use InputStep::*;
+        if self.active {
+            return Vec::new();
+        }
+        self.active = true;
+        if !self.assigned {
+            vec![AssignSeat, Pump, ArmDeviceCheck]
+        } else if self.suspended {
+            vec![Resume, Pump, ArmDeviceCheck]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// The session was paused: its devices are revoked.
+    pub fn paused(&mut self) -> Vec<InputStep> {
+        use InputStep::*;
+        if !self.active {
+            return Vec::new();
+        }
+        self.active = false;
+        if self.assigned && !self.suspended {
+            vec![Suspend, Pump]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Carries the steps out on `devices`.
+    pub fn run(&mut self, steps: Vec<InputStep>, devices: &mut impl SeatDevices) {
+        for step in steps {
+            match step {
+                InputStep::AssignSeat => {
+                    self.assigned = true;
+                    // Failed: libinput keeps the seat; `resume` tries again.
+                    self.suspended = !devices.assign_seat();
+                }
+                InputStep::Suspend => {
+                    devices.suspend();
+                    self.suspended = true;
+                }
+                InputStep::Resume => self.suspended = !devices.resume(),
+                InputStep::Pump => {
+                    let (added, removed) = devices.pump();
+                    self.devices = (self.devices + added).saturating_sub(removed);
+                }
+                InputStep::ArmDeviceCheck => devices.arm_device_check(),
+            }
+        }
+    }
+
+    /// A device event that came through the event loop.
+    pub fn device_added(&mut self) {
+        self.devices += 1;
+    }
+
+    pub fn device_removed(&mut self) {
+        self.devices = self.devices.saturating_sub(1);
+    }
+
+    pub fn devices(&self) -> usize {
+        self.devices
+    }
+
+    pub fn active(&self) -> bool {
+        self.active
+    }
+
+    /// The session is active and libinput has not a single device: what
+    /// the device check reports.
+    pub fn missing_devices(&self) -> bool {
+        self.active && self.devices == 0
+    }
+}
+
+/// What opening the input devices through the session did, for the report
+/// when no device could be had.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct OpenLog {
+    pub opened: u32,
+    /// The device nodes that could not be opened, with the errno.
+    pub failed: Vec<(std::path::PathBuf, i32)>,
+}
+
+/// libinput's way to its devices: through the session (logind or seatd),
+/// noting what failed.
+pub struct SessionInterface<S: smithay::backend::session::Session> {
+    inner: smithay::backend::libinput::LibinputSessionInterface<S>,
+    log: std::rc::Rc<std::cell::RefCell<OpenLog>>,
+}
+
+impl<S: smithay::backend::session::Session> SessionInterface<S> {
+    pub fn new(session: S, log: std::rc::Rc<std::cell::RefCell<OpenLog>>) -> Self {
+        Self {
+            inner: session.into(),
+            log,
+        }
+    }
+}
+
+impl<S: smithay::backend::session::Session> libinput::LibinputInterface for SessionInterface<S> {
+    fn open_restricted(
+        &mut self,
+        path: &std::path::Path,
+        flags: i32,
+    ) -> Result<std::os::fd::OwnedFd, i32> {
+        let result = libinput::LibinputInterface::open_restricted(&mut self.inner, path, flags);
+        let mut log = self.log.borrow_mut();
+        match &result {
+            Ok(_) => log.opened += 1,
+            Err(errno) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    "cannot open an input device through the session: {}",
+                    std::io::Error::from_raw_os_error(*errno)
+                );
+                log.failed.push((path.to_path_buf(), *errno));
+            }
+        }
+        result
+    }
+
+    fn close_restricted(&mut self, fd: std::os::fd::OwnedFd) {
+        libinput::LibinputInterface::close_restricted(&mut self.inner, fd);
+    }
+}
+
+/// Why the seat has no input device, from what opening them did and how
+/// many event devices exist.
+pub fn no_device_reason(seat: &str, log: &OpenLog, event_nodes: usize) -> String {
+    if event_nodes == 0 {
+        return "there is no /dev/input/event* device at all".to_string();
+    }
+    if let Some((path, errno)) = log.failed.last() {
+        return format!(
+            "{} of {} input devices could not be opened through the session; the last: {}: {} \
+             (does the session of seat {seat} own the devices? `loginctl session-status`)",
+            log.failed.len(),
+            log.failed.len() as u32 + log.opened,
+            path.display(),
+            std::io::Error::from_raw_os_error(*errno)
+        );
+    }
+    if log.opened > 0 {
+        return format!(
+            "libinput opened {} device nodes through the session but kept none: the session \
+             handed them out revoked (was it active?), or libinput refused them",
+            log.opened
+        );
+    }
+    format!(
+        "libinput found none of the {event_nodes} event devices on seat {seat} (their udev \
+         ID_SEAT, or a udev database limen cannot read)"
+    )
+}
+
 /// What the command line says about input devices; it wins over the
 /// settings file (`[input.pointer]`, `[input.touchpad]`) where it says
 /// something.
@@ -399,6 +615,246 @@ mod tests {
         assert_eq!(keys.key(KEY_F1 + 2, true), KeyVerdict::Forward);
         // The release of a key pressed before the pause.
         assert_eq!(keys.key(30, false), KeyVerdict::Forward);
+    }
+
+    /// libinput on a logind seat, as far as the order of things matters: a
+    /// device opened while the session is inactive is revoked and never
+    /// added; `resume` without `suspend` does nothing; device events are
+    /// queued, not delivered, until read.
+    struct FakeLibinput {
+        session_active: bool,
+        /// Event devices on the seat.
+        nodes: usize,
+        assigned: bool,
+        /// Monitoring the seat (assigned or resumed, not suspended).
+        enabled: bool,
+        assign_fails: bool,
+        /// Devices libinput holds.
+        open: usize,
+        /// Queued device events: true = added.
+        queue: Vec<bool>,
+        /// Devices the backend configured and holds.
+        configured: usize,
+        checks: usize,
+    }
+
+    impl FakeLibinput {
+        fn new(session_active: bool) -> Self {
+            Self {
+                session_active,
+                nodes: 13,
+                assigned: false,
+                enabled: false,
+                assign_fails: false,
+                open: 0,
+                queue: Vec::new(),
+                configured: 0,
+                checks: 0,
+            }
+        }
+
+        fn open_all(&mut self) {
+            if !self.session_active {
+                // Revoked as soon as opened: libevdev cannot read them.
+                return;
+            }
+            self.open = self.nodes;
+            self.queue.extend(std::iter::repeat_n(true, self.nodes));
+        }
+
+        /// logind revokes the fds: libinput removes the devices when it
+        /// next reads them (an input event, as on the real host).
+        fn revoke(&mut self) {
+            self.session_active = false;
+            self.queue.extend(std::iter::repeat_n(false, self.open));
+            self.open = 0;
+        }
+
+        /// What arrives through the event loop (the fd became readable).
+        fn dispatch(&mut self, seat: &mut InputSeat) {
+            for added in std::mem::take(&mut self.queue) {
+                if added {
+                    self.configured += 1;
+                    seat.device_added();
+                } else {
+                    self.configured -= 1;
+                    seat.device_removed();
+                }
+            }
+        }
+    }
+
+    impl SeatDevices for FakeLibinput {
+        fn assign_seat(&mut self) -> bool {
+            if self.assigned {
+                return false;
+            }
+            self.assigned = true;
+            if self.assign_fails {
+                return false;
+            }
+            self.enabled = true;
+            self.open_all();
+            true
+        }
+
+        fn suspend(&mut self) {
+            if !self.enabled {
+                return;
+            }
+            self.enabled = false;
+            self.queue.extend(std::iter::repeat_n(false, self.open));
+            self.open = 0;
+        }
+
+        fn resume(&mut self) -> bool {
+            if self.enabled {
+                // libinput: an enabled context resumes to itself, whatever
+                // it holds.
+                return true;
+            }
+            if self.assign_fails {
+                return false;
+            }
+            self.enabled = true;
+            self.open_all();
+            true
+        }
+
+        fn pump(&mut self) -> (usize, usize) {
+            let queue = std::mem::take(&mut self.queue);
+            let added = queue.iter().filter(|&&a| a).count();
+            let removed = queue.len() - added;
+            self.configured = self.configured + added - removed;
+            (added, removed)
+        }
+
+        fn arm_device_check(&mut self) {
+            self.checks += 1;
+        }
+    }
+
+    #[test]
+    fn devices_are_there_as_soon_as_the_session_is_active() {
+        // Active at start (runs 1 to 3): every device at once, not with the
+        // first key press.
+        let mut seat = InputSeat::default();
+        let mut libinput = FakeLibinput::new(true);
+        let steps = seat.activated();
+        seat.run(steps, &mut libinput);
+        assert_eq!(libinput.configured, 13);
+        assert_eq!(seat.devices(), 13);
+        assert!(!seat.missing_devices());
+        assert_eq!(libinput.checks, 1);
+    }
+
+    #[test]
+    fn starting_inactive_opens_nothing_until_active() {
+        // The session became active a second after limen started.
+        let mut seat = InputSeat::default();
+        let mut libinput = FakeLibinput::new(false);
+        assert!(!libinput.assigned, "nothing is opened while inactive");
+        libinput.session_active = true;
+        let steps = seat.activated();
+        assert_eq!(steps[0], InputStep::AssignSeat);
+        seat.run(steps, &mut libinput);
+        assert_eq!(libinput.configured, 13);
+
+        // What the first runs did: the seat assigned while inactive (every
+        // device revoked), then only `resume` on activation. Nothing.
+        let mut old = FakeLibinput::new(false);
+        old.assign_seat();
+        old.session_active = true;
+        old.resume();
+        old.pump();
+        assert_eq!(old.configured, 0);
+    }
+
+    #[test]
+    fn every_pause_drops_the_devices_and_every_resume_reopens_them() {
+        let mut seat = InputSeat::default();
+        let mut libinput = FakeLibinput::new(true);
+        let steps = seat.activated();
+        seat.run(steps, &mut libinput);
+        for round in 0..3 {
+            // logind revokes; libinput may notice before the pause arrives.
+            libinput.revoke();
+            if round == 1 {
+                libinput.dispatch(&mut seat);
+            }
+            let steps = seat.paused();
+            seat.run(steps, &mut libinput);
+            assert_eq!(libinput.configured, 0, "round {round}");
+            assert_eq!(seat.devices(), 0);
+            assert!(!seat.missing_devices(), "not active: nothing missing");
+            // A second pause: nothing.
+            assert!(seat.paused().is_empty());
+
+            libinput.session_active = true;
+            let steps = seat.activated();
+            assert_eq!(steps[0], InputStep::Resume);
+            seat.run(steps, &mut libinput);
+            assert_eq!(libinput.configured, 13, "round {round}");
+            assert_eq!(seat.devices(), 13);
+            // A second activation without a pause: nothing.
+            assert!(seat.activated().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_failed_assign_is_tried_again_on_the_next_activation() {
+        let mut seat = InputSeat::default();
+        let mut libinput = FakeLibinput::new(true);
+        libinput.assign_fails = true;
+        let steps = seat.activated();
+        seat.run(steps, &mut libinput);
+        assert!(seat.missing_devices());
+        assert_eq!(libinput.checks, 1, "the check reports it");
+        let steps = seat.paused();
+        seat.run(steps, &mut libinput);
+        libinput.assign_fails = false;
+        let steps = seat.activated();
+        assert_eq!(steps[0], InputStep::Resume);
+        seat.run(steps, &mut libinput);
+        assert_eq!(libinput.configured, 13);
+        assert!(!seat.missing_devices());
+    }
+
+    #[test]
+    fn says_why_there_is_no_device() {
+        let log = OpenLog::default();
+        assert!(no_device_reason("seat0", &log, 0).contains("no /dev/input/event*"));
+        assert!(no_device_reason("seat0", &log, 13).contains("found none of the 13"));
+        let log = OpenLog {
+            opened: 2,
+            failed: vec![("/dev/input/event3".into(), libc::EACCES)],
+        };
+        let reason = no_device_reason("seat0", &log, 13);
+        assert!(reason.contains("1 of 3"), "{reason}");
+        assert!(reason.contains("/dev/input/event3"), "{reason}");
+        assert!(reason.contains("ermission denied"), "{reason}");
+        let log = OpenLog {
+            opened: 13,
+            failed: Vec::new(),
+        };
+        assert!(no_device_reason("seat0", &log, 13).contains("revoked"));
+    }
+
+    #[test]
+    fn the_backends_keys_come_before_everything_else() {
+        // Whatever else is held (Shift, a letter), whichever Ctrl and Alt.
+        let mut keys = BackendKeys::default();
+        keys.key(42, true);
+        keys.key(30, true);
+        keys.key(KEY_RIGHTCTRL, true);
+        keys.key(KEY_LEFTALT, true);
+        assert_eq!(keys.key(KEY_BACKSPACE, true), KeyVerdict::Quit);
+        assert_eq!(keys.key(KEY_F1 + 3, true), KeyVerdict::SwitchVt(4));
+        // After a pause and resume, with Ctrl and Alt pressed again.
+        keys.release_all();
+        keys.key(KEY_LEFTCTRL, true);
+        keys.key(KEY_RIGHTALT, true);
+        assert_eq!(keys.key(KEY_F1 + 1, true), KeyVerdict::SwitchVt(2));
     }
 
     #[test]
