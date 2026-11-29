@@ -7,7 +7,7 @@
 //!             [--subsurface-offset DX,DY] [--popup COLOR] [--duration SECONDS]
 //!             [--layer NAMESPACE=COLOR [--layer-anchor EDGES] [--layer-size WxH]
 //!              [--layer-exclusive N] [--layer-layer LAYER] [--layer-keyboard MODE]
-//!              [--pattern NAME] [--material SPEC]...] ...
+//!              [--layer-output NAME] [--pattern NAME] [--material SPEC]...] ...
 //!             [--dmabuf [--dmabuf-format FOURCC]]
 //! ```
 //!
@@ -43,8 +43,10 @@
 //! `--layer` opens a wlr-layer-shell surface; the options after it set its
 //! anchor (comma-separated `top,bottom,left,right`), requested size (0 in a
 //! dimension stretches between anchors), exclusive zone, layer
-//! (`background`, `bottom`, `top`, `overlay`; default `top`) and keyboard
-//! interactivity (`none`, `exclusive`, `on_demand`). It is drawn at the size
+//! (`background`, `bottom`, `top`, `overlay`; default `top`), keyboard
+//! interactivity (`none`, `exclusive`, `on_demand`) and output (the
+//! `wl_output` whose name is NAME; default: the compositor chooses). It is
+//! drawn at the size
 //! the compositor configures. `--pattern` and `--material` after a `--layer`
 //! apply to that layer surface as they do to a window (a wallpaper is a
 //! background layer with a pattern, a glass bar a transparent layer with a
@@ -356,6 +358,8 @@ struct LayerArgs {
     keyboard: zwlr_layer_surface_v1::KeyboardInteractivity,
     pattern: Option<Pattern>,
     materials: Vec<MaterialSpec>,
+    /// `--layer-output`: the name of the `wl_output` to put it on.
+    output: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -482,10 +486,11 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                     keyboard: zwlr_layer_surface_v1::KeyboardInteractivity::None,
                     pattern: None,
                     materials: Vec::new(),
+                    output: None,
                 });
             }
             option @ ("--layer-anchor" | "--layer-size" | "--layer-exclusive" | "--layer-layer"
-            | "--layer-keyboard") => {
+            | "--layer-keyboard" | "--layer-output") => {
                 let v = value(option)?;
                 let layer = out
                     .layers
@@ -510,6 +515,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                     "--layer-exclusive" => {
                         layer.exclusive = v.parse().map_err(|_| format!("bad zone {v:?}"))?;
                     }
+                    "--layer-output" => layer.output = Some(v),
                     "--layer-layer" => {
                         use zwlr_layer_shell_v1::Layer;
                         layer.layer = match v.as_str() {
@@ -745,6 +751,12 @@ fn run(args: Args) -> Result<(), String> {
         })
         .collect();
 
+    // Outputs by name, for `--layer-output`.
+    let outputs = if args.layers.iter().any(|l| l.output.is_some()) {
+        output_names(&conn, &globals)?
+    } else {
+        Vec::new()
+    };
     let layers = args
         .layers
         .iter()
@@ -752,9 +764,20 @@ fn run(args: Args) -> Result<(), String> {
         .map(|(index, layer)| {
             let shell = layer_shell.as_ref().unwrap();
             let surface = compositor.create_surface(&qh, ());
+            let output = layer.output.as_ref().and_then(|name| {
+                outputs
+                    .iter()
+                    .find(|(_, n)| n.as_deref() == Some(name.as_str()))
+                    .map(|(o, _)| o.clone())
+            });
+            if let Some(name) = &layer.output
+                && output.is_none()
+            {
+                say(format_args!("no output {name}"));
+            }
             let layer_surface = shell.get_layer_surface(
                 &surface,
-                None,
+                output.as_ref(),
                 layer.layer,
                 layer.namespace.clone(),
                 &qh,
@@ -2043,4 +2066,44 @@ mod tests {
         assert_eq!(args.windows[0].materials.len(), 1);
         assert!(parse_args(["--layer-size", "1x1"].map(String::from)).is_err());
     }
+}
+
+/// Every `wl_output` with the name it says (`wl_output.name`, version 4),
+/// bound on a queue of its own.
+fn output_names(
+    conn: &Connection,
+    globals: &GlobalList,
+) -> Result<Vec<(wayland_client::protocol::wl_output::WlOutput, Option<String>)>, String> {
+    use wayland_client::protocol::wl_output::{self, WlOutput};
+    struct Names(Vec<(WlOutput, Option<String>)>);
+    impl Dispatch<WlOutput, ()> for Names {
+        fn event(
+            state: &mut Self,
+            output: &WlOutput,
+            event: wl_output::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wl_output::Event::Name { name } = event
+                && let Some(entry) = state.0.iter_mut().find(|(o, _)| o == output)
+            {
+                entry.1 = Some(name);
+            }
+        }
+    }
+    let mut queue = conn.new_event_queue::<Names>();
+    let qh = queue.handle();
+    let registry = globals.registry();
+    let mut names = Names(Vec::new());
+    for global in globals.contents().clone_list() {
+        if global.interface == "wl_output" {
+            let output: WlOutput = registry.bind(global.name, global.version.min(4), &qh, ());
+            names.0.push((output, None));
+        }
+    }
+    queue
+        .roundtrip(&mut names)
+        .map_err(|e| format!("reading the outputs: {e}"))?;
+    Ok(names.0)
 }

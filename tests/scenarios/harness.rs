@@ -502,6 +502,36 @@ impl Compositor {
         frame
     }
 
+    /// The last frame of the output named `name`, in its mode's
+    /// orientation.
+    pub fn output_frame(&self, name: &str) -> RgbaImage {
+        self.watch.phase("reading an output's frame back from the GPU");
+        let output = self
+            .state
+            .scene
+            .output_named(name)
+            .cloned()
+            .unwrap_or_else(|| panic!("no output {name}"));
+        let frame = self
+            .state
+            .read_output_frame(&output)
+            .expect("reading the frame back");
+        self.watch.phase("running the test");
+        frame
+    }
+
+    /// The whole layout as one picture at `scale` (see
+    /// `Limen::read_layout_frame`).
+    pub fn layout_frame(&self, scale: f64) -> RgbaImage {
+        self.watch.phase("reading the layout back from the GPU");
+        let frame = self
+            .state
+            .read_layout_frame(scale)
+            .expect("reading the layout back");
+        self.watch.phase("running the test");
+        frame
+    }
+
     /// Saves `image` as `target/scenarios/<test name>-<label>.png`.
     pub fn save(&self, image: &RgbaImage, label: &str) -> PathBuf {
         let path = artifacts_dir().join(format!("{}-{label}.png", self.name));

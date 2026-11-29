@@ -4,6 +4,7 @@
 
 mod cli;
 mod harness;
+mod outputs;
 mod reference;
 mod scanout;
 #[path = "../support/mod.rs"]

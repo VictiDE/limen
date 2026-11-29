@@ -94,11 +94,15 @@ pub struct WmOutput {
     pub geometry: Option<(i32, i32, i32, i32)>,
     pub usable_area: Option<(i32, i32, i32, i32)>,
     pub scale: Option<f64>,
+    /// `removed` came.
+    pub removed: bool,
 }
 
 #[derive(Debug)]
 pub struct WmLayer {
     pub object: LimenLayerV1,
+    /// The output object it is on (`output`).
+    pub output: Option<LimenOutputV1>,
     pub namespace: Option<String>,
     pub layer: Option<u32>,
     pub geometry: Option<(i32, i32, i32, i32)>,
@@ -615,6 +619,7 @@ impl Dispatch<LimenWindowManagerV1, ()> for WmState {
                     geometry: None,
                     usable_area: None,
                     scale: None,
+                    removed: false,
                 });
             }
             Event::Seat { id } => {
@@ -630,6 +635,7 @@ impl Dispatch<LimenWindowManagerV1, ()> for WmState {
                 state.log.push("layer".into());
                 state.layers.push(WmLayer {
                     object: id,
+                    output: None,
                     namespace: None,
                     layer: None,
                     geometry: None,
@@ -757,6 +763,7 @@ impl Dispatch<LimenOutputV1, ()> for WmState {
                 height,
             } => output.usable_area = Some((x, y, width, height)),
             Event::Scale { scale } => output.scale = Some(scale),
+            Event::Removed => output.removed = true,
             _ => {}
         }
     }
@@ -778,6 +785,7 @@ impl Dispatch<LimenLayerV1, ()> for WmState {
         };
         match event {
             Event::Namespace { namespace } => layer.namespace = Some(namespace),
+            Event::Output { output } => layer.output = Some(output),
             Event::Layer { layer: l } => layer.layer = Some(u32::from(l)),
             Event::Geometry {
                 x,
