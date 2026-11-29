@@ -26,7 +26,7 @@ use crate::{
 };
 
 /// The render node, for syncobj ioctls.
-struct RenderNode(File);
+pub struct RenderNode(pub File);
 
 impl AsFd for RenderNode {
     fn as_fd(&self) -> BorrowedFd<'_> {

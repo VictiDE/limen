@@ -62,7 +62,13 @@
 
 mod objects;
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use calloop::{
     RegistrationToken,
@@ -334,6 +340,24 @@ struct Hold {
     /// (sync holds).
     update: Option<u64>,
     timer: Option<RegistrationToken>,
+    /// The window it is of: the window's own commit, or a commit of one of
+    /// its decorations.
+    window: Option<NodeId>,
+    /// Set once the held commit's buffer is ready to be read (its acquire
+    /// point or fences signalled); `None` if it never had to wait.
+    ready: Option<Arc<AtomicBool>>,
+    /// Its update finished, but a commit of the same window (its own, or a
+    /// synced decoration's) still waits for its buffer: released together
+    /// with it, so both appear in the same frame.
+    deferred: bool,
+}
+
+impl Hold {
+    fn is_ready(&self) -> bool {
+        self.ready
+            .as_ref()
+            .is_none_or(|r| r.load(Ordering::Acquire))
+    }
 }
 
 #[derive(Debug)]
@@ -628,6 +652,8 @@ impl Limen {
         barrier: Barrier,
         client: Client,
         timeout: Option<Duration>,
+        surface: &WlSurface,
+        window: Option<NodeId>,
     ) {
         let id = self.wm.next_hold;
         self.wm.next_hold += 1;
@@ -650,6 +676,9 @@ impl Limen {
             client,
             update: None,
             timer,
+            window,
+            ready: super::dmabuf::commit_readiness(surface),
+            deferred: false,
         });
     }
 
@@ -667,6 +696,34 @@ impl Limen {
             data.compositor_state.blocker_cleared(self, &dh);
         }
         self.mark_changed();
+    }
+
+    /// A commit that waited for its buffer became ready: the holds kept
+    /// back for it are released together, for every window none of whose
+    /// deferred holds still waits.
+    pub(crate) fn wm_commit_ready(&mut self) {
+        let windows: Vec<NodeId> = self
+            .wm
+            .holds
+            .iter()
+            .filter(|h| h.deferred)
+            .filter_map(|h| h.window)
+            .collect();
+        for window in windows {
+            let group: Vec<&Hold> = self
+                .wm
+                .holds
+                .iter()
+                .filter(|h| h.deferred && h.window == Some(window))
+                .collect();
+            if group.is_empty() || !group.iter().all(|h| h.is_ready()) {
+                continue;
+            }
+            let ids: Vec<u64> = group.iter().map(|h| h.id).collect();
+            for id in ids {
+                self.release_hold(id);
+            }
+        }
     }
 
     /// Called before a toplevel commit is applied: a commit with a new
@@ -692,7 +749,14 @@ impl Limen {
         let barrier = Barrier::new(false);
         add_blocker(surface, barrier.clone());
         let timeout = self.wm.timeouts.buffer;
-        self.add_hold(HoldKind::Buffer, barrier, client, Some(timeout));
+        self.add_hold(
+            HoldKind::Buffer,
+            barrier,
+            client,
+            Some(timeout),
+            surface,
+            Some(id),
+        );
     }
 
     /// Called before a decoration or shell surface commit is applied: the
@@ -715,7 +779,8 @@ impl Limen {
         };
         let barrier = Barrier::new(false);
         add_blocker(surface, barrier.clone());
-        self.add_hold(HoldKind::Sync, barrier, client, None);
+        let window = self.scene.decoration_for_surface(surface).map(|(w, _)| w);
+        self.add_hold(HoldKind::Sync, barrier, client, None, surface, window);
         if let Some(hold) = self.wm.holds.last_mut() {
             hold.update = Some(update);
         }
@@ -1005,16 +1070,32 @@ impl Limen {
         for window in windows {
             self.release_configure(window);
         }
-        // Held buffers and synced commits appear in the same frame.
-        let holds: Vec<u64> = self
+        // Held buffers and synced commits appear in the same frame. A
+        // window whose new buffer or synced decoration still waits for its
+        // buffer to be ready keeps all of them held until it is (bounded by
+        // the buffer hold's timeout): released by `wm_commit_ready`.
+        let due: Vec<(u64, Option<NodeId>)> = self
             .wm
             .holds
             .iter()
-            .filter(|h| h.update.is_some_and(|u| u <= update))
-            .map(|h| h.id)
+            .filter(|h| h.update.is_some_and(|u| u <= update) && !h.deferred)
+            .map(|h| (h.id, h.window))
             .collect();
-        for id in holds {
-            self.release_hold(id);
+        let waiting: Vec<NodeId> = due
+            .iter()
+            .filter_map(|(id, window)| {
+                let hold = self.wm.holds.iter().find(|h| h.id == *id)?;
+                (!hold.is_ready()).then_some(*window)?
+            })
+            .collect();
+        for (id, window) in due {
+            if window.is_some_and(|w| waiting.contains(&w)) {
+                if let Some(hold) = self.wm.holds.iter_mut().find(|h| h.id == id) {
+                    hold.deferred = true;
+                }
+            } else {
+                self.release_hold(id);
+            }
         }
         if self
             .input
