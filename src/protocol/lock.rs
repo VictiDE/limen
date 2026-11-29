@@ -470,6 +470,8 @@ impl Limen {
             let time = self.input.time_ms();
             pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), time);
         }
+        // Touches held from before the lock end.
+        self.cancel_touches();
         self.lock_guard_keyboard();
         self.refresh_keyboard_focus();
         self.update_pointer_focus();
