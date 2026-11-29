@@ -5,7 +5,8 @@
 //! [`is_restricted`] is the one predicate for privileged globals: a global
 //! that a sandboxed client must not see filters on it (`GlobalDispatch::can_view`,
 //! or the filter closure smithay's constructors take). Restricted from them
-//! today: data control (`zwlr_data_control_manager_v1`,
+//! today: the session lock manager (`protocol::lock::may_lock`),
+//! layer-shell (covering everything, exclusive keyboard), data control (`zwlr_data_control_manager_v1`,
 //! `ext_data_control_manager_v1`: reading every clipboard), the input method
 //! and virtual keyboard (reading and typing into every window), and the
 //! security-context manager itself (no nesting), and screen capture
@@ -15,7 +16,6 @@
 
 use std::sync::Arc;
 
-use calloop::{EventSource, Poll, PostAction, Readiness, Token, TokenFactory};
 use smithay::{
     reexports::{
         wayland_protocols::wp::security_context::v1::server::{
@@ -61,20 +61,33 @@ impl SecurityContextHandler for Limen {
             app_id = context.app_id.as_deref().unwrap_or("?"),
             "security context created"
         );
+        if self.limits.security_contexts.get() >= crate::protocol::limits::SECURITY_CONTEXTS {
+            // Dropping the source closes its descriptors: the sandbox's
+            // clients get no connection (descriptors are limen's to
+            // keep).
+            tracing::warn!("too many security contexts: this one is not listened on");
+            return;
+        }
+        // smithay's listener returns accept errors to the event loop, which
+        // would end limen: wrapped, an error pauses it instead.
+        let (source, paused) =
+            crate::protocol::limits::Resilient::new(source, "a security context")
+                .0
+                .counted(&self.limits.security_contexts)
+                .with_paused();
         let inserted = self
             .loop_handle
-            .insert_source(Tolerant(source), move |stream, _, state| {
+            .insert_source(source, move |stream, _, state| {
                 let data = ClientState {
                     security_context: Some(context.clone()),
                     gone: Some(Arc::clone(&state.clients.selection.client_gone)),
                     ..ClientState::default()
                 };
-                if let Err(err) = state.display_handle.insert_client(stream, Arc::new(data)) {
-                    tracing::warn!("cannot add a sandboxed client: {err}");
-                }
+                state.admit_client(stream, data);
             });
-        if let Err(err) = inserted {
-            tracing::warn!("cannot listen for a security context: {err}");
+        match inserted {
+            Ok(token) => self.watch_paused(token, paused),
+            Err(err) => tracing::warn!("cannot listen for a security context: {err}"),
         }
     }
 }
@@ -117,61 +130,6 @@ impl Dispatch<WpSecurityContextManagerV1, ()> for Limen {
         <SecurityContextState as Dispatch<WpSecurityContextManagerV1, (), Self>>::request(
             state, client, resource, request, data, dh, data_init,
         );
-    }
-}
-
-/// An event source whose error is logged and removes it, instead of ending
-/// the event loop (calloop returns a source's error from `dispatch`). For
-/// sources a client controls: a security context's listener can still fail
-/// to accept (`EMFILE`) after its fd was checked.
-struct Tolerant<S>(S);
-
-impl<S> EventSource for Tolerant<S>
-where
-    S: EventSource,
-    S::Error: std::fmt::Display,
-{
-    type Event = S::Event;
-    type Metadata = S::Metadata;
-    type Ret = S::Ret;
-    type Error = std::convert::Infallible;
-
-    fn process_events<F>(
-        &mut self,
-        readiness: Readiness,
-        token: Token,
-        callback: F,
-    ) -> Result<PostAction, Self::Error>
-    where
-        F: FnMut(Self::Event, &mut Self::Metadata) -> Self::Ret,
-    {
-        Ok(self
-            .0
-            .process_events(readiness, token, callback)
-            .unwrap_or_else(|err| {
-                tracing::warn!("a security context's listener failed: {err}; it is closed");
-                PostAction::Remove
-            }))
-    }
-
-    fn register(
-        &mut self,
-        poll: &mut Poll,
-        token_factory: &mut TokenFactory,
-    ) -> calloop::Result<()> {
-        self.0.register(poll, token_factory)
-    }
-
-    fn reregister(
-        &mut self,
-        poll: &mut Poll,
-        token_factory: &mut TokenFactory,
-    ) -> calloop::Result<()> {
-        self.0.reregister(poll, token_factory)
-    }
-
-    fn unregister(&mut self, poll: &mut Poll) -> calloop::Result<()> {
-        self.0.unregister(poll)
     }
 }
 

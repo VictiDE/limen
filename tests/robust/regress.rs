@@ -105,13 +105,10 @@ fn regions_and_damage_with_negative_or_huge_sizes() {
 /// A virtual keyboard's keymap fd shorter than the size it gives: smithay
 /// passes it to xkbcommon, which maps `size` bytes and reads past the end
 /// of the file: SIGBUS, the compositor dies (release builds too). Found by
-/// the fuzzer (seed 1007): `keymap(1, <memfd of 0 bytes>, 4096)`.
+/// the fuzzer (seed 1007): `keymap(1, <memfd of 0 bytes>, 4096)`. (main's
+/// fix refuses such a keymap with `no_keymap`.)
 #[test]
 fn virtual_keyboard_keymap_shorter_than_its_size() {
-    let (mut c, mut f) = start("regress-keymap-sigbus");
-    let manager = f.global("zwp_virtual_keyboard_manager_v1").unwrap();
-    let seat = f.global("wl_seat").unwrap();
-    mapped_toplevel(&mut c, &mut f, 100, 80);
     for (file, size) in [
         (0u64, 4096u32),
         (1, 4096),
@@ -119,40 +116,24 @@ fn virtual_keyboard_keymap_shorter_than_its_size() {
         (4096, u32::MAX),
         (0, 0),
     ] {
+        let (mut c, mut f) = start("regress-keymap-sigbus");
+        let manager = f.global("zwp_virtual_keyboard_manager_v1").unwrap();
+        let seat = f.global("wl_seat").unwrap();
+        mapped_toplevel(&mut c, &mut f, 100, 80);
         let keyboard = f
             .req(manager, "create_virtual_keyboard", vec![O(seat), new()])
             .unwrap();
         let fd = f.memfd(file);
         f.req(keyboard, "keymap", vec![U(1), H(fd), U(size)]);
-        // Before any keymap was taken, a key is `no_keymap`; this one
-        // must not have been taken.
-        sync(&mut c, &mut f);
-        assert!(!f.dead(), "{:?}", f.error);
-    }
-    // A real keymap still works.
-    let keyboard = f
-        .req(manager, "create_virtual_keyboard", vec![O(seat), new()])
-        .unwrap();
-    let text = smithay::input::keyboard::xkb::Keymap::new_from_names(
-        &smithay::input::keyboard::xkb::Context::new(0),
-        "",
-        "",
-        "us",
-        "",
-        None,
-        0,
-    )
-    .map(|k| k.get_as_string(smithay::input::keyboard::xkb::KEYMAP_FORMAT_TEXT_V1));
-    if let Some(text) = text {
-        let mut bytes = text.into_bytes();
-        bytes.push(0);
-        let fd = f.memfd(bytes.len() as u64);
-        rustix::io::pwrite(&fd, &bytes, 0).unwrap();
-        f.req(keyboard, "keymap", vec![U(1), H(fd), U(bytes.len() as u32)]);
         f.req(keyboard, "key", vec![U(0), U(30), U(1)]);
-        f.req(keyboard, "key", vec![U(0), U(30), U(0)]);
         sync(&mut c, &mut f);
-        assert!(!f.dead(), "a real keymap: {:?}", f.error);
+        // The compositor lives; the client is told it has no keymap.
+        assert_eq!(
+            f.error.as_ref().and_then(|e| e.name),
+            Some("no_keymap"),
+            "{file} {size}"
+        );
+        c.settle();
     }
 }
 

@@ -63,43 +63,50 @@ fn surfaces_destroyed_count_no_more() {
     assert!(f.error.is_none(), "{:?}", f.error);
 }
 
+/// main's cap (`SHM_OBJECTS_PER_CLIENT`, pools and buffers together):
+/// beyond it the client gets `wl_shm.invalid_fd` on the object that went
+/// over.
 #[test]
 fn shm_pools_and_buffers() {
-    let (mut c, mut f) = start("limits-shm-pools");
-    let shm = f.global("wl_shm").unwrap();
-    let fd = f.memfd(4096);
-    for i in 0..=limits::MAX_SHM_POOLS {
-        let copy = fd.try_clone().unwrap();
-        f.req(shm, "create_pool", vec![N(0), H(copy), I(4096)]);
-        flush_some(&mut c, &mut f, i);
-        if f.dead() {
-            break;
+    let cap = limits::SHM_OBJECTS_PER_CLIENT as usize;
+    for buffers in [false, true] {
+        let (mut c, mut f) = start("limits-shm");
+        let shm = f.global("wl_shm").unwrap();
+        let fd = f.memfd(4096);
+        let pool = f
+            .req(
+                shm,
+                "create_pool",
+                vec![N(0), H(fd.try_clone().unwrap()), I(4096)],
+            )
+            .unwrap();
+        for i in 0..cap {
+            if buffers {
+                f.req(
+                    pool,
+                    "create_buffer",
+                    vec![N(0), I(0), I(4), I(4), I(16), U(0)],
+                );
+            } else {
+                f.req(
+                    shm,
+                    "create_pool",
+                    vec![N(0), H(fd.try_clone().unwrap()), I(4096)],
+                );
+            }
+            flush_some(&mut c, &mut f, i);
+            if f.dead() {
+                break;
+            }
         }
-    }
-    assert_ended_for_memory(&mut c, &mut f);
-
-    let (mut c, mut f) = start("limits-shm-buffers");
-    let shm = f.global("wl_shm").unwrap();
-    let fd = f.memfd(4096);
-    let pool = f
-        .req(
-            shm,
-            "create_pool",
-            vec![N(0), H(fd.try_clone().unwrap()), I(4096)],
-        )
-        .unwrap();
-    for i in 0..=limits::MAX_SHM_BUFFERS {
-        f.req(
-            pool,
-            "create_buffer",
-            vec![N(0), I(0), I(4), I(4), I(16), U(0)],
+        sync(&mut c, &mut f);
+        let error = f.error.clone().expect("the client is disconnected");
+        assert_eq!(error.code, 2, "{error:?}");
+        assert!(
+            matches!(error.interface.as_str(), "wl_shm" | "wl_shm_pool"),
+            "{error:?}"
         );
-        flush_some(&mut c, &mut f, i);
-        if f.dead() {
-            break;
-        }
     }
-    assert_ended_for_memory(&mut c, &mut f);
 }
 
 #[test]
@@ -160,19 +167,17 @@ fn damage_beyond_the_limit_damages_everything() {
     assert!(f.error.is_none(), "{:?}", f.error);
 }
 
+/// main's icon limits (`shell_ext::ICON_MAX_EDGE`, `ICON_MAX_IMAGES`).
 #[test]
 fn toplevel_icons() {
+    use limen::protocol::shell_ext::{ICON_MAX_EDGE, ICON_MAX_IMAGES};
     let (mut c, mut f) = start("limits-icon");
     let (s, _, toplevel) = mapped_toplevel(&mut c, &mut f, 40, 40);
     let manager = f.global("xdg_toplevel_icon_manager_v1").unwrap();
     let icon = f.req(manager, "create_icon", vec![N(0)]).unwrap();
-    // Too large: ignored.
-    let side = limits::MAX_ICON_SIZE + 1;
-    let big = f.shm_buffer(side, side, 0).unwrap();
-    f.req(icon, "add_buffer", vec![O(big), I(1)]);
     // Many scales: the first ones kept.
     let small = f.shm_buffer(16, 16, 0).unwrap();
-    for scale in 1..=(limits::MAX_ICON_IMAGES as i32 + 10) {
+    for scale in 1..=(ICON_MAX_IMAGES as i32 + 10) {
         f.req(icon, "add_buffer", vec![O(small), I(scale)]);
     }
     f.req(manager, "set_icon", vec![O(toplevel), O(icon)]);
@@ -180,9 +185,18 @@ fn toplevel_icons() {
     sync(&mut c, &mut f);
     assert!(f.error.is_none(), "{:?}", f.error);
     let node = c.state.scene.toplevels().next().unwrap();
-    let icon = limen::protocol::shell_ext::window_icon(node.wl_surface()).expect("an icon");
-    assert_eq!(icon.images.len(), limits::MAX_ICON_IMAGES);
-    assert!(icon.images.iter().all(|i| i.size == 16));
+    let kept = limen::protocol::shell_ext::window_icon(node.wl_surface()).expect("an icon");
+    assert_eq!(kept.images.len(), ICON_MAX_IMAGES);
+    // Too large: the buffer is refused.
+    let icon = f.req(manager, "create_icon", vec![N(0)]).unwrap();
+    let side = ICON_MAX_EDGE + 1;
+    let big = f.shm_buffer(side, side, 0).unwrap();
+    f.req(icon, "add_buffer", vec![O(big), I(1)]);
+    sync(&mut c, &mut f);
+    assert_eq!(
+        f.error.as_ref().and_then(|e| e.name),
+        Some("invalid_buffer")
+    );
 }
 
 #[test]

@@ -30,6 +30,16 @@ use calloop::{
     signals::{Signal, Signals},
 };
 
+/// `run` ended while the session was locked (the binary exits with
+/// [`EXIT_WHILE_LOCKED`]); the session launcher must end the login session
+/// rather than leave the VT to whatever started it.
+#[derive(Debug, thiserror::Error)]
+#[error("stopped while the session was locked")]
+pub struct ExitedWhileLocked;
+
+/// The exit status of a limen that stopped while the session was locked.
+pub const EXIT_WHILE_LOCKED: u8 = 3;
+
 /// What `run` does besides compositing.
 #[derive(Debug, Default, Clone)]
 pub struct RunExtras {
@@ -49,7 +59,11 @@ pub fn run(options: Options, extras: RunExtras) -> anyhow::Result<()> {
     // SIGHUP would otherwise kill limen without its teardown.
     let signals = Signals::new(&[Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP])
         .context("blocking signals")?;
-    raise_fd_limit();
+    // More descriptors before anything opens one;
+    // programs limen starts get the original limit back.
+    if let Some(original) = protocol::limits::raise_fd_limit() {
+        let _ = protocol::limits::ORIGINAL_FD_LIMIT.set(original);
+    }
     let mut state = Limen::new(&event_loop, options)?;
     let _debug = extras
         .debug_socket
@@ -73,6 +87,8 @@ pub fn run(options: Options, extras: RunExtras) -> anyhow::Result<()> {
     // Tell whoever started us where clients connect; one line each, easy to
     // parse. The window manager connects to the second socket.
     println!("WAYLAND_DISPLAY={}", state.socket_name);
+    // Empty with a launcher channel: the window manager is handed in over
+    // it (`protocol::launcher`), and no window-manager socket exists.
     println!("LIMEN_WM_DISPLAY={}", state.wm_socket_name);
     if let Some(satellite) = &state.clients.xwayland {
         println!("DISPLAY=:{}", satellite.display());
@@ -90,30 +106,10 @@ pub fn run(options: Options, extras: RunExtras) -> anyhow::Result<()> {
     if let Some(error) = state.backend.exit_error() {
         anyhow::bail!("{error}");
     }
-    Ok(())
-}
-
-/// Raises the soft limit of open files to the hard one. Clients' shm pools,
-/// dmabufs and security-context listeners are fds limen holds; with the
-/// usual soft limit of 1024 one client could use them all up and leave none
-/// for other clients and the GPU driver. Per-client limits
-/// (`docs/limits.md`) keep each client far below the hard limit.
-fn raise_fd_limit() {
-    let mut limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: plain system calls with a valid pointer to a local.
-    unsafe {
-        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 && limit.rlim_cur < limit.rlim_max
-        {
-            let wanted = libc::rlimit {
-                rlim_cur: limit.rlim_max,
-                rlim_max: limit.rlim_max,
-            };
-            if libc::setrlimit(libc::RLIMIT_NOFILE, &wanted) != 0 {
-                tracing::warn!("cannot raise the limit of open files");
-            }
-        }
+    if state.scene.lock.is_locked() {
+        // The launcher must not leave a logged-in console behind a session
+        // that was locked (docs/lock-security.md): this status says so.
+        return Err(ExitedWhileLocked.into());
     }
+    Ok(())
 }
