@@ -198,6 +198,77 @@ fn the_lock_gets_nothing_of_the_session_and_gives_nothing() {
     );
 }
 
+/// A popup grab when the lock begins: the lock ends the grab (keys go to
+/// the lock, never to the popup), and after the unlock the keyboard is
+/// not grabbed by the gone grab: it is the window's again.
+#[test]
+fn the_lock_ends_a_popup_grab_for_good() {
+    const KEY_A: u32 = 30;
+    let mut c = Compositor::start_fallback("lock-popup-grab");
+    let mut app = TestClient::connect(&mut c);
+    let (seat, _pointer, _keyboard) = app.seat();
+    let window = app.window(&mut c, "session", 0x202020);
+    let _popup = crate::popup::grabbing_popup(&mut app, &mut c, "session", &window.xdg, &seat);
+    assert!(crate::popup::keyboard_state(&c).0, "not grabbed");
+
+    let mut lock = TestClient::connect(&mut c);
+    let (_lock_seat, _lp, _lk) = lock.seat();
+    let output: WlOutput = lock.bind(4);
+    let manager: ExtSessionLockManagerV1 = lock.bind(1);
+    let session_lock = manager.lock(&lock.qh, ());
+    let surface = lock.surface();
+    let role = session_lock.get_lock_surface(&surface, &output, &lock.qh, ());
+    lock.pump_until(&mut c, "the lock surface's configure", |s, _| {
+        s.values.contains_key("lock-configure")
+    });
+    let configure = lock.state.values["lock-configure"].clone();
+    let mut parts = configure.split(' ').map(|v| v.parse::<i32>().unwrap());
+    let (serial, w, h) = (
+        parts.next().unwrap(),
+        parts.next().unwrap(),
+        parts.next().unwrap(),
+    );
+    role.ack_configure(serial as u32);
+    let blue = lock.solid(w, h, 0x0000ff);
+    surface.attach(Some(&blue), 0, 0);
+    surface.commit();
+    lock.pump_until(&mut c, "locked", |s, _| s.has("session-locked"));
+    c.settle();
+    let (grabbed, popup, consistent, _) = crate::popup::keyboard_state(&c);
+    assert_eq!(
+        (grabbed, popup, consistent),
+        (false, false, true),
+        "while locked"
+    );
+    let app_keys = app.state.with_prefix(&format!("key {KEY_A} ")).len();
+    c.state.tap(KEY_A);
+    app.roundtrip(&mut c).unwrap();
+    lock.roundtrip(&mut c).unwrap();
+    assert_eq!(
+        app.state.with_prefix(&format!("key {KEY_A} ")).len(),
+        app_keys
+    );
+    assert_eq!(lock.state.with_prefix(&format!("key {KEY_A} ")).len(), 2);
+
+    session_lock.unlock_and_destroy();
+    lock.roundtrip(&mut c).unwrap();
+    c.settle();
+    app.roundtrip(&mut c).unwrap();
+    assert_eq!(
+        crate::popup::keyboard_state(&c),
+        (false, false, true, vec!["session".to_string()]),
+        "after the unlock"
+    );
+    let app_keys = app.state.with_prefix(&format!("key {KEY_A} ")).len();
+    c.state.tap(KEY_A);
+    app.roundtrip(&mut c).unwrap();
+    assert_eq!(
+        app.state.with_prefix(&format!("key {KEY_A} ")).len(),
+        app_keys + 2,
+        "the window lost a key after the unlock"
+    );
+}
+
 impl Dispatch<ExtSessionLockV1, ()> for ClientState {
     fn event(
         state: &mut Self,

@@ -706,6 +706,11 @@ impl Limen {
         self.popups.cleanup();
         self.lock_after_dispatch();
         self.exclusive_guard_keyboard();
+        self.popup_grab_check();
+        debug_assert!(
+            self.popup_grab_consistent(),
+            "the keyboard is grabbed by a popup grab whose popups are gone"
+        );
         self.after_dispatch_clients();
         self.wm_maybe_start_update();
         self.release_retired_buffers();

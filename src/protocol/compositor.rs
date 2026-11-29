@@ -176,6 +176,9 @@ impl Limen {
             node.props.retarget_size(content, now);
         }
         if mapped_changed {
+            if !has_buffer {
+                self.popups_parent_unmapped(root);
+            }
             // A focused window gets the keyboard once it maps.
             self.refresh_keyboard_focus();
         }
