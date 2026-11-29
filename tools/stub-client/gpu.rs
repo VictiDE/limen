@@ -22,6 +22,7 @@ use std::{
     os::fd::{FromRawFd, OwnedFd},
     os::unix::fs::FileExt,
     sync::Arc,
+    time::Duration,
 };
 
 use ash::vk;
@@ -93,10 +94,14 @@ pub fn read_format_table(fd: &OwnedFd, size: u32) -> Result<Vec<(u32, u64)>, Str
 }
 
 impl GpuAllocator {
-    /// Opens the high-performance GPU. Fails on a device that cannot export
+    /// Opens the high-performance GPU, waiting up to `patience` for video
+    /// memory other processes hold. Fails on a device that cannot export
     /// dmabufs.
-    pub fn new() -> Result<Self, String> {
-        let gpu = GpuDevice::new_headless_bounded(false).map_err(|e| format!("{e:#}"))?;
+    pub fn new(patience: Duration) -> Result<Self, String> {
+        let gpu =
+            crate::vram::retry_while_out_of_memory("the client's GPU device", patience, || {
+                GpuDevice::new_headless_bounded(false)
+            })?;
         Self::with_gpu(Arc::new(gpu))
     }
 
