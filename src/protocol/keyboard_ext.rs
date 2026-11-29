@@ -25,14 +25,19 @@
 //! into it; keys and modifiers of virtual keyboards are dropped; shortcut
 //! inhibitors are inactive (no binding triggers while locked anyway).
 //! Shortcut inhibitors are active only while their surface has keyboard
-//! focus.
+//! focus, and never for a sandboxed client.
 
 use smithay::{
-    delegate_input_method_manager, delegate_keyboard_shortcuts_inhibit,
-    delegate_text_input_manager,
+    delegate_keyboard_shortcuts_inhibit, delegate_text_input_manager,
     desktop::{PopupKind, PopupManager},
     input::Seat,
     reexports::{
+        wayland_protocols_misc::zwp_input_method_v2::server::{
+            zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2,
+            zwp_input_method_manager_v2::ZwpInputMethodManagerV2,
+            zwp_input_method_v2::{self, ZwpInputMethodV2},
+            zwp_input_popup_surface_v2::ZwpInputPopupSurfaceV2,
+        },
         wayland_protocols_misc::zwp_virtual_keyboard_v1::server::{
             zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1,
             zwp_virtual_keyboard_v1::{self, ZwpVirtualKeyboardV1},
@@ -43,7 +48,11 @@ use smithay::{
     },
     utils::{Logical, Rectangle},
     wayland::{
-        input_method::{InputMethodHandler, InputMethodManagerState, PopupSurface},
+        input_method::{
+            InputMethodHandler, InputMethodKeyboardUserData, InputMethodManagerGlobalData,
+            InputMethodManagerState, InputMethodPopupSurfaceUserData, InputMethodUserData,
+            PopupSurface,
+        },
         keyboard_shortcuts_inhibit::{
             KeyboardShortcutsInhibitHandler, KeyboardShortcutsInhibitState,
             KeyboardShortcutsInhibitor, KeyboardShortcutsInhibitorSeat,
@@ -99,7 +108,12 @@ impl Limen {
             text_input.leave();
             text_input.set_focus(None);
         }
-        let wanted = focused.filter(|_| !locked).cloned();
+        // Never for a sandboxed client: it could
+        // take every binding of the window manager away.
+        let wanted = focused
+            .filter(|_| !locked)
+            .filter(|s| !surface_is_restricted(s))
+            .cloned();
         let previous = self.clients.keyboard.inhibiting.take();
         if previous != wanted
             && let Some(old) = previous
@@ -125,6 +139,46 @@ impl Limen {
                 .is_some_and(|inhibitor| inhibitor.is_active())
         })
     }
+}
+
+/// The largest virtual-keyboard keymap limen takes.
+const MAX_KEYMAP: u32 = 1 << 20;
+
+/// A sealed memfd with the first `size` bytes of the client's keymap file.
+fn copy_keymap(fd: &std::os::fd::OwnedFd, size: u32) -> Result<std::os::fd::OwnedFd, &'static str> {
+    use rustix::fs::{MemfdFlags, SealFlags};
+    if size == 0 || size > MAX_KEYMAP {
+        return Err("the keymap is empty or larger than 1 MiB");
+    }
+    let mut bytes = vec![0u8; size as usize];
+    let mut read = 0;
+    while read < bytes.len() {
+        match rustix::io::pread(fd, &mut bytes[read..], read as u64) {
+            Ok(0) => return Err("the keymap is larger than its file"),
+            Ok(n) => read += n,
+            Err(rustix::io::Errno::INTR) => {}
+            Err(_) => return Err("the keymap cannot be read"),
+        }
+    }
+    let copy = (|| -> std::io::Result<std::os::fd::OwnedFd> {
+        let fd = rustix::fs::memfd_create(
+            "limen-keymap",
+            MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+        )?;
+        let mut file = std::fs::File::from(fd);
+        std::io::Write::write_all(&mut file, &bytes)?;
+        rustix::fs::fcntl_add_seals(
+            &file,
+            SealFlags::SHRINK | SealFlags::GROW | SealFlags::WRITE | SealFlags::SEAL,
+        )?;
+        Ok(file.into())
+    })();
+    copy.map_err(|_| "the keymap cannot be copied")
+}
+
+/// Whether `surface` belongs to a sandboxed client.
+fn surface_is_restricted(surface: &WlSurface) -> bool {
+    smithay::reexports::wayland_server::Resource::client(surface).is_none_or(|c| is_restricted(&c))
 }
 
 impl InputMethodHandler for Limen {
@@ -165,6 +219,7 @@ impl KeyboardShortcutsInhibitHandler for Limen {
     fn new_inhibitor(&mut self, inhibitor: KeyboardShortcutsInhibitor) {
         // Active while its surface has keyboard focus (and not locked).
         if !self.scene.lock.is_locked()
+            && !surface_is_restricted(inhibitor.wl_surface())
             && self.input.keyboard_focus.as_ref() == Some(inhibitor.wl_surface())
         {
             inhibitor.activate();
@@ -174,7 +229,62 @@ impl KeyboardShortcutsInhibitHandler for Limen {
 }
 
 delegate_text_input_manager!(Limen);
-delegate_input_method_manager!(Limen);
+// The input method: smithay's, except that its keyboard grab is never
+// granted while the session is locked (smithay installs
+// it unconditionally, and it gets every key whether or not a text input is
+// active). The grab object is made, so the input method's requests stay
+// valid; it just never hears a key until the next grab after the unlock.
+smithay::reexports::wayland_server::delegate_global_dispatch!(Limen: [
+    ZwpInputMethodManagerV2: InputMethodManagerGlobalData
+] => InputMethodManagerState);
+smithay::reexports::wayland_server::delegate_dispatch!(Limen: [
+    ZwpInputMethodManagerV2: ()
+] => InputMethodManagerState);
+smithay::reexports::wayland_server::delegate_dispatch!(Limen: [
+    ZwpInputMethodKeyboardGrabV2: InputMethodKeyboardUserData<Limen>
+] => InputMethodManagerState);
+smithay::reexports::wayland_server::delegate_dispatch!(Limen: [
+    ZwpInputPopupSurfaceV2: InputMethodPopupSurfaceUserData
+] => InputMethodManagerState);
+
+impl Dispatch<ZwpInputMethodV2, InputMethodUserData<Limen>> for Limen {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        resource: &ZwpInputMethodV2,
+        request: zwp_input_method_v2::Request,
+        data: &InputMethodUserData<Limen>,
+        dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let grab = matches!(request, zwp_input_method_v2::Request::GrabKeyboard { .. });
+        <InputMethodManagerState as Dispatch<
+            ZwpInputMethodV2,
+            InputMethodUserData<Limen>,
+            Limen,
+        >>::request(state, client, resource, request, data, dh, data_init);
+        if grab
+            && state.scene.lock.is_locked()
+            && let Some(keyboard) = state.seat.get_keyboard()
+        {
+            tracing::warn!("an input method's keyboard grab while locked: not granted");
+            keyboard.unset_grab(state);
+        }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        client: smithay::reexports::wayland_server::backend::ClientId,
+        resource: &ZwpInputMethodV2,
+        data: &InputMethodUserData<Limen>,
+    ) {
+        <InputMethodManagerState as Dispatch<
+            ZwpInputMethodV2,
+            InputMethodUserData<Limen>,
+            Limen,
+        >>::destroyed(state, client, resource, data);
+    }
+}
 // The virtual keyboard: smithay's, except that its keys are dropped while
 // the session is locked (smithay sends them straight to the focused
 // surface, which is then the lock's).
@@ -195,6 +305,26 @@ impl Dispatch<ZwpVirtualKeyboardV1, VirtualKeyboardUserData<Limen>> for Limen {
         dh: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
+        // smithay maps the keymap at the size the client claims: one larger
+        // than the file (or a file the client shrinks meanwhile) faults
+        // limen (SIGBUS), a size of 0 underflows. So
+        // smithay gets a sealed copy limen made, of the size it was told.
+        let request = match request {
+            zwp_virtual_keyboard_v1::Request::Keymap { format, fd, size } => {
+                match copy_keymap(&fd, size) {
+                    Ok(fd) => zwp_virtual_keyboard_v1::Request::Keymap { format, fd, size },
+                    Err(why) => {
+                        smithay::reexports::wayland_server::Resource::post_error(
+                            resource,
+                            zwp_virtual_keyboard_v1::Error::NoKeymap,
+                            why,
+                        );
+                        return;
+                    }
+                }
+            }
+            other => other,
+        };
         if state.scene.lock.is_locked()
             && matches!(
                 request,

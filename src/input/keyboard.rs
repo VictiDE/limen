@@ -253,6 +253,8 @@ thread_local! {
 enum KeyAction {
     Pressed(u64),
     Released(Option<u64>),
+    /// Not forwarded: the keyboard was not as the lock wants it.
+    Dropped,
 }
 
 impl Limen {
@@ -262,6 +264,10 @@ impl Limen {
         if self.lock_holds_key(code, pressed) {
             return;
         }
+        // While locked: no grab, and the focus only on the lock holder's
+        // surface (the invariant `input::focus` checks again per event).
+        self.lock_guard_keyboard();
+        let locked = self.scene.lock.is_locked();
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
         };
@@ -272,9 +278,8 @@ impl Limen {
             KeyState::Released
         };
         let serial = SERIAL_COUNTER.next_serial();
-        if pressed {
-            self.clients.note_press(serial);
-        }
+        // The serial is noted for the client that gets the press, where it
+        // is delivered (`input::focus`).
         let time = self.input.time_ms();
         // No binding triggers while the session is locked; a client that
         // inhibits shortcuts gets every key.
@@ -284,7 +289,10 @@ impl Limen {
             self.wm_enabled_key_bindings()
         };
         let swallowed = self.input.swallowed_keys.get(&code).copied();
-        let action = keyboard.input(self, keycode, state, serial, time, |_, _, handle| {
+        let action = keyboard.input(self, keycode, state, serial, time, |state, _, handle| {
+            if locked && !state.lock_keyboard_clear() {
+                return FilterResult::Intercept(KeyAction::Dropped);
+            }
             if !pressed {
                 return match swallowed {
                     Some(binding) => FilterResult::Intercept(KeyAction::Released(binding)),

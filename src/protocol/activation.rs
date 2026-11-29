@@ -6,11 +6,11 @@
 //! any other request makes the window urgent (`limen_window_v1.urgent`)
 //! until it next gets keyboard focus.
 //!
-//! A token is accepted when it was made with the serial of an input event
-//! of limen's seat that is no older than the last keyboard enter (the
-//! client asking for it had the keyboard, as when a launcher starts an app
-//! or a chat opens a link), and it is used within [`TOKEN_LIFETIME`]. Each
-//! token is good for one request.
+//! A token is accepted when the client that made it has keyboard focus and
+//! made it with the serial of an input event of limen's seat no older than
+//! the last keyboard enter (as when a launcher starts an app or a chat
+//! opens a link), not while the session is locked, and it is used within
+//! [`TOKEN_LIFETIME`]. Each token is good for one request.
 
 use std::time::Duration;
 
@@ -37,14 +37,26 @@ impl XdgActivationHandler for Limen {
     }
 
     fn token_created(&mut self, _token: XdgActivationToken, data: XdgActivationTokenData) -> bool {
-        let accepted = data.serial.as_ref().is_some_and(|(serial, seat)| {
-            Seat::<Limen>::from_resource(seat).as_ref() == Some(&self.seat)
-                && self
-                    .seat
-                    .get_keyboard()
-                    .and_then(|k| k.last_enter())
-                    .is_some_and(|enter| serial.is_no_older_than(&enter))
-        });
+        // The client that makes the token has the keyboard now (the serial
+        // alone could be another client's: serials come from one global
+        // counter), and the session is not locked.
+        let focused_client = self
+            .input
+            .keyboard_focus
+            .as_ref()
+            .and_then(smithay::reexports::wayland_server::Resource::client)
+            .map(|c| c.id());
+        let has_keyboard = data.client_id.is_some() && data.client_id == focused_client;
+        let accepted = !self.scene.lock.is_locked()
+            && has_keyboard
+            && data.serial.as_ref().is_some_and(|(serial, seat)| {
+                Seat::<Limen>::from_resource(seat).as_ref() == Some(&self.seat)
+                    && self
+                        .seat
+                        .get_keyboard()
+                        .and_then(|k| k.last_enter())
+                        .is_some_and(|enter| serial.is_no_older_than(&enter))
+            });
         data.user_data.insert_if_missing(|| Accepted(accepted));
         // Every token is kept: a request with one limen does not accept
         // still makes the window urgent.

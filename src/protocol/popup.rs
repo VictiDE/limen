@@ -18,8 +18,11 @@
 //!   pointer stays with the popup's client, and a press on another client's
 //!   surface (or on nothing) dismisses the whole chain with `popup_done`.
 //!   A grab whose serial is not one of the latest button or key presses
-//!   (`ClientProtocols::press_serials`), or that does not match the seat's
-//!   current grab, dismisses the popup at once, as the protocol asks.
+//!   delivered to the popup's own client (`ClientProtocols::is_press_for`),
+//!   or that does not match the seat's current grab, dismisses the popup
+//!   at once, as the protocol asks. While the session is locked no popup
+//!   grab is granted at all (a grab takes the
+//!   keyboard, and smithay's popup grab ignores later focus changes).
 //! - **Layer surfaces.** `zwlr_layer_surface_v1.get_popup` gives an xdg
 //!   popup a layer surface as parent; it is placed and drawn with the layer.
 
@@ -107,8 +110,21 @@ impl Limen {
         let Some(seat) = Seat::<Limen>::from_resource(&seat) else {
             return;
         };
-        if !self.clients.is_press(serial) {
-            tracing::debug!(?serial, "popup grab without a press: dismissed");
+        if self.scene.lock.is_locked() {
+            tracing::warn!(
+                ?serial,
+                "a popup grab while the session is locked: dismissed"
+            );
+            surface.send_popup_done();
+            return;
+        }
+        let own_press = smithay::reexports::wayland_server::Resource::client(surface.wl_surface())
+            .is_some_and(|client| self.clients.is_press_for(serial, &client.id()));
+        if !own_press {
+            tracing::debug!(
+                ?serial,
+                "popup grab without a press of its client: dismissed"
+            );
             surface.send_popup_done();
             return;
         }
@@ -116,7 +132,7 @@ impl Limen {
         let Ok(root) = find_popup_root_surface(&kind) else {
             return;
         };
-        let mut grab = match self.popups.grab_popup(root, kind, &seat, serial) {
+        let mut grab = match self.popups.grab_popup(root.into(), kind, &seat, serial) {
             Ok(grab) => grab,
             Err(err) => {
                 tracing::debug!("popup grab denied: {err:?}");

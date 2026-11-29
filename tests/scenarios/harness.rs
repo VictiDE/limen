@@ -262,6 +262,9 @@ pub struct Compositor {
     pub event_loop: EventLoop<'static, Limen>,
     runtime_dir: RuntimeDir,
     name: String,
+    /// The session launcher's end of the launcher channel, when started with
+    /// one ([`Self::start_launched`]).
+    launcher: Option<std::os::unix::net::UnixStream>,
     // Dropped last, after the compositor is gone.
     watch: Watch,
 }
@@ -307,8 +310,44 @@ impl Compositor {
             event_loop,
             runtime_dir,
             name: name.to_string(),
+            launcher: None,
             watch,
         }
+    }
+
+    /// Starts a compositor with a launcher channel (`--launcher-fd`), as the
+    /// session launcher runs it: the window manager and the lock program
+    /// are handed in over it ([`Self::launch`]); no window-manager socket.
+    pub fn start_launched(name: &str, configure: impl FnOnce(&mut Options)) -> Self {
+        use std::os::fd::IntoRawFd;
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().expect("a socket pair");
+        let mut c = Self::start_with(name, |o| {
+            o.launcher_fd = Some(theirs.into_raw_fd());
+            configure(o);
+        });
+        c.launcher = Some(ours);
+        c
+    }
+
+    /// A connection handed to the compositor over the launcher channel as
+    /// `role` (`limen::protocol::launcher::ROLE_WM`, `ROLE_LOCK`); the
+    /// client's end.
+    pub fn launch(&mut self, role: u8) -> std::os::unix::net::UnixStream {
+        let (client, compositor) = std::os::unix::net::UnixStream::pair().expect("a socket pair");
+        let channel = self
+            .launcher
+            .as_ref()
+            .expect("started without a launcher channel");
+        limen::protocol::launcher::send_client(channel, role, &compositor)
+            .expect("sending over the launcher channel");
+        drop(compositor);
+        self.dispatch(Duration::ZERO);
+        client
+    }
+
+    /// Whether this compositor has a launcher channel.
+    pub fn launched(&self) -> bool {
+        self.launcher.is_some()
     }
 
     /// Starts `stub-client` with `args`; returns its index for [`Self::client`].
@@ -353,8 +392,12 @@ impl Compositor {
     /// Connects a test window manager to the window-manager socket; returns
     /// its index for [`Self::wm`].
     pub fn connect_wm(&mut self) -> usize {
-        let wm =
-            TestWm::connect(&self.state.wm_socket_path).expect("connecting the window manager");
+        let wm = if self.launched() {
+            let stream = self.launch(limen::protocol::launcher::ROLE_WM);
+            TestWm::from_stream(stream, true).expect("connecting the window manager")
+        } else {
+            TestWm::connect(&self.state.wm_socket_path).expect("connecting the window manager")
+        };
         self.wms.push(Some(wm));
         let index = self.wms.len() - 1;
         self.run_until("the window manager to bind", |c| c.wm(index).is_bound());
