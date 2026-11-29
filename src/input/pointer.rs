@@ -45,7 +45,9 @@ impl Limen {
         let point: Point<f64, Logical> = (self.input.pointer[0], self.input.pointer[1]).into();
         match self.scene.surface_under(point)?.0.owner {
             Owner::Window(id) | Owner::Decoration(id) => Some(id),
-            Owner::Shell(_) | Owner::Layer(_) | Owner::Cursor | Owner::Lock => None,
+            Owner::Shell(_) | Owner::View(_) | Owner::Layer(_) | Owner::Cursor | Owner::Lock => {
+                None
+            }
         }
     }
 
@@ -197,7 +199,7 @@ impl Limen {
                         self.fallback_focus(Some(id));
                     }
                     Owner::Shell(id) => self.wm_shell_interaction(id),
-                    Owner::Layer(_) | Owner::Cursor | Owner::Lock => {}
+                    Owner::View(_) | Owner::Layer(_) | Owner::Cursor | Owner::Lock => {}
                 }
             }
         }

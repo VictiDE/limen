@@ -654,10 +654,13 @@ impl Limen {
 
         // Frame callbacks: visible windows every frame, hidden ones (not
         // mapped or not placed yet, or behind the lock) at most about once
-        // a second, unless a capture shows them (not while locked: a
+        // a second, unless a capture or a view (`limen_view_v1`) shows them (not while locked: a
         // window's capture is black then).
         for node in self.scene.toplevels() {
-            let visible = (node.is_visible() || self.capture.is_captured(node.id)) && !locked;
+            let visible = (node.is_visible()
+                || self.capture.is_captured(node.id)
+                || self.scene.has_visible_view(node.id))
+                && !locked;
             node.window.send_frame(
                 &output,
                 frame_time,

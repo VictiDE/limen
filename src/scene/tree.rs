@@ -26,6 +26,7 @@ use smithay::{
 
 use super::node::{
     ClipValue, Decoration, LayerNode, NodeId, NodeProps, Placement, ShellNode, ToplevelNode,
+    ViewNode,
 };
 use crate::Limen;
 
@@ -37,6 +38,8 @@ pub enum Owner {
     /// A decoration of the window.
     Decoration(NodeId),
     Shell(NodeId),
+    /// A view of a window (`limen_view_v1`, never hit): the view's node.
+    View(NodeId),
     Layer(NodeId),
     /// The pointer's own surface (never hit).
     Cursor,
@@ -175,8 +178,9 @@ pub fn clamp_radii(width: f64, height: f64, radii: [f64; 4]) -> [f64; 4] {
 pub struct Scene {
     windows: Vec<ToplevelNode>,
     shells: Vec<ShellNode>,
+    views: Vec<ViewNode>,
     layers: Vec<LayerNode>,
-    /// Windows and shell surfaces, bottom to top.
+    /// Windows, shell surfaces and views, bottom to top.
     stacking: Vec<NodeId>,
     next_id: u64,
     next_decoration: u64,
@@ -192,6 +196,7 @@ impl Scene {
         Self {
             windows: Vec::new(),
             shells: Vec::new(),
+            views: Vec::new(),
             layers: Vec::new(),
             stacking: Vec::new(),
             next_id: 1,
@@ -230,8 +235,18 @@ impl Scene {
         id
     }
 
+    /// Removes a window and its views (their objects become inert).
     pub fn remove(&mut self, id: NodeId) -> Option<ToplevelNode> {
         let index = self.windows.iter().position(|n| n.id == id)?;
+        let views: Vec<NodeId> = self
+            .views
+            .iter()
+            .filter(|v| v.window == id)
+            .map(|v| v.id)
+            .collect();
+        for view in views {
+            self.remove_view(view);
+        }
         self.stacking.retain(|s| *s != id);
         Some(self.windows.remove(index))
     }
@@ -300,10 +315,56 @@ impl Scene {
             .map(|n| n.id)
     }
 
-    /// The placement properties of a window or shell surface.
+    /// Adds a view of `window` on top of the stack, not shown until it has
+    /// a node.
+    pub fn add_view(&mut self, window: NodeId) -> NodeId {
+        let id = self.take_id();
+        self.views.push(ViewNode {
+            id,
+            window,
+            props: NodeProps::new(),
+            placed: false,
+        });
+        self.stacking.push(id);
+        id
+    }
+
+    pub fn remove_view(&mut self, id: NodeId) {
+        self.views.retain(|v| v.id != id);
+        self.stacking.retain(|s| *s != id);
+    }
+
+    pub fn view(&self, id: NodeId) -> Option<&ViewNode> {
+        self.views.iter().find(|v| v.id == id)
+    }
+
+    pub fn view_mut(&mut self, id: NodeId) -> Option<&mut ViewNode> {
+        self.views.iter_mut().find(|v| v.id == id)
+    }
+
+    /// Whether a view of `window` is drawn now (so the window needs frame
+    /// callbacks even if its own node is hidden).
+    pub fn has_visible_view(&self, window: NodeId) -> bool {
+        !self.lock.is_locked()
+            && self
+                .views
+                .iter()
+                .any(|v| v.window == window && self.view_is_visible(v))
+    }
+
+    fn view_is_visible(&self, view: &ViewNode) -> bool {
+        view.placed
+            && !view.props.hidden
+            && self.node(view.window).is_some_and(|w| w.mapped)
+    }
+
+    /// The placement properties of a window, shell surface or view.
     pub fn props_mut(&mut self, id: NodeId) -> Option<&mut NodeProps> {
         if let Some(window) = self.windows.iter_mut().find(|n| n.id == id) {
             return Some(&mut window.props);
+        }
+        if let Some(view) = self.views.iter_mut().find(|v| v.id == id) {
+            return Some(&mut view.props);
         }
         self.shells
             .iter_mut()
@@ -315,13 +376,22 @@ impl Scene {
         if let Some(window) = self.node(id) {
             return Some(&window.props);
         }
+        if let Some(view) = self.view(id) {
+            return Some(&view.props);
+        }
         self.shell(id).map(|n| &n.props)
     }
 
-    /// The content size of a window or shell surface.
+    /// The content size of a window, shell surface or view (its window's).
     pub fn content_size(&self, id: NodeId) -> Size<i32, Logical> {
         if let Some(window) = self.node(id) {
             return window.committed_size();
+        }
+        if let Some(view) = self.view(id) {
+            return self
+                .node(view.window)
+                .map(|w| w.committed_size())
+                .unwrap_or_default();
         }
         self.shell(id)
             .map(|s| surface_size(&s.surface))
@@ -483,6 +553,9 @@ impl Scene {
         for shell in &mut self.shells {
             moving |= shell.props.advance(now);
         }
+        for view in &mut self.views {
+            moving |= view.props.advance(now);
+        }
         moving
     }
 
@@ -490,6 +563,7 @@ impl Scene {
     pub fn is_moving(&self) -> bool {
         self.windows.iter().any(|w| w.props.is_moving())
             || self.shells.iter().any(|s| s.props.is_moving())
+            || self.views.iter().any(|v| v.props.is_moving())
     }
 
     // Drawing.
@@ -574,6 +648,25 @@ impl Scene {
         }
     }
 
+    /// A view: the window's surface tree, placed by the view's node.
+    fn push_view(&self, out: &mut Vec<SceneSurface>, view: &ViewNode) {
+        let Some(window) = self.node(view.window) else {
+            return;
+        };
+        let content = window.committed_size();
+        let transform = Self::transform(&view.props, content);
+        let clip = Self::clip(&view.props, &transform);
+        let origin = Point::default() - window.window.geometry().loc;
+        push_surface_tree(
+            out,
+            window.wl_surface(),
+            origin,
+            &transform,
+            clip,
+            Owner::View(view.id),
+        );
+    }
+
     fn push_layers(&self, out: &mut Vec<SceneSurface>, layer: Layer) {
         for node in self
             .layers
@@ -613,6 +706,10 @@ impl Scene {
             if let Some(node) = self.node(*id) {
                 if node.is_visible() {
                     self.push_window(&mut out, node);
+                }
+            } else if let Some(view) = self.view(*id) {
+                if self.view_is_visible(view) {
+                    self.push_view(&mut out, view);
                 }
             } else if let Some(shell) = self.shell(*id)
                 && shell.is_visible()
@@ -684,6 +781,11 @@ impl Scene {
                     continue;
                 }
                 (&node.props, node.committed_size())
+            } else if let Some(view) = self.view(*id) {
+                if !self.view_is_visible(view) {
+                    continue;
+                }
+                (&view.props, self.content_size(*id))
             } else if let Some(shell) = self.shell(*id) {
                 if !shell.is_visible() {
                     continue;
@@ -718,7 +820,8 @@ impl Scene {
         point: Point<f64, Logical>,
     ) -> Option<(SceneSurface, Point<f64, Logical>)> {
         let surfaces = self.visible_surfaces();
-        surfaces.into_iter().rev().find_map(|s| {
+        // Views and the cursor never take input.
+        surfaces.into_iter().rev().filter(|s| !matches!(s.owner, Owner::View(_))).find_map(|s| {
             let [x, y, w, h] = s.dst;
             let inside = point.x >= x && point.y >= y && point.x < x + w && point.y < y + h;
             let in_clip = s.clip.is_none_or(|c| {
