@@ -306,8 +306,14 @@ fn high_contrast_draws_opaque_fills() {
 /// light.
 #[test]
 fn fractional_regions_and_region_opacity() {
-    let compositor = glass_scene(
-        "glass-fixed-opacity",
+    check_fractional_regions_and_region_opacity("glass-fixed-opacity", &[]);
+}
+
+/// The scene and the checks of [`fractional_regions_and_region_opacity`],
+/// with `client_args` for the stub client (`--dmabuf`).
+pub(crate) fn check_fractional_regions_and_region_opacity(name: &str, client_args: &[&str]) {
+    let compositor = glass_scene_with_client_args(
+        name,
         SIZE,
         |_| {},
         &[
@@ -322,6 +328,7 @@ fn fractional_regions_and_region_opacity() {
                 ],
             ),
         ],
+        client_args,
     );
     let frame = compositor.frame();
     compositor.save(&frame, "frame");
