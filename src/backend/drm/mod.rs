@@ -121,6 +121,9 @@ pub struct DrmOptions {
 struct Slot {
     image: ScanoutImage,
     fb: Option<Framebuffer>,
+    /// Released to the foreign queue family (KMS) after its last frame;
+    /// acquired back before the next one draws into it.
+    released: std::cell::Cell<bool>,
 }
 
 impl Slot {
@@ -552,7 +555,16 @@ impl DrmBackend {
         if use_fence && let Some(sync) = &mut self.sync {
             sync.stage(&self.queue);
         }
-        let index = self.queue.submit([encoder.finish()]);
+        // The image goes back to KMS in the same submission.
+        let slot_state = &surface.swapchain.buffer(slot);
+        let release = alloc::ownership_barriers(
+            &self.ctx,
+            &self.device,
+            &[slot_state.image.raw],
+            alloc::Ownership::Release,
+        );
+        slot_state.released.set(true);
+        let index = self.queue.submit([encoder.finish(), release]);
         let fence = match (&mut self.sync, use_fence) {
             (Some(sync), true) => match sync.export(&self.queue) {
                 Ok(f) => f,
@@ -869,6 +881,7 @@ impl DrmBackend {
             slots.push(Slot {
                 image,
                 fb: Some(fb),
+                released: std::cell::Cell::new(false),
             });
         }
         Ok(Swapchain::new(slots))
@@ -1114,6 +1127,17 @@ fn frame(state: &mut Limen) {
         let Some(slot) = surface.swapchain.acquire() else {
             return false;
         };
+        let buffer = surface.swapchain.buffer(slot);
+        if buffer.released.replace(false) {
+            // Back from KMS before wgpu draws into it.
+            let acquire = alloc::ownership_barriers(
+                &b.ctx,
+                &b.device,
+                &[buffer.image.raw],
+                alloc::Ownership::Acquire,
+            );
+            b.queue.submit([acquire]);
+        }
         surface.drawing = Some(slot);
         b.machine.begin_frame();
         true

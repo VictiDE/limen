@@ -96,6 +96,12 @@ pub struct VulkanCtx {
     /// The device can import dmabufs (`texture_from_dmabuf_fd`).
     pub dmabuf_import: bool,
     pub drm_nodes: Option<DrmNodes>,
+    /// The queue family wgpu submits to.
+    pub queue_family: u32,
+    /// Where scan-out images go between frames: `VK_QUEUE_FAMILY_FOREIGN_EXT`
+    /// (KMS is no Vulkan queue), or `VK_QUEUE_FAMILY_EXTERNAL` without
+    /// `VK_EXT_queue_family_foreign`.
+    pub foreign_family: u32,
     /// Keeps the Vulkan device alive as long as these handles.
     wgpu_device: wgpu::Device,
 }
@@ -142,6 +148,12 @@ impl VulkanCtx {
                 .features()
                 .contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF),
             drm_nodes: gpu.drm,
+            queue_family: hal.queue_family_index(),
+            foreign_family: if gpu.foreign_queue_family {
+                vk::QUEUE_FAMILY_FOREIGN_EXT
+            } else {
+                vk::QUEUE_FAMILY_EXTERNAL
+            },
             instance,
             device,
             wgpu_device: gpu.device.clone(),

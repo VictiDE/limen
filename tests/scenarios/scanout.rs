@@ -544,3 +544,81 @@ fn exported_image_becomes_a_framebuffer() {
         ),
     }
 }
+
+/// Frames go round a swapchain of three images as in the DRM backend:
+/// acquired from the foreign queue family before a frame, released after
+/// it (with the sync file of the release's submission). Every image read
+/// from a second device after its release holds the frame.
+#[test]
+fn swapchain_frames_with_ownership_transfers() {
+    let mut c = showcase("scanout-ownership");
+    let headless = c.frame();
+    let size = (headless.width, headless.height);
+    let Some(ctx) = vulkan_ctx(&c.state.renderer.gpu, "the ownership test") else {
+        return;
+    };
+    let format = scanout_format(DrmFourcc::Xrgb8888).unwrap();
+    let modifiers = ctx.exportable_modifiers(&format, size);
+    if modifiers.is_empty() {
+        eprintln!("SKIPPED: no exportable XRGB8888 modifier");
+        return;
+    }
+    let images: Vec<ScanoutImage> = (0..3)
+        .map(|_| alloc::allocate_vulkan(&ctx, size, &format, &modifiers).unwrap())
+        .collect();
+    let mut released = [false; 3];
+    let mut exporter = can_export_sync_fd(&ctx).then(|| SyncFdExporter::new(&ctx).unwrap());
+    for frame in 0..7 {
+        let slot = frame % 3;
+        let gpu = &c.state.renderer.gpu;
+        if released[slot] {
+            let acquire = alloc::ownership_barriers(
+                &ctx,
+                &gpu.device,
+                &[images[slot].raw],
+                alloc::Ownership::Acquire,
+            );
+            gpu.queue.submit([acquire]);
+        }
+        draw_into(&mut c, &images[slot]);
+        let gpu = &c.state.renderer.gpu;
+        let release = alloc::ownership_barriers(
+            &ctx,
+            &gpu.device,
+            &[images[slot].raw],
+            alloc::Ownership::Release,
+        );
+        if let Some(e) = &mut exporter {
+            e.stage(&gpu.queue);
+        }
+        gpu.queue.submit([release]);
+        released[slot] = true;
+        if let Some(e) = &mut exporter {
+            let fd = e.export(&gpu.queue).unwrap().expect("a sync file");
+            assert!(wait_sync_file(fd.as_fd(), Duration::from_secs(10)).unwrap());
+        }
+    }
+    let gpu = &c.state.renderer.gpu;
+    gpu.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .unwrap();
+    let reader = create_gpu(adapter()).expect("a second Vulkan device");
+    if !VulkanCtx::new(&reader).is_ok_and(|r| r.dmabuf_import) {
+        eprintln!("SKIPPED the read back: the second device cannot import dmabufs");
+        return;
+    }
+    for (i, image) in images.iter().enumerate() {
+        let texture = alloc::import_dmabuf(
+            &reader.device,
+            &image.dmabuf,
+            format.wgpu,
+            wgpu::TextureUsages::COPY_SRC,
+            wgpu::TextureUses::COPY_SRC,
+        )
+        .unwrap();
+        let read = read_texture(&reader.device, &reader.queue, &texture, false).unwrap();
+        let (d, at) = max_difference(&headless, &read);
+        eprintln!("image {i}: max difference {d} at {at:?}");
+        assert!(d <= 2, "image {i} differs by {d} at {at:?}");
+    }
+}
