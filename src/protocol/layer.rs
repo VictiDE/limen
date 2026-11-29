@@ -18,15 +18,26 @@
 //! popup down.
 
 use smithay::{
-    delegate_layer_shell,
     desktop::LayerSurface,
-    reexports::wayland_server::protocol::{wl_output::WlOutput, wl_surface::WlSurface},
+    reexports::{
+        wayland_protocols_wlr::layer_shell::v1::server::{
+            zwlr_layer_shell_v1::ZwlrLayerShellV1,
+            zwlr_layer_surface_v1::{self, ZwlrLayerSurfaceV1},
+        },
+        wayland_server::{
+            Client, DataInit, Dispatch, DisplayHandle, delegate_dispatch, delegate_global_dispatch,
+            protocol::{wl_output::WlOutput, wl_surface::WlSurface},
+        },
+    },
     utils::{Logical, Rectangle, Size},
     wayland::shell::wlr_layer::{
         Anchor, ExclusiveZone, Layer, LayerSurface as WlrLayerSurface, LayerSurfaceCachedState,
-        Margins, WlrLayerShellHandler, WlrLayerShellState,
+        Margins, WlrLayerShellGlobalData, WlrLayerShellHandler, WlrLayerShellState,
+        WlrLayerSurfaceUserData,
     },
 };
+
+use super::compositor::COORDINATE_LIMIT;
 
 use crate::Limen;
 
@@ -197,19 +208,20 @@ fn exclusive_edge(state: &LayerSurfaceCachedState) -> Option<(Anchor, i32)> {
 
 /// Takes an exclusive zone of `amount` (and the margin on that edge) from
 /// `zone`.
+/// A negative margin takes nothing: the zone never grows beyond the output.
 fn reserve(zone: &mut Rectangle<i32, Logical>, edge: Anchor, amount: i32, margin: &Margins) {
     if edge == Anchor::TOP {
-        let d = amount.saturating_add(margin.top).min(zone.size.h);
+        let d = amount.saturating_add(margin.top).clamp(0, zone.size.h);
         zone.loc.y += d;
         zone.size.h -= d;
     } else if edge == Anchor::BOTTOM {
-        zone.size.h -= amount.saturating_add(margin.bottom).min(zone.size.h);
+        zone.size.h -= amount.saturating_add(margin.bottom).clamp(0, zone.size.h);
     } else if edge == Anchor::LEFT {
-        let d = amount.saturating_add(margin.left).min(zone.size.w);
+        let d = amount.saturating_add(margin.left).clamp(0, zone.size.w);
         zone.loc.x += d;
         zone.size.w -= d;
     } else {
-        zone.size.w -= amount.saturating_add(margin.right).min(zone.size.w);
+        zone.size.w -= amount.saturating_add(margin.right).clamp(0, zone.size.w);
     }
 }
 
@@ -270,7 +282,62 @@ fn place(
     Rectangle::new((x, y).into(), size)
 }
 
-delegate_layer_shell!(Limen);
+/// `set_size` and `set_margin` pass through here before smithay sees them:
+/// smithay casts the size (a `u32`) to `i32` and makes a `Size` of it (a
+/// width from 2^31 on is negative: a debug assertion), and the arrangement
+/// adds margins to positions (`i32::MIN` overflows). Both are clamped to
+/// [`COORDINATE_LIMIT`], far beyond any output.
+impl Dispatch<ZwlrLayerSurfaceV1, WlrLayerSurfaceUserData> for Limen {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        resource: &ZwlrLayerSurfaceV1,
+        request: zwlr_layer_surface_v1::Request,
+        data: &WlrLayerSurfaceUserData,
+        dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        use zwlr_layer_surface_v1::Request;
+        let limit = COORDINATE_LIMIT as u32;
+        let clamp = |v: i32| v.clamp(-COORDINATE_LIMIT, COORDINATE_LIMIT);
+        let request = match request {
+            Request::SetSize { width, height } => Request::SetSize {
+                width: width.min(limit),
+                height: height.min(limit),
+            },
+            Request::SetMargin {
+                top,
+                right,
+                bottom,
+                left,
+            } => Request::SetMargin {
+                top: clamp(top),
+                right: clamp(right),
+                bottom: clamp(bottom),
+                left: clamp(left),
+            },
+            other => other,
+        };
+        <WlrLayerShellState as Dispatch<ZwlrLayerSurfaceV1, WlrLayerSurfaceUserData, Self>>::request(
+            state, client, resource, request, data, dh, data_init,
+        );
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        client: smithay::reexports::wayland_server::backend::ClientId,
+        resource: &ZwlrLayerSurfaceV1,
+        data: &WlrLayerSurfaceUserData,
+    ) {
+        <WlrLayerShellState as Dispatch<ZwlrLayerSurfaceV1, WlrLayerSurfaceUserData, Self>>::destroyed(
+            state, client, resource, data,
+        );
+    }
+}
+
+// smithay's `delegate_layer_shell!`, with the layer surface above.
+delegate_dispatch!(Limen: [ZwlrLayerShellV1: ()] => WlrLayerShellState);
+delegate_global_dispatch!(Limen: [ZwlrLayerShellV1: WlrLayerShellGlobalData] => WlrLayerShellState);
 
 #[cfg(test)]
 mod tests {

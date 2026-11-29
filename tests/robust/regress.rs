@@ -544,3 +544,69 @@ fn popup_grab_with_another_clients_press() {
     assert!(!a.seen.contains_key(&("xdg_popup", "popup_done")));
     assert!(a.error.is_none() && b.error.is_none());
 }
+
+/// Layer surfaces with margins and sizes at the ends of their types:
+/// smithay makes a negative `Size` of a width from 2^31 (a debug
+/// assertion), limen's arrangement added `i32::MIN` margins to positions
+/// (overflow), and a negative margin on the edge of an exclusive zone made
+/// the usable area larger than the output.
+#[test]
+fn layer_surfaces_with_absurd_margins_and_sizes() {
+    let (mut c, mut f) = start("regress-layer-numbers");
+    let cases: [(u32, (u32, u32), [i32; 4], i32); 6] = [
+        (4, (1, 1), [0, 0, 0, i32::MIN], 30),
+        (2 | 1 | 8, (0x8000_0000, 0), [0, 0, 0, 0], 30),
+        (1, (0, 30), [i32::MIN, 0, 0, 0], 30),
+        (1 | 4 | 8, (0, 30), [-100_000, 0, 0, 0], 30),
+        (2, (u32::MAX, u32::MAX), [i32::MAX; 4], i32::MAX),
+        (1 | 2 | 4 | 8, (0, 0), [i32::MIN; 4], -1),
+    ];
+    for (anchor, size, margin, zone) in cases {
+        let shell = f.global("zwlr_layer_shell_v1").unwrap();
+        let s = f.surface().unwrap();
+        let ls = f
+            .req(
+                shell,
+                "get_layer_surface",
+                vec![new(), O(s), O(0), U(2), S(Some(b"x".to_vec()))],
+            )
+            .unwrap();
+        f.req(ls, "set_anchor", vec![U(anchor)]);
+        f.req(ls, "set_size", vec![U(size.0), U(size.1)]);
+        f.req(ls, "set_exclusive_zone", vec![I(zone)]);
+        f.req(
+            ls,
+            "set_margin",
+            vec![I(margin[0]), I(margin[1]), I(margin[2]), I(margin[3])],
+        );
+        f.req(s, "commit", vec![]);
+        sync(&mut c, &mut f);
+        if f.dead() {
+            // A size the protocol forbids (zero without both anchors).
+            assert_eq!(
+                f.error.as_ref().and_then(|e| e.name),
+                Some("invalid_size"),
+                "{anchor} {size:?}: {:?}",
+                f.error
+            );
+            let (c2, f2) = start("regress-layer-numbers");
+            (c, f) = (c2, f2);
+            continue;
+        }
+        if let Some(serial) = f.info(ls).configure {
+            f.req(ls, "ack_configure", vec![U(serial)]);
+            let b = f.shm_buffer(10, 10, 1).unwrap();
+            f.req(s, "attach", vec![O(b), I(0), I(0)]);
+            f.req(s, "commit", vec![]);
+            sync(&mut c, &mut f);
+        }
+        c.settle();
+        let output = c.state.scene.primary_output().cloned().unwrap();
+        let area = limen::output::logical_area(&output);
+        let usable = c.state.scene.usable_area_of(&output);
+        assert!(
+            area.contains_rect(usable),
+            "{anchor} {size:?} {margin:?}: usable area {usable:?} beyond the output {area:?}"
+        );
+    }
+}
