@@ -61,6 +61,8 @@ DRM backend (see docs/drm.md):
                         (default: vulkan, then gbm)
   --drm-no-fence        wait for the GPU before each commit instead of IN_FENCE_FD
   --drm-vrr             variable refresh rate where the monitor supports it
+  --drm-draw-at-once    draw each frame as soon as it is asked for, not as late
+                        before the vblank as the measured frame time allows
   --no-tap              no tap to click on touchpads
   --natural-scroll      natural scrolling
 
@@ -152,6 +154,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
             "--drm-allocator" => options.drm.allocator = Some(value("--drm-allocator")?.parse()?),
             "--drm-no-fence" => options.drm.no_fence = true,
             "--drm-vrr" => options.drm.vrr = true,
+            "--drm-draw-at-once" => options.drm.draw_at_once = true,
             "--no-tap" => {
                 options.drm.input.tap = false;
                 options.drm.input.pin_tap = true;

@@ -136,6 +136,9 @@ pub struct DrmOptions {
     /// Variable refresh on every output whose monitor can do it, whatever
     /// the settings say.
     pub vrr: bool,
+    /// Draw a frame as soon as it is asked for, not as late as the
+    /// measured frame time allows (`--drm-draw-at-once`).
+    pub draw_at_once: bool,
     pub input: InputConfig,
 }
 
@@ -215,6 +218,15 @@ struct DrmOutput {
     fallback: Option<(wgpu::Texture, wgpu::TextureView)>,
     feedback: Option<OutputPresentationFeedback>,
     idle_scheduled: bool,
+    /// How long its frames take (`clock::RenderBudget`), and the timer that
+    /// starts the next one late.
+    budget: clock::RenderBudget,
+    frame_timer: Option<RegistrationToken>,
+    /// The frame being drawn or waiting for its flip: when drawing began
+    /// and the vblank it was drawn for (`CLOCK_MONOTONIC`).
+    drawing: Option<(Duration, Option<Duration>)>,
+    /// When the GPU finished the last submitted frame.
+    gpu_done: Arc<std::sync::Mutex<Option<Duration>>>,
     /// Commits made so far; the flip watchdog checks it still waits for
     /// the same one.
     commits: u64,
@@ -607,6 +619,7 @@ impl DrmBackend {
             surface.mode = mode;
             surface.modeset_options = None;
             o.clock.reset(refresh_mhz(&mode));
+            o.budget.reset();
             o.machine.remodeset();
             o.render_state.reset_damage();
             o.output
@@ -843,16 +856,45 @@ impl DrmBackend {
     /// Inserts an idle callback that draws or powers off output `i`, if
     /// one is due.
     fn wake(&mut self, i: usize) {
+        let draw_at_once = self.options.draw_at_once;
         let o = &mut self.outputs[i];
         if o.idle_scheduled
+            || o.frame_timer.is_some()
             || o.surface.is_none()
             || !o.enabled
             || !(o.machine.should_render() || o.machine.should_power_off())
         {
             return;
         }
-        o.idle_scheduled = true;
         let connector = o.id();
+        // As late as the frame time allows: the slowest recent frame and a
+        // margin before the next vblank (see `clock`).
+        let now = clock::monotonic_now();
+        let start = (!draw_at_once && !o.machine.should_power_off())
+            .then(|| o.budget.budget())
+            .flatten()
+            .and_then(|budget| o.clock.render_deadline(now, budget));
+        if let Some(start) = start {
+            let timer = Timer::from_duration(start.saturating_sub(now));
+            let token = self.handle.insert_source(timer, move |_, _, state| {
+                with_drm(state, |b| {
+                    if let Some(i) = b.index_of(connector) {
+                        b.outputs[i].frame_timer = None;
+                    }
+                });
+                frame(state, connector);
+                TimeoutAction::Drop
+            });
+            match token {
+                Ok(token) => {
+                    self.outputs[i].frame_timer = Some(token);
+                    return;
+                }
+                Err(e) => tracing::warn!("cannot insert the frame timer: {e}"),
+            }
+        }
+        let o = &mut self.outputs[i];
+        o.idle_scheduled = true;
         self.handle.insert_idle(move |state| {
             with_drm(state, |b| {
                 if let Some(i) = b.index_of(connector) {
@@ -984,6 +1026,15 @@ impl DrmBackend {
         if fence.is_none() {
             self.wait_gpu(index);
         }
+        {
+            // When the GPU is done with the frame, for the budget.
+            let done = Arc::clone(&self.outputs[i].gpu_done);
+            *done.lock().unwrap() = None;
+            let _submitting = self.gpu.submission_lock();
+            self.gpu.queue.on_submitted_work_done(move || {
+                *done.lock().unwrap() = Some(clock::monotonic_now());
+            });
+        }
 
         match self.commit_frame(i, slot, fence) {
             Ok(()) => {
@@ -1075,6 +1126,7 @@ impl DrmBackend {
                 Ok(()) => {
                     self.kms.props.apply(&request);
                     self.outputs[i].clock.reset(refresh);
+                    self.outputs[i].budget.reset();
                     return Ok(());
                 }
                 Err(e) if frame.in_fence.is_some() => {
@@ -1093,6 +1145,7 @@ impl DrmBackend {
             kms::commit(&self.card, &request, flags).context("atomic modeset")?;
             self.kms.props.apply(&request);
             self.outputs[i].clock.reset(refresh);
+            self.outputs[i].budget.reset();
             return Ok(());
         }
 
@@ -1190,6 +1243,10 @@ impl DrmBackend {
             vrr: self.options.vrr,
             machine: OutputMachine::new(self.session_active, true),
             clock: FrameClock::new(60_000),
+            budget: clock::RenderBudget::default(),
+            frame_timer: None,
+            drawing: None,
+            gpu_done: Arc::new(std::sync::Mutex::new(None)),
             render_state: OutputRenderState::default(),
             fallback: None,
             feedback: None,
@@ -1302,6 +1359,7 @@ impl DrmBackend {
             "output configured"
         );
         o.clock.reset(refresh_mhz(&surface.mode));
+        o.budget.reset();
         let mode = output_mode(&surface.mode);
         if o.output.current_mode() != Some(mode) {
             o.output.change_current_state(Some(mode), None, None, None);
@@ -1759,6 +1817,19 @@ impl DrmBackend {
                 "frame missed vblanks"
             );
         }
+        // How long the frame took (until the GPU was done; until the flip
+        // if that is not known), and whether it made the vblank it was
+        // drawn for.
+        if let Some((started, aimed)) = o.drawing.take() {
+            let done = o.gpu_done.lock().unwrap().take().unwrap_or(time);
+            o.budget.record(done.saturating_sub(started));
+            let interval = o.clock.interval();
+            match aimed {
+                Some(aimed) if time > aimed + interval / 2 => o.budget.missed(interval),
+                Some(_) => o.budget.made_it(),
+                None => {}
+            }
+        }
         if let Some(mut feedback) = o.feedback.take() {
             use wp_presentation_feedback::Kind;
             feedback.presented::<_, Monotonic>(
@@ -1827,6 +1898,8 @@ impl DrmBackend {
         }
         surface.drawing = Some(slot);
         o.machine.begin_frame();
+        let now = clock::monotonic_now();
+        o.drawing = Some((now, o.clock.next_vblank(now)));
         Some(o.output.clone())
     }
 

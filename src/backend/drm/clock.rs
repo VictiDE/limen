@@ -6,11 +6,15 @@
 //! refresh interval actually seen, how many vblanks a frame missed, and when
 //! the next vblanks are due.
 //!
-//! Scheduling is simple for now: a frame asked for while no flip is
-//! pending is drawn at once and catches the next vblank; one asked for while
-//! a flip is pending is drawn when that flip completes. [`FrameClock::
-//! render_deadline`] is the hook for drawing later, closer to the vblank
-//! (lower latency), once frame times are measured.
+//! Scheduling: a frame is drawn as late as it can be and still make the
+//! next vblank. [`RenderBudget`] measures how long frames of the output take
+//! (from the start of drawing until the GPU is done) and keeps a margin on
+//! top that grows when a frame misses its vblank and shrinks slowly while
+//! frames make it; [`FrameClock::render_deadline`] turns that into the
+//! moment to start. Without measurements yet, or when the budget does not
+//! fit before the next vblank, a frame is drawn at once (and catches the
+//! vblank after, as before); one asked for while a flip is pending is drawn
+//! when that flip completes, or later by the same rule.
 //!
 //! The clock works on plain durations since the `CLOCK_MONOTONIC` epoch so
 //! that tests can feed it made-up timestamps.
@@ -147,6 +151,77 @@ impl FrameClock {
         let next = self.next_vblank(now)?;
         let start = next.checked_sub(budget)?;
         (start > now).then_some(start)
+    }
+}
+
+/// Frames measured for the budget.
+const BUDGET_SAMPLES: usize = 32;
+/// Measured frames before frames are drawn late.
+const BUDGET_MIN_SAMPLES: usize = 8;
+/// The margin's range.
+pub const MIN_MARGIN: Duration = Duration::from_micros(1500);
+const START_MARGIN: Duration = Duration::from_millis(3);
+
+/// How long before the vblank a frame of one output must start: the
+/// slowest of the recent frames plus a margin that adapts to misses.
+#[derive(Debug, Clone)]
+pub struct RenderBudget {
+    samples: std::collections::VecDeque<Duration>,
+    margin: Duration,
+    /// Frames that missed the vblank they were drawn for.
+    pub missed: u64,
+}
+
+impl Default for RenderBudget {
+    fn default() -> Self {
+        Self {
+            samples: std::collections::VecDeque::with_capacity(BUDGET_SAMPLES),
+            margin: START_MARGIN,
+            missed: 0,
+        }
+    }
+}
+
+impl RenderBudget {
+    /// A frame took `took`, from the start of drawing until the GPU was
+    /// done with it.
+    pub fn record(&mut self, took: Duration) {
+        if self.samples.len() == BUDGET_SAMPLES {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(took);
+    }
+
+    /// A frame drawn for a vblank was shown later: more margin, up to half
+    /// the refresh interval.
+    pub fn missed(&mut self, interval: Duration) {
+        self.missed += 1;
+        self.margin = (self.margin * 2).min(interval / 2).max(MIN_MARGIN);
+    }
+
+    /// A frame made its vblank: the margin shrinks a little.
+    pub fn made_it(&mut self) {
+        self.margin = (self.margin * 31 / 32).max(MIN_MARGIN);
+    }
+
+    pub fn margin(&self) -> Duration {
+        self.margin
+    }
+
+    /// How long before the vblank to start drawing; `None` while too few
+    /// frames are measured (draw at once).
+    pub fn budget(&self) -> Option<Duration> {
+        if self.samples.len() < BUDGET_MIN_SAMPLES {
+            return None;
+        }
+        let slowest = self.samples.iter().copied().max()?;
+        Some(slowest + self.margin)
+    }
+
+    /// Forgets the measurements (a new mode, the output off).
+    pub fn reset(&mut self) {
+        self.samples.clear();
+        self.margin = START_MARGIN;
     }
 }
 
@@ -300,5 +375,58 @@ mod tests {
         clock.reset(120_000);
         assert_eq!(clock.last_presented(), None);
         assert_eq!(clock.nominal_interval(), Duration::from_nanos(8_333_333));
+    }
+
+    #[test]
+    fn frames_start_late_by_the_slowest_recent_frame_and_a_margin() {
+        let interval = us(16_667);
+        let mut budget = RenderBudget::default();
+        // Not measured yet: at once.
+        for _ in 0..BUDGET_MIN_SAMPLES - 1 {
+            budget.record(us(2_000));
+            assert_eq!(budget.budget(), None);
+        }
+        budget.record(us(3_000));
+        assert_eq!(budget.budget(), Some(us(3_000) + START_MARGIN));
+        // A frame that missed its vblank doubles the margin, up to half
+        // the interval.
+        budget.missed(interval);
+        assert_eq!(budget.margin(), START_MARGIN * 2);
+        for _ in 0..10 {
+            budget.missed(interval);
+        }
+        assert_eq!(budget.margin(), interval / 2);
+        // Frames that make it bring it down slowly, never below the least.
+        for _ in 0..1000 {
+            budget.made_it();
+        }
+        assert_eq!(budget.margin(), MIN_MARGIN);
+        // The slowest of the recent frames counts; old ones age out.
+        budget.record(us(9_000));
+        assert_eq!(budget.budget(), Some(us(9_000) + MIN_MARGIN));
+        for _ in 0..BUDGET_SAMPLES {
+            budget.record(us(1_000));
+        }
+        assert_eq!(budget.budget(), Some(us(1_000) + MIN_MARGIN));
+        budget.reset();
+        assert_eq!(budget.budget(), None);
+    }
+
+    #[test]
+    fn a_frame_starts_its_budget_before_the_next_vblank() {
+        let mut clock = FrameClock::new(60_000);
+        let mut t = us(1_000_000);
+        for frame in 0..8u32 {
+            clock.presented(t, frame);
+            t += us(16_667);
+        }
+        let last = t - us(16_667);
+        // 2 ms after the last vblank, with a 5 ms budget: start at
+        // vblank - 5 ms.
+        let now = last + us(2_000);
+        let start = clock.render_deadline(now, us(5_000)).unwrap();
+        assert_eq!(start, last + us(16_667) - us(5_000));
+        // A budget that no longer fits: draw at once.
+        assert_eq!(clock.render_deadline(last + us(15_000), us(5_000)), None);
     }
 }
