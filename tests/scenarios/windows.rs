@@ -206,7 +206,10 @@ fn a_layer_surface_maps_again_after_unmapping() {
             && c.state.scene.layers().any(|l| l.mapped)
     });
     c.settle();
-    assert_eq!(c.state.scene.usable_area(), Rectangle::new((0, 32).into(), (1280, 688).into()));
+    assert_eq!(
+        c.state.scene.usable_area(),
+        Rectangle::new((0, 32).into(), (1280, 688).into())
+    );
     assert_pixel(&c.frame(), 640, 16, GREEN, 1);
 
     c.run_until("the bar unmapped by its client", |c| {
@@ -223,10 +226,16 @@ fn a_layer_surface_maps_again_after_unmapping() {
         configures == 2 && c.state.scene.layers().any(|l| l.mapped)
     });
     c.settle();
-    assert_eq!(c.state.scene.usable_area(), Rectangle::new((0, 32).into(), (1280, 688).into()));
+    assert_eq!(
+        c.state.scene.usable_area(),
+        Rectangle::new((0, 32).into(), (1280, 688).into())
+    );
     assert_pixel(&c.frame(), 640, 16, GREEN, 1);
     let lines = c.client(client).lines();
-    let unmapped = lines.iter().position(|l| l == "layer-unmapped bar").unwrap();
+    let unmapped = lines
+        .iter()
+        .position(|l| l == "layer-unmapped bar")
+        .unwrap();
     let second = lines
         .iter()
         .rposition(|l| l == "layer-configure bar 1280 32")

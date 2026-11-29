@@ -12,9 +12,7 @@ use std::{
 
 use limen::protocol::launcher::{MAX_READ_FAILURES, REPLY_REFUSED, ROLE_WM};
 
-use crate::harness::{
-    ChildProcess, Compositor, LAVAPIPE_ICD, RuntimeDir, TIMEOUT, software_gpu,
-};
+use crate::harness::{ChildProcess, Compositor, LAVAPIPE_ICD, RuntimeDir, TIMEOUT, software_gpu};
 
 /// Each handed-in client is answered with its role, anything else with
 /// `?`; a launcher that never reads loses nothing.
@@ -52,7 +50,10 @@ fn limen_stops_when_the_launcher_is_gone() {
     assert!(!c.state.launcher_lost());
     c.close_launcher();
     c.dispatch(Duration::from_millis(10));
-    assert!(c.state.launcher_lost(), "limen goes on without its launcher");
+    assert!(
+        c.state.launcher_lost(),
+        "limen goes on without its launcher"
+    );
 }
 
 /// Kiosk mode: the program decides how long limen runs, not the launcher.
@@ -137,18 +138,16 @@ fn the_binary_exits_with_4_when_its_launcher_is_gone() {
     let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
     let raw = theirs.as_raw_fd();
     let mut command = limen_binary();
-    command
-        .env("XDG_RUNTIME_DIR", runtime_dir.path())
-        .args([
-            "--backend",
-            "headless",
-            "--socket",
-            "limen-launcher",
-            "--size",
-            "64x64",
-            "--launcher-fd",
-            "10",
-        ]);
+    command.env("XDG_RUNTIME_DIR", runtime_dir.path()).args([
+        "--backend",
+        "headless",
+        "--socket",
+        "limen-launcher",
+        "--size",
+        "64x64",
+        "--launcher-fd",
+        "10",
+    ]);
     // Only this child gets the channel, as descriptor 10.
     // SAFETY: dup2 is async-signal-safe.
     unsafe {

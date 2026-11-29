@@ -506,5 +506,7 @@ fn a_client_gets_a_limited_number_of_dmabufs() {
     let mut other = DmabufClient::connect(&mut compositor);
     let other_dmabuf = other.dmabuf(&mut compositor);
     let _mine = other.create_immed(&other_dmabuf, &buffer);
-    other.roundtrip(&mut compositor).expect("another client is not limited");
+    other
+        .roundtrip(&mut compositor)
+        .expect("another client is not limited");
 }
