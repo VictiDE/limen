@@ -96,7 +96,24 @@ fn a_window_moving_under_a_spring() {
 #[test]
 fn a_video_like_surface() {
     let mut scene = scenes::video("damage-video", SIZE);
-    checked(&mut scene, 6);
+    let stats = checked(&mut scene, 6);
+    // The surface and the present pass; no background under it.
+    let output = 1280 * 720;
+    assert_eq!(stats.pixels / stats.frames.max(1), 2 * output, "{stats:?}");
+}
+
+/// Under an opaque full-screen surface nothing is drawn: not the
+/// wallpaper, not the window, not the glass bar, and no capture is taken
+/// for the bar.
+#[test]
+fn what_a_full_screen_surface_hides_is_not_drawn() {
+    let mut scene = scenes::video_over("damage-video-over", SIZE, true);
+    let captures = scene.c.state.renderer.material_stats().captures;
+    let stats = checked(&mut scene, 6);
+    assert_eq!(scene.c.state.renderer.material_stats().captures, captures);
+    let output = 1280 * 720;
+    assert_eq!(stats.pixels / stats.frames.max(1), 2 * output, "{stats:?}");
+    assert_eq!(stats.draws / stats.frames.max(1), 2, "{stats:?}");
 }
 
 #[test]
