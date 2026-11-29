@@ -14,11 +14,17 @@ use std::{fmt, str::FromStr};
 use std::time::Duration;
 
 use calloop::LoopHandle;
-use smithay::{output::Output, reexports::wayland_server::backend::GlobalId};
+use smithay::{
+    desktop::utils::OutputPresentationFeedback,
+    output::Output,
+    reexports::wayland_server::backend::GlobalId,
+    utils::{Monotonic, Time},
+    wayland::presentation::Refresh,
+};
 
 use crate::{
     Limen,
-    render::{RenderTarget, frame::OutputRenderState},
+    render::{GpuDevice, RenderTarget, capture::RgbaImage, frame::OutputRenderState},
 };
 
 pub use headless::{HeadlessBackend, HeadlessClock, TestInput};
@@ -123,11 +129,24 @@ impl Backend {
         }
     }
 
-    /// Tells the backend a frame was submitted. Returns the presentation
-    /// sequence number of that frame.
-    pub fn frame_submitted(&mut self) -> u64 {
+    /// Tells the backend a frame was submitted. The backend answers the
+    /// frame's presentation feedback when the frame is shown (headless: at
+    /// once, with `time` and `refresh`).
+    pub fn frame_submitted(
+        &mut self,
+        feedback: OutputPresentationFeedback,
+        time: Time<Monotonic>,
+        refresh: Refresh,
+    ) {
         match self {
-            Self::Headless(b) => b.frame_submitted(),
+            Self::Headless(b) => b.frame_submitted(feedback, time, refresh),
+        }
+    }
+
+    /// Reads the last rendered frame back as RGBA pixels.
+    pub fn read_last_frame(&self, gpu: &GpuDevice) -> anyhow::Result<RgbaImage> {
+        match self {
+            Self::Headless(b) => b.read_last_frame(gpu),
         }
     }
 

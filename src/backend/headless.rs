@@ -17,9 +17,14 @@ use calloop::{
     timer::{TimeoutAction, Timer},
 };
 use smithay::{
+    desktop::utils::OutputPresentationFeedback,
     output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
-    reexports::wayland_server::{DisplayHandle, backend::GlobalId},
-    utils::Transform,
+    reexports::{
+        wayland_protocols::wp::presentation_time::server::wp_presentation_feedback,
+        wayland_server::{DisplayHandle, backend::GlobalId},
+    },
+    utils::{Monotonic, Time, Transform},
+    wayland::presentation::Refresh,
 };
 
 use crate::{
@@ -244,9 +249,20 @@ impl HeadlessBackend {
         )
     }
 
-    pub fn frame_submitted(&mut self) -> u64 {
+    /// The frame is "shown" at once.
+    pub fn frame_submitted(
+        &mut self,
+        mut feedback: OutputPresentationFeedback,
+        time: Time<Monotonic>,
+        refresh: Refresh,
+    ) {
         self.sequence += 1;
-        self.sequence
+        feedback.presented(
+            time,
+            refresh,
+            self.sequence,
+            wp_presentation_feedback::Kind::empty(),
+        );
     }
 
     /// Reads the last rendered frame back from the GPU.

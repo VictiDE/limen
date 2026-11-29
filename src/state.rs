@@ -480,14 +480,8 @@ impl Limen {
                         nodes: self.scene.node_boxes(),
                     });
                 }
-                let sequence = self.backend.frame_submitted();
-                tracing::trace!(sequence, surfaces = surfaces.len(), "frame rendered");
-                feedback.presented(
-                    frame_time,
-                    refresh,
-                    sequence,
-                    wp_presentation_feedback::Kind::empty(),
-                );
+                tracing::trace!(surfaces = surfaces.len(), "frame rendered");
+                self.backend.frame_submitted(feedback, frame_time, refresh);
             }
             FrameOutcome::Unchanged => {
                 self.stats.unchanged += 1;
@@ -535,9 +529,7 @@ impl Limen {
 
     /// Reads the last rendered frame back as RGBA pixels.
     pub fn read_last_frame(&self) -> anyhow::Result<RgbaImage> {
-        match &self.backend {
-            Backend::Headless(backend) => backend.read_last_frame(&self.renderer.gpu),
-        }
+        self.backend.read_last_frame(&self.renderer.gpu)
     }
 
     /// Asks a toplevel to close.
