@@ -363,3 +363,50 @@ fn the_system_keymap_applies_without_a_layout_in_the_file() {
         "limen.toml"
     );
 }
+
+/// While the session is locked the window manager hears nothing of the
+/// touchpad: a gesture its binding held when the lock began sends no
+/// updates and no end while locked; its end (cancelled) comes after the
+/// unlock.
+#[test]
+fn a_held_gesture_goes_silent_while_locked() {
+    let mut c = Compositor::start("gesture-lock");
+    let strip = Rc::new(RefCell::new(Strip::default()));
+    let wm = strip_wm(&mut c, strip.clone());
+    c.spawn_client(&["--window", "red=ff0000", "--window", "blue=0000ff"]);
+    c.wait_for_windows(&["red", "blue"]);
+    let inject = |c: &mut Compositor, g: Gesture| c.state.inject(InputEvent::Gesture(g));
+    let update = Gesture::SwipeUpdate {
+        dx: -10.0,
+        dy: 0.0,
+        dx_unaccel: -10.0,
+        dy_unaccel: 0.0,
+    };
+    inject(&mut c, Gesture::SwipeBegin { fingers: 3 });
+    inject(&mut c, update);
+    c.run_until("the first update", |c| {
+        !c.wm(wm).state.gesture_bindings[0].updates.is_empty()
+    });
+    let before = c.wm(wm).state.gesture_bindings[0].updates.len();
+
+    c.state.scene.lock.lock();
+    inject(&mut c, update);
+    inject(&mut c, Gesture::SwipeEnd { cancelled: false });
+    c.wm(wm).request_update();
+    c.run_for(std::time::Duration::from_millis(300));
+    let binding = &c.wm(wm).state.gesture_bindings[0];
+    assert_eq!(binding.updates.len(), before, "an update while locked");
+    assert!(binding.ends.is_empty(), "an end while locked");
+    // A new gesture while locked takes no binding either.
+    inject(&mut c, Gesture::SwipeBegin { fingers: 3 });
+    inject(&mut c, Gesture::SwipeEnd { cancelled: false });
+    c.run_for(std::time::Duration::from_millis(100));
+    assert_eq!(c.wm(wm).state.gesture_bindings[0].begins.len(), 1);
+
+    c.state.scene.lock.unlock();
+    c.wm(wm).request_update();
+    c.run_until("the cancelled end", |c| {
+        !c.wm(wm).state.gesture_bindings[0].ends.is_empty()
+    });
+    assert_eq!(c.wm(wm).state.gesture_bindings[0].ends[0].0, 1);
+}

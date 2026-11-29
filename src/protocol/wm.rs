@@ -1271,6 +1271,7 @@ impl Limen {
         if !self.wm.socket_waiting.is_empty() {
             self.wm_socket_admit();
         }
+        self.gesture_after_unlock();
         let Some(session) = &self.wm.session else {
             return;
         };
