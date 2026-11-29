@@ -7,7 +7,7 @@ use limen::{Options, RunExtras, state::parse_size};
 const USAGE: &str = "\
 usage: limen [--backend headless|drm|nested] [--socket NAME] [--wm-socket NAME]
              [--size WxH] [--fallback-placement] [--screenshot-on-exit FILE.png]
-             [--debug-socket NAME] [--high-contrast]
+             [--debug-socket NAME] [--high-contrast] [--no-dmabuf] [--no-explicit-sync]
        limen debug NAME REQUEST...
 
   --backend             output backend (default: headless; drm and nested are not implemented yet)
@@ -19,6 +19,8 @@ usage: limen [--backend headless|drm|nested] [--socket NAME] [--wm-socket NAME]
   --fallback-placement  show windows no window manager has placed, in equal columns
   --screenshot-on-exit  save the last frame as PNG when stopped by SIGINT/SIGTERM
   --high-contrast       draw materials (glass) as opaque fills
+  --no-dmabuf           do not offer zwp_linux_dmabuf_v1 (clients fall back to wl_shm)
+  --no-explicit-sync    do not offer wp_linux_drm_syncobj_manager_v1
   --debug-socket        serve the debug socket (state as JSON, screenshots, injected input)
                         under this name in $XDG_RUNTIME_DIR, or at this absolute path
 
@@ -46,6 +48,8 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<(Options, RunExt
                 extras.screenshot_on_exit = Some(PathBuf::from(value("--screenshot-on-exit")?))
             }
             "--high-contrast" => options.high_contrast = true,
+            "--no-dmabuf" => options.dmabuf = false,
+            "--no-explicit-sync" => options.explicit_sync = false,
             "-h" | "--help" => return Err(USAGE.to_string()),
             other => return Err(format!("unknown argument {other:?}\n{USAGE}")),
         }
@@ -128,6 +132,9 @@ mod tests {
         assert_eq!(extras.debug_socket.as_deref(), Some("limen-test-debug"));
         assert!(!options.high_contrast);
         assert!(parse(&["--high-contrast"]).unwrap().0.high_contrast);
+        assert!(options.dmabuf && options.explicit_sync);
+        assert!(!parse(&["--no-dmabuf"]).unwrap().0.dmabuf);
+        assert!(!parse(&["--no-explicit-sync"]).unwrap().0.explicit_sync);
     }
 
     #[test]

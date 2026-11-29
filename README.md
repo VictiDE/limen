@@ -12,12 +12,13 @@ Milestone 1: the window-manager protocol, motion, layer-shell and materials, hea
 
 - Headless backend: one output (default 1280x720, scale 1) rendered into an offscreen texture, frames on demand, the last frame readable as RGBA and as PNG; a manual clock and injected keyboard and pointer events for tests.
 - wgpu (Vulkan) renderer: shm import (`Argb8888`, `Xrgb8888`), compose in linear light into `Rgba16Float` with per-node position, box fitting, scale, opacity and rounded clip, present to 8-bit sRGB, no frame when nothing changed.
+- dmabuf import without copies (`zwp_linux_dmabuf_v1` version 5 with default feedback): the formats and modifiers are what the Vulkan device can import (`ARGB8888`, `XRGB8888`, `ABGR8888`, `XBGR8888`, `ABGR2101010`, `XBGR2101010`); one import per `wl_buffer`; buffers released only after the GPU has read them; explicit sync (`linux-drm-syncobj-v1`). Not offered on a device without a DRM node (lavapipe). See [docs/architecture.md](docs/architecture.md#client-buffers).
 - Protocols through smithay 0.7: `wl_compositor`, `wl_subcompositor`, `wl_shm`, `xdg_wm_base` (toplevels, minimal popups), `xdg-decoration`, `wl_seat`, `wl_output`/`xdg-output`, `wp_presentation`, `zwlr_layer_shell_v1`, frame callbacks.
 - `limen_window_management_v1` for the one window manager, on its own socket: the update sequence, the holds, windows, nodes with springs, timed and direct motion, decorations, shell surfaces, the output, layers, focus, key and pointer bindings, pointer operations. See [docs/architecture.md](docs/architecture.md#window-management).
 - Without a window manager, windows are not shown; `--fallback-placement` puts windows no window manager placed into columns.
 - A debug socket (`--debug-socket NAME`, off by default) for scenario tests and people: the scene as JSON, screenshots, injected keys and pointer. See [Debug socket](#debug-socket).
 - Materials: `limen_materials_v1` and `ext-background-effect-v1`, on any surface: windows and their subsurfaces and popups, decorations, shell surfaces, layer surfaces. Glass is drawn under its surface in the same frame: blur at each region's own Gaussian σ (a half-octave ladder built once per capture), refraction through a rounded bevel, frost, tint, rim light, rounded corners; glass on glass. Glass follows its node: position, box fitting, scale, opacity, clip, show and hide, stacking; region changes are held with the buffer they were committed with. High contrast (`--high-contrast`, or `Limen::set_high_contrast` live) draws opaque fills. See [docs/architecture.md](docs/architecture.md#materials).
-- Not yet: DRM/KMS, the nested backend, libinput, dmabuf, the session lock.
+- Not yet: DRM/KMS, the nested backend, libinput, the session lock.
 
 ## Running
 
@@ -40,7 +41,13 @@ WAYLAND_DISPLAY=limen-0 stub-client --layer bar=00000000 --layer-anchor top,left
     --layer-size 0x40 --layer-exclusive 40 --material 'rect=0,0,1280,40;blur=24;tint=ffffff,0.08'
 ```
 
-`--backend drm` and `--backend nested` exit with "not implemented yet".
+Every buffer from the GPU instead of wl_shm (a dmabuf allocated and filled with Vulkan; on a GPU, not lavapipe):
+
+```
+WAYLAND_DISPLAY=limen-0 stub-client --window red=ff0000 --dmabuf [--dmabuf-format AB24]
+```
+
+`--no-dmabuf` and `--no-explicit-sync` leave the dmabuf and syncobj globals out. `--backend drm` and `--backend nested` exit with "not implemented yet".
 
 ## Debug socket
 
@@ -60,9 +67,11 @@ WAYLAND_DISPLAY=limen-0 stub-client --layer bar=00000000 --layer-anchor top,left
 
 ```
 cargo test                            # software Vulkan (lavapipe)
-LIMEN_TEST_GPU=hardware cargo test    # on the GPU
+LIMEN_TEST_GPU=hardware cargo test    # on the GPU (the dmabuf tests need it)
+LIMEN_TEST_GPU=hardware LIMEN_SCAENA=.../scaena LIMEN_SCENES=.../victi-shell \
+    cargo test --test dmabuf scaena  # a real client: scaena's bar in its own dmabufs
 LIMEN_UPDATE_REFERENCES=1 cargo test  # rewrite tests/references/
 LIMEN_TEST_GPU=hardware cargo test --release --test materials -- --ignored --nocapture bench
 ```
 
-Pictures from the scenario and materials tests are written to `target/scenarios/`; glass showcase pictures (1920x1080) to `target/showcase/`: `glass.png` (every material), `desktop.png` (a glass bar over two windows placed by a window manager, one with a glass frame).
+Pictures from the scenario, materials and dmabuf tests are written to `target/scenarios/`; glass showcase pictures (1920x1080) to `target/showcase/`: `glass.png` (every material), `desktop.png` (a glass bar over two windows placed by a window manager, one with a glass frame).
