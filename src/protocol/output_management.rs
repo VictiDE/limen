@@ -12,7 +12,8 @@
 //!   `disable_head`); omitting one is the `unconfigured_head` protocol
 //!   error, as the protocol says. One made with an old serial is
 //!   `cancelled`. A mode of another head, a custom mode a backend cannot
-//!   set, a scale out of 0.25 to 8, or disabling every head `failed`s.
+//!   set, a scale out of 0.25 to 8, a position further than
+//!   [`MAX_POSITION`] from the origin, or disabling every head `failed`s.
 //! - An applied configuration becomes the outputs' settings from outside
 //!   (`output::management::OutputOverride`): it wins over `limen.toml`
 //!   until the `[[output]]` entries change, and the outputs are laid out
@@ -43,6 +44,9 @@ use smithay::{
 use crate::{Limen, backend::ModeRequest};
 
 const VERSION: u32 = 4;
+
+/// How far from the origin an output may be placed (logical pixels).
+pub const MAX_POSITION: u32 = 1 << 20;
 
 /// What a head says, to send only differences.
 #[derive(Debug, Clone, PartialEq)]
@@ -296,6 +300,13 @@ impl Limen {
                 && !(0.25..=8.0).contains(&scale)
             {
                 return Err(format!("scale {scale} is out of range"));
+            }
+            // The layout adds margins and sizes to positions (`i32`): a
+            // position near the ends of the type overflows.
+            if let Some((x, y)) = change.position
+                && (x.unsigned_abs() > MAX_POSITION || y.unsigned_abs() > MAX_POSITION)
+            {
+                return Err(format!("position {x},{y} is out of range"));
             }
         }
         Ok(changes)
