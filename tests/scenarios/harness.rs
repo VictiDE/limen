@@ -100,6 +100,12 @@ fn shared_device(cell: &OnceLock<Result<Arc<GpuDevice>, String>>, what: &str) ->
     }
 }
 
+/// Whether tests keep limen's real hold timeouts (`LIMEN_TEST_REAL_HOLDS=1`)
+/// instead of the harness's generous 2 s.
+pub fn real_holds() -> bool {
+    std::env::var("LIMEN_TEST_REAL_HOLDS").is_ok_and(|v| v == "1")
+}
+
 pub fn init_logging() {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
@@ -262,6 +268,15 @@ pub struct Compositor {
     pub event_loop: EventLoop<'static, Limen>,
     runtime_dir: RuntimeDir,
     name: String,
+    /// GPU errors are expected (a test that injects them): they are not
+    /// fatal, the test looks at them itself.
+    pub allow_gpu_errors: bool,
+    /// The device and its count of uncaptured errors at the last check:
+    /// only new ones are this compositor's (the device may be shared).
+    uncaptured_seen: (u64, u64),
+    /// The session launcher's end of the launcher channel, when started with
+    /// one ([`Self::start_launched`]).
+    launcher: Option<std::os::unix::net::UnixStream>,
     // Dropped last, after the compositor is gone.
     watch: Watch,
 }
@@ -291,13 +306,43 @@ impl Compositor {
         };
         // Holds end with the window manager's update; generous timeouts keep
         // a busy test host from ending them first. Tests of the timeouts set
-        // their own.
-        options.hold_timeouts.configure = Duration::from_secs(2);
-        options.hold_timeouts.buffer = Duration::from_secs(2);
-        options.hold_timeouts.input = Duration::from_secs(2);
+        // their own. `LIMEN_TEST_REAL_HOLDS=1` keeps the real ones (300 ms),
+        // to run every test at them too.
+        if !real_holds() {
+            options.hold_timeouts.configure = Duration::from_secs(2);
+            options.hold_timeouts.buffer = Duration::from_secs(2);
+            options.hold_timeouts.input = Duration::from_secs(2);
+        }
         configure(&mut options);
         let event_loop = EventLoop::try_new().expect("creating the event loop");
+        // A shared device's errors while the compositor starts are this
+        // test's (its own device counts them for it).
+        let shared = options.gpu.is_some();
+        let scope = options
+            .gpu
+            .as_ref()
+            .map(|gpu| limen::render::errors::Scope::push(&gpu.device));
         let state = Limen::new(&event_loop, options).expect("starting limen");
+        let started = scope.map(|s| s.pop()).unwrap_or_default();
+        assert!(
+            started.is_empty(),
+            "GPU error while the compositor started: {}",
+            started
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ")
+        );
+        // On a shared device, errors counted before are other tests'; on
+        // its own, every one is this compositor's.
+        let uncaptured_seen = (
+            state.renderer.gpu.id,
+            if shared {
+                state.renderer.gpu.uncaptured_errors()
+            } else {
+                0
+            },
+        );
         watch.phase("running the test");
         Self {
             _stopping: watch.phase_on_drop("stopping the compositor"),
@@ -307,8 +352,46 @@ impl Compositor {
             event_loop,
             runtime_dir,
             name: name.to_string(),
+            allow_gpu_errors: false,
+            uncaptured_seen,
+            launcher: None,
             watch,
         }
+    }
+
+    /// Starts a compositor with a launcher channel (`--launcher-fd`), as the
+    /// session launcher runs it: the window manager and the lock program
+    /// are handed in over it ([`Self::launch`]); no window-manager socket.
+    pub fn start_launched(name: &str, configure: impl FnOnce(&mut Options)) -> Self {
+        use std::os::fd::IntoRawFd;
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().expect("a socket pair");
+        let mut c = Self::start_with(name, |o| {
+            o.launcher_fd = Some(theirs.into_raw_fd());
+            configure(o);
+        });
+        c.launcher = Some(ours);
+        c
+    }
+
+    /// A connection handed to the compositor over the launcher channel as
+    /// `role` (`limen::protocol::launcher::ROLE_WM`, `ROLE_LOCK`); the
+    /// client's end.
+    pub fn launch(&mut self, role: u8) -> std::os::unix::net::UnixStream {
+        let (client, compositor) = std::os::unix::net::UnixStream::pair().expect("a socket pair");
+        let channel = self
+            .launcher
+            .as_ref()
+            .expect("started without a launcher channel");
+        limen::protocol::launcher::send_client(channel, role, &compositor)
+            .expect("sending over the launcher channel");
+        drop(compositor);
+        self.dispatch(Duration::ZERO);
+        client
+    }
+
+    /// Whether this compositor has a launcher channel.
+    pub fn launched(&self) -> bool {
+        self.launcher.is_some()
     }
 
     /// Starts `stub-client` with `args`; returns its index for [`Self::client`].
@@ -353,8 +436,12 @@ impl Compositor {
     /// Connects a test window manager to the window-manager socket; returns
     /// its index for [`Self::wm`].
     pub fn connect_wm(&mut self) -> usize {
-        let wm =
-            TestWm::connect(&self.state.wm_socket_path).expect("connecting the window manager");
+        let wm = if self.launched() {
+            let stream = self.launch(limen::protocol::launcher::ROLE_WM);
+            TestWm::from_stream(stream, true).expect("connecting the window manager")
+        } else {
+            TestWm::connect(&self.state.wm_socket_path).expect("connecting the window manager")
+        };
         self.wms.push(Some(wm));
         let index = self.wms.len() - 1;
         self.run_until("the window manager to bind", |c| c.wm(index).is_bound());
@@ -378,8 +465,16 @@ impl Compositor {
     }
 
     /// One turn of the event loop, then the window managers read and answer.
+    ///
+    /// Inside a GPU error scope of this thread: any wgpu validation,
+    /// out-of-memory or internal error the turn causes fails the test with
+    /// its message, and so does one the renderer caught and handled itself
+    /// (a rejected frame, a refused import), unless the test expects them
+    /// ([`Self::allow_gpu_errors`]).
     pub fn dispatch(&mut self, timeout: Duration) {
         self.watch.beat();
+        let device = self.state.renderer.gpu.device.clone();
+        let scope = limen::render::errors::Scope::push(&device);
         self.event_loop
             .dispatch(Some(timeout), &mut self.state)
             .expect("dispatching the event loop");
@@ -393,6 +488,46 @@ impl Compositor {
             .dispatch(Some(Duration::ZERO), &mut self.state)
             .expect("dispatching the event loop");
         self.state.after_dispatch();
+        self.check_gpu_errors(scope.pop());
+    }
+
+    /// Fails the test on GPU errors (see [`Self::dispatch`]).
+    #[track_caller]
+    pub fn check_gpu_errors(&mut self, caught: Vec<wgpu::Error>) {
+        assert!(
+            caught.is_empty(),
+            "GPU error in the compositor: {}",
+            caught
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ")
+        );
+        // Uncaptured errors since the last check: on a device the tests
+        // share, another test's thread may have made one in the meantime,
+        // but one test's error no longer fails every later test.
+        let gpu = &self.state.renderer.gpu;
+        let seen = if self.uncaptured_seen.0 == gpu.id {
+            self.uncaptured_seen.1
+        } else {
+            // A new device (`crate::gpu_loss`): its own count.
+            0
+        };
+        let uncaptured = gpu.uncaptured_errors();
+        self.uncaptured_seen = (gpu.id, uncaptured);
+        assert_eq!(
+            uncaptured - seen,
+            0,
+            "GPU errors outside every error scope (see the log)"
+        );
+        if !self.allow_gpu_errors {
+            let handled = self.state.renderer.gpu_errors.take_new();
+            assert!(
+                handled.is_empty(),
+                "GPU errors the renderer caught: {}",
+                handled.join("; ")
+            );
+        }
     }
 
     /// Advances the manual clock by `by` and waits for the frame at that

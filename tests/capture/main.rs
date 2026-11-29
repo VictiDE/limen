@@ -1092,3 +1092,37 @@ fn each_output_is_a_source() {
     client.pump_until(&mut c, "the session stopped", |s| s.sessions[&id].stopped);
     assert_eq!(c.state.capture_counts().outputs.get("HEADLESS-2"), None);
 }
+
+/// An output's cursor session hears no pointer position
+/// while the session is locked (where the pointer is over the lock, a PIN
+/// pad, is not the capture client's), and again after the unlock.
+#[test]
+fn output_cursor_sessions_hear_nothing_while_locked() {
+    let mut c = start("capture-cursor-locked");
+    two_windows(&mut c);
+    c.state.pointer_to(100.0, 100.0);
+    let mut client = CaptureClient::connect(&mut c);
+    let source = client.output_source(&mut c);
+    let cursor_session = client.cursor_session(&mut c, &source);
+    client.pump_until(&mut c, "the cursor's position", |s| {
+        s.cursors[&cursor_session.id()].position.is_some()
+    });
+    let mut lock = lock_session(&mut c);
+    client.pump_for(&mut c, Duration::from_millis(50));
+    let mark = client.state.cursors[&cursor_session.id()].log.len();
+    for (x, y) in [(20.0, 30.0), (150.0, 120.0), (60.0, 200.0)] {
+        c.state.pointer_to(x, y);
+        client.pump_for(&mut c, Duration::from_millis(30));
+    }
+    let log = client.state.cursors[&cursor_session.id()].log[mark..].to_vec();
+    assert!(
+        log.iter().all(|l| !l.starts_with("position")),
+        "the pointer over the lock was told: {log:?}"
+    );
+    lock.unlock();
+    lock.roundtrip(&mut c).unwrap();
+    c.state.pointer_to(40.0, 30.0);
+    client.pump_until(&mut c, "the position after the unlock", |s| {
+        s.cursors[&cursor_session.id()].position == Some((40, 30))
+    });
+}

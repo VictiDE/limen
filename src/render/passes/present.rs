@@ -277,10 +277,10 @@ impl PresentPass {
         })
     }
 
-    /// Records the pass from `input` (see [`Self::input`]) into `target`:
-    /// all of it, or only inside `only` (rectangles inside the target),
-    /// keeping the rest of what the target holds; with `cursor` laid over
-    /// the frame.
+    /// Records the pass from `input` (see [`Self::input`]) into `target`
+    /// (of `size`): all of it, or only inside `only` (rectangles inside the
+    /// target), keeping the rest of what the target holds; with `cursor`
+    /// laid over the frame.
     #[allow(clippy::too_many_arguments)]
     pub fn encode(
         &mut self,
@@ -291,6 +291,7 @@ impl PresentPass {
         format: wgpu::TextureFormat,
         encoding: OutputEncoding,
         only: Option<&[Rect]>,
+        size: (u32, u32),
         cursor: Option<&PresentCursor>,
     ) {
         if only.is_some_and(|r| r.is_empty()) {
@@ -328,8 +329,9 @@ impl PresentPass {
             None => pass.draw(0..3, 0..1),
             Some(rects) => {
                 for r in rects {
-                    pass.set_scissor_rect(r.x0 as u32, r.y0 as u32, r.width(), r.height());
-                    pass.draw(0..3, 0..1);
+                    if super::set_scissor(&mut pass, r, size) {
+                        pass.draw(0..3, 0..1);
+                    }
                 }
             }
         }

@@ -384,21 +384,47 @@ pub fn build_flip(
 /// Power off (DPMS off): the CRTC goes inactive and its plane is detached;
 /// the mode and the connector's routing stay, so power on is a modeset
 /// with the same mode.
-pub fn build_power_off(table: &PropTable, pipe: Pipe) -> Result<AtomicRequest, MissingProperty> {
+/// `cursor`: the CRTC's cursor plane, detached too while it is attached
+/// (`--drm-cursor-plane`): a CRTC turned off with a plane still on it is
+/// refused by the kernel.
+pub fn build_power_off(
+    table: &PropTable,
+    pipe: Pipe,
+    cursor: Option<ObjectId>,
+) -> Result<AtomicRequest, MissingProperty> {
     let mut request = AtomicRequest::default();
     request.set(table, pipe.crtc, "ACTIVE", 0)?;
     disable_plane(&mut request, table, pipe.plane)?;
+    detach_cursor(&mut request, table, cursor)?;
     Ok(request)
+}
+
+/// Detaches `cursor` if it is attached to anything.
+fn detach_cursor(
+    request: &mut AtomicRequest,
+    table: &PropTable,
+    cursor: Option<ObjectId>,
+) -> Result<(), MissingProperty> {
+    match cursor {
+        Some(plane) if plane_in_use(table, plane) => disable_plane(request, table, plane),
+        _ => Ok(()),
+    }
 }
 
 /// Turns the pipe off completely (its connector went away, or limen exits
 /// driving it no more).
-pub fn build_disable(table: &PropTable, pipe: Pipe) -> Result<AtomicRequest, MissingProperty> {
+/// `cursor` as for [`build_power_off`].
+pub fn build_disable(
+    table: &PropTable,
+    pipe: Pipe,
+    cursor: Option<ObjectId>,
+) -> Result<AtomicRequest, MissingProperty> {
     let mut request = AtomicRequest::default();
     request.set(table, pipe.connector, "CRTC_ID", 0)?;
     request.set(table, pipe.crtc, "ACTIVE", 0)?;
     request.set(table, pipe.crtc, "MODE_ID", 0)?;
     disable_plane(&mut request, table, pipe.plane)?;
+    detach_cursor(&mut request, table, cursor)?;
     Ok(request)
 }
 
@@ -727,14 +753,37 @@ mod tests {
     #[test]
     fn power_off_and_disable() {
         let (t, _) = table();
-        let r = build_power_off(&t, PIPE).unwrap();
+        let r = build_power_off(&t, PIPE, None).unwrap();
         assert_eq!(r.get(CRTC, "ACTIVE"), Some(0));
         assert_eq!(r.get(CRTC, "MODE_ID"), None, "the mode stays");
         assert_eq!(r.get(PRIMARY, "FB_ID"), Some(0));
-        let r = build_disable(&t, PIPE).unwrap();
+        let r = build_disable(&t, PIPE, None).unwrap();
         assert_eq!(r.get(CONN, "CRTC_ID"), Some(0));
         assert_eq!(r.get(CRTC, "MODE_ID"), Some(0));
         assert_eq!(r.get(PRIMARY, "CRTC_ID"), Some(0));
+    }
+
+    #[test]
+    fn turning_a_pipe_off_detaches_its_cursor_plane() {
+        // `--drm-cursor-plane`: the cursor is on the CRTC (as the table has
+        // it). Turning the CRTC off with it still attached is refused by
+        // the kernel.
+        let (mut t, _) = table();
+        for r in [
+            build_power_off(&t, PIPE, Some(CURSOR)).unwrap(),
+            build_disable(&t, PIPE, Some(CURSOR)).unwrap(),
+        ] {
+            assert_eq!(r.get(CURSOR, "FB_ID"), Some(0));
+            assert_eq!(r.get(CURSOR, "CRTC_ID"), Some(0));
+            assert_eq!(r.get(CRTC, "ACTIVE"), Some(0));
+        }
+        // One not attached is left alone.
+        for name in ["FB_ID", "CRTC_ID"] {
+            let id = t.get(CURSOR, name).unwrap().id;
+            t.insert(CURSOR, name, id, 0);
+        }
+        let r = build_power_off(&t, PIPE, Some(CURSOR)).unwrap();
+        assert_eq!(r.get(CURSOR, "FB_ID"), None);
     }
 
     #[test]

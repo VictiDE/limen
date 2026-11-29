@@ -83,23 +83,42 @@ pub struct ClientProtocols {
     pub motion: victi_config::MotionConfig,
     /// The client hooks last heard of a keyboard focus.
     pub focus_seen: bool,
-    /// The serials of the latest presses (buttons and keys), which popup
-    /// grabs and other requests "in response to user input" must name.
-    pub press_serials: std::collections::VecDeque<smithay::utils::Serial>,
+    /// The serials of the latest presses (buttons, keys, touches) and the
+    /// client each was delivered to: popup grabs and other requests "in
+    /// response to user input" must name one of their own client's.
+    pub press_serials: std::collections::VecDeque<(
+        smithay::utils::Serial,
+        smithay::reexports::wayland_server::backend::ClientId,
+    )>,
 }
 
 impl ClientProtocols {
-    /// Records the serial of a button or key press.
-    pub fn note_press(&mut self, serial: smithay::utils::Serial) {
+    /// Records the serial of a button, key or touch press delivered to a
+    /// surface of `client`. Called where the event is sent (keys:
+    /// `input::focus`), so a press no client received (a binding's, one
+    /// typed while nothing has focus) is usable by nobody.
+    pub fn note_press(
+        &mut self,
+        serial: smithay::utils::Serial,
+        client: smithay::reexports::wayland_server::backend::ClientId,
+    ) {
         if self.press_serials.len() >= 16 {
             self.press_serials.pop_front();
         }
-        self.press_serials.push_back(serial);
+        self.press_serials.push_back((serial, client));
     }
 
-    /// Whether `serial` is one of the latest presses.
-    pub fn is_press(&self, serial: smithay::utils::Serial) -> bool {
-        self.press_serials.contains(&serial)
+    /// Whether `serial` is one of the latest presses, and was delivered to
+    /// `client` (a serial seen by another client, or
+    /// guessed from the global counter, is worth nothing).
+    pub fn is_press_for(
+        &self,
+        serial: smithay::utils::Serial,
+        client: &smithay::reexports::wayland_server::backend::ClientId,
+    ) -> bool {
+        self.press_serials
+            .iter()
+            .any(|(s, c)| *s == serial && c == client)
     }
 }
 
@@ -329,9 +348,9 @@ impl Limen {
             .keyboard_focus
             .clone()
             .filter(smithay::reexports::wayland_server::Resource::is_alive);
-        if keyboard.current_focus() != wanted {
+        if keyboard.current_focus().map(|f| f.0) != wanted {
             let serial = smithay::utils::SERIAL_COUNTER.next_serial();
-            keyboard.set_focus(self, wanted, serial);
+            keyboard.set_focus(self, wanted.map(Into::into), serial);
         }
     }
 }

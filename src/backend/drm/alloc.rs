@@ -277,6 +277,18 @@ impl VulkanCtx {
 
     /// Modifiers of `format` that limen can render into and export at
     /// `size`.
+    /// The modifier of the cursor plane's images: LINEAR (what cursor
+    /// planes scan out), if this device can render into and export a LINEAR
+    /// image of `format` and `size`; `None` otherwise, and then there is no
+    /// cursor plane (it was allocated without asking, which
+    /// breaks a valid-usage rule of `vkCreateImage` where the driver cannot,
+    /// as on the RTX 4060).
+    pub fn cursor_modifier(&self, format: &ScanoutFormat, size: (u32, u32)) -> Option<u64> {
+        self.exportable_modifiers(format, size)
+            .contains(&super::formats::MOD_LINEAR)
+            .then_some(super::formats::MOD_LINEAR)
+    }
+
     pub fn exportable_modifiers(&self, format: &ScanoutFormat, size: (u32, u32)) -> Vec<u64> {
         self.modifier_support(format.vk, size)
             .into_iter()

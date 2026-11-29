@@ -417,10 +417,25 @@ impl Backend {
     ///   the window suspended (the host shows the last committed buffer
     ///   when it shows the window again). A window the host hides without
     ///   saying so waits, like DPMS.
+    ///
+    /// On DRM only a page-flip event counts (not the flip watchdog's
+    /// giving up), and a pipe turned off after failed commits shows black
+    /// (`drm::pump::Presentation`).
     pub fn frame_shown(&self, output: &Output, n: u64) -> bool {
         match self {
             Self::Nested(b) => b.frame_shown(output, n),
-            _ => self.frames_presented(output) >= n || !self.output_visible(output),
+            Self::Drm(b) => b.frame_shown(output, n),
+            Self::Headless(_) => self.frames_presented(output) >= n || !self.output_visible(output),
+        }
+    }
+
+    /// The last presentation on `output`'s screen, where the backend knows
+    /// it: its time (`CLOCK_MONOTONIC`) and vblank sequence. What an
+    /// unchanged frame's presentation feedback reports.
+    pub fn last_presented(&self, output: &Output) -> Option<(Duration, u64)> {
+        match self {
+            Self::Drm(b) => b.last_presented(output),
+            Self::Headless(_) | Self::Nested(_) => None,
         }
     }
 
@@ -433,6 +448,26 @@ impl Backend {
             Self::Headless(b) => b.forget_frames(),
             Self::Drm(b) => b.forget_frames(),
             Self::Nested(b) => b.forget_frames(),
+        }
+    }
+
+    /// The GPU device `old` was lost: makes a new one for the backend's
+    /// GPU, and everything of the backend's that lived on the old one
+    /// again on it (images; the next frame of every output paints in full).
+    /// See `crate::gpu_loss`.
+    pub fn recreate_gpu(&mut self, old: &GpuDevice) -> anyhow::Result<std::sync::Arc<GpuDevice>> {
+        match self {
+            Self::Headless(b) => {
+                let software = old.info.device_type == wgpu::DeviceType::Cpu;
+                let gpu = std::sync::Arc::new(GpuDevice::new_headless_bounded(software)?);
+                b.replace_gpu(&gpu);
+                Ok(gpu)
+            }
+            Self::Drm(b) => b.recreate_gpu(),
+            Self::Nested(_) => anyhow::bail!(
+                "the nested backend cannot make a new GPU device yet (its window's \
+                 swapchain would have to be made again on it)"
+            ),
         }
     }
 

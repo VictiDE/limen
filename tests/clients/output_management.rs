@@ -214,7 +214,10 @@ fn tools_read_and_change_the_layout() {
 fn wlr_randr_lists_and_changes_outputs() {
     let program = std::env::var("LIMEN_WLR_RANDR").unwrap_or_else(|_| "wlr-randr".into());
     if Command::new(&program).arg("--help").output().is_err() {
-        eprintln!("skipped: no wlr-randr ({program})");
+        crate::support::skip::program(
+            "wlr_randr_lists_and_changes_outputs",
+            &format!("no wlr-randr ({program})"),
+        );
         return;
     }
     let mut c = Compositor::start_with("wlr-randr", |o| {

@@ -10,6 +10,7 @@
 //! timeout passes), so that the window manager can change focus or bindings
 //! without racing later input.
 
+pub mod focus;
 pub mod gesture;
 pub mod keyboard;
 pub mod pointer;
@@ -232,7 +233,7 @@ impl Limen {
                 self.input.keyboard_focus = surface.clone();
                 if let Some(keyboard) = self.seat.get_keyboard() {
                     let serial = smithay::utils::SERIAL_COUNTER.next_serial();
-                    keyboard.set_focus(self, surface, serial);
+                    keyboard.set_focus(self, surface.map(Into::into), serial);
                 }
             }
             return Vec::new();
@@ -269,7 +270,7 @@ impl Limen {
             self.input.keyboard_focus = surface.clone();
             if let Some(keyboard) = self.seat.get_keyboard() {
                 let serial = smithay::utils::SERIAL_COUNTER.next_serial();
-                keyboard.set_focus(self, surface, serial);
+                keyboard.set_focus(self, surface.map(Into::into), serial);
             }
         }
         // A window that gets the keyboard has the user's attention.

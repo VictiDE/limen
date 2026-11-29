@@ -52,7 +52,10 @@ impl XdgShellHandler for Limen {
         }
     }
 
-    fn move_request(&mut self, surface: ToplevelSurface, _seat: wl_seat::WlSeat, _serial: Serial) {
+    fn move_request(&mut self, surface: ToplevelSurface, _seat: wl_seat::WlSeat, serial: Serial) {
+        if !self.interactive_request_allowed(&surface, serial) {
+            return;
+        }
         let at = self.drag_start();
         self.toplevel_request(&surface, WindowRequest::Move(at));
     }
@@ -61,9 +64,12 @@ impl XdgShellHandler for Limen {
         &mut self,
         surface: ToplevelSurface,
         _seat: wl_seat::WlSeat,
-        _serial: Serial,
+        serial: Serial,
         edges: xdg_toplevel::ResizeEdge,
     ) {
+        if !self.interactive_request_allowed(&surface, serial) {
+            return;
+        }
         // xdg edges to limen_window_v1.edges (top 1, bottom 2, left 4, right 8).
         use xdg_toplevel::ResizeEdge as E;
         let bits = match edges {
@@ -161,6 +167,25 @@ impl XdgShellHandler for Limen {
 }
 
 impl Limen {
+    /// `move` and `resize` name the press that starts them: one of the
+    /// latest presses delivered to this client, not while locked.
+    /// Others are ignored, as the protocol allows.
+    fn interactive_request_allowed(&self, surface: &ToplevelSurface, serial: Serial) -> bool {
+        use smithay::reexports::wayland_server::Resource;
+        let own = surface
+            .wl_surface()
+            .client()
+            .is_some_and(|c| self.clients.is_press_for(serial, &c.id()));
+        if !own || self.scene.lock.is_locked() {
+            tracing::debug!(
+                ?serial,
+                "an interactive move or resize without a press of its client: ignored"
+            );
+            return false;
+        }
+        true
+    }
+
     fn toplevel_request(&mut self, surface: &ToplevelSurface, request: WindowRequest) {
         if let Some(id) = self.scene.node_for_surface(surface.wl_surface()) {
             self.wm_window_request(id, request);

@@ -25,7 +25,7 @@ fn tool(name: &str) -> Option<PathBuf> {
 /// reads the picture.
 fn grim(c: &mut harness::Compositor, args: &[&str], label: &str) -> Option<RgbaImage> {
     let Some(grim) = tool("grim") else {
-        eprintln!("skipping: grim is not installed");
+        crate::support::skip::program(label, "grim is not installed");
         return None;
     };
     // In the compositor's private runtime directory: two runs of the same
@@ -123,7 +123,10 @@ fn grim_captures_a_window() {
 #[test]
 fn wf_recorder_records_the_output() {
     let Some(recorder) = tool("wf-recorder") else {
-        eprintln!("skipping: wf-recorder is not installed");
+        crate::support::skip::program(
+            "wf_recorder_records_the_output",
+            "wf-recorder is not installed",
+        );
         return;
     };
     let mut c = start("capture-wf-recorder");

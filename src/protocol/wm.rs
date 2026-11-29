@@ -2,10 +2,13 @@
 //!
 //! # Trust
 //!
-//! The global is shown only to clients that connected through the window
-//! manager's own socket (`--wm-socket NAME`, by default the main socket's
-//! name with `-wm` appended). limen marks those clients privileged when it
-//! accepts them, and [`GlobalDispatch::can_view`] hides the global from every
+//! The global is shown only to the window manager: in the session the
+//! client the launcher hands in over its channel (`protocol::launcher`,
+//! `--launcher-fd`; then there is no window-manager socket at all), else
+//! (development, tests) clients that connected through the window manager's
+//! own socket (`--wm-socket NAME`, by default the main socket's name with
+//! `-wm` appended). limen marks those clients privileged when it accepts
+//! them, and [`GlobalDispatch::can_view`] hides the global from every
 //! other client, so they can neither see nor bind it. Whoever may connect to
 //! that socket (file permissions of the runtime directory, or the session
 //! starting the window manager with the socket in its environment) is the
@@ -16,10 +19,12 @@
 //! process than the one whose clients are connected (the window manager,
 //! which may open several connections, as its scene runtime does) is not
 //! served (it waits, unread) until all of that process's clients are gone.
-//! So a program that got hold of the socket's name cannot bind the global
-//! in the moment a window manager restarts while it runs, nor learn
-//! anything there while it runs: it is the next window manager only after
-//! the current one has gone, in the order of connection. The window
+//! So a program that got hold of the socket's name learns nothing there
+//! while the window manager runs, but it is the next window manager once
+//! the current one has gone, in the order of connection: a program that
+//! connects early wins a restart. That is why the
+//! session hands the window manager in over the launcher channel instead,
+//! and the socket is for development only. The window
 //! manager itself must not pass the socket on to the programs it starts
 //! (metator gives them the client socket).
 //!
@@ -662,8 +667,17 @@ impl Dispatch<LimenWindowManagerV1, ManagerData> for Limen {
                 }
                 state.wm_push(session, crate::scene::transaction::Op::NodeCreated(group));
             }
+            // Not while locked: ending the session
+            // under the lock may hand the VT to the shell it was started
+            // from; nothing the user did at the lock asks for it.
+            Request::ExitSession
+                if state.wm.current(session).is_some() && state.scene.lock.is_locked() =>
+            {
+                tracing::warn!("the window manager asked to end the session while locked: ignored");
+            }
             Request::ExitSession if state.wm.current(session).is_some() => {
                 tracing::info!("the window manager ended the session");
+                state.exit_requested = true;
                 state.loop_signal.stop();
             }
             _ => {}
@@ -877,10 +891,32 @@ impl Limen {
         self.loop_handle
             .insert_source(Timer::from_duration(timeout), move |_, _, state| {
                 tracing::debug!(hold = id, "hold timed out");
-                if let Some(hold) = state.wm.holds.iter_mut().find(|h| h.id == id) {
-                    hold.timer = None;
-                }
+                let window = state
+                    .wm
+                    .holds
+                    .iter_mut()
+                    .find(|h| h.id == id)
+                    .and_then(|h| {
+                        h.timer = None;
+                        h.deferred.then_some(h.window).flatten()
+                    });
                 state.release_hold(id);
+                // The holds deferred with it (its window's synced
+                // decoration, say) waited for the same moment: they go too,
+                // or one whose buffer never becomes ready stays held for
+                // good.
+                if let Some(window) = window {
+                    let group: Vec<u64> = state
+                        .wm
+                        .holds
+                        .iter()
+                        .filter(|h| h.deferred && h.window == Some(window))
+                        .map(|h| h.id)
+                        .collect();
+                    for id in group {
+                        state.release_hold(id);
+                    }
+                }
                 TimeoutAction::Drop
             })
             .ok()
@@ -1375,8 +1411,18 @@ impl Limen {
             .collect();
         for (id, window) in due {
             if window.is_some_and(|w| waiting.contains(&w)) {
-                if let Some(hold) = self.wm.holds.iter_mut().find(|h| h.id == id) {
-                    hold.deferred = true;
+                let Some(hold) = self.wm.holds.iter_mut().find(|h| h.id == id) else {
+                    continue;
+                };
+                hold.deferred = true;
+                // A hold without a timer (a synced decoration's) is bounded
+                // by the buffer hold time from here.
+                if hold.timer.is_none() {
+                    let timeout = self.wm.timeouts.buffer;
+                    let timer = self.hold_timer(id, timeout);
+                    if let Some(hold) = self.wm.holds.iter_mut().find(|h| h.id == id) {
+                        hold.timer = timer;
+                    }
                 }
             } else {
                 self.release_hold(id);

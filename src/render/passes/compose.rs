@@ -372,9 +372,10 @@ impl ComposePass {
         if !fill.is_empty() {
             pass.set_pipeline(&self.fill_pipeline);
             for r in fill {
-                pass.set_scissor_rect(r.x0 as u32, r.y0 as u32, r.width(), r.height());
-                pass.draw(0..3, 0..1);
-                stats.draw(r.area());
+                if super::set_scissor(&mut pass, r, size) {
+                    pass.draw(0..3, 0..1);
+                    stats.draw(r.area());
+                }
             }
         }
         if range.is_empty() || self.instances.is_none() {
@@ -400,7 +401,9 @@ impl ComposePass {
             let dst = Rect::around(quad.dst);
             pass.set_bind_group(1, quad.bind_group, &[]);
             for r in rects {
-                pass.set_scissor_rect(r.x0 as u32, r.y0 as u32, r.width(), r.height());
+                if !super::set_scissor(&mut pass, r, size) {
+                    continue;
+                }
                 pass.draw(0..4, i as u32..i as u32 + 1);
                 let drawn = dst.intersect(r).and_then(|d| d.intersect(&whole));
                 stats.draw(drawn.map_or(0, |d| d.area()));
