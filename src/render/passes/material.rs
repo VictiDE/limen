@@ -827,6 +827,7 @@ impl MaterialPass {
         range: Range<u32>,
         regions: &[GlassRegion],
         scissors: &Scissors,
+        size: (u32, u32),
         stats: &mut FrameStats,
     ) -> u64 {
         if range.clone().all(|g| scissors.of(g as usize).is_empty()) {
@@ -862,7 +863,9 @@ impl MaterialPass {
             drawn += 1;
             let bounds = Rect::around_bounds(regions[g as usize].bounds);
             for r in rects {
-                pass.set_scissor_rect(r.x0 as u32, r.y0 as u32, r.width(), r.height());
+                if !super::set_scissor(&mut pass, r, size) {
+                    continue;
+                }
                 pass.draw(0..4, g..g + 1);
                 stats.draw(bounds.intersect(r).map_or(0, |b| b.area()));
             }
@@ -1060,7 +1063,14 @@ pub fn plan_repaint(
                     let bounds = Rect::around_bounds(region.bounds);
                     let reach = (margin + region.depth + 2.0).ceil() as i32;
                     for b in repaint.update.rects().to_vec() {
-                        if let Some(x) = b.grow(reach).intersect(&bounds) {
+                        // Inside the image too: `bounds` is clipped only to
+                        // the surface, which may reach past the output's
+                        // edge.
+                        if let Some(x) = b
+                            .grow(reach)
+                            .intersect(&bounds)
+                            .and_then(|x| x.intersect(&screen))
+                        {
                             repaint.region.add(x);
                         }
                     }
@@ -1381,6 +1391,7 @@ pub fn encode_layers(
                     range.clone(),
                     &plan.regions,
                     &repaint.glass,
+                    working.size,
                     &mut renderer.frame_stats,
                 );
                 if high_contrast {
@@ -1600,6 +1611,200 @@ mod tests {
                 .all(|s| !matches!(s, PlanStep::Capture(_)))
         );
         assert!(plan.steps.contains(&PlanStep::Glass(0..1)));
+    }
+
+    /// Every rectangle a plan draws or repaints lies inside the image.
+    fn assert_inside(
+        repaint: &Repaint,
+        quads: usize,
+        regions: usize,
+        size: (u32, u32),
+        what: &str,
+    ) {
+        let screen = Rect::of_size(size);
+        for r in repaint.region.rects() {
+            assert!(
+                screen.contains(r),
+                "{what}: repainted {r:?} outside {size:?}"
+            );
+        }
+        for q in 0..quads {
+            for r in repaint.quads.of(q) {
+                assert!(screen.contains(r), "{what}: quad {q} scissor {r:?}");
+            }
+        }
+        for g in 0..regions {
+            for r in repaint.glass.of(g) {
+                assert!(screen.contains(r), "{what}: glass {g} scissor {r:?}");
+            }
+        }
+        for r in &repaint.fill {
+            assert!(screen.contains(r), "{what}: fill {r:?}");
+        }
+    }
+
+    #[test]
+    fn a_kept_capture_updated_near_the_edge_repaints_inside_the_image() {
+        // A wallpaper, a terminal at the left edge, and a glass
+        // window half off the left edge over it. The glass's capture is
+        // kept from the first frame; then the terminal's cursor cell at the
+        // edge blinks under the glass.
+        let quads = [
+            [0.0, 0.0, 1920.0, 1080.0],
+            [0.0, 100.0, 600.0, 400.0],
+            [-100.0, 80.0, 300.0, 200.0],
+        ];
+        let window = [region(-100.0, 80.0, 300.0, 200.0, 8.0)];
+        let glass: Vec<&[GlassRegion]> = vec![&[], &[], &window];
+        let plan = plan_layers(&quads, &glass, OUTPUT, false);
+        assert_eq!(plan.captures.len(), 1);
+        let keys = [
+            SurfaceKey::Cursor(0),
+            SurfaceKey::Cursor(1),
+            SurfaceKey::Cursor(2),
+        ];
+        let keys: Vec<&SurfaceKey> = keys.iter().collect();
+        let covers = vec![Cover::default(); quads.len()];
+        let mut repaint = Repaint::default();
+        plan_repaint(
+            &mut repaint,
+            &plan,
+            &quads,
+            &covers,
+            &keys,
+            OUTPUT,
+            Repainting::Full,
+            None,
+        );
+        let kept = repaint.persisted.clone().expect("a lone capture is kept");
+        let cell = Rect::new(0, 100, 9, 118);
+        let changes = Changes {
+            region: Region::from_rect(cell),
+            surfaces: vec![crate::render::damage::SurfaceChange {
+                old: Some(1),
+                new: Some(1),
+                region: Region::from_rect(cell),
+            }],
+        };
+        let matched = [(0, 0), (1, 1), (2, 2)];
+        plan_repaint(
+            &mut repaint,
+            &plan,
+            &quads,
+            &covers,
+            &keys,
+            OUTPUT,
+            Repainting::Partial {
+                changes: &changes,
+                matched: &matched,
+            },
+            Some(&kept),
+        );
+        assert_eq!(repaint.modes[0], CaptureMode::Update);
+        assert_inside(
+            &repaint,
+            quads.len(),
+            plan.regions.len(),
+            OUTPUT,
+            "edge update",
+        );
+        // The glass is still drawn where the cell is.
+        assert!(repaint.glass.of(0).iter().any(|r| r.overlaps(&cell)));
+    }
+
+    #[test]
+    fn plans_stay_inside_the_image() {
+        // Random desktops (windows and glass partly off the image, at
+        // fractional positions), a first frame in full, then random changes
+        // against the kept capture: every repainted rectangle and every
+        // scissor lies inside the image.
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % u64::from(n.max(1))) as u32
+        };
+        let size = (640u32, 360u32);
+        for round in 0..400 {
+            let count = 2 + next(5) as usize;
+            let mut quads = vec![[0.0, 0.0, size.0 as f32, size.1 as f32]];
+            let mut regions: Vec<Vec<GlassRegion>> = vec![Vec::new()];
+            for _ in 1..count {
+                let x = next(900) as f32 - 200.0 + next(4) as f32 * 0.25;
+                let y = next(600) as f32 - 150.0 + next(4) as f32 * 0.25;
+                let w = 20.0 + next(400) as f32;
+                let h = 20.0 + next(300) as f32;
+                quads.push([x, y, w, h]);
+                regions.push(if next(2) == 0 {
+                    vec![region(x, y, w, h, 1.0 + next(30) as f32)]
+                } else {
+                    Vec::new()
+                });
+            }
+            let glass: Vec<&[GlassRegion]> = regions.iter().map(Vec::as_slice).collect();
+            let plan = plan_layers(&quads, &glass, size, false);
+            let keys: Vec<SurfaceKey> = (0..count as u32).map(SurfaceKey::Cursor).collect();
+            let keys: Vec<&SurfaceKey> = keys.iter().collect();
+            let covers: Vec<Cover> = quads
+                .iter()
+                .map(|q| Cover {
+                    rects: [
+                        Rect::inside_bounds([q[0], q[1], q[0] + q[2], q[1] + q[3]]),
+                        Rect::default(),
+                    ],
+                })
+                .collect();
+            let mut repaint = Repaint::default();
+            plan_repaint(
+                &mut repaint,
+                &plan,
+                &quads,
+                &covers,
+                &keys,
+                size,
+                Repainting::Full,
+                None,
+            );
+            assert_inside(&repaint, count, plan.regions.len(), size, "full");
+            let kept = repaint.persisted.clone();
+            for _ in 0..4 {
+                let changed = 1 + next(count as u32 - 1) as usize;
+                let q = quads[changed];
+                let x0 = q[0] as i32 + next(q[2] as u32) as i32 - 10;
+                let y0 = q[1] as i32 + next(q[3] as u32) as i32 - 10;
+                let cell = Rect::new(x0, y0, x0 + 1 + next(40) as i32, y0 + 1 + next(40) as i32);
+                let changes = Changes {
+                    region: Region::from_rect(cell),
+                    surfaces: vec![crate::render::damage::SurfaceChange {
+                        old: Some(changed),
+                        new: Some(changed),
+                        region: Region::from_rect(cell),
+                    }],
+                };
+                let matched: Vec<(usize, usize)> = (0..count).map(|i| (i, i)).collect();
+                plan_repaint(
+                    &mut repaint,
+                    &plan,
+                    &quads,
+                    &covers,
+                    &keys,
+                    size,
+                    Repainting::Partial {
+                        changes: &changes,
+                        matched: &matched,
+                    },
+                    kept.as_ref(),
+                );
+                assert_inside(
+                    &repaint,
+                    count,
+                    plan.regions.len(),
+                    size,
+                    &format!("round {round}, {cell:?} of quad {changed}"),
+                );
+            }
+        }
     }
 
     #[test]

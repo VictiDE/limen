@@ -86,7 +86,7 @@ pub struct Objects {
     pub keep: Vec<Box<dyn Any>>,
 }
 
-type Setup = Box<dyn FnMut(&mut WmState, &QueueHandle<WmState>, &mut Objects) -> bool>;
+pub type Setup = Box<dyn FnMut(&mut WmState, &QueueHandle<WmState>, &mut Objects) -> bool>;
 
 /// A running scene.
 pub struct Scene {
@@ -290,7 +290,7 @@ fn document_panel(
 }
 
 /// A transparent panel that is all glass: a window's frame.
-fn glass_panel(
+pub fn glass_panel(
     wm: &WmState,
     qh: &QueueHandle<WmState>,
     objects: &mut Objects,
@@ -651,6 +651,61 @@ fn desktop_with(name: &str, outputs: &str, with_bar: bool, what: Blinking) -> Sc
         5 + usize::from(with_bar),
         setup,
         change,
+    )
+}
+
+/// A terminal at the output's left edge whose cursor cell (at
+/// the edge) blinks, under a glass window that hangs `off` pixels off the
+/// left edge (and `off_top` off the top). The glass's capture is kept and
+/// brought up to date around the cell every frame.
+pub fn glass_at_the_edge(name: &str, outputs: &str, off: i32, off_top: i32) -> Scene {
+    let size = size_of(outputs);
+    let (w, h) = size;
+    let term = (0, 0, (w / 2) / CELL.0 * CELL.0, (h / 2) / CELL.1 * CELL.1);
+    let cursor = (0, 2);
+    let rect = (cursor.0 * CELL.0, cursor.1 * CELL.1, CELL.0, CELL.1);
+    let setup: Setup = Box::new(move |wm, qh, o| {
+        let wp = buffer(wm, qh, size, true, wallpaper(size));
+        panel(wm, qh, o, "wallpaper", (0, 0), size, vec![wp], &[], true);
+        let tsize = (term.2, term.3);
+        let a = buffer(wm, qh, tsize, true, terminal(None));
+        let b = buffer(wm, qh, tsize, true, terminal(Some(cursor)));
+        panel(
+            wm,
+            qh,
+            o,
+            "terminal",
+            (term.0, term.1),
+            tsize,
+            vec![a, b],
+            &[],
+            true,
+        );
+        glass_panel(
+            wm,
+            qh,
+            o,
+            "glass",
+            (-off, -off_top, w / 3 + off, h / 3 + off_top),
+            Glass {
+                radius: 12.0,
+                ..Glass::new((0, 0, 1, 1), 16.0)
+            },
+            true,
+        );
+        true
+    });
+    Scene::start(
+        name,
+        outputs,
+        |_| {},
+        &[],
+        3,
+        setup,
+        Change::Blink {
+            panel: "terminal".into(),
+            rect,
+        },
     )
 }
 

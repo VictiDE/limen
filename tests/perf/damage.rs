@@ -159,3 +159,32 @@ fn an_idle_desktop_renders_nothing() {
         FrameStats::default()
     );
 }
+
+/// Glass half off the output's left (and top) edge over a
+/// cursor cell that blinks at the edge. The glass's kept capture is brought
+/// up to date around the cell; its repaint once reached outside the image,
+/// wgpu rejected every such frame and the output kept stale pixels. Every
+/// frame is checked against a full repaint, and any GPU error fails the
+/// test (`harness::Compositor::dispatch`).
+#[test]
+fn glass_off_the_edge_over_a_blinking_cell() {
+    for (name, off, off_top) in [
+        ("damage-glass-left-edge", 100, 0),
+        ("damage-glass-corner", 100, 60),
+    ] {
+        let mut scene = scenes::glass_at_the_edge(name, SIZE, off, off_top);
+        // One frame to take the capture after the scene settled.
+        scene.frame();
+        let captures = scene.c.state.renderer.material_stats().captures;
+        let updates = scene.c.state.renderer.material_stats().updates;
+        checked(&mut scene, 8);
+        let stats = scene.c.state.renderer.material_stats();
+        assert_eq!(stats.captures, captures, "{name}: the capture is kept");
+        assert!(
+            stats.updates >= updates + 8,
+            "{name}: and brought up to date"
+        );
+        assert_eq!(scene.c.state.stats.failed, 0);
+        assert_eq!(scene.c.state.renderer.gpu_errors.total, 0);
+    }
+}
