@@ -110,7 +110,12 @@ impl OutputMachine {
         self.needs_modeset = true;
     }
 
+    /// The session is active again. An activation without a pause before
+    /// it changes nothing: a flip in flight is still in flight.
     pub fn resume(&mut self) {
+        if self.session_active {
+            return;
+        }
         self.session_active = true;
         self.needs_modeset = true;
         self.flip_pending = false;
@@ -216,6 +221,72 @@ mod tests {
         assert!(m.needs_modeset, "another compositor had the screen");
         frame(&mut m);
         assert!(!m.needs_modeset);
+    }
+
+    #[test]
+    fn a_second_activation_keeps_the_flip_in_flight() {
+        // libseat says "active" again without a pause in between.
+        let mut m = running();
+        m.request_frame();
+        frame(&mut m);
+        m.resume();
+        assert!(m.flip_pending, "its event is still to come");
+        assert!(!m.needs_modeset, "nobody else had the screen");
+        m.request_frame();
+        assert!(!m.should_render(), "no commit while that flip is in flight");
+        assert!(m.flip_done());
+        assert!(m.should_render());
+    }
+
+    #[test]
+    fn repeated_vt_switches_with_a_flip_in_flight() {
+        let mut m = running();
+        for round in 0..5 {
+            m.request_frame();
+            frame(&mut m);
+            m.pause();
+            m.pause();
+            m.request_frame();
+            assert!(!m.should_render(), "round {round}: not master");
+            // The flip of the frame before the pause: forgotten.
+            assert!(!m.flip_done());
+            m.resume();
+            assert!(m.needs_modeset, "round {round}");
+            frame(&mut m);
+            assert!(!m.needs_modeset);
+            assert!(m.flip_done());
+        }
+    }
+
+    #[test]
+    fn connectors_that_changed_while_switched_away() {
+        // Unplugged while away; udev says so before the resume.
+        let mut m = running();
+        m.pause();
+        m.set_connected(false);
+        m.resume();
+        m.request_frame();
+        assert!(!m.should_render());
+        // ...or after it: the resume's frame is drawn (a modeset that may
+        // fail), then the connector goes.
+        let mut m = running();
+        m.pause();
+        m.resume();
+        assert!(m.should_render());
+        m.begin_frame();
+        m.commit_failed();
+        m.set_connected(false);
+        assert!(!m.should_render());
+        assert_eq!(m.failures, 0, "a new connector starts afresh");
+        // Back in: a modeset with the next frame.
+        m.set_connected(true);
+        assert!(m.should_render() && m.needs_modeset);
+        // A different monitor on the same connector after the resume.
+        let mut m = running();
+        m.pause();
+        m.resume();
+        m.remodeset();
+        assert!(m.should_render() && m.needs_modeset);
     }
 
     #[test]

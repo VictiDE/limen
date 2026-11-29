@@ -137,6 +137,51 @@ impl ModeRequest {
     }
 }
 
+/// The mode an output starts with: `--drm-mode` (a pin of every output),
+/// else its `[[output]] mode`, else `None` (the default choice). It is the
+/// request the compositor makes right after (`output::management`), so the
+/// first modeset already has the configured mode and the compositor's
+/// request then changes nothing.
+pub fn start_request(
+    pin: Option<ModeRequest>,
+    config: Option<&victi_config::OutputConfig>,
+) -> Option<ModeRequest> {
+    pin.or_else(|| {
+        config
+            .and_then(|c| c.mode.as_ref())
+            .and_then(|m| ModeRequest::from_backend(crate::output::management::mode_from_config(m)))
+    })
+}
+
+/// For the log: what was asked, what was taken and what else that size
+/// offers (`1920x1080@239.757 (asked 1920x1080@240, of 60.000 144.001
+/// 239.757)`).
+pub fn describe_choice(modes: &[ModeInfo], request: Option<ModeRequest>, chosen: usize) -> String {
+    let m = modes[chosen];
+    let hz = |mhz: u32| format!("{:.3}", f64::from(mhz) / 1000.0);
+    let asked = match request {
+        None => "the default".to_string(),
+        Some(r) => match r.refresh_hz {
+            Some(f) => format!("{}x{}@{f}", r.size.0, r.size.1),
+            None => format!("{}x{} at its fastest", r.size.0, r.size.1),
+        },
+    };
+    let mut same: Vec<u32> = modes
+        .iter()
+        .filter(|o| o.size == m.size && !o.interlaced)
+        .map(|o| o.refresh_mhz)
+        .collect();
+    same.sort_unstable();
+    same.dedup();
+    format!(
+        "{}x{}@{} (asked {asked}, of {})",
+        m.size.0,
+        m.size.1,
+        hz(m.refresh_mhz),
+        same.into_iter().map(hz).collect::<Vec<_>>().join(" ")
+    )
+}
+
 /// Whether `modes` has a mode of the requested size (a `None` request, the
 /// default choice, is always there if any mode is).
 pub fn has_size(modes: &[ModeInfo], request: Option<ModeRequest>) -> bool {
@@ -345,6 +390,61 @@ mod tests {
         assert!(has_size(&modes, None));
         assert!(!has_size(&modes, "800x600".parse().ok()));
         assert!(!has_size(&[], None));
+    }
+
+    /// The 1920x1080 modes of a fast monitor, with several timings per
+    /// nominal rate (as EDIDs list them): 60 Hz CEA and 59.94, 120, 144,
+    /// and 240 Hz twice, one of them exactly 240.
+    fn fast_monitor() -> Vec<ModeInfo> {
+        vec![
+            mode(1920, 1080, 60_000, true),
+            mode(1920, 1080, 59_940, false),
+            mode(1920, 1080, 239_757, false),
+            mode(1920, 1080, 144_001, false),
+            mode(1920, 1080, 240_000, false),
+            mode(1920, 1080, 119_982, false),
+            mode(1280, 720, 60_000, false),
+        ]
+    }
+
+    #[test]
+    fn the_configured_mode_is_the_first_one() {
+        let modes = fast_monitor();
+        let config = |mode: &str| victi_config::OutputConfig {
+            name: Some("HDMI-A-1".into()),
+            mode: Some(mode.parse().unwrap()),
+            ..Default::default()
+        };
+        // `[[output]] mode = "1920x1080@240"`: exactly 240, not 239.757.
+        let c = config("1920x1080@240");
+        let start = start_request(None, Some(&c));
+        assert_eq!(choose_mode(&modes, start), Some(4));
+        // The compositor's request afterwards picks the same mode: no
+        // second modeset.
+        let later = ModeRequest::from_backend(crate::output::management::mode_from_config(
+            c.mode.as_ref().unwrap(),
+        ));
+        assert_eq!(later, start);
+        // 239.76 asked: that one.
+        let c = config("1920x1080@239.76");
+        assert_eq!(choose_mode(&modes, start_request(None, Some(&c))), Some(2));
+        // `--drm-mode` wins over the file.
+        let pin = "1280x720".parse().ok();
+        assert_eq!(choose_mode(&modes, start_request(pin, Some(&c))), Some(6));
+        // No entry, or one without a mode: the default (the preferred 60).
+        assert_eq!(start_request(None, None), None);
+        let no_mode = victi_config::OutputConfig::default();
+        assert_eq!(start_request(None, Some(&no_mode)), None);
+        assert_eq!(choose_mode(&modes, None), Some(0));
+        assert_eq!(
+            describe_choice(
+                &modes,
+                start_request(None, Some(&config("1920x1080@240"))),
+                4
+            ),
+            "1920x1080@240.000 (asked 1920x1080@240, of 59.940 60.000 119.982 144.001 \
+             239.757 240.000)"
+        );
     }
 
     #[test]

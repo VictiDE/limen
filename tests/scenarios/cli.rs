@@ -106,6 +106,32 @@ fn headless_binary_serves_clients() {
     assert_pixel(&image, 320, 240, [0, 0, 255], 1);
 }
 
+/// SIGHUP (the console session that started limen ended) stops limen as
+/// SIGTERM does: through its teardown, the socket removed.
+#[test]
+fn hangup_stops_limen_cleanly() {
+    let runtime_dir = RuntimeDir::new("cli-hup");
+    let mut command = limen_command(&runtime_dir);
+    command.args([
+        "--backend",
+        "headless",
+        "--socket",
+        "limen-hup",
+        "--size",
+        "64x64",
+    ]);
+    let mut limen = ChildProcess::spawn(command);
+    wait_for(&limen, "WAYLAND_DISPLAY=limen-hup");
+    rustix::process::kill_process(limen.pid(), rustix::process::Signal::HUP)
+        .expect("sending SIGHUP");
+    let status = limen.wait(TIMEOUT);
+    assert!(status.success(), "limen exited with {status}");
+    assert!(
+        !runtime_dir.path().join("limen-hup").exists(),
+        "the socket was not removed"
+    );
+}
+
 /// Saves a copy of `image` as `target/scenarios/<name>.png` for people to
 /// look at; nothing reads it back, so runs that overwrite each other's copy
 /// do no harm.

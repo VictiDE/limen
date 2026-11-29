@@ -157,4 +157,21 @@ fn explicit_sync_waits_and_releases() {
         .expect("no protocol error");
     compositor.run_for(Duration::from_millis(100));
     assert_eq!(release.value(&node), 1, "blue was released while shown");
+
+    // At exit the state (with the syncobj global and its device) goes
+    // before the display that holds the clients' buffers. Blue's release
+    // point must still be signalled when its buffer goes; smithay's
+    // timelines hold the device only weakly.
+    compositor.state.dmabuf.syncobj = None;
+    drop(syncobj_surface);
+    drop(window);
+    drop(client);
+    let deadline = Instant::now() + TIMEOUT;
+    while release.value(&node) < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "blue's release point was never signalled after the global went"
+        );
+        compositor.dispatch(Duration::from_millis(5));
+    }
 }

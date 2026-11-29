@@ -1,13 +1,11 @@
 //! The cursor as captures see it.
 //!
-//! limen draws no client cursor surfaces yet: the DRM backend draws its own
-//! arrow over every frame (`backend::drm::cursor`), and the headless backend
-//! draws none. Captures follow the DRM backend: with `paint_cursors` the
-//! same arrow is drawn into the captured frame by the same pass, and a
-//! cursor session hands out the arrow as an image of its own, rasterized
-//! here on the CPU with the shader's outline, so that it needs no GPU and
-//! no dmabuf. When client cursor surfaces are drawn, both take them from
-//! the same place.
+//! The screen shows the client's cursor or a theme shape (`crate::cursor`);
+//! captures still use limen's built-in arrow: with `paint_cursors` it is
+//! drawn into the captured frame by `backend::drm::cursor`'s pass, and a
+//! cursor session hands it out as an image of its own, rasterized here on
+//! the CPU with the shader's outline, so that it needs no GPU and no
+//! dmabuf. Taking the screen's cursor instead is still to do.
 
 /// The arrow's quad in arrow units (one unit is one pixel at scale 1), as
 /// in `backend/drm/cursor.rs`.

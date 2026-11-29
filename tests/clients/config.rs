@@ -96,3 +96,52 @@ fn settings_apply_at_start_and_live() {
     drop(c);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn write_shared(dir: &std::path::Path, text: &str) {
+    let tmp = dir.join(".victi.toml.tmp");
+    std::fs::write(&tmp, text).unwrap();
+    std::fs::rename(&tmp, dir.join("victi.toml")).unwrap();
+}
+
+/// `victi.toml`'s `reduced_motion` and `high_contrast`: read at start,
+/// followed live; `--high-contrast` keeps high contrast on.
+#[test]
+fn shared_appearance_applies_at_start_and_live() {
+    use limen::motion::Motion;
+    let dir = std::env::temp_dir().join(format!("limen-shared-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    write_shared(
+        &dir,
+        "[appearance]\nreduced_motion = true\nhigh_contrast = true\n",
+    );
+    let mut c = Compositor::start_with("shared-config", |o| {
+        o.clients.config.dir = Some(dir.clone());
+    });
+    assert!(c.state.high_contrast());
+    assert_eq!(Motion::default(), Motion::Instant);
+
+    // Both off again: springs, glass.
+    write_shared(&dir, "[appearance]\nscheme = \"dark\"\n");
+    c.run_until("the shared settings", |c| !c.state.high_contrast());
+    assert!(matches!(Motion::default(), Motion::Spring(_)));
+
+    // limen.toml's [motion] and victi.toml together: reduced motion wins.
+    write_shared(&dir, "[appearance]\nreduced_motion = true\n");
+    c.run_until("reduced motion", |_| Motion::default() == Motion::Instant);
+    std::fs::write(dir.join("limen.toml"), "[motion]\nenabled = true\n").unwrap();
+    c.run_for(Duration::from_millis(400));
+    assert_eq!(Motion::default(), Motion::Instant);
+    drop(c);
+
+    // `--high-contrast` wins over the file's `false`.
+    let mut c = Compositor::start_with("shared-config-pinned", |o| {
+        o.clients.config.dir = Some(dir.clone());
+        o.high_contrast = true;
+    });
+    assert!(c.state.high_contrast());
+    write_shared(&dir, "[appearance]\nhigh_contrast = false\n");
+    c.run_for(Duration::from_millis(400));
+    assert!(c.state.high_contrast());
+    drop(c);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -38,13 +38,16 @@ pub struct RunExtras {
     pub debug_socket: Option<String>,
 }
 
-/// Runs the compositor until SIGINT or SIGTERM.
+/// Runs the compositor until SIGINT, SIGTERM or SIGHUP (the console
+/// session ended).
 pub fn run(options: Options, extras: RunExtras) -> anyhow::Result<()> {
     let mut event_loop: EventLoop<'static, Limen> =
         EventLoop::try_new().context("creating the event loop")?;
     // Block the signals before any other thread exists (the GPU driver starts
     // some), so that they all inherit the mask and the signals reach the loop.
-    let signals = Signals::new(&[Signal::SIGINT, Signal::SIGTERM]).context("blocking signals")?;
+    // SIGHUP would otherwise kill limen without its teardown.
+    let signals = Signals::new(&[Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP])
+        .context("blocking signals")?;
     let mut state = Limen::new(&event_loop, options)?;
     let _debug = extras
         .debug_socket
