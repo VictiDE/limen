@@ -23,6 +23,7 @@
 //! When frames may be drawn is the pure state machine in `session.rs`.
 
 pub mod alloc;
+pub mod assign;
 pub mod atomic;
 pub mod clock;
 /// The arrow, painted into captures by `crate::capture` (the frame's own
