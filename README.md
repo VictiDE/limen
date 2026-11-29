@@ -120,7 +120,7 @@ Ctrl+Alt+F1..F12 switch VTs, Ctrl+Alt+Backspace stops limen (not while the sessi
 | `motion DX DY` | moves the pointer by a delta, as a mouse does (relative motion, pointer constraints) |
 | `scroll DX DY` | scrolls by DX, DY logical pixels (a finger on a touchpad) |
 | `record-frames`, `recorded-frames DIR` | from now on keep every rendered frame (read back; slow); write the kept ones as PNGs with whether each was made while locked (tests of the lock) |
-| `test-lose-gpu now\|submit` | only with `LIMEN_TEST_HOOKS=1` in limen's environment: the GPU device is lost now or at its next submission (tests of device loss, `docs/gpu-errors.md`); `state`'s `gpu` shows the recovery |
+| `test-lose-gpu now\|submit`, `test-panic` | only with `LIMEN_TEST_HOOKS=1` in limen's environment: the GPU device is lost now or at its next submission (tests of device loss, `docs/gpu-errors.md`; `state`'s `gpu` shows the recovery); limen panics outside any client's requests (tests of its exit status) |
 
 `settled` is true when nothing moves, every change has been rendered, the window manager is idle and nothing is held back for it: wait for it before comparing a picture. From a shell: `limen debug NAME state` sends one request and prints the reply. The end-to-end scenarios in `victi-session/tests/scenarios` are built on it.
 

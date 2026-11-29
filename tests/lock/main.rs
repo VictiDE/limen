@@ -890,3 +890,53 @@ fn a_launcher_gone_while_locked_leaves_the_lock_in_place() {
     assert!(!c.state.scene.lock.is_locked());
     assert!(c.state.launcher_lost(), "limen goes on after the unlock");
 }
+
+/// limen as a process: a panic while the session is locked (here a test
+/// hook's, outside any client's requests) exits with status 3, like an
+/// orderly stop while locked; and the state file still says `locked`
+/// after limen is gone, which is what tells the launcher after an abort or
+/// a signal.
+#[test]
+fn a_panic_while_locked_exits_with_3_and_the_state_file_stays_locked() {
+    use std::io::{Read, Write};
+    // Only pumped while the lock client waits for answers.
+    let mut pump = Compositor::start("lock-process-pump");
+    let dir = pump.runtime_dir().to_path_buf();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_limen"));
+    command
+        .env("XDG_RUNTIME_DIR", &dir)
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("LIMEN_SOCKET")
+        .env("RUST_LOG", "warn")
+        .env("LIMEN_TEST_HOOKS", "1")
+        .args(["--backend", "headless", "--socket", "limen-process"])
+        .args(["--size", "320x200", "--debug-socket"])
+        .arg(dir.join("debug"));
+    if harness::software_gpu() {
+        command.env("VK_ICD_FILENAMES", harness::LAVAPIPE_ICD);
+    }
+    let mut limen = harness::ChildProcess::spawn(command);
+    pump.run_until("limen to start", |_| {
+        limen.lines().iter().any(|l| l.starts_with("LIMEN_STATE_FILE="))
+    });
+    let state_file = dir.join("limen-process.state");
+    assert_eq!(std::fs::read_to_string(&state_file).unwrap(), "unlocked\n");
+
+    let mut lock = LockClient::connect_to(&mut pump, &dir.join("limen-process"));
+    lock.lock();
+    lock.roundtrip(&mut pump).unwrap();
+    lock.make_surfaces();
+    lock.roundtrip(&mut pump).unwrap();
+    lock.draw(LOCK_BLUE);
+    lock.run_until(&mut pump, "locked", |s, _| s.locked);
+    assert_eq!(std::fs::read_to_string(&state_file).unwrap(), "locked\n");
+
+    let mut debug = std::os::unix::net::UnixStream::connect(dir.join("debug")).unwrap();
+    writeln!(debug, "test-panic").unwrap();
+    let mut rest = Vec::new();
+    let _ = debug.read_to_end(&mut rest);
+    let status = limen.wait(harness::TIMEOUT);
+    assert_eq!(status.code(), Some(3), "limen exited with {status}");
+    assert_eq!(std::fs::read_to_string(&state_file).unwrap(), "locked\n");
+    drop(lock);
+}

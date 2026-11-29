@@ -295,6 +295,11 @@ impl Limen {
                 self.mark_changed();
                 Ok(json!({}))
             }
+            // Test hook: a panic outside any client's requests, which ends
+            // limen (status 3 while the session is locked).
+            ["test-panic"] if test_hooks() => {
+                panic!("test hook: a panic outside any client's requests")
+            }
             ["output-add", spec] => {
                 let spec = spec.parse().map_err(|e: String| anyhow::anyhow!(e))?;
                 let output = self.headless_add_output(spec)?;
