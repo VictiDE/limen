@@ -712,3 +712,39 @@ fn second_tearing_control_is_the_managers_error() {
         )
     );
 }
+
+/// A null string where the protocol allows none: wayland-rs passes it on
+/// and its generated parsing code unwraps it, so the compositor panicked
+/// (release builds too) before any of limen's code saw the request. Found
+/// by the fuzzer (seed 5036): `wl_data_source.offer(null)`. limen
+/// dispatches each client inside a guard that disconnects it instead.
+#[test]
+fn null_string_where_none_is_allowed() {
+    let (mut c, mut f) = start("regress-null-string");
+    let runtime = c.runtime_dir().to_path_buf();
+    let mut other = Fuzzer::connect(&c.state.socket_path, 1, "other", &runtime);
+    other.get_registry();
+    sync(&mut c, &mut other);
+    let manager = f.global("wl_data_device_manager").unwrap();
+    let source = f.req(manager, "create_data_source", vec![new()]).unwrap();
+    f.req(source, "offer", vec![S(None)]);
+    sync(&mut c, &mut f);
+    let error = f.error.clone().expect("the client is disconnected");
+    assert_eq!(
+        (error.interface.as_str(), error.code),
+        ("wl_display", 3),
+        "{error:?}"
+    );
+    assert_eq!(c.state.guard.caught, 1);
+    // Everyone else goes on.
+    sync(&mut c, &mut other);
+    mapped_toplevel(&mut c, &mut other, 50, 50);
+    assert!(other.error.is_none());
+    // And so does a client with a null string in another request.
+    let (mut c, mut f) = start("regress-null-string-2");
+    let (_, _, toplevel) = mapped_toplevel(&mut c, &mut f, 50, 50);
+    f.req(toplevel, "set_title", vec![S(None)]);
+    sync(&mut c, &mut f);
+    assert_eq!(f.error.as_ref().map(|e| e.code), Some(3));
+    c.settle();
+}

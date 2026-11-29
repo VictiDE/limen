@@ -255,6 +255,8 @@ pub struct Limen {
     retire_timer: Option<RegistrationToken>,
     /// The client-facing protocols beyond the core (`protocol::clients`).
     pub clients: crate::protocol::clients::ClientProtocols,
+    /// Panics caught while handling a client's requests (`crate::guard`).
+    pub guard: crate::guard::Guard,
 
     pub scene: Scene,
     /// Outputs beyond the scene's list: their settings and layout
@@ -420,7 +422,10 @@ impl Limen {
             .insert_source(
                 Generic::new(display_fd, Interest::READ, PollMode::Level),
                 move |_, _, state| {
-                    source.display.dispatch_clients(state)?;
+                    // One client at a time, so that a panic in one
+                    // client's requests ends only that client
+                    // (`crate::guard`).
+                    crate::guard::dispatch_clients(&mut source.display, state);
                     Ok(PostAction::Continue)
                 },
             )
@@ -483,6 +488,7 @@ impl Limen {
             ),
             retire_timer: None,
             clients,
+            guard: Default::default(),
             layer_shell_state,
             activation_state,
             wm,
