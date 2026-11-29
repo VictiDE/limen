@@ -26,6 +26,12 @@
 //! `ready` is sent only once the GPU has written the buffer: no implicit
 //! fences are needed, which NVIDIA does not provide), the buffer mapping for
 //! shm. A capture the GPU has not finished within [`DEADLINE`] fails.
+//!
+//! On a device other threads use too (tests share one), the raw Vulkan
+//! calls here are safe without a lock: the importer creates, binds and
+//! destroys only its own images and memory, and records barriers into
+//! encoders wgpu hands out one at a time. Submissions go through
+//! `GpuDevice::submit` (see `render::device`).
 
 use std::{
     collections::HashMap,
@@ -940,7 +946,7 @@ impl<T> CaptureGpu<T> {
                     .expect("a dmabuf target has an importer");
                 let acquire = importer.ownership_barrier(device, &target, true);
                 let release = importer.ownership_barrier(device, &target, false);
-                queue.submit([acquire, encoder.finish(), release]);
+                renderer.gpu.submit([acquire, encoder.finish(), release]);
                 job._target = Some(target);
             }
             Target::Shm(wl_buffer) => {
@@ -1027,7 +1033,7 @@ impl<T> CaptureGpu<T> {
                         depth_or_array_layers: 1,
                     },
                 );
-                queue.submit([encoder.finish()]);
+                renderer.gpu.submit([encoder.finish()]);
                 let mapped = Arc::new(Mutex::new(None));
                 let sink = Arc::clone(&mapped);
                 buffer.map_async(wgpu::MapMode::Read, .., move |result| {
@@ -1043,7 +1049,11 @@ impl<T> CaptureGpu<T> {
                 });
             }
         }
-        queue.on_submitted_work_done(move || done.store(true, Ordering::Release));
+        {
+            // It submits pending writes first (see `GpuDevice::submission_lock`).
+            let _submitting = renderer.gpu.submission_lock();
+            queue.on_submitted_work_done(move || done.store(true, Ordering::Release));
+        }
         self.jobs.push(job);
     }
 
@@ -1079,7 +1089,7 @@ impl<T> CaptureGpu<T> {
             buffers.push(importer.ownership_barrier(device, target, false));
         }
         if !buffers.is_empty() {
-            renderer.gpu.queue.submit(buffers);
+            renderer.gpu.submit(buffers);
         }
         // Readback buffers go with their jobs (not back to the pool: a
         // mapping may be pending).
