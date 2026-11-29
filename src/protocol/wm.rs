@@ -705,9 +705,18 @@ fn peer_pid(stream: &std::os::unix::net::UnixStream) -> Option<i32> {
 }
 
 /// The content size a pending commit would give a toplevel: its window
-/// geometry, or its buffer's logical size. `None` if the commit attaches no
-/// new buffer.
+/// geometry, or its surface's size as the commit leaves it: the viewport's
+/// destination (or source) if it has one, else the buffer's size in logical
+/// pixels (by its scale and transform), as smithay's surface view computes
+/// it once the commit applies. `None` if the commit attaches no new buffer.
+///
+/// The viewport used to be left out, so a client that draws at a
+/// fractional scale through a viewport (xwayland-satellite does for X11
+/// windows) was reported at its buffer's size, the scale times too large;
+/// a window manager that takes the client's size proposed that back, and
+/// the window grew by the scale with every configure (found in a soak run).
 fn pending_content_size(surface: &WlSurface) -> Option<Size<i32, Logical>> {
+    use smithay::wayland::viewporter::ViewportCachedState;
     with_states(surface, |states| {
         let mut attributes = states.cached_state.get::<SurfaceAttributes>();
         let attributes = attributes.pending();
@@ -716,8 +725,14 @@ fn pending_content_size(surface: &WlSurface) -> Option<Size<i32, Logical>> {
             _ => return None,
         };
         let scale = attributes.buffer_scale.max(1);
+        let transform = attributes.buffer_transform.into();
         let dimensions = buffer_dimensions(&buffer)?;
-        let size = Size::from((dimensions.w / scale, dimensions.h / scale));
+        let size = states
+            .cached_state
+            .get::<ViewportCachedState>()
+            .pending()
+            .size()
+            .unwrap_or_else(|| dimensions.to_logical(scale, transform));
         let geometry = states
             .cached_state
             .get::<SurfaceCachedState>()

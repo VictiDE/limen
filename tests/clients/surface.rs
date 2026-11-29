@@ -740,3 +740,70 @@ fn a_covered_window_gets_throttled_frame_callbacks() {
         "the uncovered window got {back_frames} frame callbacks in {took:?} ({front_frames} for front)"
     );
 }
+
+/// Found in a soak run: a client that draws at a fractional scale through a
+/// viewport (as xwayland-satellite does for every X11 window) was reported
+/// to the window manager at its buffer's size, 1.25 times too large on a
+/// 1.25 output; a window manager that proposes the size the client took
+/// sent that back, and the window grew by 1.25 with every configure, to
+/// tens of thousands of pixels. The window manager now hears the size the
+/// surface has: the viewport's destination.
+#[test]
+fn a_viewported_window_is_reported_at_its_surface_size() {
+    use std::{cell::Cell, rc::Rc};
+    let mut c = Compositor::start_with("surface-viewport-size", |o| {
+        o.outputs = limen::output::spec::parse_list("1600x900@1.25").unwrap();
+    });
+    let wm = c.connect_wm();
+    // Proposes whatever the client committed last (a free window keeps its
+    // client's size), as metator does in stacking mode.
+    let proposals = Rc::new(Cell::new(0));
+    let counted = proposals.clone();
+    c.wm(wm).state.policy = Some(Box::new(move |wm, qh| {
+        let Some(index) = wm.window_index("x11") else {
+            return;
+        };
+        let (w, h) = wm.windows[index].dimensions.unwrap_or((400, 300));
+        wm.place("x11", qh, (20, 20, w, h));
+        counted.set(counted.get() + 1);
+    }));
+    let mut client = TestClient::connect(&mut c);
+    let viewporter: WpViewporter = client.bind(1);
+    let window = client.toplevel(&mut c, "x11");
+    let viewport = viewporter.get_viewport(&window.surface, &client.qh, ());
+    // Draws each configured size at 1.25 into a buffer, shown at the
+    // configured size.
+    let mut draw = |client: &mut TestClient, c: &mut Compositor| {
+        let (w, h) = client.configured_size(&window.toplevel);
+        let (w, h) = if w > 0 && h > 0 { (w, h) } else { (400, 300) };
+        let buffer = client.solid(
+            (f64::from(w) * 1.25).round() as i32,
+            (f64::from(h) * 1.25).round() as i32,
+            RED,
+        );
+        viewport.set_destination(w, h);
+        client.ack(&window.xdg);
+        window.surface.attach(Some(&buffer), 0, 0);
+        window.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+        window.surface.commit();
+        client.roundtrip(c).unwrap();
+    };
+    draw(&mut client, &mut c);
+    c.wait_for_windows(&["x11"]);
+    for round in 0..6 {
+        let before = proposals.get();
+        c.wm(wm).request_update();
+        c.run_until("the window manager's proposal", |c| {
+            proposals.get() > before && !c.wm(wm).state.in_update
+        });
+        client.roundtrip(&mut c).unwrap();
+        draw(&mut client, &mut c);
+        c.settle();
+        assert_eq!(
+            c.wm(wm).state.window("x11").dimensions,
+            Some((400, 300)),
+            "round {round}: the window manager was told another size"
+        );
+        assert_eq!(c.window_geometry("x11").size, (400, 300).into(), "round {round}");
+    }
+}
