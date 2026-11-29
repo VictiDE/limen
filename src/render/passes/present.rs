@@ -152,7 +152,12 @@ impl PresentPass {
             let Transfer::Srgb = encoding.transfer;
             let encode_srgb = if format.is_srgb() { 0.0 } else { 1.0 };
             let swap_rb = if encoding.swap_rb { 1.0 } else { 0.0 };
-            let constants = [("ENCODE_SRGB", encode_srgb), ("SWAP_RB", swap_rb)];
+            let keep_alpha = if encoding.keep_alpha { 1.0 } else { 0.0 };
+            let constants = [
+                ("ENCODE_SRGB", encode_srgb),
+                ("SWAP_RB", swap_rb),
+                ("KEEP_ALPHA", keep_alpha),
+            ];
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("present"),
                 layout: Some(&self.pipeline_layout),

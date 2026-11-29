@@ -54,6 +54,11 @@ pub struct OutputEncoding {
     /// format whose channel order wgpu has no format for (DRM
     /// `XRGB2101010` is rendered as `Rgb10a2Unorm`).
     pub swap_rb: bool,
+    /// Keep the working image's alpha, premultiplied (each colour encoded
+    /// unpremultiplied, then premultiplied again): for an image that is
+    /// blended over others by the display, the cursor plane's. Otherwise
+    /// alpha is 1.
+    pub keep_alpha: bool,
 }
 
 /// The output's transfer function.

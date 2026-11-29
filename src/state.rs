@@ -674,7 +674,7 @@ impl Limen {
         let nodes = self.frame_log.is_some().then(|| self.scene.node_boxes());
         self.scene.sample_time = None;
         let scale = view.scale;
-        let cursors = self.frame_overlays(&mut surfaces, output, scale);
+        let mut cursors = self.frame_overlays(&mut surfaces, output, scale);
         let locked = self.scene.lock.is_locked();
         let background = if locked {
             crate::scene::lock::LOCKED_BACKGROUND.to_linear()
@@ -694,6 +694,56 @@ impl Limen {
 
         let capture_policy = self.capture_policy();
         let capture_windows = self.capture_windows_for(output);
+        // The cursor plane (DRM, `--drm-cursor-plane`): the cursor is drawn
+        // into the plane's image when it changes, moved there, and left out
+        // of the frame.
+        let mut cursor_on_plane = false;
+        if let Backend::Drm(b) = &mut self.backend {
+            match cursors.as_slice() {
+                [c] if view.transform == smithay::utils::Transform::Normal => {
+                    let size = (
+                        (c.dst[2] * scale).ceil().max(1.0) as u32,
+                        (c.dst[3] * scale).ceil().max(1.0) as u32,
+                    );
+                    if let Some(redraw) = b.cursor_plane_takes(output, &c.contents, size) {
+                        let mut drawn = None;
+                        if redraw && let Some((target, state)) = b.cursor_plane_target(output) {
+                            state.reset_damage();
+                            let at = FrameView {
+                                origin: [c.dst[0], c.dst[1]],
+                                scale,
+                                transform: smithay::utils::Transform::Normal,
+                                pad: [0; 4],
+                            };
+                            let clear = crate::render::color::LinearRgba {
+                                r: 0.0,
+                                g: 0.0,
+                                b: 0.0,
+                                a: 0.0,
+                            };
+                            render_frame_with_cursor(
+                                &mut self.renderer,
+                                state,
+                                target,
+                                at,
+                                clear,
+                                &[],
+                                std::slice::from_ref(c),
+                            );
+                            drawn = Some((c.contents.clone(), size));
+                        }
+                        let position = (
+                            ((c.dst[0] - view.origin[0]) * scale).round() as i32,
+                            ((c.dst[1] - view.origin[1]) * scale).round() as i32,
+                        );
+                        b.cursor_plane_show(output, position, drawn);
+                        cursors.clear();
+                        cursor_on_plane = true;
+                    }
+                }
+                _ => b.cursor_plane_hide(output),
+            }
+        }
         // Direct scan-out (DRM, `--drm-direct-scanout`): a full-screen
         // client buffer on the primary plane, nothing composed.
         let mut direct = false;
@@ -709,7 +759,12 @@ impl Limen {
             let shapes: Vec<_> = quads.iter().map(|(q, _)| q.clone()).collect();
             let turned = view.transform != smithay::utils::Transform::Normal;
             if let Ok(d) = crate::backend::drm::planes::direct_scanout(
-                &shapes, size, turned, false, false, &formats,
+                &shapes,
+                size,
+                turned,
+                false,
+                cursor_on_plane,
+                &formats,
             ) && let Some((dmabuf, buffer)) = quads[d.quad].1.clone()
                 && let Backend::Drm(b) = &mut self.backend
             {
@@ -790,6 +845,10 @@ impl Limen {
             }
             FrameOutcome::Unchanged => {
                 self.stats.unchanged += 1;
+                // The pointer may have moved over an unchanged frame.
+                if cursor_on_plane && let Backend::Drm(b) = &mut self.backend {
+                    b.cursor_plane_commit(output);
+                }
                 // What is on screen already shows these commits.
                 feedback.presented(
                     frame_time,

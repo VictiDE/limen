@@ -97,6 +97,7 @@ fn draw_into(c: &mut Compositor, image: &ScanoutImage) {
         encoding: OutputEncoding {
             transfer: Transfer::Srgb,
             swap_rb: image.format.swap_rb,
+            keep_alpha: false,
         },
         age: 0,
     };

@@ -221,6 +221,40 @@ pub fn cursor_plane(
         .map(|(id, ..)| *id)
 }
 
+/// Adds what the cursor plane `plane` shows (`None`: nothing) to a
+/// request.
+pub fn set_cursor(
+    request: &mut AtomicRequest,
+    table: &PropTable,
+    pipe: Pipe,
+    plane: ObjectId,
+    frame: Option<CursorFrame>,
+) -> Result<(), MissingProperty> {
+    match frame {
+        Some(c) => {
+            request.set(table, plane, "FB_ID", u64::from(c.fb))?;
+            request.set(table, plane, "CRTC_ID", u64::from(pipe.crtc))?;
+            request.set(table, plane, "SRC_X", 0)?;
+            request.set(table, plane, "SRC_Y", 0)?;
+            request.set(table, plane, "SRC_W", u64::from(c.size.0) << 16)?;
+            request.set(table, plane, "SRC_H", u64::from(c.size.1) << 16)?;
+            request.set(table, plane, "CRTC_X", c.position.0 as u32 as u64)?;
+            request.set(table, plane, "CRTC_Y", c.position.1 as u32 as u64)?;
+            request.set(table, plane, "CRTC_W", u64::from(c.size.0))?;
+            request.set(table, plane, "CRTC_H", u64::from(c.size.1))?;
+        }
+        None => {
+            if table.value(plane, "FB_ID").unwrap_or(0) != 0
+                || table.value(plane, "CRTC_ID").unwrap_or(0) != 0
+            {
+                request.set(table, plane, "FB_ID", 0)?;
+                request.set(table, plane, "CRTC_ID", 0)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A flip that may also move, change or hide the cursor plane: `cursor`
 /// is the plane and what it shows (`None`: nothing). With `primary` set to
 /// `None` only the cursor plane changes (a pointer that moved over an
@@ -237,28 +271,7 @@ pub fn build_frame(
         None => AtomicRequest::default(),
     };
     if let Some((plane, frame)) = cursor {
-        match frame {
-            Some(c) => {
-                request.set(table, plane, "FB_ID", u64::from(c.fb))?;
-                request.set(table, plane, "CRTC_ID", u64::from(pipe.crtc))?;
-                request.set(table, plane, "SRC_X", 0)?;
-                request.set(table, plane, "SRC_Y", 0)?;
-                request.set(table, plane, "SRC_W", u64::from(c.size.0) << 16)?;
-                request.set(table, plane, "SRC_H", u64::from(c.size.1) << 16)?;
-                request.set(table, plane, "CRTC_X", c.position.0 as u32 as u64)?;
-                request.set(table, plane, "CRTC_Y", c.position.1 as u32 as u64)?;
-                request.set(table, plane, "CRTC_W", u64::from(c.size.0))?;
-                request.set(table, plane, "CRTC_H", u64::from(c.size.1))?;
-            }
-            None => {
-                if table.value(plane, "FB_ID").unwrap_or(0) != 0
-                    || table.value(plane, "CRTC_ID").unwrap_or(0) != 0
-                {
-                    request.set(table, plane, "FB_ID", 0)?;
-                    request.set(table, plane, "CRTC_ID", 0)?;
-                }
-            }
-        }
+        set_cursor(&mut request, table, pipe, plane, frame)?;
     }
     Ok(request)
 }
