@@ -340,7 +340,11 @@ fn render(
                     *hook = None;
                 }
             }
-            if outcome == FrameOutcome::Rendered && renderer.verify_damage && !renderer.reference
+            // (Not on a lost device: nothing it was given is done.)
+            if outcome == FrameOutcome::Rendered
+                && renderer.verify_damage
+                && !renderer.reference
+                && !renderer.gpu.is_lost()
             {
                 check_against_full_repaint(
                     renderer,
@@ -379,7 +383,10 @@ fn render(
 /// from the last frame drawn (or that it did not show), and all of them.
 fn client_surfaces_since_drawn(
     state: &OutputRenderState,
-) -> (Vec<crate::render::Quarantined>, Vec<crate::render::Quarantined>) {
+) -> (
+    Vec<crate::render::Quarantined>,
+    Vec<crate::render::Quarantined>,
+) {
     let Some(failed) = state.damage.last() else {
         return (Vec::new(), Vec::new());
     };
@@ -773,7 +780,9 @@ fn check_against_full_repaint(
             &[],
         )
     });
-    renderer.gpu_errors.record("the damage check's reference frame", &errors);
+    renderer
+        .gpu_errors
+        .record("the damage check's reference frame", &errors);
     renderer.reference = false;
     (renderer.frame_stats, renderer.material.stats) = saved;
     renderer.verified_frames += 1;
@@ -959,6 +968,11 @@ fn prepare_surface(
             .data_map
             .insert_if_missing_threadsafe(SurfaceTextureSlot::default);
         let mut slot = states.data_map.get::<SurfaceTextureSlot>()?.lock().unwrap();
+        if slot.as_ref().is_some_and(|t| t.device != importer.gpu.id) {
+            // Made on a device that was lost (`crate::gpu_loss`): the
+            // buffer the surface still holds is imported again, in full.
+            *slot = None;
+        }
         let wanted = ImportedFrom {
             buffer: buffer.id(),
             commit,
@@ -984,20 +998,23 @@ fn prepare_surface(
             let (imported, errors) = errors::catch(&importer.gpu.device, || {
                 if invalid {
                     // Test hook: what a client's oversized buffer does.
-                    let _ = importer.gpu.device.create_texture(&wgpu::TextureDescriptor {
-                        label: Some("invalid import (test hook)"),
-                        size: wgpu::Extent3d {
-                            width: importer.gpu.device.limits().max_texture_dimension_2d + 1,
-                            height: 1,
-                            depth_or_array_layers: 1,
-                        },
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format: wgpu::TextureFormat::Bgra8Unorm,
-                        usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                        view_formats: &[],
-                    });
+                    let _ = importer
+                        .gpu
+                        .device
+                        .create_texture(&wgpu::TextureDescriptor {
+                            label: Some("invalid import (test hook)"),
+                            size: wgpu::Extent3d {
+                                width: importer.gpu.device.limits().max_texture_dimension_2d + 1,
+                                height: 1,
+                                depth_or_array_layers: 1,
+                            },
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format: wgpu::TextureFormat::Bgra8Unorm,
+                            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                            view_formats: &[],
+                        });
                 }
                 importer.import_buffer(buffer, commit, previous, damage.as_deref())
             });

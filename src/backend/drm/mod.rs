@@ -918,6 +918,53 @@ impl DrmBackend {
             .is_some_and(|o| o.enabled && o.surface.is_some() && o.machine.connected)
     }
 
+    /// The GPU device was lost (`crate::gpu_loss`): a new one on the same
+    /// card, a new Vulkan context and sync-file exporter, and every driven
+    /// output built again on it (new scan-out buffers; the next frame of
+    /// each is a modeset). Not proven on a display yet (`docs/drm.md`).
+    pub fn recreate_gpu(&mut self) -> anyhow::Result<Arc<GpuDevice>> {
+        let dev = rdev(&self.card_path)?;
+        let gpu = Arc::new(create_gpu(AdapterChoice::DrmNode(dev))?);
+        let ctx = VulkanCtx::new(&gpu)?;
+        let sync = if self.options.no_fence {
+            None
+        } else {
+            SyncFdExporter::new(&ctx)
+                .inspect_err(|e| tracing::warn!("no sync files on the new device ({e})"))
+                .ok()
+        };
+        // The old exporter waits for its device (bounded) and leaks its
+        // semaphore on a lost one.
+        self.sync = sync;
+        self.ctx = ctx;
+        self.gpu = Arc::clone(&gpu);
+        self.device = gpu.device.clone();
+        for i in 0..self.outputs.len() {
+            if let Some(cursor) = self.outputs[i].cursor.take() {
+                self.free_cursor(cursor);
+            }
+            let o = &mut self.outputs[i];
+            o.fallback = None;
+            o.render_state = OutputRenderState::default();
+            *o.gpu_done.lock().unwrap() = None;
+            o.drawing = None;
+            let Some(crtc) = o.surface.as_ref().map(|s| s.crtc) else {
+                continue;
+            };
+            if let Err(e) = self.drive(i, crtc) {
+                tracing::error!(
+                    output = self.outputs[i].name,
+                    "cannot drive it on the new GPU device: {e:#}"
+                );
+                self.undrive(i);
+                self.outputs[i].waiting = Some(format!("{e:#}"));
+                self.outputs_dirty = true;
+            }
+        }
+        self.wake_all();
+        Ok(gpu)
+    }
+
     /// See `Backend::forget_frames`.
     pub fn forget_frames(&mut self) {
         for o in &mut self.outputs {

@@ -173,6 +173,9 @@ pub struct WmState {
     pub log: Vec<String>,
     pub policy: Option<Policy>,
     pub auto_finish: bool,
+    /// Frame callbacks of the window manager's own surfaces that were done
+    /// (asked for with `Tag` as their user data).
+    pub frame_callbacks: u32,
 }
 
 /// User data of objects the window manager creates.
@@ -236,6 +239,7 @@ impl TestWm {
                 log: Vec::new(),
                 policy: None,
                 auto_finish: true,
+                frame_callbacks: 0,
             },
         })
     }
@@ -580,6 +584,21 @@ impl Dispatch<WlCallback, ()> for WmState {
     ) {
         if let wl_callback::Event::Done { .. } = event {
             state.registry_done = true;
+        }
+    }
+}
+
+impl Dispatch<WlCallback, Tag> for WmState {
+    fn event(
+        state: &mut Self,
+        _: &WlCallback,
+        event: wl_callback::Event,
+        _: &Tag,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { .. } = event {
+            state.frame_callbacks += 1;
         }
     }
 }

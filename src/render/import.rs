@@ -58,6 +58,9 @@ pub struct SurfaceTexture {
     pub y_inverted: bool,
     /// Which buffer contents this texture holds.
     pub source: ImportedFrom,
+    /// The device it was made on ([`GpuDevice::id`]): after a device loss
+    /// the surface's buffer is imported again on the new one.
+    pub device: u64,
 }
 
 #[derive(Debug)]
@@ -122,14 +125,17 @@ impl Retirement {
     }
 
     /// Releases what the GPU is done with. Returns whether anything is
-    /// still waiting.
-    pub fn collect(&self, device: &wgpu::Device) -> bool {
+    /// still waiting. On a lost device everything is released: the GPU
+    /// will never read those buffers again (this poll used to
+    /// panic there).
+    pub fn collect(&self, gpu: &GpuDevice) -> bool {
         let mut pending = self.pending.lock().unwrap();
         if pending.is_empty() {
             return false;
         }
-        if let Err(err) = device.poll(wgpu::PollType::Poll) {
-            tracing::warn!("polling the GPU: {err}");
+        if !gpu.poll() {
+            pending.clear();
+            return false;
         }
         let done = self.completed.load(Ordering::Relaxed);
         pending.retain(|(serial, _)| *serial > done);
@@ -275,6 +281,7 @@ impl Importer<'_> {
             opaque: texture.opaque,
             y_inverted: texture.y_inverted,
             source,
+            device: self.gpu.id,
             kind: TextureKind::Dmabuf {
                 texture,
                 buffer: buffer.clone(),
@@ -378,6 +385,7 @@ impl Importer<'_> {
             opaque,
             y_inverted: false,
             source,
+            device: self.gpu.id,
         }
     }
 
@@ -403,8 +411,9 @@ impl Importer<'_> {
                 kind: TextureKind::Shm(texture),
                 size: previous_size,
                 bind_group,
+                device,
                 ..
-            }) if previous_size == size => Some((texture, bind_group)),
+            }) if previous_size == size && device == self.gpu.id => Some((texture, bind_group)),
             _ => None,
         };
         let whole = [0, 0, size.0 as i32, size.1 as i32];

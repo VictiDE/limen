@@ -462,6 +462,17 @@ impl HeadlessBackend {
         changed
     }
 
+    /// The GPU device was replaced (`crate::gpu_loss`): new images on
+    /// `gpu`, and nothing kept from the old device.
+    pub fn replace_gpu(&mut self, gpu: &GpuDevice) {
+        for o in &mut self.outputs {
+            let (target, view) = output_target(gpu, o.size);
+            o.target = target;
+            o.target_view = view;
+            o.render_state = OutputRenderState::default();
+        }
+    }
+
     /// Makes the next frames paint in full and drops what the renderer
     /// keeps from earlier frames.
     pub fn forget_frames(&mut self) {

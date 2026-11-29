@@ -436,6 +436,26 @@ impl Backend {
         }
     }
 
+    /// The GPU device `old` was lost: makes a new one for the backend's
+    /// GPU, and everything of the backend's that lived on the old one
+    /// again on it (images; the next frame of every output paints in full).
+    /// See `crate::gpu_loss`.
+    pub fn recreate_gpu(&mut self, old: &GpuDevice) -> anyhow::Result<std::sync::Arc<GpuDevice>> {
+        match self {
+            Self::Headless(b) => {
+                let software = old.info.device_type == wgpu::DeviceType::Cpu;
+                let gpu = std::sync::Arc::new(GpuDevice::new_headless_bounded(software)?);
+                b.replace_gpu(&gpu);
+                Ok(gpu)
+            }
+            Self::Drm(b) => b.recreate_gpu(),
+            Self::Nested(_) => anyhow::bail!(
+                "the nested backend cannot make a new GPU device yet (its window's \
+                 swapchain would have to be made again on it)"
+            ),
+        }
+    }
+
     /// The headless backend, if that is what runs.
     pub fn as_headless(&self) -> Option<&HeadlessBackend> {
         match self {
