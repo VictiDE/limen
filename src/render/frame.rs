@@ -250,6 +250,7 @@ fn render(
         dmabuf: renderer.dmabuf.as_ref(),
         retirement: &renderer.retirement,
         uploaded: &renderer.uploaded,
+        scratch: &renderer.upload_scratch,
     };
     let high_contrast = renderer.material.high_contrast;
     // The upright frame, and the working image around it.
@@ -643,7 +644,15 @@ fn prepare_surface(
             commit,
         };
         if slot.as_ref().map(|t| &t.source) != Some(&wanted) {
-            match importer.import_buffer(buffer, commit, slot.take()) {
+            // What the client damaged since the contents the texture holds.
+            let damage: Option<Vec<[i32; 4]>> = slot.as_ref().map(|t| {
+                renderer_state
+                    .damage_since(Some(t.source.commit))
+                    .iter()
+                    .map(|r| [r.loc.x, r.loc.y, r.size.w, r.size.h])
+                    .collect()
+            });
+            match importer.import_buffer(buffer, commit, slot.take(), damage.as_deref()) {
                 Ok(texture) => *slot = Some(texture),
                 Err(err) => {
                     tracing::warn!(surface = ?surface.surface.id(), "cannot import buffer: {err}");

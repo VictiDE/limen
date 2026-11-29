@@ -2,6 +2,8 @@
 //!
 //! - `wl_shm` buffers in `Argb8888` and `Xrgb8888`: both are B, G, R, A/X
 //!   bytes in memory and are uploaded unchanged into a `Bgra8Unorm` texture.
+//!   The surface's texture is reused while the size stays, and then only
+//!   what the client damaged since the contents it holds is uploaded.
 //! - dmabufs (`zwp_linux_dmabuf_v1`): imported once per `wl_buffer` by
 //!   [`super::dmabuf::DmabufImporter`] when the client creates the buffer, and
 //!   sampled in place; see that module.
@@ -203,17 +205,22 @@ pub struct Importer<'a> {
     pub retirement: &'a Retirement,
     /// Counts the bytes uploaded (`Renderer::stats`).
     pub uploaded: &'a AtomicU64,
+    /// Memory the shm pixels are copied through, kept between uploads.
+    pub scratch: &'a Mutex<Vec<u8>>,
 }
 
 impl Importer<'_> {
     /// Makes a texture of `buffer`: uploads an shm buffer, reusing
     /// `previous` when its size and kind still fit, or takes a dmabuf's
-    /// imported texture.
+    /// imported texture. `damage` is what the client damaged since the
+    /// contents `previous` holds (buffer pixels: x, y, width, height), if
+    /// it is known: only that is uploaded into a reused texture.
     pub fn import_buffer(
         &self,
         buffer: &Buffer,
         commit: CommitCounter,
         previous: Option<SurfaceTexture>,
+        damage: Option<&[[i32; 4]]>,
     ) -> Result<SurfaceTexture, ImportError> {
         let source = ImportedFrom {
             buffer: buffer.id(),
@@ -228,7 +235,7 @@ impl Importer<'_> {
                     }
                     p => p,
                 };
-                self.import_shm(buffer, source, previous)
+                self.import_shm(buffer, source, previous, damage)
             }
             Some(BufferType::Dma) => {
                 // Even the same wl_buffer committed again: the previous
@@ -280,85 +287,84 @@ impl Importer<'_> {
             .map_err(|_| ImportError::Unknown)?;
         let [r, g, b, a] = pixel.rgba8888();
         let opaque = !pixel.has_alpha();
-        let texture = self.upload(&[b, g, r, a], (1, 1), 4, None);
-        Ok(self.shm_texture(texture, (1, 1), opaque, source))
+        let texture = self.create_texture((1, 1));
+        self.write(&texture, &[b, g, r, a], [0, 0, 1, 1], 4);
+        Ok(self.shm_texture(texture, None, (1, 1), opaque, source))
     }
 
-    /// Copies BGRA rows into a texture, reusing `previous` if it is given.
-    fn upload(
-        &self,
-        pixels: &[u8],
-        size: (u32, u32),
-        stride: u32,
-        previous: Option<wgpu::Texture>,
-    ) -> wgpu::Texture {
+    fn create_texture(&self, size: (u32, u32)) -> wgpu::Texture {
+        self.gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("shm surface"),
+            size: wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        })
+    }
+
+    /// Writes BGRA rows (`stride` bytes apart) into the rectangle x, y,
+    /// width, height of `texture`.
+    fn write(&self, texture: &wgpu::Texture, pixels: &[u8], rect: [u32; 4], stride: u32) {
+        let [x, y, w, h] = rect;
         self.uploaded
-            .fetch_add(u64::from(size.0) * u64::from(size.1) * 4, Ordering::Relaxed);
-        let texture = previous.unwrap_or_else(|| {
-            self.gpu.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("shm surface"),
-                size: wgpu::Extent3d {
-                    width: size.0,
-                    height: size.1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Bgra8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            })
-        });
+            .fetch_add(u64::from(w) * u64::from(h) * 4, Ordering::Relaxed);
         self.gpu.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
-                texture: &texture,
+                texture,
                 mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
+                origin: wgpu::Origin3d { x, y, z: 0 },
                 aspect: wgpu::TextureAspect::All,
             },
             pixels,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(stride),
-                rows_per_image: Some(size.1),
+                rows_per_image: Some(h),
             },
             wgpu::Extent3d {
-                width: size.0,
-                height: size.1,
+                width: w,
+                height: h,
                 depth_or_array_layers: 1,
             },
         );
-        texture
     }
 
     /// Wraps a texture limen owns (shm copy, single pixel) for the compose
-    /// pass.
+    /// pass, with `bind_group` if it already has one.
     fn shm_texture(
         &self,
         texture: wgpu::Texture,
+        bind_group: Option<wgpu::BindGroup>,
         size: (u32, u32),
         opaque: bool,
         source: ImportedFrom,
     ) -> SurfaceTexture {
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let bind_group = self
-            .gpu
-            .device
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("shm surface"),
-                layout: self.layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(self.sampler),
-                    },
-                ],
-            });
+        let bind_group = bind_group.unwrap_or_else(|| {
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            self.gpu
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("shm surface"),
+                    layout: self.layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(self.sampler),
+                        },
+                    ],
+                })
+        });
         SurfaceTexture {
             kind: TextureKind::Shm(texture),
             bind_group,
@@ -369,42 +375,74 @@ impl Importer<'_> {
         }
     }
 
+    /// Uploads an shm buffer: into `previous` if it is an shm texture of
+    /// the same size (only the rectangles of `damage`, when given), else
+    /// into a new texture.
     fn import_shm(
         &self,
         buffer: &WlBuffer,
         source: ImportedFrom,
         previous: Option<SurfaceTexture>,
+        damage: Option<&[[i32; 4]]>,
     ) -> Result<SurfaceTexture, ImportError> {
-        let (pixels, data) = with_buffer_contents(buffer, |ptr, len, data| {
-            copy_shm_pixels(ptr, len, data).map(|pixels| (pixels, data))
-        })??;
+        let data = smithay::wayland::shm::with_buffer_contents(buffer, |_, _, data| data)?;
         let opaque = match data.format {
             wl_shm::Format::Argb8888 => false,
             wl_shm::Format::Xrgb8888 => true,
             other => return Err(ImportError::ShmFormat(other)),
         };
-        let size = (data.width as u32, data.height as u32);
-
-        let previous = match previous {
+        let size = (data.width.max(0) as u32, data.height.max(0) as u32);
+        let reused = match previous {
             Some(SurfaceTexture {
                 kind: TextureKind::Shm(texture),
                 size: previous_size,
+                bind_group,
                 ..
-            }) if previous_size == size => Some(texture),
+            }) if previous_size == size => Some((texture, bind_group)),
             _ => None,
         };
-        // Damage tracking per region comes later; the whole buffer is uploaded.
-        let texture = self.upload(&pixels, size, data.stride as u32, previous);
-        Ok(self.shm_texture(texture, size, opaque, source))
+        let whole = [0, 0, size.0 as i32, size.1 as i32];
+        // A reused texture holds the surface's previous contents: only what
+        // the client damaged since then differs.
+        let rects: Vec<[u32; 4]> = match (&reused, damage) {
+            (Some(_), Some(damage)) => damage.iter().filter_map(|r| clip_rect(*r, size)).collect(),
+            _ => clip_rect(whole, size).into_iter().collect(),
+        };
+        let (texture, bind_group) = match reused {
+            Some((t, b)) => (t, Some(b)),
+            None => (self.create_texture(size), None),
+        };
+        let mut scratch = self.scratch.lock().unwrap();
+        for rect in rects {
+            with_buffer_contents(buffer, |ptr, len, data| {
+                copy_shm_rect(ptr, len, data, rect, &mut scratch)
+            })??;
+            self.write(&texture, &scratch, rect, rect[2] * 4);
+        }
+        drop(scratch);
+        Ok(self.shm_texture(texture, bind_group, size, opaque, source))
     }
 }
 
-/// Copies the rows of a 4-byte-per-pixel shm buffer out of its pool.
-fn copy_shm_pixels(
+/// `r` (x, y, width, height) inside a buffer of `size`, if anything is
+/// left.
+fn clip_rect(r: [i32; 4], size: (u32, u32)) -> Option<[u32; 4]> {
+    let x0 = r[0].max(0) as u32;
+    let y0 = r[1].max(0) as u32;
+    let x1 = (r[0].saturating_add(r[2]).max(0) as u32).min(size.0);
+    let y1 = (r[1].saturating_add(r[3]).max(0) as u32).min(size.1);
+    (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
+}
+
+/// Copies the rectangle `rect` (x, y, width, height, inside the buffer) of
+/// a 4-byte-per-pixel shm buffer out of its pool into `out`, rows packed.
+fn copy_shm_rect(
     ptr: *const u8,
     pool_len: usize,
     data: BufferData,
-) -> Result<Vec<u8>, ImportError> {
+    rect: [u32; 4],
+    out: &mut Vec<u8>,
+) -> Result<(), ImportError> {
     if !matches!(
         data.format,
         wl_shm::Format::Argb8888 | wl_shm::Format::Xrgb8888
@@ -425,15 +463,26 @@ fn copy_shm_pixels(
     if offset.checked_add(len).is_none_or(|end| end > pool_len) {
         return Err(ImportError::ShmBounds);
     }
-    let mut pixels = vec![0u8; len];
-    // SAFETY: smithay keeps the pool mapped while this closure runs and
-    // `pool_len` is the size of that mapping; the range was checked against
-    // it above. The client may write to the pool at any time, so no Rust
-    // reference into it is created (smithay's docs on `with_buffer_contents`
-    // warn that a slice would be undefined behaviour); the bytes are copied
-    // out with a raw copy instead, and a torn read only gives wrong pixels.
-    unsafe {
-        std::ptr::copy_nonoverlapping(ptr.add(offset), pixels.as_mut_ptr(), len);
+    let [x, y, w, h] = rect.map(|v| v as usize);
+    if x + w > width || y + h > height {
+        return Err(ImportError::ShmBounds);
     }
-    Ok(pixels)
+    let row = w * 4;
+    out.clear();
+    out.resize(row * h, 0);
+    for r in 0..h {
+        let from = offset + (y + r) * stride + x * 4;
+        // SAFETY: smithay keeps the pool mapped while this closure runs and
+        // `pool_len` is the size of that mapping; the buffer's rows were
+        // checked against it above and the rectangle against the buffer.
+        // The client may write to the pool at any time, so no Rust
+        // reference into it is created (smithay's docs on
+        // `with_buffer_contents` warn that a slice would be undefined
+        // behaviour); the bytes are copied out with a raw copy instead, and
+        // a torn read only gives wrong pixels.
+        unsafe {
+            std::ptr::copy_nonoverlapping(ptr.add(from), out[r * row..].as_mut_ptr(), row);
+        }
+    }
+    Ok(())
 }
