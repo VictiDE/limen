@@ -299,6 +299,10 @@ pub struct SurfaceMapping {
     pub opacity: f32,
     /// The node's rounded clip, in output pixels, if it clips this surface.
     pub clip: Option<QuadClip>,
+    /// The part of the surface that is drawn (a confined node,
+    /// `limen_node_v1.set_output`), in output pixels: x, y, width, height.
+    /// Glass is cut to it like the surface.
+    pub bounds: Option<[f32; 4]>,
 }
 
 /// The glass of one surface, from its committed material state: first the
@@ -351,6 +355,12 @@ pub fn surface_glass(
     let scale = 0.5 * (sx + sy);
     let (ox, oy) = (dx, dy);
     let mut clip = [ox, oy, ox + dw, oy + dh];
+    if let Some([bx, by, bw, bh]) = mapping.bounds {
+        match intersect(clip, [bx, by, bx + bw, by + bh]) {
+            Some(r) => clip = r,
+            None => return Vec::new(),
+        }
+    }
     if let Some(c) = mapping.clip {
         let [cx, cy, cw, ch] = c.rect;
         match intersect(clip, [cx, cy, cx + cw, cy + ch]) {
@@ -1158,8 +1168,18 @@ pub fn plan_repaint(
             };
             pieces.clear();
             cover.subtract_from(&x, &mut pieces);
-            if !pieces.is_empty() {
-                out.push(pieces.iter().fold(Rect::default(), |b, p| b.union(p)));
+            if pieces.is_empty() {
+                continue;
+            }
+            // One scissor around what shows, unless that is mostly hidden
+            // (a frame's ring of glass round the window that covers it):
+            // then the pieces, a draw each.
+            let bbox = pieces.iter().fold(Rect::default(), |b, p| b.union(p));
+            let shown: u64 = pieces.iter().map(Rect::area).sum();
+            if pieces.len() <= 8 && bbox.area() > 2 * shown {
+                out.extend(pieces.iter().copied());
+            } else {
+                out.push(bbox);
             }
         }
     };
@@ -1172,11 +1192,13 @@ pub fn plan_repaint(
                     visible(Rect::around(dsts[q]), &cover, &mut scratch);
                     repaint.quads.set(q, scratch.drain(..));
                     // Never merged into bounding boxes: a cover must not
-                    // grow beyond what is opaque. Bounded instead (less
-                    // cover only draws more).
+                    // grow beyond what is opaque. Kept as the opaque
+                    // rectangles themselves, overlapping, so that many
+                    // overlapping windows do not split it into ever more
+                    // pieces. Bounded (less cover only draws more).
                     for c in covers[q].iter() {
                         if cover.rects().len() < 64 && repaint.region.intersects(c) {
-                            cover.add_exact(*c);
+                            cover.add_overlapping(*c);
                         }
                     }
                 }

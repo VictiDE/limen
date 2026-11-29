@@ -618,12 +618,13 @@ impl Compositor {
         &self,
         app_id: &str,
     ) -> smithay::utils::Rectangle<i32, smithay::utils::Logical> {
-        self.state
+        let node = self
+            .state
             .scene
             .toplevels()
             .find(|n| n.app_id().as_deref() == Some(app_id))
-            .unwrap_or_else(|| panic!("no window {app_id}"))
-            .geometry()
+            .unwrap_or_else(|| panic!("no window {app_id}"));
+        self.state.scene.drawn_geometry(node)
     }
 
     /// Reads the last frame back.

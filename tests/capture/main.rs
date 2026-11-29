@@ -429,32 +429,63 @@ fn frames_come_only_after_a_change() {
     harness::assert_pixel(&buffer.read_rgba(), 5, 5, [0, 255, 0], 0);
 }
 
-/// Cursors: painted in only when asked, and as a cursor session of their
-/// own with position, hotspot and the image.
+/// Cursors: painted in only when asked, as the screen shows them (the same
+/// picture, byte for byte, in output and window captures), and as a cursor
+/// session of their own with position, hotspot and the screen's image.
 #[test]
 fn cursor_modes() {
-    let mut c = start("capture-cursor");
+    let mut c = Compositor::start_with("capture-cursor", |o| {
+        o.fallback_placement = true;
+        o.size = SIZE;
+        // The screen draws the cursor here, so that captures can be
+        // compared with it.
+        o.clients.draw_cursor = true;
+    });
     two_windows(&mut c);
     c.state.pointer_to(100.0, 100.0);
     c.settle();
     let screenshot = c.frame();
+    c.save(&screenshot, "screenshot");
+    let (theme, factor) = c.state.clients.cursor.named_image(
+        &c.state.renderer,
+        smithay::input::pointer::CursorIcon::Default,
+        1.0,
+    );
+    let hotspot = (
+        (f64::from(theme.hotspot.0) * factor).round() as i32,
+        (f64::from(theme.hotspot.1) * factor).round() as i32,
+    );
+    let theme_size = (
+        (f64::from(theme.width) * factor).round() as u32,
+        (f64::from(theme.height) * factor).round() as u32,
+    );
     let mut client = CaptureClient::connect(&mut c);
     let source = client.output_source(&mut c);
 
-    let plain = client.session(&mut c, &source, false);
-    let (image, _) = client.capture_shm(&mut c, &plain, wl_shm::Format::Xrgb8888);
-    assert_same(&image, &screenshot, "without the cursor");
-
+    // Painted: the screen, cursor and all.
     let painted = client.session(&mut c, &source, true);
     let (image, _) = client.capture_shm(&mut c, &painted, wl_shm::Format::Xrgb8888);
     c.save(&image, "painted");
-    // Inside the arrow's shaft: white; the outline left of it: dark.
-    harness::assert_pixel(&image, 103, 108, [255, 255, 255], 0);
-    // The arrow's left edge: half white fill, half black outline.
-    let edge = image.pixel(100, 108);
-    assert!(edge[0] < 230 && edge[1] > 100, "the edge is grey: {edge:?}");
-    assert_eq!(screenshot.pixel(103, 108)[..3], [255, 0, 0]);
-    // Away from the cursor, the same as the screenshot.
+    assert_same(&image, &screenshot, "with the cursor");
+
+    // Not painted: the screen without the cursor (the window under it).
+    let plain = client.session(&mut c, &source, false);
+    let (image, _) = client.capture_shm(&mut c, &plain, wl_shm::Format::Xrgb8888);
+    c.save(&image, "plain");
+    let (left, top) = (100 - hotspot.0, 100 - hotspot.1);
+    let differs = (0..theme_size.1 as i32)
+        .flat_map(|y| (0..theme_size.0 as i32).map(move |x| (x, y)))
+        .filter(|(x, y)| {
+            let (x, y) = ((left + x) as u32, (top + y) as u32);
+            image.pixel(x, y)[..3] != screenshot.pixel(x, y)[..3]
+        })
+        .count();
+    assert!(differs > 10, "the screen's cursor is in the frame");
+    for y in top.max(0)..(top + theme_size.1 as i32).min(240) {
+        for x in left.max(0)..(left + theme_size.0 as i32).min(160) {
+            harness::assert_pixel(&image, x as u32, y as u32, [255, 0, 0], 0);
+        }
+    }
     assert_same(
         &crop(&image, 0, 0, 90, 240),
         &crop(&screenshot, 0, 0, 90, 240),
@@ -468,22 +499,44 @@ fn cursor_modes() {
     assert!(!client.frame_events(&frame).finished());
     c.state.pointer_to(40.0, 30.0);
     assert!(client.wait_frame(&mut c, &frame).ready);
-    let moved = buffer.read_rgba();
-    harness::assert_pixel(&moved, 43, 38, [255, 255, 255], 0);
-    harness::assert_pixel(&moved, 103, 108, [255, 0, 0], 0);
+    c.settle();
+    assert_same(&buffer.read_rgba(), &c.frame(), "the moved cursor");
 
-    // A cursor session on the output.
+    // A window capture paints the same picture where the pointer is over
+    // the window (green, x 160 to 320, drawn as captured).
+    c.state.pointer_to(230.0, 90.0);
+    c.settle();
+    let screenshot = c.frame();
+    let green = client.toplevel_source(&mut c, "green");
+    let window = client.session(&mut c, &green, true);
+    let (image, _) = client.capture_shm(&mut c, &window, wl_shm::Format::Xrgb8888);
+    c.save(&image, "window-painted");
+    assert_same(
+        &image,
+        &crop(&screenshot, 160, 0, 160, 240),
+        "the window with the cursor",
+    );
+
+    // A cursor session on the output: the screen's hotspot.
+    c.state.pointer_to(40.0, 30.0);
     let cursor_session = client.cursor_session(&mut c, &source);
     client.pump_until(&mut c, "the cursor's position", |s| {
         s.cursors[&cursor_session.id()].position.is_some()
     });
     let events = client.state.cursors[&cursor_session.id()].clone();
-    assert_eq!(events.log, ["enter", "position 40 30", "hotspot 0 0"]);
+    assert_eq!(
+        events.log,
+        [
+            "enter".to_string(),
+            "position 40 30".into(),
+            format!("hotspot {} {}", hotspot.0, hotspot.1)
+        ]
+    );
     c.state.pointer_to(150.0, 120.0);
     client.pump_until(&mut c, "the cursor to move", |s| {
         s.cursors[&cursor_session.id()].position == Some((150, 120))
     });
-    // Its image.
+    // Its image: the theme's, as the screen draws it.
     let image_session = cursor_session.get_capture_session(&client.qh, ());
     client
         .state
@@ -493,19 +546,25 @@ fn cursor_modes() {
         s.sessions[&image_session.id()].done > 0
     });
     let constraints = client.session_events(&image_session);
-    let image_size = cursor::image_size(1.0);
-    assert_eq!(constraints.size, Some(image_size));
+    assert_eq!(constraints.size, Some(theme_size));
     assert_eq!(constraints.shm_formats, [ARGB8888]);
     assert!(constraints.dmabuf_device.is_none());
-    let buffer = client.shm_buffer(image_size, wl_shm::Format::Argb8888);
-    let frame = client.capture(&image_session, &buffer.buffer, image_size);
+    let buffer = client.shm_buffer(theme_size, wl_shm::Format::Argb8888);
+    let frame = client.capture(&image_session, &buffer.buffer, theme_size);
     assert!(client.wait_frame(&mut c, &frame).ready);
-    assert_eq!(buffer.read_raw(), cursor::arrow_argb(image_size, 1.0));
+    assert_eq!(
+        buffer.read_raw(),
+        cursor::resample(&theme.pixels, (theme.width, theme.height), theme_size)
+    );
+    // The same picture again: no new frame.
+    frame.destroy();
+    let frame = client.capture(&image_session, &buffer.buffer, theme_size);
+    client.pump_for(&mut c, Duration::from_millis(200));
+    assert!(!client.frame_events(&frame).finished());
 
     // A cursor session on the green window (x 160 to 320): the pointer is
     // over it, then leaves.
     c.state.pointer_to(10.0, 50.0);
-    let green = client.toplevel_source(&mut c, "green");
     let window_cursor = client.cursor_session(&mut c, &green);
     client.pump_for(&mut c, Duration::from_millis(50));
     assert!(client.state.cursors[&window_cursor.id()].log.is_empty());
@@ -515,7 +574,11 @@ fn cursor_modes() {
     });
     assert_eq!(
         client.state.cursors[&window_cursor.id()].log,
-        ["enter", "position 40 50", "hotspot 0 0"]
+        [
+            "enter".to_string(),
+            "position 40 50".into(),
+            format!("hotspot {} {}", hotspot.0, hotspot.1)
+        ]
     );
     c.state.pointer_to(10.0, 50.0);
     client.pump_until(&mut c, "the cursor to leave green", |s| {

@@ -11,6 +11,7 @@
 //! without racing later input.
 
 pub mod focus;
+pub mod gesture;
 pub mod keyboard;
 pub mod pointer;
 pub mod seat;
@@ -115,6 +116,13 @@ pub struct InputState {
     /// Recent pointer positions with their time in seconds, for the release
     /// velocity of a pointer operation.
     pub pointer_trail: VecDeque<(f64, [f64; 2])>,
+    /// The touchpad gesture a gesture binding holds (`input::gesture`).
+    pub gesture: Option<gesture::HeldGesture>,
+    /// The binding of a gesture the lock cut off: its `end` comes after
+    /// the unlock.
+    pub gesture_cancelled_by_lock: Option<u64>,
+    /// The keymap's layout names, as last read (`Limen::refresh_keyboard_layouts`).
+    pub layout_names: Vec<String>,
     /// Milliseconds for input event timestamps.
     start: Option<std::time::Instant>,
 }

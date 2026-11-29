@@ -16,7 +16,8 @@
 //!   cannot leave the region. When a lock ends, a position hint the client
 //!   committed (`set_cursor_position_hint`) moves the pointer there.
 //! - **Gestures** go to the surface with pointer focus, as libinput reports
-//!   them, through smithay's pointer (so a grab sees them).
+//!   them, through smithay's pointer (so a grab sees them), unless a gesture
+//!   binding of the window manager takes them (`input::gesture`).
 //! - **Touch.** Touch points hit-test like the pointer (input regions
 //!   included) and stay with the surface they went down on.
 
@@ -44,7 +45,8 @@ use smithay::{
 
 use crate::Limen;
 
-/// A touchpad gesture, as libinput reports it.
+/// A touchpad gesture, as libinput reports it: deltas accelerated and
+/// without acceleration.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Gesture {
     SwipeBegin {
@@ -53,6 +55,8 @@ pub enum Gesture {
     SwipeUpdate {
         dx: f64,
         dy: f64,
+        dx_unaccel: f64,
+        dy_unaccel: f64,
     },
     SwipeEnd {
         cancelled: bool,
@@ -63,6 +67,8 @@ pub enum Gesture {
     PinchUpdate {
         dx: f64,
         dy: f64,
+        dx_unaccel: f64,
+        dy_unaccel: f64,
         scale: f64,
         rotation: f64,
     },
@@ -281,8 +287,12 @@ impl Limen {
         self.handle_pointer_motion(next[0], next[1]);
     }
 
-    /// A touchpad gesture, to the surface with pointer focus.
+    /// A touchpad gesture: to the window manager's gesture binding that
+    /// holds it (`input::gesture`), else to the surface with pointer focus.
     pub(crate) fn handle_gesture(&mut self, gesture: Gesture) {
+        if self.gesture_for_bindings(gesture) {
+            return;
+        }
         let Some(pointer) = self.pointer_handle() else {
             return;
         };
@@ -297,7 +307,7 @@ impl Limen {
                     fingers,
                 },
             ),
-            Gesture::SwipeUpdate { dx, dy } => pointer.gesture_swipe_update(
+            Gesture::SwipeUpdate { dx, dy, .. } => pointer.gesture_swipe_update(
                 self,
                 &GestureSwipeUpdateEvent {
                     time,
@@ -325,6 +335,7 @@ impl Limen {
                 dy,
                 scale,
                 rotation,
+                ..
             } => pointer.gesture_pinch_update(
                 self,
                 &GesturePinchUpdateEvent {

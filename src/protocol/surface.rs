@@ -216,7 +216,7 @@ impl Limen {
                 .entry(s.surface.id())
                 .or_insert_with(|| (s.surface.clone(), Vec::new()));
             for output in &all {
-                let a = crate::output::overlap(s.dst, crate::output::logical_area(output));
+                let a = crate::output::overlap(s.drawn(), crate::output::logical_area(output));
                 if a <= 0.0 {
                     continue;
                 }

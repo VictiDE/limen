@@ -3,7 +3,9 @@
 //! Pictures land in `target/scenarios/` for inspection.
 
 mod cli;
+mod gestures;
 mod harness;
+mod kiosk;
 mod outputs;
 mod reference;
 mod scanout;

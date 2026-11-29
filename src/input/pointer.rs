@@ -28,7 +28,7 @@ pub struct PointerBindingSpec {
 }
 
 impl Limen {
-    fn active_modifiers(&self) -> u32 {
+    pub(crate) fn active_modifiers(&self) -> u32 {
         self.seat
             .get_keyboard()
             .map(|k| {

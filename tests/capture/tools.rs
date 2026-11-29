@@ -208,7 +208,13 @@ fn wf_recorder_records_the_output() {
     let outside = |image: &RgbaImage| crate::crop(image, 0, 0, 300, 220);
     let (d, at) = max_difference(&outside(&frames[0]), &outside(&first));
     assert_eq!(d, 0, "the first recorded frame differs by {d} at {at:?}");
-    assert_eq!(frames[0].pixel(303, 228), [255, 255, 255, 255], "the arrow");
+    // The screen's cursor is painted in where the pointer is.
+    let corner = |image: &RgbaImage| crate::crop(image, 300, 220, 20, 20);
+    assert_ne!(
+        max_difference(&corner(&frames[0]), &corner(&first)).0,
+        0,
+        "no cursor"
+    );
     assert!(
         frames
             .iter()

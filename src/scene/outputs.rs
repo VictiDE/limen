@@ -1,10 +1,15 @@
 //! The outputs of the layout, as the scene sees them.
 //!
 //! The scene keeps the outputs that are part of the layout (enabled and
-//! driven by the backend), in the backend's order; the first is the
-//! *primary* output: where things go that belong to no output yet (a
-//! window before the window manager places it, the fallback placement,
-//! layer surfaces that name no output). Each output's area is computed
+//! driven by the backend), in the backend's order. One is the *primary*
+//! output: where things go that belong to no output yet (a window before
+//! the window manager places it, the fallback placement, layer surfaces
+//! that name no output), and what the window manager hears is primary
+//! (`limen_output_v1.primary`). It is the output `limen.toml` marks with
+//! `[[output]] primary = true`, else the one at the layout's origin (so
+//! that swapping two outputs' positions swaps the default primary too),
+//! else the first in the backend's order ([`choose_primary`]). A new
+//! primary moves nothing that is already somewhere. Each output's area is computed
 //! from its smithay `Output` (`crate::output::logical_area`), so a new
 //! mode, scale, transform or position is seen at once.
 
@@ -14,17 +19,51 @@ use smithay::{
 };
 
 use super::Scene;
+
+/// What decides whether an output is the primary one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrimaryCandidate {
+    /// `limen.toml` marks its entry `primary = true`.
+    pub marked: bool,
+    /// Its area starts at the layout's origin, 0, 0.
+    pub at_origin: bool,
+}
+
+/// The primary output among `outputs` (in the backend's order): the marked
+/// one, else the one at the origin, else the first.
+pub fn choose_primary(outputs: &[PrimaryCandidate]) -> Option<usize> {
+    outputs
+        .iter()
+        .position(|o| o.marked)
+        .or_else(|| outputs.iter().position(|o| o.at_origin))
+        .or_else(|| (!outputs.is_empty()).then_some(0))
+}
 use crate::output::{contains, logical_area, nearest_in, overlap};
 
 impl Scene {
-    /// The outputs of the layout, primary first.
+    /// The outputs of the layout, in the backend's order.
     pub fn outputs(&self) -> &[Output] {
         &self.outputs
     }
 
-    /// The primary output: the first of the layout.
+    /// The primary output (see the module documentation); the first of
+    /// the layout until one is chosen.
     pub fn primary_output(&self) -> Option<&Output> {
-        self.outputs.first()
+        self.primary
+            .as_ref()
+            .filter(|p| self.outputs.contains(p))
+            .or_else(|| self.outputs.first())
+    }
+
+    /// Whether a primary output was chosen (and is still in the layout).
+    pub fn primary_is_set(&self) -> bool {
+        self.primary
+            .as_ref()
+            .is_some_and(|p| self.outputs.contains(p))
+    }
+
+    pub(crate) fn set_primary(&mut self, output: Option<Output>) {
+        self.primary = output;
     }
 
     /// The primary output's area (empty without outputs).
@@ -107,5 +146,22 @@ impl Scene {
             return Rectangle::default();
         };
         rects.fold(first, |a, b| a.merge(b))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn c(marked: bool, at_origin: bool) -> PrimaryCandidate {
+        PrimaryCandidate { marked, at_origin }
+    }
+
+    #[test]
+    fn the_marked_output_then_the_origin_then_the_first() {
+        assert_eq!(choose_primary(&[]), None);
+        assert_eq!(choose_primary(&[c(false, false), c(false, false)]), Some(0));
+        assert_eq!(choose_primary(&[c(false, false), c(false, true)]), Some(1));
+        assert_eq!(choose_primary(&[c(false, true), c(true, false)]), Some(1));
     }
 }

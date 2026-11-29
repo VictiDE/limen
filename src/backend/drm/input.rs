@@ -486,6 +486,8 @@ pub fn translate<B: InputBackend>(event: &Raw<B>) -> Translated {
         Raw::GestureSwipeUpdate { event } => gesture(Gesture::SwipeUpdate {
             dx: event.delta_x(),
             dy: event.delta_y(),
+            dx_unaccel: event.delta_x(),
+            dy_unaccel: event.delta_y(),
         }),
         Raw::GestureSwipeEnd { event } => gesture(Gesture::SwipeEnd {
             cancelled: event.cancelled(),
@@ -496,6 +498,8 @@ pub fn translate<B: InputBackend>(event: &Raw<B>) -> Translated {
         Raw::GesturePinchUpdate { event } => gesture(Gesture::PinchUpdate {
             dx: event.delta_x(),
             dy: event.delta_y(),
+            dx_unaccel: event.delta_x(),
+            dy_unaccel: event.delta_y(),
             scale: event.scale(),
             rotation: event.rotation(),
         }),
@@ -557,6 +561,31 @@ pub fn translate<B: InputBackend>(event: &Raw<B>) -> Translated {
         }
         Raw::DeviceAdded { .. } => Translated::DeviceAdded,
         _ => Translated::Other,
+    }
+}
+
+/// [`translate`] for libinput's events, which also say how far a gesture's
+/// fingers moved before acceleration (the generic events do not).
+pub fn translate_libinput(
+    event: &Raw<smithay::backend::libinput::LibinputInputBackend>,
+) -> Translated {
+    use smithay::reexports::input::event::gesture::GestureEventCoordinates;
+    match event {
+        Raw::GestureSwipeUpdate { event } => gesture(Gesture::SwipeUpdate {
+            dx: event.dx(),
+            dy: event.dy(),
+            dx_unaccel: event.dx_unaccelerated(),
+            dy_unaccel: event.dy_unaccelerated(),
+        }),
+        Raw::GesturePinchUpdate { event } => gesture(Gesture::PinchUpdate {
+            dx: event.dx(),
+            dy: event.dy(),
+            dx_unaccel: event.dx_unaccelerated(),
+            dy_unaccel: event.dy_unaccelerated(),
+            scale: GesturePinchUpdateEvent::scale(event),
+            rotation: GesturePinchUpdateEvent::rotation(event),
+        }),
+        other => translate(other),
     }
 }
 

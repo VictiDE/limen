@@ -25,8 +25,8 @@ use smithay::{
 };
 
 use super::node::{
-    ClipValue, Decoration, LayerNode, NodeId, NodeProps, Placement, ShellNode, ToplevelNode,
-    ViewNode,
+    ClipValue, Decoration, GroupNode, LayerNode, NodeId, NodeProps, Placement, ShellNode,
+    ToplevelNode, ViewNode,
 };
 use crate::Limen;
 
@@ -68,6 +68,28 @@ pub struct SceneSurface {
     pub opacity: f32,
     pub clip: Option<SceneClip>,
     pub owner: Owner,
+    /// The node's confinement (`limen_node_v1.set_output`), global logical
+    /// coordinates: the surface is drawn and hit only inside it. Popups
+    /// are never confined.
+    pub bounds: Option<[f64; 4]>,
+}
+
+impl SceneSurface {
+    /// The part of `dst` that is drawn: all of it, or what the bounds
+    /// leave (zero-sized when they leave nothing).
+    pub fn drawn(&self) -> [f64; 4] {
+        let [x, y, w, h] = self.dst;
+        match self.bounds {
+            None => self.dst,
+            Some([bx, by, bw, bh]) => {
+                let x0 = x.max(bx);
+                let y0 = y.max(by);
+                let x1 = (x + w).min(bx + bw);
+                let y1 = (y + h).min(by + bh);
+                [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)]
+            }
+        }
+    }
 }
 
 /// A node's box as drawn, for tests and logs.
@@ -180,6 +202,8 @@ pub struct Scene {
     windows: Vec<ToplevelNode>,
     shells: Vec<ShellNode>,
     views: Vec<ViewNode>,
+    /// Groups of nodes (`limen_window_manager_v1.get_group`).
+    groups: Vec<GroupNode>,
     layers: Vec<LayerNode>,
     /// Windows, shell surfaces and views, bottom to top.
     stacking: Vec<NodeId>,
@@ -188,6 +212,8 @@ pub struct Scene {
     /// The outputs of the layout, in the backend's order; the first is the
     /// primary one (see `scene::outputs`).
     pub(super) outputs: Vec<Output>,
+    /// The primary output, once chosen (`scene::outputs`).
+    pub(super) primary: Option<Output>,
     /// When set, nodes are drawn as their motion has them at this time
     /// instead of as they are now: an output's frame samples motion at its
     /// own presentation time (`Limen::output_due`). Hit testing and
@@ -212,11 +238,13 @@ impl Scene {
             windows: Vec::new(),
             shells: Vec::new(),
             views: Vec::new(),
+            groups: Vec::new(),
             layers: Vec::new(),
             stacking: Vec::new(),
             next_id: 1,
             next_decoration: 1,
             outputs: Vec::new(),
+            primary: None,
             sample_time: None,
             layer_zones: Vec::new(),
             lock: super::lock::SceneLock::default(),
@@ -377,13 +405,16 @@ impl Scene {
         view.placed && !view.props.hidden && self.node(view.window).is_some_and(|w| w.mapped)
     }
 
-    /// The placement properties of a window, shell surface or view.
+    /// The placement properties of a window, shell surface, view or group.
     pub fn props_mut(&mut self, id: NodeId) -> Option<&mut NodeProps> {
         if let Some(window) = self.windows.iter_mut().find(|n| n.id == id) {
             return Some(&mut window.props);
         }
         if let Some(view) = self.views.iter_mut().find(|v| v.id == id) {
             return Some(&mut view.props);
+        }
+        if let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
+            return Some(&mut group.props);
         }
         self.shells
             .iter_mut()
@@ -398,7 +429,149 @@ impl Scene {
         if let Some(view) = self.view(id) {
             return Some(&view.props);
         }
+        if let Some(group) = self.group(id) {
+            return Some(&group.props);
+        }
         self.shell(id).map(|n| &n.props)
+    }
+
+    // Groups.
+
+    /// Adds a group at 0, 0 with no members.
+    pub fn add_group(&mut self) -> NodeId {
+        let id = self.take_id();
+        let mut props = NodeProps::new();
+        props.position =
+            crate::motion::Animated::with_value([0.0, 0.0], crate::motion::Tolerance::PIXELS);
+        self.groups.push(GroupNode { id, props });
+        id
+    }
+
+    pub fn group(&self, id: NodeId) -> Option<&GroupNode> {
+        self.groups.iter().find(|g| g.id == id)
+    }
+
+    pub fn is_group(&self, id: NodeId) -> bool {
+        self.group(id).is_some()
+    }
+
+    /// Puts node `id` into `group` (or takes it out with `None`); its own
+    /// position stays.
+    pub fn set_group(&mut self, id: NodeId, group: Option<NodeId>) {
+        if self.is_group(id) || group.is_some_and(|g| !self.is_group(g)) {
+            return;
+        }
+        if let Some(props) = self.props_mut(id) {
+            props.group = group;
+        }
+    }
+
+    /// Removes a group; its members take up its offset (value, target and
+    /// velocity), so they stay where they are drawn and go where they were
+    /// going.
+    pub fn remove_group(&mut self, id: NodeId, now: Duration) {
+        let Some(index) = self.groups.iter().position(|g| g.id == id) else {
+            return;
+        };
+        let mut group = self.groups.remove(index);
+        group.props.advance(now);
+        let p = &group.props.position;
+        let (value, target, velocity) = (p.value(), p.target(), p.velocity());
+        let members = self
+            .windows
+            .iter_mut()
+            .map(|w| &mut w.props)
+            .chain(self.shells.iter_mut().map(|s| &mut s.props))
+            .chain(self.views.iter_mut().map(|v| &mut v.props))
+            .filter(|props| props.group == Some(id));
+        let confine = group.props.confine.clone();
+        for props in members {
+            props.group = None;
+            // A member keeps the group's confinement unless it has its own.
+            if props.confine.is_none() {
+                props.confine = confine.clone();
+            }
+            let frozen = props.direct;
+            props.position.rebase(value, target, velocity, now, frozen);
+        }
+    }
+
+    /// Removes every group (the window manager went away).
+    pub fn remove_groups(&mut self, now: Duration) {
+        let ids: Vec<NodeId> = self.groups.iter().map(|g| g.id).collect();
+        for id in ids {
+            self.remove_group(id, now);
+        }
+    }
+
+    /// The offset a node's group adds, as this frame draws it (see
+    /// [`Scene::sample_time`]); zero outside a group.
+    pub fn group_offset(&self, group: Option<NodeId>) -> [f64; 2] {
+        group
+            .and_then(|g| self.group(g))
+            .map(|g| self.sampled(&g.props).position.value())
+            .unwrap_or_default()
+    }
+
+    /// The rectangle a node is confined to (its own and its group's
+    /// confinement intersected), global logical coordinates; `None` when it
+    /// is not confined. An output that left the layout confines to
+    /// nothing.
+    pub fn confinement(&self, props: &NodeProps) -> Option<[f64; 4]> {
+        let rect = |c: &super::node::Confine| -> [f64; 4] {
+            if !self.outputs.contains(&c.output) {
+                return [0.0; 4];
+            }
+            let a = if c.usable {
+                self.usable_area_of(&c.output)
+            } else {
+                crate::output::logical_area(&c.output)
+            };
+            [
+                f64::from(a.loc.x),
+                f64::from(a.loc.y),
+                f64::from(a.size.w),
+                f64::from(a.size.h),
+            ]
+        };
+        let own = props.confine.as_ref().map(rect);
+        let group = props
+            .group
+            .and_then(|g| self.group(g))
+            .and_then(|g| g.props.confine.as_ref())
+            .map(rect);
+        match (own, group) {
+            (Some(a), Some(b)) => {
+                let x0 = a[0].max(b[0]);
+                let y0 = a[1].max(b[1]);
+                let x1 = (a[0] + a[2]).min(b[0] + b[2]);
+                let y1 = (a[1] + a[3]).min(b[1] + b[3]);
+                Some([x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)])
+            }
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Where a window's content is drawn now (its group counted), before
+    /// scaling, rounded to whole logical pixels.
+    pub fn drawn_geometry(&self, node: &ToplevelNode) -> Rectangle<i32, Logical> {
+        let (position, size) = self.drawn_box(&node.props, node.committed_size());
+        Rectangle::new(
+            (position[0].round() as i32, position[1].round() as i32).into(),
+            (size[0].round() as i32, size[1].round() as i32).into(),
+        )
+    }
+
+    /// Where a node's box is drawn now (its group counted), and its size
+    /// before scaling.
+    pub fn drawn_box(
+        &self,
+        props: &NodeProps,
+        content: Size<i32, Logical>,
+    ) -> ([f64; 2], [f64; 2]) {
+        let (position, size) = props.current_box(content);
+        let offset = group_now(self, props.group);
+        ([position[0] + offset[0], position[1] + offset[1]], size)
     }
 
     /// The content size of a window, shell surface or view (its window's).
@@ -587,6 +760,9 @@ impl Scene {
         for view in &mut self.views {
             moving |= view.props.advance(now);
         }
+        for group in &mut self.groups {
+            moving |= group.props.advance(now);
+        }
         moving
     }
 
@@ -595,6 +771,7 @@ impl Scene {
         self.windows.iter().any(|w| w.props.is_moving())
             || self.shells.iter().any(|s| s.props.is_moving())
             || self.views.iter().any(|v| v.props.is_moving())
+            || self.groups.iter().any(|g| g.props.is_moving())
     }
 
     // Drawing.
@@ -605,8 +782,10 @@ impl Scene {
         props.at(self.sample_time)
     }
 
-    fn transform(props: &NodeProps, content: Size<i32, Logical>) -> NodeTransform {
+    fn transform(&self, props: &NodeProps, content: Size<i32, Logical>) -> NodeTransform {
         let (position, size) = props.current_box(content);
+        let offset = self.group_offset(props.group);
+        let position = [position[0] + offset[0], position[1] + offset[1]];
         let scale = props.scale.value()[0];
         let fit = |b: f64, c: i32| if c > 0 { b / f64::from(c) } else { 1.0 };
         NodeTransform {
@@ -643,10 +822,12 @@ impl Scene {
     fn push_window(&self, out: &mut Vec<SceneSurface>, node: &ToplevelNode) {
         let content = node.committed_size();
         let props = self.sampled(&node.props);
-        let transform = Self::transform(&props, content);
+        let transform = self.transform(&props, content);
         let clip = Self::clip(&props, &transform);
         let owner = Owner::Window(node.id);
         let decoration = Owner::Decoration(node.id);
+        let bounds = self.confinement(&node.props);
+        let start = out.len();
         for d in node.decorations.iter().filter(|d| !d.above) {
             push_surface_tree(out, &d.surface, d.offset, &transform, None, decoration);
         }
@@ -657,6 +838,11 @@ impl Scene {
         push_surface_tree(out, node.wl_surface(), origin, &transform, clip, owner);
         for d in node.decorations.iter().filter(|d| d.above) {
             push_surface_tree(out, &d.surface, d.offset, &transform, None, decoration);
+        }
+        // Confined: content, subsurfaces and decorations; not the popups,
+        // which may reach past the output's edge (a menu near it).
+        for s in &mut out[start..] {
+            s.bounds = bounds;
         }
         for (popup, popup_offset) in PopupManager::popups_for_surface(node.wl_surface()) {
             let popup_origin = popup_offset - popup.geometry().loc;
@@ -693,9 +879,10 @@ impl Scene {
         };
         let content = window.committed_size();
         let props = self.sampled(&view.props);
-        let transform = Self::transform(&props, content);
+        let transform = self.transform(&props, content);
         let clip = Self::clip(&props, &transform);
         let origin = Point::default() - window.window.geometry().loc;
+        let start = out.len();
         push_surface_tree(
             out,
             window.wl_surface(),
@@ -704,6 +891,10 @@ impl Scene {
             clip,
             Owner::View(view.id),
         );
+        let bounds = self.confinement(&view.props);
+        for s in &mut out[start..] {
+            s.bounds = bounds;
+        }
     }
 
     fn push_layers(&self, out: &mut Vec<SceneSurface>, layer: Layer) {
@@ -758,9 +949,10 @@ impl Scene {
             {
                 let content = surface_size(&shell.surface);
                 let props = self.sampled(&shell.props);
-                let transform = Self::transform(&props, content);
+                let transform = self.transform(&props, content);
                 let clip = Self::clip(&props, &transform);
                 let owner = Owner::Shell(shell.id);
+                let start = out.len();
                 push_surface_tree(
                     &mut out,
                     &shell.surface,
@@ -769,6 +961,10 @@ impl Scene {
                     clip,
                     owner,
                 );
+                let bounds = self.confinement(&shell.props);
+                for s in &mut out[start..] {
+                    s.bounds = bounds;
+                }
                 // Its popups (`get_popup`), above it, not clipped.
                 for (popup, popup_offset) in PopupManager::popups_for_surface(&shell.surface) {
                     let popup_origin = popup_offset - popup.geometry().loc;
@@ -838,6 +1034,8 @@ impl Scene {
                 continue;
             };
             let (position, size) = props.current_box(content);
+            let offset = self.group_offset(props.group);
+            let position = [position[0] + offset[0], position[1] + offset[1]];
             let scale = props.scale.value()[0];
             out.push(NodeBox {
                 id: *id,
@@ -875,7 +1073,10 @@ impl Scene {
                     let [cx, cy, cw, ch] = c.rect;
                     point.x >= cx && point.y >= cy && point.x < cx + cw && point.y < cy + ch
                 });
-                if !inside || !in_clip || w <= 0.0 || h <= 0.0 {
+                let in_bounds = s.bounds.is_none_or(|[bx, by, bw, bh]| {
+                    point.x >= bx && point.y >= by && point.x < bx + bw && point.y < by + bh
+                });
+                if !inside || !in_clip || !in_bounds || w <= 0.0 || h <= 0.0 {
                     return None;
                 }
                 let local = Point::from((
@@ -885,6 +1086,14 @@ impl Scene {
                 accepts_input(&s.surface, local).then_some((s, local))
             })
     }
+}
+
+/// A group's offset now (not sampled ahead).
+fn group_now(scene: &Scene, group: Option<NodeId>) -> [f64; 2] {
+    group
+        .and_then(|g| scene.group(g))
+        .map(|g| g.props.position.value())
+        .unwrap_or_default()
 }
 
 /// Whether the input region of `surface` contains `local` (surface-local
@@ -974,6 +1183,7 @@ pub(super) fn push_surface_tree(
                     opacity: transform.opacity,
                     clip,
                     owner,
+                    bounds: None,
                 });
             }
         },

@@ -174,6 +174,37 @@ impl<const N: usize> Animated<N> {
         self.start(now);
     }
 
+    /// Moves the value by `value` and the target by `target`, and adds
+    /// `velocity`, as when a node leaves a group and takes up the group's
+    /// offset: a motion under way goes on (a timed one starts again from
+    /// where the value now is); at rest with value and target apart, the
+    /// configured motion starts. `frozen`: the value is set directly
+    /// (direct mode); only the numbers move.
+    pub fn rebase(
+        &mut self,
+        value: [f64; N],
+        target: [f64; N],
+        velocity: [f64; N],
+        now: Duration,
+        frozen: bool,
+    ) {
+        self.advance(now);
+        for i in 0..N {
+            self.value[i] += value[i];
+            self.target[i] += target[i];
+            self.velocity[i] += velocity[i];
+        }
+        self.initialized = true;
+        if frozen {
+            self.velocity = [0.0; N];
+            return;
+        }
+        if self.value != self.target || self.velocity.iter().any(|v| *v != 0.0) {
+            self.time = now;
+            self.start(now);
+        }
+    }
+
     fn start(&mut self, now: Duration) {
         match self.motion {
             Motion::Instant => self.finish(),
@@ -348,6 +379,40 @@ mod tests {
         assert!((a.velocity()[0] - 1000.0).abs() < 1.0);
         assert!(!a.advance(Duration::from_millis(100)));
         assert_eq!(a.value(), [100.0]);
+    }
+
+    #[test]
+    fn rebasing_keeps_the_sum_and_moves_on() {
+        // A member at rest at 100 in a group moving from 0 to -300: after
+        // taking up the group's offset it is where the sum was and goes
+        // where the sum was going, with the group's velocity.
+        let mut group = spring_value();
+        group.set_target([-300.0], at(0));
+        group.advance(at(4));
+        let mut member = spring_value();
+        member.jump([100.0]);
+        let drawn = member.value()[0] + group.value()[0];
+        member.rebase(
+            group.value(),
+            group.target(),
+            group.velocity(),
+            at(4),
+            false,
+        );
+        assert_eq!(member.value(), [drawn]);
+        assert_eq!(member.target(), [-200.0]);
+        assert_eq!(member.velocity(), group.velocity());
+        let mut frame = 4;
+        while member.advance(at(frame)) {
+            frame += 1;
+            assert!(frame < 200);
+        }
+        assert_eq!(member.value(), [-200.0]);
+        // At rest and in the same place: nothing starts.
+        let mut still = spring_value();
+        still.rebase([5.0], [5.0], [0.0], at(1), false);
+        assert!(!still.is_moving());
+        assert_eq!(still.value(), [5.0]);
     }
 
     #[test]

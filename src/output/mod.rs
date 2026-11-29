@@ -28,6 +28,20 @@ use smithay::{
 
 pub use spec::OutputSpec;
 
+/// An output that is in no layout: what a confinement to an output the
+/// window manager no longer has confines to (nothing).
+pub fn detached_output() -> Output {
+    Output::new(
+        "detached".into(),
+        smithay::output::PhysicalProperties {
+            size: (0, 0).into(),
+            subpixel: smithay::output::Subpixel::Unknown,
+            make: String::new(),
+            model: String::new(),
+        },
+    )
+}
+
 /// The output's area in the global logical space.
 pub fn logical_area(output: &Output) -> Rectangle<i32, Logical> {
     Rectangle::new(output.current_location(), logical_size(output))
