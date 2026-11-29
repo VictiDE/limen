@@ -444,7 +444,9 @@ fn active_layout(c: &mut Compositor) -> u32 {
 /// Key bindings do not depend on the keyboard layout: with `us,ru` and
 /// Alt+Shift to switch, Super+Shift+S (bound as the Latin `s`) fires on the
 /// physical S key in the Russian layout too, where that key is a Cyrillic
-/// letter; the switch itself reaches the client and fires nothing; a
+/// letter, and Super+period stays on the US period key although the
+/// Russian layout has period elsewhere; the switch itself reaches the
+/// client and fires nothing; a
 /// keymap with no Latin layout at all still fires it. The bound key never
 /// reaches the client.
 #[test]
@@ -456,6 +458,8 @@ fn key_bindings_work_in_every_layout() {
     const KEY_LEFTALT: u32 = 56;
     const KEY_S: u32 = 31;
     const KEY_B: u32 = 48;
+    const KEY_DOT: u32 = 52;
+    const KEY_SLASH: u32 = 53;
 
     let mut c = Compositor::start("wm-keys-layouts");
     let set_layout = |c: &mut Compositor, layout: &str| {
@@ -488,6 +492,17 @@ fn key_bindings_work_in_every_layout() {
                 qh,
                 Tag,
             );
+            object.enable();
+            wm.key_bindings.push(WmKeyBinding {
+                object,
+                pressed: 0,
+                released: 0,
+            });
+            // Super+period: ru has period too, on another key.
+            let object =
+                wm.seats[0]
+                    .object
+                    .get_key_binding(0x2e, limen_seat_v1::Modifiers::Mod4, qh, Tag);
             object.enable();
             wm.key_bindings.push(WmKeyBinding {
                 object,
@@ -535,6 +550,17 @@ fn key_bindings_work_in_every_layout() {
     // Russian layout: the same physical key fires the binding.
     chord(&mut c);
     fired(&mut c, 2);
+    // Super+period stays on the US period key; the key ru puts period on
+    // (slash in us) reaches the client.
+    c.state.key(KEY_LEFTMETA, true);
+    c.state.tap(KEY_DOT);
+    c.state.tap(KEY_SLASH);
+    c.state.key(KEY_LEFTMETA, false);
+    wait_for_line(&mut c, client, &format!("key red {KEY_SLASH} released"));
+    c.run_until("Super+period", |c| {
+        let b = &c.wm(wm).state.key_bindings[1];
+        b.pressed == 1 && b.released == 1
+    });
     // And back with Alt+Shift.
     c.state.key(KEY_LEFTALT, true);
     c.state.tap(KEY_LEFTSHIFT);
@@ -560,12 +586,14 @@ fn key_bindings_work_in_every_layout() {
     });
     let lines = c.client(client).lines();
     assert!(
-        !lines
-            .iter()
-            .any(|l| l.starts_with(&format!("key red {KEY_S} "))),
-        "the bound key reached the client: {lines:?}"
+        !lines.iter().any(|l| {
+            l.starts_with(&format!("key red {KEY_S} "))
+                || l.starts_with(&format!("key red {KEY_DOT} "))
+        }),
+        "a bound key reached the client: {lines:?}"
     );
     assert_eq!(c.wm(wm).state.key_bindings[0].pressed, 4);
+    assert_eq!(c.wm(wm).state.key_bindings[1].pressed, 1);
 }
 
 /// (f) When the window manager goes away, windows stay where they are; a
