@@ -35,7 +35,7 @@
 
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
 use smithay::{
@@ -46,7 +46,9 @@ use smithay::{
     delegate_dmabuf, delegate_drm_syncobj,
     reexports::{
         calloop::{Interest, RegistrationToken},
-        wayland_server::{Resource, protocol::wl_surface::WlSurface},
+        wayland_server::{
+            Client, DisplayHandle, Resource, backend::ClientId, protocol::wl_surface::WlSurface,
+        },
     },
     utils::DeviceFd,
     wayland::{
@@ -64,6 +66,7 @@ use smithay::{
     },
 };
 
+use super::limits;
 use crate::{Limen, render::import::ImportError, state::ClientState};
 
 /// The dmabuf and syncobj globals, if they exist.
@@ -149,12 +152,33 @@ impl DmabufHandler for Limen {
         dmabuf: Dmabuf,
         notifier: ImportNotifier,
     ) {
+        // At most `MAX_DMABUFS` live ones per client: beyond, the import
+        // fails as the protocol allows (`failed`, or `invalid_wl_buffer`
+        // for `create_immed`).
+        let client = notifier.client();
+        if let Some(counts) = client.as_ref().and_then(limits::of)
+            && counts.dmabufs.load(Ordering::Relaxed) >= limits::MAX_DMABUFS
+        {
+            tracing::warn!(
+                client = ?client.as_ref().map(|c| c.id()),
+                "a client went beyond limen's limits: more than {} dmabufs",
+                limits::MAX_DMABUFS
+            );
+            notifier.failed();
+            return;
+        }
         match self.renderer.import_dmabuf(&dmabuf) {
-            Ok(()) => {
-                if notifier.successful::<Self>().is_err() {
-                    tracing::debug!("the client of a dmabuf went away");
+            Ok(()) => match notifier.successful::<Self>() {
+                Ok(buffer) => {
+                    if let Some(client) = &client
+                        && let Some(counts) = limits::of(client)
+                    {
+                        counts.dmabufs.fetch_add(1, Ordering::Relaxed);
+                        self.limits.dmabuf_owners.insert(buffer.id(), client.id());
+                    }
                 }
-            }
+                Err(_) => tracing::debug!("the client of a dmabuf went away"),
+            },
             Err(err) => {
                 tracing::warn!(
                     format = ?dmabuf.format().code,
@@ -225,6 +249,60 @@ pub const MAX_WAITS: usize = 8;
 
 static NEXT_WAIT: AtomicU64 = AtomicU64::new(1);
 
+/// Commits of a surface made while it waited for a buffer (queued behind
+/// it); counted per client too ([`limits::MAX_HELD_COMMITS`]).
+#[derive(Debug, Default)]
+struct HeldCommits(AtomicUsize);
+
+/// A commit of `surface` while it waits for a buffer: counted for it and
+/// its client. `false` (and the client disconnected) beyond the limit.
+fn hold_commit(state: &Limen, surface: &WlSurface, client: &Client) -> bool {
+    with_states(surface, |states| {
+        states
+            .data_map
+            .insert_if_missing_threadsafe(HeldCommits::default);
+        states
+            .data_map
+            .get::<HeldCommits>()
+            .unwrap()
+            .0
+            .fetch_add(1, Ordering::Relaxed);
+    });
+    let Some(counts) = limits::of(client) else {
+        return true;
+    };
+    limits::take(
+        &state.display_handle,
+        client,
+        &counts.held_commits,
+        limits::MAX_HELD_COMMITS,
+        "commits waiting for buffers that are not ready",
+    )
+}
+
+/// The waits of `surface` ended (or it went): its held commits are applied
+/// (or gone) and no longer count for its client.
+fn release_held_commits(dh: &DisplayHandle, surface: &WlSurface, client: Option<ClientId>) {
+    let held = with_states(surface, |states| {
+        states
+            .data_map
+            .get::<HeldCommits>()
+            .map_or(0, |h| h.0.swap(0, Ordering::Relaxed))
+    });
+    if held == 0 {
+        return;
+    }
+    if let Some(client) = client {
+        limits::with_id(dh, client, |counts| {
+            let _ = counts.held_commits.try_update(
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+                |n| Some(n.saturating_sub(held)),
+            );
+        });
+    }
+}
+
 fn waits_of(surface: &WlSurface) -> usize {
     with_states(surface, |states| {
         states
@@ -260,7 +338,8 @@ fn set_wait(surface: &WlSurface, id: u64, token: Option<RegistrationToken>) {
 pub(crate) fn add_dmabuf_pre_commit_hook(surface: &WlSurface) {
     // Waits still pending when the surface goes are removed with it (their
     // fds closed, the client they hold let go).
-    add_destruction_hook::<Limen, _>(surface, |state, surface| {
+    let client_id = surface.client().map(|c| c.id());
+    add_destruction_hook::<Limen, _>(surface, move |state, surface| {
         let waits = with_states(surface, |states| {
             states
                 .data_map
@@ -271,9 +350,18 @@ pub(crate) fn add_dmabuf_pre_commit_hook(surface: &WlSurface) {
         for (_, token) in waits {
             state.loop_handle.remove(token);
         }
+        release_held_commits(&state.display_handle, surface, client_id.clone());
     });
     add_pre_commit_hook::<Limen, _>(surface, |state, _dh, surface| {
         set_commit_readiness(surface, None);
+        // A commit while an earlier one waits for its buffer queues behind
+        // it (smithay applies a surface's commits in order).
+        if waits_of(surface) > 0
+            && let Some(client) = surface.client()
+            && !hold_commit(state, surface, &client)
+        {
+            return;
+        }
         let (dmabuf, acquire) = with_states(surface, |states| {
             let acquire = states
                 .cached_state
@@ -314,6 +402,9 @@ pub(crate) fn add_dmabuf_pre_commit_hook(surface: &WlSurface) {
             // The source removes itself after it fires.
             if let Ok(surface) = weak.upgrade() {
                 set_wait(&surface, id, None);
+                if waits_of(&surface) == 0 {
+                    release_held_commits(&state.display_handle, &surface, Some(client.id()));
+                }
             }
             flag.store(true, Ordering::Release);
             let dh = state.display_handle.clone();

@@ -184,6 +184,11 @@ impl Limen {
 
 impl BufferHandler for Limen {
     fn buffer_destroyed(&mut self, buffer: &WlBuffer) {
+        if let Some(client) = self.limits.dmabuf_owners.remove(&buffer.id()) {
+            limits::with_id(&self.display_handle, client, |counts| {
+                limits::give_back(&counts.dmabufs)
+            });
+        }
         if let (Ok(dmabuf), Some(importer)) = (
             smithay::wayland::dmabuf::get_dmabuf(buffer),
             &self.renderer.dmabuf,
