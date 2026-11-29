@@ -57,6 +57,7 @@ limen/
   · tree.rs            stacking order, what one frame draws where, hit testing
   · transaction.rs     window-manager changes that apply together with one frame
   · placement.rs       fallback column placement (--fallback-placement)
+  · lock.rs            the session lock in the scene: only lock surfaces while locked
     motion/
   · spring.rs          damped springs of unit mass, solved exactly, with velocity
   · timed.rs           duration along a CSS cubic Bézier
@@ -69,7 +70,9 @@ limen/
   · layer.rs           wlr-layer-shell
   · wm.rs, wm/         limen_window_management_v1
   · materials.rs       limen_materials_v1 and ext-background-effect-v1
-      lock.rs  screencopy.rs ...
+  · lock.rs            ext-session-lock-v1: who may lock and unlock, `locked`, input taken away
+  · idle.rs            ext-idle-notify-v1, zwp_idle_inhibit_manager_v1
+      screencopy.rs ...
       capture.rs       limen_capture_v1
     input/
   · mod.rs             events from the backend, keyboard focus, the input hold
@@ -83,6 +86,7 @@ limen/
   · scenarios/         scripted runs against the headless backend (one test target)
   · materials/         the materials protocol and the glass: protocol, pictures, glass with a window manager, glass on dmabufs, showcase, bench
   · dmabuf/            dmabuf import: the global, formats, failures, lifetimes, explicit sync, scaena
+  · lock/              the session lock and idle notification, with a lock client inside the test
   · support/           an in-test window manager on limen-protocols (client side)
   · references/        reference pictures
   tools/
@@ -116,7 +120,7 @@ Damage is all or nothing. Client pixels (shm or dmabuf, see Client buffers) are 
 - **Layers.** smithay's `LayerMap` arranges layer surfaces and gives the usable area; the WM can override a layer's position or hide it. Background and bottom layers draw below the nodes, top and overlay above.
 - **Input.** Key bindings are matched with xkbcommon before delivery (produced keysym minus consumed modifiers, or the level-1 keysym with exact modifiers). Keyboard focus follows the WM, except that an exclusive top or overlay layer surface takes it. A focused window is activated at once (its first configure already says so) but gets `wl_keyboard.enter` only once it has mapped. Pointer bindings and pointer operations drive drags. Hit testing uses where surfaces are drawn; input regions are not looked at yet.
 
-Not acted on yet: session lock events are never sent (there is no lock yet); outputs and seats are never removed (there is one of each).
+The session lock (see below) is told as `session_locked` / `session_unlocked`, in the next update (and in a new window manager's first update while locked); while locked no binding triggers, focus requests only change what focus returns to, the pointer position is not reported and no pointer operation starts. Not acted on yet: outputs and seats are never removed (there is one of each).
 
 ## Materials
 
@@ -260,7 +264,23 @@ Both 1 and 2 need `VK_KHR_external_semaphore_fd` in `render/device.rs`'s optiona
 
 ## The session lock
 
-While a lock is held, the scene for every output contains only lock surfaces. If the lock client disconnects without unlocking, the outputs stay blank and locked. This rule lives in `scene`, not in the protocol handler, so no other code path can show a window.
+`ext-session-lock-v1` (smithay's `session_lock`, with limen's own dispatch of `ext_session_lock_v1`), in `protocol/lock.rs`; the scene's side in `scene/lock.rs`. The lock program is VictiDE's `victi-lock` (`victi-shell/lock`), but any client may lock.
+
+**What is shown.** From the moment a lock is asked for until a valid unlock, `Scene::visible_surfaces` returns, for each output, only the newest live lock surface made for it and its subsurfaces, at the output's origin and clipped to the output, and the frame's background is black. The rule lives in `scene`, not in the protocol handler, so no other code path can show a window: compose, glass captures, hit testing, screenshots and frame records all read that list. Windows, shell surfaces, every layer (background to overlay) and popups are left out; a lock surface without a buffer yet, or an output without a lock surface, shows black. Lock surfaces may have glass; it sees only what is drawn before it (black, and lower lock surfaces). When a lock starts and when it ends, the renderer forgets its earlier frames (`Backend::forget_frames`: a full repaint, and the glass backdrop images, which keep pixels outside the area a capture writes, are dropped), so no later frame can read a session pixel from them. Session windows get frame callbacks at most once a second while locked.
+
+**`locked`.** The first frame submitted after the lock began has a number (`Backend::frames_submitted`); `locked` is sent once that frame is on the screen (`Backend::frames_presented`: at once headless, at its page flip on DRM), or at once when the output shows nothing (unplugged). A frame submitted before the lock may still be flipped before `locked`; none after it shows the session.
+
+**Who may lock and unlock.** smithay's handler calls `SessionLockHandler::unlock` even after posting `invalid_unlock`, and does not say which lock asked, so limen dispatches `ext_session_lock_v1` itself: `unlock_and_destroy` is passed on only from the current lock after `locked` was sent; any other is `invalid_unlock` and changes nothing. A lock asked for while the current lock's client is alive is refused (`finished`), and its lock surfaces are never configured or shown. The lock client going away, or destroying its lock without unlocking (smithay posts `invalid_destroy` after `locked`), leaves the session locked and black; a new lock then takes over and is told `locked` as soon as the outputs are covered (at once if they already are).
+
+**Input.** On lock: pointer and keyboard grabs end, a pointer operation ends, keyboard focus goes to the output's lock surface once it shows a buffer (nowhere before), pointer focus to whatever lock surface is under the pointer. Key and pointer bindings do not match while locked; the window manager does not hear the pointer position and cannot start a pointer operation. The DRM backend's VT switch keys (Ctrl+Alt+Fn) still work; Ctrl+Alt+Backspace does not stop limen while locked (from a console login it would hand the VT to the user's shell). Focus set by the window manager while locked is kept and comes back on unlock.
+
+**Outputs.** Lock surfaces are configured to their output's logical size, and again whenever it changes (a new mode, another monitor on the connector). A lock surface for an output whose global is gone is not shown. limen drives one output today; the rules are per output so more outputs need no new ones.
+
+**Idle.** `ext-idle-notify-v1` (smithay's): every input event from a backend is activity. `zwp_idle_inhibit_manager_v1`: an inhibitor counts only while its surface is drawn, so one on a window hidden behind the lock does not keep the session awake; this is looked at after each frame and when inhibitors come and go.
+
+**The debug socket** shows the lock in `state` (`lock`: `locked`, `confirmed`, `client`, the lock surfaces with their output, configured size and buffer size, `takeovers`).
+
+Not done: lock before sleep is the lock program's (logind's `PrepareForSleep` delay inhibitor, a follow-up in `victi-lock`); an output powered off by DPMS while a lock starts delays `locked` until it is on again; which clients may take over an abandoned lock is not restricted (any client of the session may, as with other compositors).
 
 ## Output to DRM with wgpu
 
@@ -284,7 +304,7 @@ wgpu's swapchain targets a window system, not DRM. limen allocates the output im
 - Tests drive the `limen` binary itself (arguments, SIGTERM, the screenshot on exit, the debug socket).
 - The debug socket (`src/debug.rs`, `--debug-socket NAME`) is how scenarios outside the process look at limen: `state` returns the scene as JSON (node boxes as drawn, targets, focus, layers, usable area, whether everything has settled), `screenshot` and `dump` write the last frame as PNG, `key`, `pointer` and `button` inject input through the same path as a device. `victi-session/tests/scenarios` runs the whole session on it.
 - The `scanout` scenarios prove the DRM backend's GPU side without a display: the headless scene drawn again into exported scan-out images (8 and 10 bits, red/blue swapped too) and into GBM images, read back by importing the dmabuf into a second Vulkan device, equals the headless frame; frames round a swapchain with ownership transfers; a sync file from a wgpu submission signals; the dmabuf imports into the DRM driver, and becomes a framebuffer where the card node may be opened. `--backend drm` itself is never started by a test (from a console login it would take the screen).
-- Lock scenarios: the lock client dying, an output removed while locked.
+- The `lock` test target drives `ext-session-lock-v1` from a lock client inside the test (`tests/lock/client.rs`) over a session of stub-client surfaces: a red window with a yellow popup, a green glass bar on the top layer, a magenta panel on the overlay layer, all colours with red or green in them, while the lock's are black and blue. Every frame rendered during a test is read back (`Limen::record_lock_frames`) and every frame made while locked is checked for session pixels. Scenarios: black before the lock surface has a buffer, `locked` only after a locked frame, the lock surface (translucent, with glass) over black, hit testing and unlock; input to the lock only (keys, a window manager's binding, the pointer, the pointer position the window manager hears) and `session_locked`/`session_unlocked`; the lock client dying (black, keys go nowhere, a new client takes over and unlocks); a second lock refused, its unlock and an unlock before `locked` refused; the output unplugged and a bigger one plugged in while locked (headless `headless_unplug`/`headless_plug`); a lock with no output confirmed at once; idle notification and inhibitors. `victi-shell/lock/tests/e2e.rs` runs the real lock program under the `limen` binary.
 - Hardware-only checks (direct scanout, VRR, sleep, hot-plug) are run by hand on a test machine.
 
 ## First milestone
