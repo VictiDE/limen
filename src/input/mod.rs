@@ -112,6 +112,7 @@ impl Limen {
     /// Feeds one input event into the seat, as a backend would. While input
     /// is held behind a triggered binding, the event is queued.
     pub fn inject(&mut self, event: InputEvent) {
+        self.idle_activity();
         if self.input.hold.is_some() {
             self.input.queue.push_back(event);
             return;

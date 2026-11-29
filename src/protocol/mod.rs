@@ -9,11 +9,13 @@
 //! - [`wm`]: `limen_window_management_v1`, the window manager
 //! - [`materials`]: `limen_materials_v1` and `ext-background-effect-v1`
 //! - [`lock`]: `ext-session-lock-v1`, the screen lock
+//! - [`idle`]: `ext-idle-notify-v1` and `zwp_idle_inhibit_manager_v1`
 //!
 //! The seat lives in `input::seat`.
 
 mod compositor;
 pub mod dmabuf;
+pub mod idle;
 mod layer;
 pub mod lock;
 pub mod materials;

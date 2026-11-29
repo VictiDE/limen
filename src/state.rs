@@ -45,6 +45,7 @@ use crate::{
     motion::{Motion, property},
     protocol::{
         dmabuf::DmabufGlobals,
+        idle::Idle,
         lock::SessionLock,
         materials::MaterialsState,
         wm::{HoldTimeouts, WmState},
@@ -200,6 +201,8 @@ pub struct Limen {
     /// `ext-session-lock-v1` (`protocol::lock`); the scene's side is
     /// `scene.lock`.
     pub session_lock: SessionLock,
+    /// `ext-idle-notify-v1` and idle inhibitors (`protocol::idle`).
+    pub idle: Idle,
     pub input: InputState,
     pub fallback_placement: bool,
     pub materials: MaterialsState,
@@ -337,6 +340,7 @@ impl Limen {
         seat.add_pointer();
         let materials = MaterialsState::new(&dh, options.high_contrast);
         let session_lock = SessionLock::new(&dh);
+        let idle = Idle::new(&dh, loop_handle.clone());
 
         let output_area = output_area(backend.output());
         let scene = Scene::new(backend.output().clone(), output_area);
@@ -365,6 +369,7 @@ impl Limen {
             layer_shell_state,
             wm,
             session_lock,
+            idle,
             input: InputState::default(),
             fallback_placement: options.fallback_placement,
             scene,
@@ -606,6 +611,8 @@ impl Limen {
         for surface in others {
             send_frames_for_tree(&surface, &output, frame_time, throttle);
         }
+
+        self.idle_refresh_inhibit();
 
         // Keep frames coming while anything moves. With the manual clock,
         // time stands still between steps, so the next step asks instead.
