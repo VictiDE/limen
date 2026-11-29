@@ -7,32 +7,37 @@
 //! active modifiers equal the binding's exactly. Locked modifiers (caps
 //! lock, num lock) never count.
 //!
-//! Bindings do not depend on the keyboard layout. Both rules are applied in
+//! Bindings do not depend on the keyboard layout: a binding stays on the
+//! same physical key whatever layout is active. Both rules are applied in
 //! the layout that decides for the binding's keysym, with the keyboard's
 //! modifiers:
 //!
-//! 1. the current layout, if any of its keys produces the keysym (at any
-//!    level);
-//! 2. otherwise the first layout of the keymap, in order, that has it;
+//! 1. the first layout of the keymap, if any of its keys produces the
+//!    keysym (at any level);
+//! 2. otherwise the other layouts, in keymap order: the first that has it;
 //! 3. otherwise a built-in `us` keymap.
+//!
+//! The current layout has no say, so the keys bindings sit on are those of
+//! the first layout (a Dvorak user who wants Dvorak positions puts `dvorak`
+//! first).
 //!
 //! | keymap, current layout | binding | fires on |
 //! |---|---|---|
-//! | `us,ru`, us or ru | Super+Shift+`s` | the S key (ru has no `s`: us decides) |
-//! | `us,ru`, us | Super+`Cyrillic_es` | the C key (only ru has it) |
-//! | `us,dvorak`, dvorak | Super+`s` | the key dvorak puts `s` on (`;` on a US keyboard), not the S key |
+//! | `us,ru`, us or ru | Super+Shift+`s` | the S key (ru has no `s`) |
+//! | `us,ru`, us or ru | Super+`period`, Super+`semicolon` | the US period and semicolon keys, although ru has those keysyms on other keys |
+//! | `us,ru`, us or ru | Super+`Cyrillic_es` | the C key (only ru has it) |
+//! | `us,dvorak`, us or dvorak | Super+`s` | the S key (US positions) |
+//! | `dvorak,us`, either | Super+`s` | the key Dvorak puts `s` on (`;` on a US keyboard) |
 //! | `ru` alone | Super+Shift+`s` | the S key (the built-in us decides) |
-//! | `us,ru`, ru | Super+`exclam`, Super+Shift+`1` | Super+Shift+1 (ru has both on that key) |
-//! | `us,ru`, ru | Super+`numbersign` | Super+Shift+3 (only us has it: its shifted level) |
+//! | `us,ru`, us or ru | Super+`exclam`, Super+Shift+`1` | Super+Shift+1 (the worked example of the protocol, in us) |
+//! | `us,ru`, us or ru | Super+`numbersign` | Super+Shift+3 (us's shifted level) |
 //! | any | keypad, function, `Print`, XF86 keys | the same key in every layout |
 //!
-//! The current layout wins wherever it has the keysym, so a layout that
-//! moves Latin letters (Dvorak, AZERTY) or punctuation (`ru` puts `period`
-//! on the `/` key) moves the binding with it. A key that matches through
-//! another layout is withheld from the client like any bound key; one that
-//! matches nothing goes to the client in the current layout. The layout
-//! switch (Alt+Shift with `grp:alt_shift_toggle`) produces `ISO_Next_Group`
-//! on the Shift or Alt key and matches no binding on a letter.
+//! A key that matches through a layout other than the current one is
+//! withheld from the client like any bound key; one that matches nothing
+//! goes to the client in the current layout. The layout switch (Alt+Shift
+//! with `grp:alt_shift_toggle`) produces `ISO_Next_Group` on the Shift or
+//! Alt key and matches no binding on a letter.
 
 use std::collections::HashSet;
 
@@ -151,12 +156,13 @@ impl LayoutView {
 }
 
 /// The layouts one press is looked at in, each worked out on first use (most
-/// presses need only the current one).
+/// bindings are decided by the first).
 struct Layouts<'a> {
     keymap: &'a xkb::Keymap,
     /// The keyboard's state: the current layout and modifiers.
     state: &'a xkb::State,
     keycode: xkb::Keycode,
+    /// The current layout, whose view is `state` itself.
     current: u32,
     views: Vec<Option<LayoutView>>,
     /// The press in the built-in `us` keymap (`None` until needed).
@@ -165,22 +171,10 @@ struct Layouts<'a> {
 
 impl Layouts<'_> {
     /// Whether the press matches `b`, in the layout that decides for its
-    /// keysym: the current layout if any of its keys produces it, else the
-    /// first layout of the keymap that has it, else the built-in `us` keymap.
+    /// keysym: the first layout of the keymap that has it (the current
+    /// layout has no priority), else the built-in `us` keymap.
     fn matches(&mut self, b: &KeyBindingSpec) -> bool {
-        let current = self.current;
-        let view = self.view(current);
-        if view.press.matches(b) {
-            return true;
-        }
-        if view.keysyms.contains(&b.keysym) {
-            // The current layout has the keysym on another key: that key's.
-            return false;
-        }
         for layout in 0..self.keymap.num_layouts() {
-            if layout == current {
-                continue;
-            }
             let view = self.view(layout);
             if view.keysyms.contains(&b.keysym) {
                 return view.press.matches(b);
