@@ -24,6 +24,7 @@ mod popup;
 mod seat;
 mod shell;
 mod surface;
+mod wm;
 mod xwayland;
 
 /// B, G, R, A of an opaque `rrggbb`.

@@ -238,14 +238,17 @@ pub(crate) enum OneShot {
     WindowRequest(NodeId, WindowRequest),
     WindowInteraction(NodeId),
     ShellInteraction(NodeId),
+    /// A pointer operation started, from this point.
+    PointerOpStarted([f64; 2]),
     PointerOpRelease([f64; 2]),
 }
 
 /// What a client asked about its window; passed on to the window manager.
 #[derive(Debug, Clone, PartialEq)]
 pub enum WindowRequest {
-    Move,
-    Resize(u32),
+    /// With where the drag starts.
+    Move([f64; 2]),
+    Resize(u32, [f64; 2]),
     Maximize,
     Unmaximize,
     Fullscreen,
@@ -862,6 +865,10 @@ impl Limen {
         self.wm_queue(OneShot::PointerReleased(id));
     }
 
+    pub(crate) fn wm_pointer_op_started(&mut self, start: [f64; 2]) {
+        self.wm_queue(OneShot::PointerOpStarted(start));
+    }
+
     pub(crate) fn wm_pointer_op_released(&mut self, velocity: [f64; 2]) {
         self.wm_queue(OneShot::PointerOpRelease(velocity));
     }
@@ -1342,9 +1349,24 @@ impl Limen {
             new_seat = Some(object.clone());
             session.seat = Some(object);
         }
+        // The start of a pointer operation comes before its motion.
+        let started: Vec<[f64; 2]> = session
+            .one_shots
+            .iter()
+            .filter_map(|e| match e {
+                OneShot::PointerOpStarted(at) => Some(*at),
+                _ => None,
+            })
+            .collect();
+        session
+            .one_shots
+            .retain(|e| !matches!(e, OneShot::PointerOpStarted(_)));
         if let Some(seat) = session.seat.as_ref().filter(|_| !seat_destroyed) {
             if pointer_changed {
                 seat.pointer_position(pointer[0], pointer[1]);
+            }
+            for [x, y] in started {
+                seat.pointer_op_started(x, y);
             }
             if let Some([dx, dy]) = pointer_op {
                 seat.pointer_op_motion(dx, dy);
@@ -1596,16 +1618,18 @@ impl Limen {
                     };
                     let object = &entry.object;
                     match request {
-                        WindowRequest::Move => {
+                        WindowRequest::Move([x, y]) => {
                             if let Some(seat) = &session.seat {
-                                object.move_requested(seat);
+                                object.move_requested(seat, x, y);
                             }
                         }
-                        WindowRequest::Resize(edges) => {
+                        WindowRequest::Resize(edges, [x, y]) => {
                             if let Some(seat) = &session.seat {
                                 object.resize_requested(
                                     seat,
                                     limen_window_v1::Edges::from_bits_truncate(edges),
+                                    x,
+                                    y,
                                 );
                             }
                         }
@@ -1635,6 +1659,7 @@ impl Limen {
                         seat.shell_surface_interaction(&entry.object);
                     }
                 }
+                OneShot::PointerOpStarted(_) => {}
                 OneShot::PointerOpRelease([vx, vy]) => {
                     if let Some(seat) = &session.seat {
                         seat.pointer_op_release(vx, vy);

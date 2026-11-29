@@ -53,7 +53,8 @@ impl XdgShellHandler for Limen {
     }
 
     fn move_request(&mut self, surface: ToplevelSurface, _seat: wl_seat::WlSeat, _serial: Serial) {
-        self.toplevel_request(&surface, WindowRequest::Move);
+        let at = self.drag_start();
+        self.toplevel_request(&surface, WindowRequest::Move(at));
     }
 
     fn resize_request(
@@ -76,7 +77,8 @@ impl XdgShellHandler for Limen {
             E::BottomRight => 2 | 8,
             _ => return,
         };
-        self.toplevel_request(&surface, WindowRequest::Resize(bits));
+        let at = self.drag_start();
+        self.toplevel_request(&surface, WindowRequest::Resize(bits, at));
     }
 
     fn maximize_request(&mut self, surface: ToplevelSurface) {
@@ -158,7 +160,6 @@ impl Limen {
             self.wm_window_request(id, request);
         }
     }
-
 }
 
 /// xdg-decoration: what the client prefers goes to the window manager as a

@@ -77,6 +77,8 @@ pub struct InputHold {
 /// A pointer operation (interactive move or resize) in progress.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PointerOp {
+    /// Where the operation starts, as reported with `pointer_op_started`:
+    /// the press of the held button, or the pointer if none was held.
     pub start: [f64; 2],
     /// Total motion since the start.
     pub delta: [f64; 2],
@@ -105,6 +107,9 @@ pub struct InputState {
     pub reported_pointer: Option<[f64; 2]>,
     pub pointer_focus: Option<WlSurface>,
     pub pressed_buttons: Vec<u32>,
+    /// Where the pointer was at the latest button press: where a drag
+    /// started by that press begins.
+    pub press_position: [f64; 2],
     pub pointer_op: Option<PointerOp>,
     /// Recent pointer positions with their time in seconds, for the release
     /// velocity of a pointer operation.
