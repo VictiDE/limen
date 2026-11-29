@@ -692,7 +692,7 @@ impl Limen {
         let occluded = crate::scene::occlusion::occluded_windows(&everything);
         let mut surfaces: Vec<SceneSurface> = everything
             .into_iter()
-            .filter(|s| crate::output::overlap(s.dst, reach) > 0.0)
+            .filter(|s| crate::output::overlap(s.drawn(), reach) > 0.0)
             .collect();
         let nodes = self.frame_log.is_some().then(|| self.scene.node_boxes());
         self.scene.sample_time = None;

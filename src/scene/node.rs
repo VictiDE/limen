@@ -49,6 +49,18 @@ pub struct NodeProps {
     /// The group it is in (`limen_node_v1.set_group`): drawn at its own
     /// position plus the group's.
     pub group: Option<NodeId>,
+    /// The output it is confined to (`limen_node_v1.set_output`): drawn
+    /// and hit only inside that output's area (or usable area).
+    pub confine: Option<Confine>,
+}
+
+/// Where a node may be drawn (`limen_node_v1.set_output`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Confine {
+    pub output: smithay::output::Output,
+    /// The usable area (what the bar and other exclusive zones leave)
+    /// rather than the whole output.
+    pub usable: bool,
 }
 
 impl Default for NodeProps {
@@ -72,6 +84,7 @@ impl NodeProps {
             hidden: false,
             direct: false,
             group: None,
+            confine: None,
         }
     }
 

@@ -6,7 +6,8 @@
 //!
 //! The test is in global logical coordinates over the whole layout (a
 //! window across two outputs counts as seen when either shows a pixel of
-//! it) and conservative: a cover counts only where a surface is opaque
+//! it; a window confined to an output (`limen_node_v1.set_output`) counts
+//! only inside that output) and conservative: a cover counts only where a surface is opaque
 //! (fully opaque opacity, alpha modifier included, inside its opaque region
 //! or a buffer without alpha, inside a clip without its rounded corners),
 //! shrunk to whole pixels, and a window counts as covered only where it is
@@ -26,6 +27,7 @@ fn cover(s: &SceneSurface) -> Vec<Rect> {
         return Vec::new();
     }
     let [x, y, w, h] = s.dst;
+    let drawn = s.drawn();
     let (sx, sy) = (w / s.logical_size[0], h / s.logical_size[1]);
     let clip = s.clip.map(|c| {
         let [cx, cy, cw, ch] = c.rect;
@@ -50,6 +52,13 @@ fn cover(s: &SceneSurface) -> Vec<Rect> {
                     b[3].min(c[3]),
                 ];
             }
+            // A confined surface hides nothing outside its bounds.
+            b = [
+                b[0].max(drawn[0]),
+                b[1].max(drawn[1]),
+                b[2].min(drawn[0] + drawn[2]),
+                b[3].min(drawn[1] + drawn[3]),
+            ];
             let rect = Rect::new(
                 b[0].ceil() as i32,
                 b[1].ceil() as i32,
@@ -61,9 +70,10 @@ fn cover(s: &SceneSurface) -> Vec<Rect> {
         .collect()
 }
 
-/// The pixels `s` touches, in global logical pixels (outside).
+/// The pixels `s` touches, in global logical pixels (outside); what its
+/// confinement leaves of it.
 fn touched(s: &SceneSurface) -> Rect {
-    let [x, y, w, h] = s.dst;
+    let [x, y, w, h] = s.drawn();
     Rect::new(
         x.floor() as i32,
         y.floor() as i32,
@@ -81,12 +91,11 @@ pub fn occluded_windows(surfaces: &[SceneSurface]) -> HashSet<NodeId> {
     for s in surfaces.iter().rev() {
         if let Owner::Window(id) = s.owner {
             let area = touched(s);
-            if !area.is_empty() {
-                if covered.covers(&area) {
-                    hidden.insert(id);
-                } else {
-                    seen.insert(id);
-                }
+            // Confined away entirely, or covered: not seen.
+            if area.is_empty() || covered.covers(&area) {
+                hidden.insert(id);
+            } else {
+                seen.insert(id);
             }
         }
         // Views and the cursor hide what is below them like any surface.

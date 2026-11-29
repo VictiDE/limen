@@ -750,3 +750,171 @@ fn the_primary_output_is_chosen_and_moves_nothing() {
     drop(c);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// What the test window manager does for the confinement test, set by the
+/// test between updates.
+#[derive(Default, Clone, Copy, PartialEq)]
+enum ConfineStep {
+    #[default]
+    Place,
+    /// Move red (confined) to x with the spring.
+    Move(i32),
+    /// Put red into a group confined to the first output, the group in
+    /// direct mode at this offset.
+    Group(f64),
+}
+
+/// A node confined to its output (`limen_node_v1.set_output`) is cut at
+/// the output's edge in every frame of a spring across the seam, drawn on
+/// no other output, hit only on its own, and a group confined to the output
+/// confines its members in direct mode too; cut away entirely, the window
+/// counts as hidden for frame callbacks.
+#[test]
+fn a_node_confined_to_its_output_is_cut_at_the_seam() {
+    use std::{cell::Cell, rc::Rc};
+    let mut c = Compositor::start_with("outputs-confine", |o| {
+        o.outputs = specs("640x360,640x360");
+        o.manual_clock = true;
+        o.record_frames = true;
+        o.refresh_mhz = 1_000_000;
+    });
+    let wm = c.connect_wm();
+    let step = Rc::new(Cell::new(ConfineStep::Place));
+    let policy_step = step.clone();
+    let group: Rc<
+        std::cell::RefCell<
+            Option<limen_protocols::window_management::client::limen_node_v1::LimenNodeV1>,
+        >,
+    > = Default::default();
+    let policy_group = group.clone();
+    c.wm(wm).state.policy = Some(Box::new(move |wm, qh| {
+        let (Some(red), Some(blue)) = (wm.window_index("red"), wm.window_index("blue")) else {
+            return;
+        };
+        let first = wm
+            .outputs
+            .iter()
+            .find(|o| o.name.as_deref() == Some("HEADLESS-1"))
+            .map(|o| o.object.clone());
+        match policy_step.get() {
+            ConfineStep::Place => {
+                wm.place("blue", qh, (640, 0, 640, 360));
+                wm.place("red", qh, (100, 80, 400, 200));
+                let node = wm.node(red, qh);
+                node.set_output(
+                    first.as_ref(),
+                    limen_protocols::window_management::client::limen_node_v1::ConfineArea::Output,
+                );
+                node.place_top();
+                let _ = blue;
+            }
+            ConfineStep::Move(x) => {
+                let node = wm.node(red, qh);
+                node.set_motion_spring(Property::Position, 300.0, 1.0);
+                node.set_position(x, 80);
+            }
+            ConfineStep::Group(dx) => {
+                let mut group = policy_group.borrow_mut();
+                if group.is_none() {
+                    let g = wm.manager().get_group(qh, crate::support::wm::Tag);
+                    g.set_output(first.as_ref(), limen_protocols::window_management::client::limen_node_v1::ConfineArea::Output);
+                    g.begin_direct();
+                    let node = wm.node(red, qh);
+                    // Only the group confines it now.
+                    node.set_output(None, limen_protocols::window_management::client::limen_node_v1::ConfineArea::Output);
+                    node.set_motion_instant(Property::Position);
+                    node.set_position(100, 80);
+                    node.set_group(Some(&g));
+                    *group = Some(g);
+                }
+                group.as_ref().unwrap().set_direct_position(dx, 0.0);
+            }
+        }
+    }));
+    c.spawn_client(&["--window", "red=ff0000", "--window", "blue=0000ff"]);
+    c.wait_for_windows_shown(&["red", "blue"]);
+    c.settle();
+    let red_id = c.window_id("red");
+    let blue_id = c.window_id("blue");
+
+    // Checks one frame: the second output shows no red; the first is red
+    // up to its edge where red reaches past it.
+    let check = |c: &Compositor, what: &str| {
+        let second = c.output_frame("HEADLESS-2");
+        for y in (0..360).step_by(7) {
+            for x in (0..640).step_by(7) {
+                let p = second.pixel(x, y);
+                assert!(
+                    !(p[0] > 200 && p[2] < 60),
+                    "{what}: red on the second output at {x},{y}: {p:?}"
+                );
+            }
+        }
+        let rect = c
+            .state
+            .frame_log
+            .as_ref()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|f| f.output == "HEADLESS-1")
+            .and_then(|f| f.nodes.iter().find(|n| n.id == red_id).map(|n| n.rect));
+        if let Some([x, _, w, _]) = rect
+            && x < 600.0
+            && x + w > 645.0
+        {
+            assert_pixel(&c.output_frame("HEADLESS-1"), 639, 150, RED, 1);
+        }
+    };
+    check(&c, "at rest");
+
+    // A spring across the seam, frame by frame.
+    let run = |c: &mut Compositor, s: ConfineStep, what: &str| {
+        step.set(s);
+        let updates = c.wm(wm).state.updates;
+        c.wm(wm).request_update();
+        c.run_until("the update", |c| {
+            c.wm(wm).state.updates > updates && !c.wm(wm).state.in_update && c.state.frame_done()
+        });
+        for _ in 0..24 {
+            c.step(Duration::from_millis(16));
+            check(c, what);
+        }
+    };
+    run(&mut c, ConfineStep::Move(560), "spring");
+    let x = c.window_geometry("red").loc.x;
+    assert!(x > 500, "red moved: {x}");
+    // Hit testing past the seam goes to blue, inside to red.
+    assert_eq!(
+        c.state
+            .scene
+            .surface_under((700.0, 150.0).into())
+            .map(|(s, _)| s.owner),
+        Some(limen::scene::Owner::Window(blue_id))
+    );
+    assert_eq!(
+        c.state
+            .scene
+            .surface_under((600.0, 150.0).into())
+            .map(|(s, _)| s.owner),
+        Some(limen::scene::Owner::Window(red_id))
+    );
+
+    // Entirely past the seam: drawn nowhere, hidden for frame callbacks.
+    run(&mut c, ConfineStep::Move(700), "spring out");
+    let occluded = limen::scene::occlusion::occluded_windows(&c.state.scene.visible_surfaces());
+    assert!(occluded.contains(&red_id));
+
+    // A confined group in direct mode, scrolled across the seam.
+    for dx in [0.0, 200.0, 380.0, 500.0] {
+        run(&mut c, ConfineStep::Group(dx), "group");
+    }
+    assert_eq!(c.window_geometry("red").loc.x, 600);
+    assert_eq!(
+        c.state
+            .scene
+            .surface_under((700.0, 150.0).into())
+            .map(|(s, _)| s.owner),
+        Some(limen::scene::Owner::Window(blue_id))
+    );
+}

@@ -791,6 +791,27 @@ fn prepare_surface(
         // the margin); edges land on whole pixels so that fractional scales
         // stay sharp.
         let dst = working_rect(surface.dst, frame_view, offset);
+        // A confined surface (`limen_node_v1.set_output`) is cut to its
+        // bounds: the quad shrinks and its texture coordinates with it, so
+        // the pixels inside sample exactly what they would uncut.
+        let crop = match surface.bounds {
+            None => None,
+            Some(_) => {
+                let drawn = surface.drawn();
+                if drawn[2] <= 0.0 || drawn[3] <= 0.0 {
+                    return None;
+                }
+                let b = working_rect(drawn, frame_view, offset);
+                let x0 = b[0].max(dst[0]);
+                let y0 = b[1].max(dst[1]);
+                let x1 = (b[0] + b[2]).min(dst[0] + dst[2]);
+                let y1 = (b[1] + b[3]).min(dst[1] + dst[3]);
+                if x1 <= x0 || y1 <= y0 {
+                    return None;
+                }
+                Some([x0, y0, x1 - x0, y1 - y0])
+            }
+        };
         let clip = surface.clip.map(|c| QuadClip {
             rect: {
                 let [x, y, w, h] = c.rect;
@@ -804,7 +825,11 @@ fn prepare_surface(
             radii: c.radii.map(|v| (v * scale) as f32),
         });
         let transform = renderer_state.buffer_transform();
-        let uv = surface_uv(view.src, buffer_size, transform, texture.y_inverted);
+        let full_uv = surface_uv(view.src, buffer_size, transform, texture.y_inverted);
+        let uv = match crop {
+            None => full_uv,
+            Some(c) => crop_uv(&full_uv, dst, c),
+        };
         let opacity = surface.opacity * crate::protocol::surface::alpha_multiplier(states);
         // The client's damage since the contents this output drew, when
         // only the contents changed (the damage tracker decides that).
@@ -817,8 +842,12 @@ fn prepare_surface(
                 &buffer_uv,
                 dst,
             )
+            .map(|region| match crop {
+                Some(c) => region.clipped(&Rect::around(c)),
+                None => region,
+            })
         });
-        let cover = surface_cover(
+        let mut cover = surface_cover(
             dst,
             clip,
             opacity,
@@ -826,8 +855,14 @@ fn prepare_surface(
             renderer_state.opaque_regions(),
             view.dst,
             texture.size,
-            &uv,
+            &full_uv,
         );
+        if let Some(c) = crop {
+            let inside = Rect::inside_bounds([c[0], c[1], c[0] + c[2], c[1] + c[3]]);
+            for r in &mut cover.rects {
+                *r = r.intersect(&inside).unwrap_or_default();
+            }
+        }
         Some(Prepared {
             bind_group: texture.bind_group.clone(),
             dmabuf: texture.dmabuf().cloned(),
@@ -836,7 +871,7 @@ fn prepare_surface(
             drawn: DrawnSurface {
                 key,
                 contents: texture.source.clone(),
-                dst,
+                dst: crop.unwrap_or(dst),
                 src: view.src,
                 uv,
                 opaque: texture.opaque,
@@ -849,6 +884,7 @@ fn prepare_surface(
                         logical: surface.logical_size,
                         opacity,
                         clip,
+                        bounds: crop,
                     },
                     high_contrast,
                 ),
@@ -1009,6 +1045,24 @@ pub fn present_cursor(
     }
 }
 
+/// The texture coordinates of the part `crop` (pixels) of a quad drawn at
+/// `dst` whose corners show `uv`: the same affine map, so every pixel of
+/// the part samples what it samples in the whole quad.
+fn crop_uv(uv: &UvMap, dst: [f32; 4], crop: [f32; 4]) -> UvMap {
+    let fx0 = (crop[0] - dst[0]) / dst[2];
+    let fy0 = (crop[1] - dst[1]) / dst[3];
+    let fw = crop[2] / dst[2];
+    let fh = crop[3] / dst[3];
+    UvMap {
+        origin: [
+            uv.origin[0] + fx0 * uv.x[0] + fy0 * uv.y[0],
+            uv.origin[1] + fx0 * uv.x[1] + fy0 * uv.y[1],
+        ],
+        x: [uv.x[0] * fw, uv.x[1] * fw],
+        y: [uv.y[0] * fh, uv.y[1] * fh],
+    }
+}
+
 /// The whole pixels a cursor rectangle (x0, y0, x1, y1) touches.
 fn pixel_rect(r: [f32; 4]) -> [i32; 4] {
     [
@@ -1034,6 +1088,7 @@ pub fn import_cursor_surface(
         opacity: 1.0,
         clip: None,
         owner: crate::scene::Owner::Cursor,
+        bounds: None,
     };
     let size = crate::scene::tree::surface_size(surface);
     if size.w <= 0 || size.h <= 0 {

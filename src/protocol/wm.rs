@@ -395,6 +395,14 @@ impl WmSession {
             .map(|e| &e.object)
     }
 
+    /// The output an output object stands for, by the object's id.
+    pub(crate) fn output_by_id(&self, id: u64) -> Option<smithay::output::Output> {
+        self.outputs
+            .iter()
+            .find(|e| e.id == id)
+            .map(|e| e.output.clone())
+    }
+
     /// The window manager destroyed output object `id`.
     pub(crate) fn output_destroyed(&mut self, id: u64) {
         if let Some(entry) = self.outputs.iter_mut().find(|e| e.id == id) {
