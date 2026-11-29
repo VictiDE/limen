@@ -784,3 +784,29 @@ fn lock_with_two_outputs() {
     }
     assert!(locked > 3);
 }
+
+/// The window manager's `exit_session` is ignored while the session is
+/// locked (ending the session under the lock may
+/// hand the VT to the shell it was started from), and honoured after.
+#[test]
+fn exit_session_is_ignored_while_locked() {
+    let mut c = Compositor::start_launched("lock-exit", |o| o.size = SIZE);
+    let wm = c.connect_wm();
+    let exit = |c: &mut Compositor| {
+        let w = c.wm(wm);
+        w.state.manager.as_ref().unwrap().exit_session();
+        let _ = w.conn.flush();
+        c.run_for(Duration::from_millis(30));
+    };
+    let mut lock = lock_and_draw(&mut c, LOCK_BLUE);
+    exit(&mut c);
+    assert!(
+        !c.state.exit_requested,
+        "exit_session honoured while locked"
+    );
+    assert!(c.state.scene.lock.is_locked());
+    lock.unlock();
+    lock.roundtrip(&mut c).unwrap();
+    exit(&mut c);
+    assert!(c.state.exit_requested);
+}

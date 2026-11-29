@@ -1540,3 +1540,36 @@ fn window_manager_surfaces_have_popups() {
             as u32
     );
 }
+
+/// With a launcher channel (`--launcher-fd`) there is
+/// no window-manager socket to connect to early: the window manager is
+/// handed in by the launcher, an ordinary client never sees the global,
+/// and after the window manager goes only the launcher's next one binds.
+#[test]
+fn the_window_manager_comes_through_the_launcher() {
+    let mut c = Compositor::start_launched("wm-launcher", |o| o.fallback_placement = true);
+    assert!(c.state.wm_socket_name.is_empty());
+    let leftovers: Vec<String> = std::fs::read_dir(c.runtime_dir())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with("-wm"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "a window-manager socket: {leftovers:?}"
+    );
+    let first = c.connect_wm();
+    let mut plain = crate::support::wm::TestWm::connect_registry_only(&c.socket_path()).unwrap();
+    for _ in 0..10 {
+        c.dispatch(Duration::from_millis(5));
+        plain.pump().unwrap();
+    }
+    assert!(plain.has_global("wl_compositor"));
+    assert!(!plain.has_global("limen_window_manager_v1"));
+    c.disconnect_wm(first);
+    c.run_until("the window manager gone", |c| !c.state.wm.is_bound());
+    plain.pump().unwrap();
+    assert!(!plain.has_global("limen_window_manager_v1"));
+    c.connect_wm();
+    assert!(c.state.wm.is_bound());
+}
