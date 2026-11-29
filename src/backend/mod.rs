@@ -163,8 +163,52 @@ impl Backend {
         }
     }
 
+    /// Frames handed to the output so far (the number of the last one).
+    pub fn frames_submitted(&self) -> u64 {
+        match self {
+            Self::Headless(b) => b.frames_submitted(),
+            Self::Drm(b) => b.frames_submitted(),
+        }
+    }
+
+    /// The number of the last frame that is on the screen: shown by a page
+    /// flip (DRM), or at once (headless).
+    pub fn frames_presented(&self) -> u64 {
+        match self {
+            Self::Headless(b) => b.frames_submitted(),
+            Self::Drm(b) => b.frames_presented(),
+        }
+    }
+
+    /// Whether the output can show anything at all (it is connected and
+    /// driven). The session lock counts an output that cannot as covered.
+    pub fn output_visible(&self) -> bool {
+        match self {
+            Self::Headless(b) => b.connected(),
+            Self::Drm(b) => b.output_visible(),
+        }
+    }
+
+    /// Makes the next frame paint in full and drops what the renderer keeps
+    /// from earlier frames (the glass backdrop images), so nothing drawn
+    /// before can be read by a later frame. The session lock calls it when
+    /// it starts and when it ends.
+    pub fn forget_frames(&mut self) {
+        match self {
+            Self::Headless(b) => b.frame_parts().1.forget(),
+            Self::Drm(b) => b.forget_frames(),
+        }
+    }
+
     /// The headless backend, if that is what runs.
     pub fn as_headless(&self) -> Option<&HeadlessBackend> {
+        match self {
+            Self::Headless(b) => Some(b),
+            Self::Drm(_) => None,
+        }
+    }
+
+    pub fn as_headless_mut(&mut self) -> Option<&mut HeadlessBackend> {
         match self {
             Self::Headless(b) => Some(b),
             Self::Drm(_) => None,
