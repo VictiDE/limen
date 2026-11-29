@@ -155,8 +155,8 @@ pub fn render_frame(
     if let Some(importer) = barriers {
         buffers.push(importer.encode_barriers(&renderer.gpu.device, &dmabufs, Ownership::Release));
     }
-    renderer.gpu.queue.submit(buffers);
-    renderer.retirement.frame_submitted(&renderer.gpu.queue);
+    renderer.gpu.submit(buffers);
+    renderer.retirement.frame_submitted(&renderer.gpu);
     FrameOutcome::Rendered
 }
 

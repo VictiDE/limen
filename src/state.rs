@@ -263,7 +263,7 @@ impl Limen {
             }
             BackendKind::Drm => {
                 let (gpu, backend) = DrmBackend::new(&dh, &loop_handle, options.drm.clone())?;
-                (Arc::new(gpu), Backend::Drm(backend))
+                (gpu, Backend::Drm(backend))
             }
             kind @ BackendKind::Nested => {
                 anyhow::bail!("the {kind} backend is not implemented yet")

@@ -41,6 +41,7 @@ pub mod sync;
 use std::{
     os::fd::OwnedFd,
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -91,7 +92,11 @@ use crate::{
     Limen,
     backend::Backend,
     input::InputEvent,
-    render::{GpuDevice, OutputEncoding, RenderTarget, Transfer, frame::OutputRenderState},
+    render::{
+        GpuDevice, OutputEncoding, RenderTarget, Transfer,
+        device::{GPU_WAIT, wait_for_gpu},
+        frame::OutputRenderState,
+    },
 };
 
 /// Scan-out images per output.
@@ -173,6 +178,9 @@ pub struct DrmBackend {
     card: Card,
     gbm: Option<gbm::Device<Card>>,
     ctx: VulkanCtx,
+    /// The device the renderer draws with too; every submission goes
+    /// through it (`GpuDevice::submit`).
+    gpu: Arc<GpuDevice>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     libinput: libinput::Libinput,
@@ -241,7 +249,7 @@ impl DrmBackend {
         display: &DisplayHandle,
         handle: &LoopHandle<'static, Limen>,
         options: DrmOptions,
-    ) -> anyhow::Result<(GpuDevice, Self)> {
+    ) -> anyhow::Result<(Arc<GpuDevice>, Self)> {
         let (mut session, notifier) = LibSeatSession::new().map_err(|e| {
             anyhow::anyhow!(
                 "cannot open a seat session ({e}). Start limen --backend drm from a text \
@@ -278,7 +286,7 @@ impl DrmBackend {
         );
         let dev = rdev(&card_path)?;
 
-        let gpu = create_gpu(AdapterChoice::DrmNode(dev))?;
+        let gpu = Arc::new(create_gpu(AdapterChoice::DrmNode(dev))?);
         let ctx = VulkanCtx::new(&gpu)?;
         let sync = if options.no_fence {
             None
@@ -342,6 +350,7 @@ impl DrmBackend {
             gbm,
             device: gpu.device.clone(),
             queue: gpu.queue.clone(),
+            gpu: Arc::clone(&gpu),
             cursor: CursorPass::new(&gpu.device),
             ctx,
             libinput: libinput.clone(),
@@ -552,9 +561,6 @@ impl DrmBackend {
             scale,
         );
         let use_fence = surface.in_fence;
-        if use_fence && let Some(sync) = &mut self.sync {
-            sync.stage(&self.queue);
-        }
         // The image goes back to KMS in the same submission.
         let slot_state = &surface.swapchain.buffer(slot);
         let release = alloc::ownership_barriers(
@@ -564,16 +570,16 @@ impl DrmBackend {
             alloc::Ownership::Release,
         );
         slot_state.released.set(true);
-        let index = self.queue.submit([encoder.finish(), release]);
-        let fence = match (&mut self.sync, use_fence) {
-            (Some(sync), true) => match sync.export(&self.queue) {
-                Ok(f) => f,
-                Err(e) => {
+        let buffers = [encoder.finish(), release];
+        let (index, fence) = match (&mut self.sync, use_fence) {
+            (Some(sync), true) => match sync.submit(&self.gpu, buffers) {
+                (index, Ok(fence)) => (index, fence),
+                (index, Err(e)) => {
                     tracing::warn!("exporting the frame's sync file: {e:#}; waiting on the CPU");
-                    None
+                    (index, None)
                 }
             },
-            _ => None,
+            _ => (self.gpu.submit(buffers), None),
         };
         if fence.is_none() {
             self.wait_gpu(index);
@@ -605,12 +611,8 @@ impl DrmBackend {
     }
 
     fn wait_gpu(&self, index: wgpu::SubmissionIndex) {
-        let poll = self.device.poll(wgpu::PollType::Wait {
-            submission_index: Some(index),
-            timeout: Some(Duration::from_secs(2)),
-        });
-        if let Err(e) = poll {
-            tracing::warn!("waiting for the GPU: {e}");
+        if let Err(e) = wait_for_gpu(&self.device, Some(index), Duration::from_secs(2)) {
+            tracing::warn!("{e:#}");
         }
     }
 
@@ -686,10 +688,9 @@ impl DrmBackend {
     }
 
     fn wait_gpu_idle(&self) {
-        let _ = self.device.poll(wgpu::PollType::Wait {
-            submission_index: None,
-            timeout: Some(Duration::from_secs(2)),
-        });
+        if let Err(e) = wait_for_gpu(&self.device, None, Duration::from_secs(2)) {
+            tracing::warn!("{e:#}");
+        }
     }
 
     fn disable_fences(&mut self) {
@@ -988,12 +989,7 @@ impl DrmBackend {
             .or_else(|| surface.swapchain.find(SlotState::OnScreen))
             .context("no frame shown yet")?;
         let image = &surface.swapchain.buffer(slot).image;
-        readback::read_texture(
-            &self.device,
-            &self.queue,
-            &image.texture,
-            image.format.swap_rb,
-        )
+        readback::read_texture(&self.gpu, &image.texture, image.format.swap_rb)
     }
 
     /// DPMS: turns the output off or back on. A hook for the idle and
@@ -1136,7 +1132,7 @@ fn frame(state: &mut Limen) {
                 &[buffer.image.raw],
                 alloc::Ownership::Acquire,
             );
-            b.queue.submit([acquire]);
+            b.gpu.submit([acquire]);
         }
         surface.drawing = Some(slot);
         b.machine.begin_frame();
@@ -1398,7 +1394,11 @@ fn input_event(state: &mut Limen, event: RawInput<LibinputInputBackend>) {
 
 impl Drop for DrmBackend {
     fn drop(&mut self) {
-        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        // Scan-out images and framebuffers go only once the GPU is done
+        // with them; a GPU that does not finish leaves them to the kernel.
+        if let Err(e) = wait_for_gpu(&self.device, None, GPU_WAIT) {
+            tracing::error!("{e:#}");
+        }
         if let Some(surface) = self.surface.take() {
             self.free_surface(surface);
         }

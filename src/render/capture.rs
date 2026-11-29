@@ -79,6 +79,36 @@ pub fn read_rgba_texture(gpu: &GpuDevice, texture: &wgpu::Texture) -> anyhow::Re
         texture.format()
     );
     let (width, height) = (texture.width(), texture.height());
+    let row_bytes = (width * 4) as usize;
+    let rows = read_texture_rows(gpu, texture)?;
+    let mut pixels = Vec::with_capacity(row_bytes * height as usize);
+    for row in rows.data.chunks_exact(rows.stride) {
+        pixels.extend_from_slice(&row[..row_bytes]);
+    }
+    Ok(RgbaImage {
+        width,
+        height,
+        pixels,
+    })
+}
+
+/// The rows of a texture with 4-byte texels, as copied out of the GPU.
+#[derive(Debug, Clone)]
+pub struct TextureRows {
+    pub data: Vec<u8>,
+    /// Bytes from one row to the next (padded to wgpu's copy alignment).
+    pub stride: usize,
+}
+
+/// Copies a texture with 4-byte texels (`COPY_SRC` usage) into memory.
+/// Blocks until the GPU is done, at most [`GPU_WAIT`]; fails after that.
+pub fn read_texture_rows(gpu: &GpuDevice, texture: &wgpu::Texture) -> anyhow::Result<TextureRows> {
+    anyhow::ensure!(
+        texture.format().block_copy_size(None) == Some(4),
+        "cannot read back a {:?} texture",
+        texture.format()
+    );
+    let (width, height) = (texture.width(), texture.height());
     let row_bytes = width * 4;
     let padded_row =
         row_bytes.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
@@ -115,7 +145,7 @@ pub fn read_rgba_texture(gpu: &GpuDevice, texture: &wgpu::Texture) -> anyhow::Re
             depth_or_array_layers: 1,
         },
     );
-    let copy = gpu.queue.submit([encoder.finish()]);
+    let copy = gpu.submit([encoder.finish()]);
 
     let (sender, receiver) = std::sync::mpsc::channel();
     buffer.map_async(wgpu::MapMode::Read, .., move |result| {
@@ -132,19 +162,13 @@ pub fn read_rgba_texture(gpu: &GpuDevice, texture: &wgpu::Texture) -> anyhow::Re
         .context("the readback callback did not run")?
         .context("mapping the readback buffer")?;
 
-    let mut pixels = Vec::with_capacity((row_bytes * height) as usize);
-    {
-        let mapped = buffer
-            .get_mapped_range(..)
-            .map_err(|e| anyhow::anyhow!("reading the mapped buffer: {e}"))?;
-        for row in mapped.chunks_exact(padded_row as usize) {
-            pixels.extend_from_slice(&row[..row_bytes as usize]);
-        }
-    }
+    let data = buffer
+        .get_mapped_range(..)
+        .map_err(|e| anyhow::anyhow!("reading the mapped buffer: {e}"))?
+        .to_vec();
     buffer.unmap();
-    Ok(RgbaImage {
-        width,
-        height,
-        pixels,
+    Ok(TextureRows {
+        data,
+        stride: padded_row as usize,
     })
 }

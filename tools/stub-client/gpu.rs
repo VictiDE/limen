@@ -20,7 +20,7 @@ use std::{
 };
 
 use ash::vk;
-use limen::render::{GpuDevice, dmabuf::format_mapping};
+use limen::render::{GpuDevice, device::GPU_WAIT, dmabuf::format_mapping};
 use smithay::backend::allocator::Fourcc;
 use wgpu::hal::{api::Vulkan, vulkan as hal_vk};
 
@@ -405,12 +405,11 @@ impl GpuAllocator {
                 pixels.len()
             ));
         }
-        let queue = &self.gpu.queue;
         if buffer.written {
             // Take it back from the compositor's side.
-            queue.submit([self.barrier(buffer.image, true)]);
+            self.gpu.submit([self.barrier(buffer.image, true)]);
         }
-        queue.write_texture(
+        self.gpu.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &buffer.texture,
                 mip_level: 0,
@@ -426,12 +425,11 @@ impl GpuAllocator {
             buffer.texture.size(),
         );
         // The copy is flushed before the release barrier, in this submit.
-        queue.submit([self.barrier(buffer.image, false)]);
+        let release = self.gpu.submit([self.barrier(buffer.image, false)]);
         buffer.written = true;
         self.gpu
-            .device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|e| format!("waiting for the GPU: {e}"))?;
+            .wait_for(Some(release), GPU_WAIT)
+            .map_err(|e| format!("{e:#}"))?;
         Ok(())
     }
 
