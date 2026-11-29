@@ -58,7 +58,11 @@ use crate::{
     protocol::materials::{
         HIGH_CONTRAST_FILL, MAX_BLUR, MaterialRegion, SurfaceBackgroundEffect, SurfaceMaterials,
     },
-    render::{Renderer, WORKING_FORMAT, color::LinearRgba, color::srgb_to_linear},
+    render::{
+        Renderer, WORKING_FORMAT,
+        color::{LinearRgba, srgb_to_linear},
+        profile::FrameStats,
+    },
 };
 
 /// The most backdrop captures in one frame; see the module documentation.
@@ -785,6 +789,7 @@ impl MaterialPass {
             .write_buffer(self.instances.as_ref().unwrap(), 0, bytes);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -792,7 +797,18 @@ impl MaterialPass {
         group: &wgpu::BindGroup,
         fill: bool,
         range: Range<u32>,
+        regions: &[GlassRegion],
+        stats: &mut FrameStats,
     ) {
+        stats.pass();
+        let pixels: u64 = regions[range.start as usize..range.end as usize]
+            .iter()
+            .map(|r| {
+                let [x0, y0, x1, y1] = r.bounds;
+                ((x1 - x0).max(0.0).ceil() * (y1 - y0).max(0.0).ceil()) as u64
+            })
+            .sum();
+        stats.draw(pixels);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("material"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -853,6 +869,7 @@ pub fn encode_layers(
             working.size,
             background,
             quads,
+            &mut renderer.frame_stats,
         );
         return;
     }
@@ -916,9 +933,15 @@ pub fn encode_layers(
             PlanStep::Compose(range) => {
                 let clear = (!cleared).then_some(background);
                 cleared = true;
-                renderer
-                    .compose
-                    .draw(encoder, working.view, clear, range.clone(), quads);
+                renderer.compose.draw(
+                    encoder,
+                    working.view,
+                    working.size,
+                    clear,
+                    range.clone(),
+                    quads,
+                    &mut renderer.frame_stats,
+                );
             }
             PlanStep::Capture(c) => {
                 let pyramid = state.pyramid.as_ref().expect("allocated above");
@@ -928,6 +951,7 @@ pub fn encode_layers(
                     pyramid,
                     working.texture,
                     &plan.captures[*c],
+                    &mut renderer.frame_stats,
                 ));
             }
             PlanStep::Glass(range) => {
@@ -940,12 +964,20 @@ pub fn encode_layers(
                         &renderer.material.fill_group,
                         true,
                         range.clone(),
+                        &plan.regions,
+                        &mut renderer.frame_stats,
                     );
                 } else if let Some(group) = &state.bind_group {
                     stats.glass_regions += count;
-                    renderer
-                        .material
-                        .draw(encoder, working.view, group, false, range.clone());
+                    renderer.material.draw(
+                        encoder,
+                        working.view,
+                        group,
+                        false,
+                        range.clone(),
+                        &plan.regions,
+                        &mut renderer.frame_stats,
+                    );
                 }
             }
         }

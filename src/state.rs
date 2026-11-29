@@ -204,6 +204,9 @@ pub struct FrameStats {
     pub rendered: u64,
     /// Times an output was due a frame but nothing had changed.
     pub unchanged: u64,
+    /// CPU time of every `output_due` so far (building, encoding and
+    /// submitting frames, frame callbacks), rendered or not.
+    pub cpu_time: Duration,
 }
 
 pub struct Limen {
@@ -624,6 +627,7 @@ impl Limen {
         if !self.scene.has_output(output) {
             return;
         }
+        let started = std::time::Instant::now();
         let frame_time = self.clock.now();
         let now = self.backend.now();
         let moving = self.scene.advance(now);
@@ -793,6 +797,7 @@ impl Limen {
         if moving && !self.backend.clock_is_manual() {
             self.mark_changed();
         }
+        self.stats.cpu_time += started.elapsed();
     }
 
     /// Which part of the layout `output`'s frames show: its area at its

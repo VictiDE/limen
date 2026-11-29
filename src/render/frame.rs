@@ -215,6 +215,7 @@ fn render(
         sampler: &renderer.compose.sampler,
         dmabuf: renderer.dmabuf.as_ref(),
         retirement: &renderer.retirement,
+        uploaded: &renderer.uploaded,
     };
     let high_contrast = renderer.material.high_contrast;
     // The upright frame, and the working image around it.
@@ -295,6 +296,11 @@ fn render(
         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("frame"),
         });
+    let timed = renderer
+        .gpu_timer
+        .as_ref()
+        .is_some_and(|t| t.begin(&mut encoder));
+    renderer.frame_stats.frames += 1;
     let glass: Vec<&[material::GlassRegion]> =
         prepared.iter().map(|p| p.drawn.glass.as_slice()).collect();
     material::encode_layers(
@@ -319,6 +325,13 @@ fn render(
             target.format,
             target.encoding,
         );
+        renderer.frame_stats.pass();
+        renderer
+            .frame_stats
+            .draw(u64::from(target.size.0) * u64::from(target.size.1));
+    }
+    if timed && let Some(timer) = renderer.gpu_timer.as_mut() {
+        timer.end(&mut encoder);
     }
 
     // Client dmabufs come from the client's driver before the frame and go

@@ -61,7 +61,7 @@ use std::f32::consts::SQRT_2;
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::render::WORKING_FORMAT;
+use crate::render::{WORKING_FORMAT, profile::FrameStats};
 
 /// Mips in each chain: σ up to 128 output pixels.
 pub const LEVELS: u32 = 7;
@@ -682,6 +682,7 @@ impl BackdropPass {
         pyramid: &Pyramid,
         working: &wgpu::Texture,
         capture: &Capture,
+        stats: &mut FrameStats,
     ) -> u32 {
         let margin = capture_margin(capture.steps);
         let [x0, y0, x1, y1] = capture.area;
@@ -723,6 +724,8 @@ impl BackdropPass {
                 depth_or_array_layers: 1,
             },
         );
+        stats.pass();
+        stats.pixels += u64::from(bx1 - bx0) * u64::from(by1 - by0);
 
         let mut passes = 0;
         for step in steps_for(capture.steps) {
@@ -732,7 +735,7 @@ impl BackdropPass {
                 Step::B(j) => &pyramid.b_passes[j as usize],
             };
             for pass in pair {
-                if self.encode_pass(encoder, pyramid, pass, grown) {
+                if self.encode_pass(encoder, pyramid, pass, grown, stats) {
                     passes += 1;
                 }
             }
@@ -746,6 +749,7 @@ impl BackdropPass {
         pyramid: &Pyramid,
         pass: &Pass,
         area: [f32; 4],
+        stats: &mut FrameStats,
     ) -> bool {
         // The area in the target's texels, rounded outwards.
         let (tx, ty) = (pass.texel.0 as f32, pass.texel.1 as f32);
@@ -779,6 +783,8 @@ impl BackdropPass {
         render.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
         render.set_bind_group(0, &pass.bind_group, &[pass.offset]);
         render.draw(0..3, 0..1);
+        stats.pass();
+        stats.draw(u64::from(x1 - x0) * u64::from(y1 - y0));
         true
     }
 }

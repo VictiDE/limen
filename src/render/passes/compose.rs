@@ -9,7 +9,11 @@
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::render::{GpuDevice, WORKING_FORMAT, color::LinearRgba};
+use crate::render::{
+    GpuDevice, WORKING_FORMAT,
+    color::LinearRgba,
+    profile::{FrameStats, clipped_area},
+};
 
 /// One textured rectangle.
 #[derive(Debug)]
@@ -202,6 +206,7 @@ impl ComposePass {
 
     /// Records the pass: clear `target` to `background`, then draw `quads`
     /// in order.
+    #[allow(clippy::too_many_arguments)]
     pub fn encode(
         &mut self,
         gpu: &GpuDevice,
@@ -210,9 +215,18 @@ impl ComposePass {
         size: (u32, u32),
         background: LinearRgba,
         quads: &[Quad<'_>],
+        stats: &mut FrameStats,
     ) {
         self.upload(gpu, size, quads);
-        self.draw(encoder, target, Some(background), 0..quads.len(), quads);
+        self.draw(
+            encoder,
+            target,
+            size,
+            Some(background),
+            0..quads.len(),
+            quads,
+            stats,
+        );
     }
 
     /// Uploads the frame's quads; [`Self::draw`] then draws ranges of them.
@@ -259,16 +273,24 @@ impl ComposePass {
         }
     }
 
-    /// Records drawing `quads[range]` (as uploaded) into `target`, after
-    /// clearing it to `clear` if given.
+    /// Records drawing `quads[range]` (as uploaded) into `target` (of
+    /// `size` pixels), after clearing it to `clear` if given.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
+        size: (u32, u32),
         clear: Option<LinearRgba>,
         range: std::ops::Range<usize>,
         quads: &[Quad<'_>],
+        stats: &mut FrameStats,
     ) {
+        stats.pass();
+        if clear.is_some() {
+            // The clear writes every pixel.
+            stats.pixels += u64::from(size.0) * u64::from(size.1);
+        }
         let load = match clear {
             Some(background) => wgpu::LoadOp::Clear(background.to_wgpu()),
             None => wgpu::LoadOp::Load,
@@ -296,6 +318,7 @@ impl ComposePass {
             let i = i as u32;
             pass.set_bind_group(1, quad.bind_group, &[]);
             pass.draw(0..4, i..i + 1);
+            stats.draw(clipped_area(quad.dst, size));
         }
     }
 }

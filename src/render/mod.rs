@@ -12,6 +12,7 @@ pub mod dmabuf;
 pub mod frame;
 pub mod import;
 pub mod passes;
+pub mod profile;
 
 use std::sync::Arc;
 
@@ -22,6 +23,7 @@ use import::Retirement;
 use passes::{
     backdrop::BackdropPass, compose::ComposePass, material::MaterialPass, present::PresentPass,
 };
+use profile::{FrameStats, GpuTimer};
 
 /// The working format frames are blended in: linear light, half floats.
 pub const WORKING_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -75,6 +77,13 @@ pub struct Renderer {
     /// The largest blur σ a material may have, in logical pixels
     /// (`[render] max_blur_radius`).
     pub max_blur_sigma: Option<f32>,
+    /// What the frames so far have cost (see [`profile`]).
+    pub frame_stats: FrameStats,
+    /// Bytes of shm pixels uploaded (imports happen outside a frame's
+    /// borrow of the renderer); added into `frame_stats` by every frame.
+    pub(crate) uploaded: std::sync::atomic::AtomicU64,
+    /// GPU time per frame, when a benchmark asked for it.
+    pub gpu_timer: Option<GpuTimer>,
 }
 
 impl Renderer {
@@ -117,7 +126,35 @@ impl Renderer {
             dmabuf,
             retirement: Retirement::default(),
             max_blur_sigma: None,
+            frame_stats: FrameStats::default(),
+            uploaded: std::sync::atomic::AtomicU64::new(0),
+            gpu_timer: None,
         }
+    }
+
+    /// Times every frame on the GPU from now on (benchmarks). Returns
+    /// whether the device can.
+    pub fn enable_gpu_timer(&mut self) -> bool {
+        if self.gpu_timer.is_none() {
+            self.gpu_timer = GpuTimer::new(&self.gpu);
+        }
+        self.gpu_timer.is_some()
+    }
+
+    /// The GPU time of each frame rendered since the last call (with
+    /// [`Self::enable_gpu_timer`]); waits for the GPU.
+    pub fn read_gpu_times(&mut self) -> anyhow::Result<Vec<std::time::Duration>> {
+        match &mut self.gpu_timer {
+            Some(timer) => timer.read(&self.gpu),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// The work counters, with the uploads made so far.
+    pub fn stats(&self) -> FrameStats {
+        let mut stats = self.frame_stats;
+        stats.upload_bytes = self.uploaded.load(std::sync::atomic::Ordering::Relaxed);
+        stats
     }
 
     /// Imports a client dmabuf, so that a failure is known when the client
