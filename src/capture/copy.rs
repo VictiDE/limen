@@ -60,7 +60,7 @@ impl GlobalDispatch<ExtImageCopyCaptureManagerV1, ()> for Limen {
 impl Dispatch<ExtImageCopyCaptureManagerV1, ()> for Limen {
     fn request(
         state: &mut Self,
-        _: &Client,
+        client: &Client,
         manager: &ExtImageCopyCaptureManagerV1,
         request: ext_image_copy_capture_manager_v1::Request,
         _: &(),
@@ -99,7 +99,22 @@ impl Dispatch<ExtImageCopyCaptureManagerV1, ()> for Limen {
                     window: None,
                     window_damage: Default::default(),
                 };
-                match state.capture_source_size(&session.source) {
+                // Each session may hold a working image on the GPU: a client
+                // has a limited number (`protocol::limits`); beyond, a new
+                // one is stopped at once.
+                let live = state
+                    .capture
+                    .sessions
+                    .values()
+                    .filter(|s| {
+                        !s.stopped && s.resource.client().is_some_and(|c| c.id() == client.id())
+                    })
+                    .count();
+                let over = live >= crate::protocol::limits::MAX_CAPTURE_SESSIONS;
+                if over {
+                    tracing::debug!("a client's capture sessions beyond the limit: stopped");
+                }
+                match state.capture_source_size(&session.source).filter(|_| !over) {
                     Some(size) => {
                         let dmabuf = state.capture.dmabuf_targets();
                         send_constraints(&mut session, size, dmabuf, &state.capture.gpu);

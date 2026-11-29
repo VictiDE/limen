@@ -32,6 +32,7 @@ limen/
   · main.rs            arguments, backend choice (without --backend: nested inside a Wayland session, else drm)
   · lib.rs             start-up order and the run loop; a library so tests run limen in-process
   · debug.rs           the debug socket (--debug-socket): scene as JSON, screenshots, input
+  · guard.rs           clients dispatched one at a time; a panic in one's requests disconnects only it
   · state.rs           the one state struct the event loop owns; the window-policy hook
   · capture/           screen capture: ext-image-copy-capture, capture sources, the toplevel list, wlr-screencopy (docs/capture.md)
   · config.rs          reads limen.toml (victi-config), applies changes live
@@ -92,6 +93,7 @@ limen/
   · wm.rs, wm/         limen_window_management_v1
   · materials.rs       limen_materials_v1 and ext-background-effect-v1
   · lock.rs            ext-session-lock-v1: who may lock and unlock, `locked`, input taken away
+  · limits.rs          per-client limits on what a client can make limen hold (docs/limits.md)
   · idle.rs            ext-idle-notify-v1, zwp_idle_inhibit_manager_v1
     input/
   · mod.rs             events from the backend, keyboard focus, the input hold
@@ -114,6 +116,7 @@ limen/
   · dmabuf/            dmabuf import: the global, formats, failures, lifetimes, explicit sync, scaena
   · lock/              the session lock and idle notification, with a lock client inside the test
   · capture/           screen capture: outputs and windows into shm and dmabufs, damage, cursors, grim
+  · robust/            misbehaving clients: a fuzzer speaking the wire protocol, regressions, limits
   · support/           an in-test window manager on limen-protocols (client side)
   · references/        reference pictures
   tools/

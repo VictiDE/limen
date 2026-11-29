@@ -173,6 +173,8 @@ pub struct ClientState {
     /// The compositor's flag for a client gone
     /// (`SelectionGlobals::client_gone`).
     pub gone: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// What the client holds, where limits apply (`protocol::limits`).
+    pub limits: crate::protocol::limits::ClientLimits,
 }
 
 impl ClientData for ClientState {
