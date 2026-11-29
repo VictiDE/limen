@@ -750,3 +750,50 @@ fn null_string_where_none_is_allowed() {
     assert_eq!(f.error.as_ref().map(|e| e.code), Some(3));
     c.settle();
 }
+
+/// xdg-activation: a token was accepted when its serial was no older than
+/// the last keyboard enter, whichever client got that event. Serials count
+/// up for everyone, so a client in the background could name the latest
+/// and have the window manager raise its window over the one in use.
+#[test]
+fn activation_token_with_another_clients_serial() {
+    use limen::backend::TestInput;
+    let (mut c, mut background) = start("regress-activation");
+    let runtime = c.runtime_dir().to_path_buf();
+    let (bg_surface, _, _) = mapped_toplevel(&mut c, &mut background, 60, 60);
+    let mut focused = Fuzzer::connect(&c.state.socket_path, 1, "focused", &runtime);
+    focused.get_registry();
+    sync(&mut c, &mut focused);
+    mapped_toplevel(&mut c, &mut focused, 60, 60);
+    let seat = focused.global("wl_seat").unwrap();
+    focused.req(seat, "get_keyboard", vec![new()]);
+    sync(&mut c, &mut focused);
+    c.state.key(30, true);
+    c.state.key(30, false);
+    sync(&mut c, &mut focused);
+    let serial = u32::from(c.state.clients.press_serials.back().unwrap().0);
+    let token_of = |f: &mut Fuzzer, c: &mut Compositor, serial: u32| {
+        let activation = f.global("xdg_activation_v1").unwrap();
+        let seat = f.global("wl_seat").unwrap();
+        let token = f
+            .req(activation, "get_activation_token", vec![new()])
+            .unwrap();
+        f.req(token, "set_serial", vec![U(serial), O(seat)]);
+        f.req(token, "commit", vec![]);
+        sync(c, f);
+        f.strings
+            .get("token")
+            .and_then(|t| t.last().cloned())
+            .unwrap()
+    };
+    // The background client names the focused client's press.
+    let stolen = token_of(&mut background, &mut c, serial);
+    let activation = background.global("xdg_activation_v1").unwrap();
+    background.req(activation, "activate", vec![S(Some(stolen)), O(bg_surface)]);
+    sync(&mut c, &mut background);
+    let bg = c.state.scene.toplevels().next().unwrap();
+    assert!(
+        bg.urgent,
+        "the background window's activation was accepted with another client's serial"
+    );
+}
