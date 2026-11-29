@@ -309,3 +309,65 @@ delegate_noop!(ClientState: ignore ZxdgImportedV2);
 delegate_noop!(ClientState: ignore XdgSystemBellV1);
 delegate_noop!(ClientState: ignore WpSecurityContextManagerV1);
 delegate_noop!(ClientState: ignore WpSecurityContextV1);
+
+/// One process gets at most
+/// `limits::CONNECTIONS_PER_PROCESS` connections at a time; the next is
+/// closed at once, and limen goes on serving the others.
+#[test]
+fn one_process_gets_a_limited_number_of_connections() {
+    let mut c = Compositor::start_fallback("limits-connections");
+    let limit = limen::protocol::limits::CONNECTIONS_PER_PROCESS;
+    let mut clients: Vec<TestClient> = (0..limit).map(|_| TestClient::connect(&mut c)).collect();
+    let extra = UnixStream::connect(&c.state.socket_path).unwrap();
+    c.run_for(std::time::Duration::from_millis(50));
+    extra
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    let mut byte = [0u8; 1];
+    let read = std::io::Read::read(&mut &extra, &mut byte);
+    assert!(
+        matches!(read, Ok(0)),
+        "a connection over the limit was served: {read:?}"
+    );
+    for client in &mut clients {
+        client.roundtrip(&mut c).unwrap();
+    }
+    // One goes, another may come.
+    clients.pop().unwrap().die();
+    c.run_for(std::time::Duration::from_millis(50));
+    let mut again = TestClient::connect(&mut c);
+    again.roundtrip(&mut c).unwrap();
+}
+
+/// A client holds a descriptor in limen per shm pool;
+/// pools and shm buffers together are limited per client. One over the
+/// limit is disconnected; limen goes on.
+#[test]
+fn a_client_gets_a_limited_number_of_shm_objects() {
+    use wayland_client::protocol::wl_shm::{Format, WlShm};
+    let mut c = Compositor::start_fallback("limits-shm");
+    let mut greedy = TestClient::connect(&mut c);
+    let shm: WlShm = greedy.bind(1);
+    let fd: OwnedFd = rustix::fs::memfd_create("limits", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+    rustix::fs::ftruncate(&fd, 4096).unwrap();
+    let pool = shm.create_pool(fd.as_fd(), 4096, &greedy.qh, ());
+    let limit = limen::protocol::limits::SHM_OBJECTS_PER_CLIENT;
+    let mut broke = None;
+    for i in 0..limit + 10 {
+        let _ = pool.create_buffer(0, 1, 1, 4, Format::Argb8888, &greedy.qh, ());
+        if i % 64 == 0 && greedy.roundtrip(&mut c).is_err() {
+            broke = Some(i);
+            break;
+        }
+    }
+    if broke.is_none() && greedy.roundtrip(&mut c).is_err() {
+        broke = Some(limit + 10);
+    }
+    let broke = broke.expect("a client over the shm limit was not disconnected");
+    assert!(
+        broke + 64 >= limit,
+        "disconnected too early, after {broke} buffers"
+    );
+    let mut other = TestClient::connect(&mut c);
+    other.window(&mut c, "still-served", 0x00ff00);
+}

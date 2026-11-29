@@ -193,6 +193,8 @@ pub struct ClientState {
     /// The compositor's flag for a client gone
     /// (`SelectionGlobals::client_gone`).
     pub gone: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// What it holds (`protocol::limits`).
+    pub counts: crate::protocol::limits::ClientCounts,
 }
 
 impl ClientData for ClientState {
@@ -266,6 +268,8 @@ pub struct Limen {
     /// The dmabuf and explicit-sync globals; empty when the GPU cannot
     /// import dmabufs.
     pub dmabuf: DmabufGlobals,
+    /// Listener back-off, connection counts (`protocol::limits`).
+    pub limits: crate::protocol::limits::Limits,
     /// `wlr-output-management` (`protocol::output_management`).
     pub output_management: crate::protocol::output_management::OutputManagementState,
     /// Screen capture: its globals, sessions and copies (`crate::capture`).
@@ -401,12 +405,29 @@ impl Limen {
             (wm_socket_path, name)
         };
 
+        let mut listeners = Vec::new();
         for (socket, privileged) in sockets {
-            loop_handle
+            // A failed accept (EMFILE, ENFILE, ...) is never fatal:
+            // the listener pauses and is enabled
+            // again after a back-off (`protocol::limits`).
+            let paused = std::rc::Rc::new(std::cell::Cell::new(false));
+            let pause = std::rc::Rc::clone(&paused);
+            let token = loop_handle
                 .insert_source(
                     Generic::new(socket, Interest::READ, PollMode::Level),
                     move |_, socket, state| {
-                        while let Some(stream) = socket.accept()? {
+                        loop {
+                            let stream = match socket.accept() {
+                                Ok(Some(stream)) => stream,
+                                Ok(None) => break,
+                                Err(err) => {
+                                    tracing::warn!(
+                                        "accepting a connection: {err}; the socket pauses"
+                                    );
+                                    pause.set(true);
+                                    return Ok(PostAction::Disable);
+                                }
+                            };
                             if privileged {
                                 // One process at a time on the window
                                 // manager's socket (`protocol::wm`).
@@ -417,16 +438,13 @@ impl Limen {
                                 gone: Some(Arc::clone(&state.clients.selection.client_gone)),
                                 ..ClientState::default()
                             };
-                            if let Err(err) =
-                                state.display_handle.insert_client(stream, Arc::new(data))
-                            {
-                                tracing::warn!("cannot add a client: {err}");
-                            }
+                            state.admit_client(stream, data);
                         }
                         Ok(PostAction::Continue)
                     },
                 )
                 .map_err(|e| anyhow::anyhow!("inserting the socket source: {e}"))?;
+            listeners.push((token, paused));
         }
 
         // The display is moved into its callback; only its fd is polled.
@@ -444,7 +462,12 @@ impl Limen {
             .insert_source(
                 Generic::new(display_fd, Interest::READ, PollMode::Level),
                 move |_, _, state| {
-                    source.display.dispatch_clients(state)?;
+                    // A client's error disconnects that client inside
+                    // wayland-server; whatever comes back here is logged,
+                    // never fatal.
+                    if let Err(err) = source.display.dispatch_clients(state) {
+                        tracing::error!("dispatching the clients: {err}");
+                    }
                     Ok(PostAction::Continue)
                 },
             )
@@ -515,6 +538,7 @@ impl Limen {
                 &display_handle_for_globals,
             ),
             retire_timer: None,
+            limits: Default::default(),
             clients,
             layer_shell_state,
             activation_state,
@@ -534,6 +558,9 @@ impl Limen {
             generation: 1,
             keep_until_display_gone,
         };
+        for (token, paused) in listeners {
+            state.watch_paused(token, paused);
+        }
         state.create_dmabuf_globals(options.explicit_sync);
         if let Some(fd) = options.launcher_fd {
             // SAFETY: the caller hands limen this descriptor (`--launcher-fd`,

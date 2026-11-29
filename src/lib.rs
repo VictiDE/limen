@@ -29,6 +29,16 @@ use calloop::{
     signals::{Signal, Signals},
 };
 
+/// `run` ended while the session was locked (the binary exits with
+/// [`EXIT_WHILE_LOCKED`]); the session launcher must end the login session
+/// rather than leave the VT to whatever started it.
+#[derive(Debug, thiserror::Error)]
+#[error("stopped while the session was locked")]
+pub struct ExitedWhileLocked;
+
+/// The exit status of a limen that stopped while the session was locked.
+pub const EXIT_WHILE_LOCKED: u8 = 3;
+
 /// What `run` does besides compositing.
 #[derive(Debug, Default, Clone)]
 pub struct RunExtras {
@@ -48,6 +58,11 @@ pub fn run(options: Options, extras: RunExtras) -> anyhow::Result<()> {
     // SIGHUP would otherwise kill limen without its teardown.
     let signals = Signals::new(&[Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP])
         .context("blocking signals")?;
+    // More descriptors before anything opens one;
+    // programs limen starts get the original limit back.
+    if let Some(original) = protocol::limits::raise_fd_limit() {
+        let _ = protocol::limits::ORIGINAL_FD_LIMIT.set(original);
+    }
     let mut state = Limen::new(&event_loop, options)?;
     let _debug = extras
         .debug_socket
@@ -89,6 +104,11 @@ pub fn run(options: Options, extras: RunExtras) -> anyhow::Result<()> {
     }
     if let Some(error) = state.backend.exit_error() {
         anyhow::bail!("{error}");
+    }
+    if state.scene.lock.is_locked() {
+        // The launcher must not leave a logged-in console behind a session
+        // that was locked (docs/lock-security.md): this status says so.
+        return Err(ExitedWhileLocked.into());
     }
     Ok(())
 }

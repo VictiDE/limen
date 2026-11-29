@@ -252,6 +252,10 @@ fn main() -> ExitCode {
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
+        Err(err) if err.is::<limen::ExitedWhileLocked>() => {
+            eprintln!("limen: {err:#}");
+            ExitCode::from(limen::EXIT_WHILE_LOCKED)
+        }
         Err(err) => {
             eprintln!("limen: {err:#}");
             ExitCode::FAILURE
