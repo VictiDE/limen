@@ -16,7 +16,9 @@
 //!   surface's state, regions included, goes with it).
 //!
 //! High contrast is a compositor setting ([`Options::high_contrast`],
-//! `--high-contrast`), switched live with [`Limen::set_high_contrast`].
+//! `--high-contrast`), switched live with [`Limen::set_high_contrast`]. In
+//! it every region is filled with [`HIGH_CONTRAST_FILL`], which the
+//! `contrast` event tells clients.
 //!
 //! [`Options::high_contrast`]: crate::state::Options::high_contrast
 
@@ -50,14 +52,23 @@ use smithay::{
 
 use crate::Limen;
 
-/// A rounded rectangle in surface-local logical coordinates. Radii are as
-/// the client sent them; the renderer clamps them to fit.
+/// The colour every region is filled with in high contrast: dark grey,
+/// sRGB `#202020`, opaque.
+pub const HIGH_CONTRAST_FILL: [u8; 3] = [0x20, 0x20, 0x20];
+
+/// The largest blur σ a region gets, in logical pixels; larger values are
+/// clamped to it (`set_blur`).
+pub const MAX_BLUR: f64 = 64.0;
+
+/// A rounded rectangle in surface-local logical coordinates, fractional
+/// (`wl_fixed`). Radii are as the client sent them; the renderer clamps
+/// them to fit.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RoundedRect {
-    pub x: i32,
-    pub y: i32,
-    pub width: i32,
-    pub height: i32,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
     /// Top left, top right, bottom right, bottom left.
     pub radii: [f64; 4],
 }
@@ -77,7 +88,10 @@ pub struct MaterialRegion {
     pub id: u64,
     /// `None` until `set_rounded_rect`: draws nothing.
     pub shape: Option<RoundedRect>,
-    /// Gaussian standard deviation, logical pixels.
+    /// 0..1, multiplied with the node's opacity.
+    pub opacity: f64,
+    /// Gaussian standard deviation, logical pixels, as sent (the renderer
+    /// clamps it to [`MAX_BLUR`]).
     pub blur: f64,
     /// Largest displacement and band width, logical pixels.
     pub refraction: (f64, f64),
@@ -92,6 +106,7 @@ impl MaterialRegion {
         Self {
             id,
             shape: None,
+            opacity: 1.0,
             blur: 0.0,
             refraction: (0.0, 0.0),
             frost: 0.0,
@@ -243,6 +258,12 @@ impl MaterialsState {
         }
     }
 
+    /// Sends the contrast mode and the fill colour to one manager.
+    fn send_contrast(&self, manager: &LimenMaterialManagerV1) {
+        let [r, g, b] = HIGH_CONTRAST_FILL.map(|c| u32::from(c) * 0x0101_0101);
+        manager.contrast(self.contrast(), r, g, b);
+    }
+
     /// In high contrast, blur behind third-party surfaces is withdrawn (the
     /// protocol's way of saying the effect is not applied).
     fn effect_capabilities(&self) -> ext_background_effect_manager_v1::Capability {
@@ -264,10 +285,9 @@ impl Limen {
         }
         self.materials.high_contrast = on;
         self.renderer.material.high_contrast = on;
-        let contrast = self.materials.contrast();
         self.materials.managers.retain(|m| m.is_alive());
         for manager in &self.materials.managers {
-            manager.contrast(contrast);
+            self.materials.send_contrast(manager);
         }
         let capabilities = self.materials.effect_capabilities();
         self.materials.effect_managers.retain(|m| m.is_alive());
@@ -355,7 +375,7 @@ impl GlobalDispatch<LimenMaterialManagerV1, ()> for Limen {
         init: &mut DataInit<'_, Self>,
     ) {
         let manager = init.init(resource, ());
-        manager.contrast(state.materials.contrast());
+        state.materials.send_contrast(&manager);
         state.materials.managers.push(manager);
     }
 }
@@ -501,13 +521,18 @@ impl Dispatch<LimenMaterialRegionV1, RegionObject> for Limen {
                     *radius_bottom_right,
                     *radius_bottom_left,
                 ];
-                if *width < 0 || *height < 0 || radii.iter().any(|r| *r < 0.0) {
+                if !(*width >= 0.0 && *height >= 0.0)
+                    || radii.iter().any(|r| r.is_nan() || *r < 0.0)
+                {
                     region.post_error(
                         Error::InvalidShape,
                         "a negative width, height or corner radius",
                     );
                     return;
                 }
+            }
+            Request::SetOpacity { opacity } if !unit(*opacity) => {
+                return invalid("the region opacity");
             }
             Request::SetBlur { radius } if *radius < 0.0 => return invalid("the blur radius"),
             Request::SetRefraction { depth, width } if *depth < 0.0 || *width < 0.0 => {
@@ -551,6 +576,9 @@ impl Dispatch<LimenMaterialRegionV1, RegionObject> for Limen {
                     ],
                 });
             }),
+            Request::SetOpacity { opacity } => {
+                with_pending_region(&surface, data.id, |r| r.opacity = opacity);
+            }
             Request::SetBlur { radius } => with_pending_region(&surface, data.id, |r| {
                 r.blur = radius;
             }),

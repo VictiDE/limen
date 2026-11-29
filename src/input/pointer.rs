@@ -11,7 +11,10 @@ use smithay::{
 };
 
 use super::{PointerOp, keyboard::BINDING_MODIFIERS};
-use crate::{Limen, scene::Owner};
+use crate::{
+    Limen,
+    scene::{NodeId, Owner},
+};
 
 /// How far back the release velocity of a pointer operation looks.
 const VELOCITY_WINDOW: f64 = 0.1;
@@ -33,6 +36,17 @@ impl Limen {
                 (mods.depressed | mods.latched | mods.locked) & BINDING_MODIFIERS
             })
             .unwrap_or(0)
+    }
+
+    /// The window whose content, decorations or popups are the topmost
+    /// surface under the pointer, as drawn now; `None` for a layer or shell
+    /// surface, or nothing.
+    pub(crate) fn window_under_pointer(&self) -> Option<NodeId> {
+        let point: Point<f64, Logical> = (self.input.pointer[0], self.input.pointer[1]).into();
+        match self.scene.surface_under(point)?.0.owner {
+            Owner::Window(id) | Owner::Decoration(id) => Some(id),
+            Owner::Shell(_) | Owner::Layer(_) => None,
+        }
     }
 
     pub(crate) fn handle_pointer_motion(&mut self, x: f64, y: f64) {
@@ -129,7 +143,9 @@ impl Limen {
                 .map(|b| b.id);
             if let Some(id) = matched {
                 self.input.swallowed_buttons.insert(button, Some(id));
-                self.wm_pointer_binding_pressed(id);
+                let window = self.window_under_pointer();
+                let at = self.input.pointer;
+                self.wm_pointer_binding_pressed(id, window, at);
                 self.hold_input();
                 return;
             }
@@ -194,10 +210,18 @@ impl Limen {
     pub(crate) fn set_pointer_op(&mut self, active: bool) {
         match (active, self.input.pointer_op.is_some()) {
             (true, false) => {
+                // With no button held there is nothing to wait for: the
+                // release is reported at once (a move the client asked for
+                // after its button was already up).
+                let released = self.input.pressed_buttons.is_empty();
                 self.input.pointer_op = Some(PointerOp {
                     start: self.input.pointer,
+                    released,
                     ..PointerOp::default()
                 });
+                if released {
+                    self.wm_pointer_op_released([0.0, 0.0]);
+                }
                 self.update_pointer_focus();
             }
             (false, true) => {

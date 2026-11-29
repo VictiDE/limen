@@ -65,7 +65,7 @@ pub fn render_frame(
     renderer: &mut Renderer,
     state: &mut OutputRenderState,
     target: RenderTarget<'_>,
-    scale: i32,
+    scale: f64,
     background: LinearRgba,
     surfaces: &[SceneSurface],
 ) -> FrameOutcome {
@@ -196,7 +196,7 @@ fn create_working_image(renderer: &Renderer, size: (u32, u32)) -> WorkingImage {
 fn prepare_surface(
     importer: &Importer<'_>,
     surface: &SceneSurface,
-    scale: i32,
+    scale: f64,
     high_contrast: bool,
 ) -> Option<Prepared> {
     with_states(&surface.surface, |states| {
@@ -233,7 +233,6 @@ fn prepare_surface(
         let texture = slot.as_ref()?;
 
         // Logical to physical pixels of the output.
-        let scale = f64::from(scale);
         let physical = |v: f64| (v * scale) as f32;
         let dst = surface.dst.map(physical);
         let clip = surface.clip.map(|c| QuadClip {
