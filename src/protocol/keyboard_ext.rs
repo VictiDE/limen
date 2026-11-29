@@ -28,11 +28,16 @@
 //! focus.
 
 use smithay::{
-    delegate_input_method_manager, delegate_keyboard_shortcuts_inhibit,
-    delegate_text_input_manager,
+    delegate_keyboard_shortcuts_inhibit, delegate_text_input_manager,
     desktop::{PopupKind, PopupManager},
     input::Seat,
     reexports::{
+        wayland_protocols_misc::zwp_input_method_v2::server::{
+            zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2,
+            zwp_input_method_manager_v2::ZwpInputMethodManagerV2,
+            zwp_input_method_v2::{self, ZwpInputMethodV2},
+            zwp_input_popup_surface_v2::ZwpInputPopupSurfaceV2,
+        },
         wayland_protocols_misc::zwp_virtual_keyboard_v1::server::{
             zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1,
             zwp_virtual_keyboard_v1::{self, ZwpVirtualKeyboardV1},
@@ -43,7 +48,11 @@ use smithay::{
     },
     utils::{Logical, Rectangle},
     wayland::{
-        input_method::{InputMethodHandler, InputMethodManagerState, PopupSurface},
+        input_method::{
+            InputMethodHandler, InputMethodKeyboardUserData, InputMethodManagerGlobalData,
+            InputMethodManagerState, InputMethodPopupSurfaceUserData, InputMethodUserData,
+            PopupSurface,
+        },
         keyboard_shortcuts_inhibit::{
             KeyboardShortcutsInhibitHandler, KeyboardShortcutsInhibitState,
             KeyboardShortcutsInhibitor, KeyboardShortcutsInhibitorSeat,
@@ -174,7 +183,62 @@ impl KeyboardShortcutsInhibitHandler for Limen {
 }
 
 delegate_text_input_manager!(Limen);
-delegate_input_method_manager!(Limen);
+// The input method: smithay's, except that its keyboard grab is never
+// granted while the session is locked (smithay installs
+// it unconditionally, and it gets every key whether or not a text input is
+// active). The grab object is made, so the input method's requests stay
+// valid; it just never hears a key until the next grab after the unlock.
+smithay::reexports::wayland_server::delegate_global_dispatch!(Limen: [
+    ZwpInputMethodManagerV2: InputMethodManagerGlobalData
+] => InputMethodManagerState);
+smithay::reexports::wayland_server::delegate_dispatch!(Limen: [
+    ZwpInputMethodManagerV2: ()
+] => InputMethodManagerState);
+smithay::reexports::wayland_server::delegate_dispatch!(Limen: [
+    ZwpInputMethodKeyboardGrabV2: InputMethodKeyboardUserData<Limen>
+] => InputMethodManagerState);
+smithay::reexports::wayland_server::delegate_dispatch!(Limen: [
+    ZwpInputPopupSurfaceV2: InputMethodPopupSurfaceUserData
+] => InputMethodManagerState);
+
+impl Dispatch<ZwpInputMethodV2, InputMethodUserData<Limen>> for Limen {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        resource: &ZwpInputMethodV2,
+        request: zwp_input_method_v2::Request,
+        data: &InputMethodUserData<Limen>,
+        dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let grab = matches!(request, zwp_input_method_v2::Request::GrabKeyboard { .. });
+        <InputMethodManagerState as Dispatch<
+            ZwpInputMethodV2,
+            InputMethodUserData<Limen>,
+            Limen,
+        >>::request(state, client, resource, request, data, dh, data_init);
+        if grab
+            && state.scene.lock.is_locked()
+            && let Some(keyboard) = state.seat.get_keyboard()
+        {
+            tracing::warn!("an input method's keyboard grab while locked: not granted");
+            keyboard.unset_grab(state);
+        }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        client: smithay::reexports::wayland_server::backend::ClientId,
+        resource: &ZwpInputMethodV2,
+        data: &InputMethodUserData<Limen>,
+    ) {
+        <InputMethodManagerState as Dispatch<
+            ZwpInputMethodV2,
+            InputMethodUserData<Limen>,
+            Limen,
+        >>::destroyed(state, client, resource, data);
+    }
+}
 // The virtual keyboard: smithay's, except that its keys are dropped while
 // the session is locked (smithay sends them straight to the focused
 // surface, which is then the lock's).
