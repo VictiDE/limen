@@ -149,7 +149,7 @@ use crate::{
     },
     scene::{
         NodeId, Placement,
-        transaction::{Applied, Transaction},
+        transaction::{Applied, Op, Transaction},
     },
     state::ClientState,
 };
@@ -510,6 +510,8 @@ struct ConfigureHold {
     window: NodeId,
     update: Option<u64>,
     timer: Option<RegistrationToken>,
+    /// When the window's initial commit was held.
+    added: Instant,
 }
 
 /// The protocol's state in limen.
@@ -528,6 +530,11 @@ pub struct WmState {
     holds: Vec<Hold>,
     configure_holds: Vec<ConfigureHold>,
     next_hold: u64,
+    /// Changes of finished updates to windows whose held commits still
+    /// wait for their buffers (`Hold::deferred`): applied with those
+    /// commits, so no frame shows the new place with the old buffer.
+    /// In request order.
+    deferred_ops: Vec<(NodeId, Op)>,
 }
 
 impl std::fmt::Debug for WmState {
@@ -559,6 +566,7 @@ impl WmState {
             next_session: 1,
             holds: Vec::new(),
             configure_holds: Vec::new(),
+            deferred_ops: Vec::new(),
             next_hold: 1,
         }
     }
@@ -902,6 +910,8 @@ impl Limen {
         for id in holds {
             self.release_hold(id);
         }
+        // What it asked for still applies, with the commits it waited for.
+        self.apply_deferred_ops(None);
         let windows: Vec<NodeId> = self.wm.configure_holds.iter().map(|h| h.window).collect();
         for window in windows {
             self.release_configure(window);
@@ -998,6 +1008,7 @@ impl Limen {
                     for id in group {
                         state.release_hold(id);
                     }
+                    state.apply_deferred_ops(Some(window));
                 }
                 TimeoutAction::Drop
             })
@@ -1074,6 +1085,7 @@ impl Limen {
             for id in ids {
                 self.release_hold(id);
             }
+            self.apply_deferred_ops(Some(window));
         }
     }
 
@@ -1149,9 +1161,22 @@ impl Limen {
         if self.wm.configure_holds.iter().any(|h| h.window == window) {
             return true;
         }
-        let timeout = self.wm.timeouts.configure;
-        let timer = self
-            .loop_handle
+        let timer = self.configure_hold_timer(window, self.wm.timeouts.configure);
+        self.wm.configure_holds.push(ConfigureHold {
+            window,
+            update: None,
+            timer,
+            added: Instant::now(),
+        });
+        true
+    }
+
+    fn configure_hold_timer(
+        &mut self,
+        window: NodeId,
+        timeout: Duration,
+    ) -> Option<RegistrationToken> {
+        self.loop_handle
             .insert_source(Timer::from_duration(timeout), move |_, _, state| {
                 tracing::debug!(?window, "initial configure hold timed out");
                 if let Some(hold) = state
@@ -1165,13 +1190,39 @@ impl Limen {
                 state.release_configure(window);
                 TimeoutAction::Drop
             })
-            .ok();
-        self.wm.configure_holds.push(ConfigureHold {
-            window,
-            update: None,
-            timer,
-        });
-        true
+            .ok()
+    }
+
+    /// An initial configure hold reached the window manager in the update
+    /// that starts now: as for a buffer hold ([`Self::hold_reported`]),
+    /// the window manager has the configure hold time from here, but no
+    /// longer than [`HOLD_CAP`] of them since the initial commit
+    /// (the time ran from the commit, and a window manager busy with an
+    /// earlier update had less than it was told).
+    fn configure_hold_reported(&mut self, window: NodeId) {
+        let configure = self.wm.timeouts.configure;
+        let Some(hold) = self
+            .wm
+            .configure_holds
+            .iter_mut()
+            .find(|h| h.window == window)
+        else {
+            return;
+        };
+        let Some(old) = hold.timer.take() else {
+            return;
+        };
+        let left = (configure * HOLD_CAP).saturating_sub(hold.added.elapsed());
+        self.loop_handle.remove(old);
+        let timer = self.configure_hold_timer(window, configure.min(left));
+        if let Some(hold) = self
+            .wm
+            .configure_holds
+            .iter_mut()
+            .find(|h| h.window == window)
+        {
+            hold.timer = timer;
+        }
     }
 
     fn release_configure(&mut self, window: NodeId) {
@@ -1405,10 +1456,15 @@ impl Limen {
         for id in reported {
             self.hold_reported(id);
         }
+        let mut reported = Vec::new();
         for hold in &mut self.wm.configure_holds {
             if hold.update.is_none() {
                 hold.update = Some(update);
+                reported.push(hold.window);
             }
+        }
+        for window in reported {
+            self.configure_hold_reported(window);
         }
         if let Some(hold) = &mut self.input.hold
             && hold.reported_in.is_none()
@@ -1548,7 +1604,22 @@ impl Limen {
             return;
         }
 
-        let applied = self.apply_transaction(transaction);
+        // Windows whose held commits of this update (or of an earlier one)
+        // still wait for their buffers: their place, size, clip and
+        // decorations' offsets change when those commits apply, not now
+        // (a left-edge resize drew the new position with the
+        // old buffer).
+        let waiting = self.wm_windows_waiting(update);
+        let mut now = Transaction::default();
+        for op in transaction.ops {
+            match self.deferrable(&op) {
+                Some(window) if waiting.contains(&window) => {
+                    self.wm.deferred_ops.push((window, op));
+                }
+                _ => now.push(op),
+            }
+        }
+        let applied = self.apply_transaction(now);
         self.wm_after_apply(applied);
 
         // New windows get their initial configure now, with what this
@@ -1609,6 +1680,65 @@ impl Limen {
             self.release_input();
         }
         self.mark_changed();
+    }
+
+    /// The windows whose holds are kept back at the end of `update`: a
+    /// held commit due with it (or deferred already) of the window still
+    /// waits for its buffer.
+    fn wm_windows_waiting(&self, update: u64) -> Vec<NodeId> {
+        let mut windows: Vec<NodeId> = self
+            .wm
+            .holds
+            .iter()
+            .filter(|h| h.deferred || (h.update.is_some_and(|u| u <= update) && !h.is_ready()))
+            .filter_map(|h| h.window)
+            .collect();
+        windows.sort_unstable();
+        windows.dedup();
+        windows
+    }
+
+    /// The window a change of the window manager draws differently, if it
+    /// is one that waits with a held commit: where the window is, how big,
+    /// clipped, shown, and its decorations' offsets. Stacking, focus,
+    /// states and configures are not held back (they are not part of the
+    /// picture of one window, or the client must hear of them).
+    fn deferrable(&self, op: &Op) -> Option<NodeId> {
+        match op {
+            Op::Position(id, _)
+            | Op::Size(id, _)
+            | Op::Scale(id, _)
+            | Op::Opacity(id, _)
+            | Op::Clip(id, _)
+            | Op::Show(id)
+            | Op::Hide(id)
+            | Op::BeginDirect(id)
+            | Op::DirectPosition(id, _)
+            | Op::EndDirect(id, _) => self.scene.node(*id).map(|n| n.id),
+            Op::DecorationOffset(decoration, _) => self
+                .scene
+                .toplevels()
+                .find(|w| w.decorations.iter().any(|d| d.id == *decoration))
+                .map(|w| w.id),
+            _ => None,
+        }
+    }
+
+    /// Applies the changes held back with `window`'s commits (all of them
+    /// with `None`), now that those commits apply.
+    fn apply_deferred_ops(&mut self, window: Option<NodeId>) {
+        let (ops, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.wm.deferred_ops)
+            .into_iter()
+            .partition(|(w, _)| window.is_none_or(|window| *w == window));
+        self.wm.deferred_ops = kept;
+        if ops.is_empty() {
+            return;
+        }
+        let transaction = Transaction {
+            ops: ops.into_iter().map(|(_, op)| op).collect(),
+        };
+        let applied = self.apply_transaction(transaction);
+        self.wm_after_apply(applied);
     }
 
     fn wm_after_apply(&mut self, applied: Applied) {

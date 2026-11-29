@@ -46,7 +46,9 @@ use smithay::{
     delegate_dmabuf, delegate_drm_syncobj,
     reexports::{
         calloop::{Interest, RegistrationToken},
-        wayland_server::{Resource, protocol::wl_surface::WlSurface},
+        wayland_server::{
+            DisplayHandle, Resource, backend::ClientId, protocol::wl_surface::WlSurface,
+        },
     },
     utils::DeviceFd,
     wayland::{
@@ -64,6 +66,7 @@ use smithay::{
     },
 };
 
+use super::limits;
 use crate::{Limen, render::import::ImportError, state::ClientState};
 
 /// The dmabuf and syncobj globals, if they exist.
@@ -149,12 +152,33 @@ impl DmabufHandler for Limen {
         dmabuf: Dmabuf,
         notifier: ImportNotifier,
     ) {
+        // At most `MAX_DMABUFS` live ones per client: beyond, the import
+        // fails as the protocol allows (`failed`, or `invalid_wl_buffer`
+        // for `create_immed`).
+        let client = notifier.client();
+        if let Some(counts) = client.as_ref().and_then(limits::of)
+            && counts.dmabufs.load(Ordering::Relaxed) >= limits::MAX_DMABUFS
+        {
+            tracing::warn!(
+                client = ?client.as_ref().map(|c| c.id()),
+                "a client went beyond limen's limits: more than {} dmabufs",
+                limits::MAX_DMABUFS
+            );
+            notifier.failed();
+            return;
+        }
         match self.renderer.import_dmabuf(&dmabuf) {
-            Ok(()) => {
-                if notifier.successful::<Self>().is_err() {
-                    tracing::debug!("the client of a dmabuf went away");
+            Ok(()) => match notifier.successful::<Self>() {
+                Ok(buffer) => {
+                    if let Some(client) = &client
+                        && let Some(counts) = limits::of(client)
+                    {
+                        counts.dmabufs.fetch_add(1, Ordering::Relaxed);
+                        self.limits.dmabuf_owners.insert(buffer.id(), client.id());
+                    }
                 }
-            }
+                Err(_) => tracing::debug!("the client of a dmabuf went away"),
+            },
             Err(err) => {
                 tracing::warn!(
                     format = ?dmabuf.format().code,
@@ -225,6 +249,87 @@ pub const MAX_WAITS: usize = 8;
 
 static NEXT_WAIT: AtomicU64 = AtomicU64::new(1);
 
+/// The commits of one surface that smithay keeps queued behind buffers
+/// that are not ready: it applies a surface's commits in order, so every
+/// commit after one that waits stays queued until that wait ends, and the
+/// ones after it until theirs do (finding: a client committing behind an
+/// acquire point it never signals grew the queue without end). Counted per
+/// client against [`limits::MAX_HELD_COMMITS`].
+#[derive(Debug, Default)]
+pub(crate) struct HeldQueue {
+    /// From the oldest wait that has not ended: each wait's id, whether it
+    /// ended, and how many commits came after it (before the next wait).
+    waits: std::collections::VecDeque<(u64, bool, usize)>,
+}
+
+impl HeldQueue {
+    /// A commit is made: true if it queues behind a wait.
+    pub(crate) fn commit(&mut self) -> bool {
+        match self.waits.back_mut() {
+            Some((_, _, behind)) => {
+                *behind += 1;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The commit just made waits for its buffer (wait `id`).
+    pub(crate) fn wait(&mut self, id: u64) {
+        self.waits.push_back((id, false, 0));
+    }
+
+    /// Wait `id` ended. Returns how many queued commits apply now: those
+    /// behind every wait that ended from the oldest on.
+    pub(crate) fn ended(&mut self, id: u64) -> usize {
+        if let Some(wait) = self.waits.iter_mut().find(|w| w.0 == id) {
+            wait.1 = true;
+        }
+        let mut applied = 0;
+        while self.waits.front().is_some_and(|w| w.1) {
+            applied += self.waits.pop_front().map_or(0, |w| w.2);
+        }
+        applied
+    }
+
+    /// The surface went: every queued commit with it. Returns how many.
+    pub(crate) fn clear(&mut self) -> usize {
+        self.waits.drain(..).map(|w| w.2).sum()
+    }
+}
+
+type HeldCommits = Mutex<HeldQueue>;
+
+fn held_queue<R>(surface: &WlSurface, f: impl FnOnce(&mut HeldQueue) -> R) -> R {
+    with_states(surface, |states| {
+        states
+            .data_map
+            .insert_if_missing_threadsafe(HeldCommits::default);
+        f(&mut states
+            .data_map
+            .get::<HeldCommits>()
+            .unwrap()
+            .lock()
+            .unwrap())
+    })
+}
+
+/// `held` queued commits of a client applied or gone.
+fn release_held_commits(dh: &DisplayHandle, client: Option<ClientId>, held: usize) {
+    if held == 0 {
+        return;
+    }
+    if let Some(client) = client {
+        limits::with_id(dh, client, |counts| {
+            let _ = counts
+                .held_commits
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                    Some(n.saturating_sub(held))
+                });
+        });
+    }
+}
+
 fn waits_of(surface: &WlSurface) -> usize {
     with_states(surface, |states| {
         states
@@ -260,7 +365,8 @@ fn set_wait(surface: &WlSurface, id: u64, token: Option<RegistrationToken>) {
 pub(crate) fn add_dmabuf_pre_commit_hook(surface: &WlSurface) {
     // Waits still pending when the surface goes are removed with it (their
     // fds closed, the client they hold let go).
-    add_destruction_hook::<Limen, _>(surface, |state, surface| {
+    let client_id = surface.client().map(|c| c.id());
+    add_destruction_hook::<Limen, _>(surface, move |state, surface| {
         let waits = with_states(surface, |states| {
             states
                 .data_map
@@ -271,9 +377,26 @@ pub(crate) fn add_dmabuf_pre_commit_hook(surface: &WlSurface) {
         for (_, token) in waits {
             state.loop_handle.remove(token);
         }
+        let held = held_queue(surface, HeldQueue::clear);
+        release_held_commits(&state.display_handle, client_id.clone(), held);
     });
     add_pre_commit_hook::<Limen, _>(surface, |state, _dh, surface| {
         set_commit_readiness(surface, None);
+        // A commit while an earlier one waits for its buffer queues behind
+        // it (smithay applies a surface's commits in order).
+        if held_queue(surface, HeldQueue::commit)
+            && let Some(client) = surface.client()
+            && let Some(counts) = limits::of(&client)
+            && !limits::take(
+                &state.display_handle,
+                &client,
+                &counts.held_commits,
+                limits::MAX_HELD_COMMITS,
+                "commits queued behind buffers that are not ready",
+            )
+        {
+            return;
+        }
         let (dmabuf, acquire) = with_states(surface, |states| {
             let acquire = states
                 .cached_state
@@ -314,6 +437,8 @@ pub(crate) fn add_dmabuf_pre_commit_hook(surface: &WlSurface) {
             // The source removes itself after it fires.
             if let Ok(surface) = weak.upgrade() {
                 set_wait(&surface, id, None);
+                let applied = held_queue(&surface, |q| q.ended(id));
+                release_held_commits(&state.display_handle, Some(client.id()), applied);
             }
             flag.store(true, Ordering::Release);
             let dh = state.display_handle.clone();
@@ -332,6 +457,7 @@ pub(crate) fn add_dmabuf_pre_commit_hook(surface: &WlSurface) {
                     match inserted {
                         Ok(token) => {
                             set_wait(surface, id, Some(token));
+                            held_queue(surface, |q| q.wait(id));
                             add_blocker(surface, blocker);
                             set_commit_readiness(surface, Some(ready));
                         }
@@ -351,6 +477,7 @@ pub(crate) fn add_dmabuf_pre_commit_hook(surface: &WlSurface) {
             match inserted {
                 Ok(token) => {
                     set_wait(surface, id, Some(token));
+                    held_queue(surface, |q| q.wait(id));
                     add_blocker(surface, blocker);
                     set_commit_readiness(surface, Some(ready));
                 }
@@ -369,6 +496,43 @@ mod tests {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
+
+    use super::HeldQueue;
+
+    /// What smithay keeps queued behind waits, as waits end in and out of
+    /// order; a client that pipelines (commits before its last frame is
+    /// ready) never piles up.
+    #[test]
+    fn commits_queued_behind_waits_are_counted_until_they_apply() {
+        let mut q = HeldQueue::default();
+        assert!(!q.commit(), "nothing waits: nothing queues");
+        q.wait(1);
+        assert!(q.commit());
+        assert!(q.commit());
+        q.wait(2); // the second of those waits too
+        assert!(q.commit());
+        // The newer wait ends first: everything still queues behind 1.
+        assert_eq!(q.ended(2), 0);
+        assert!(q.commit());
+        // Then the oldest: all four queued commits apply.
+        assert_eq!(q.ended(1), 4);
+        assert!(!q.commit());
+        // A pipelining client: every commit waits, each ends a frame later.
+        let mut queued = 0;
+        for frame in 10..1000u64 {
+            if q.commit() {
+                queued += 1;
+            }
+            q.wait(frame);
+            if frame > 10 {
+                queued -= q.ended(frame - 1);
+            }
+            assert!(queued <= 1, "frame {frame}: {queued} queued");
+        }
+        // A surface that goes takes what is queued with it.
+        assert!(q.commit());
+        assert_eq!(q.clear(), queued + 1);
+    }
 
     use tracing_subscriber::{Layer, layer::SubscriberExt};
 

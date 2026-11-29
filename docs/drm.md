@@ -52,7 +52,7 @@ Everything here happens per output: each has its own idle callback, swapchain, c
 2. A free buffer is acquired; if KMS had it (released earlier), an acquire barrier moves it from `VK_QUEUE_FAMILY_FOREIGN_EXT` in `GENERAL` back to wgpu's queue in `COLOR_ATTACHMENT_OPTIMAL`.
 3. `Limen::output_due(&output)` renders that output into it with `render_frame`, as headless: only what changed, and the present pass writes what this buffer misses since it was last drawn (its age, from the swapchain; three buffers). Unchanged: the buffer goes back.
 4. A release barrier hands it to the foreign queue family in `GENERAL`; both in one submission, with the exportable semaphore added to its signal list (`hal::vulkan::Queue::add_signal_semaphore`). After the submit the semaphore is exported as a sync file (`vkGetSemaphoreFdKHR`, `SYNC_FD`). Staging and submitting happen under the device's submission lock (`GpuDevice::submission_lock`, held by every submission limen makes): wgpu-hal gives a staged semaphore to the next submission on the queue, whichever thread makes it (`SyncFdExporter::submit`).
-5. The commit, one atomic request for this output's CRTC: a full modeset (`ALLOW_MODESET | PAGE_FLIP_EVENT`, blocking) when one is needed, else a flip (`NONBLOCK | PAGE_FLIP_EVENT`): the plane's `FB_ID`, `SRC_*`, `CRTC_*` and `IN_FENCE_FD`, and `VRR_ENABLED` when variable refresh was switched since. Without a sync file (`--drm-no-fence`, no `VK_KHR_external_semaphore_fd`, no `IN_FENCE_FD` property, or the driver refused a fence once) limen waits for the GPU on the CPU first. A commit refused with a fence and taken without one makes the fences rest for 120 commits (twice as many each time it happens again, at most 7680) and a resume tries them at once (`pump::Fences`); refused both ways (EACCES around a VT switch), it says nothing about fences.
+5. The commit, one atomic request for this output's CRTC: a full modeset (`ALLOW_MODESET | NONBLOCK | PAGE_FLIP_EVENT`: it does not block the loop, its completion is a page-flip event like a flip's) when one is needed, else a flip (`NONBLOCK | PAGE_FLIP_EVENT`): the plane's `FB_ID`, `SRC_*`, `CRTC_*` and `IN_FENCE_FD`, and `VRR_ENABLED` when variable refresh was switched since. Without a sync file (`--drm-no-fence`, no `VK_KHR_external_semaphore_fd`, no `IN_FENCE_FD` property, or the driver refused a fence once) limen waits for the GPU on the CPU first. A commit refused with a fence and taken without one makes the fences rest for 120 commits (twice as many each time it happens again, at most 7680) and a resume tries them at once (`pump::Fences`); refused both ways (EACCES around a VT switch), it says nothing about fences.
 6. The page-flip event (`CLOCK_MONOTONIC`, vblank sequence) names its CRTC; it goes to the output that CRTC drives. It moves the buffer on screen, frees the previous one, feeds that output's frame clock and answers its presentation feedback (`Vsync | HwClock | HwCompletion`, the measured refresh interval). If no event comes within a second, that output's watchdog goes on without it and logs it; the image that was on the screen is then held, not freed, until a later flip, and an event stamped before the pending commit was made is taken for the late event of an earlier commit. Only a page-flip event shows a frame to the session lock (`pump::Presentation`): `locked` waits for one, never for the watchdog.
 
 A modeset also turns off what limen does not drive: connectors and CRTCs no output uses, every plane that is not an output's primary plane (the previous master's cursor plane), and resets gamma/degamma LUTs, colour matrix, HDR metadata, colorspace, plane rotation and alpha of its own pipe if the previous master changed them. The pipes of the other outputs are spared (below).
@@ -89,7 +89,7 @@ Disabled outputs take part in no assignment: disabling one turns its pipe off an
 
 #### Hotplug
 
-A udev change event of the card (and every resume) re-reads the connectors (`rescan`). `hotplug::plan` compares the new reading with the old one, for the connectors limen has outputs for, and gives one action per connector; every other output is left alone:
+A udev change event of the card (and every resume) re-reads the connectors (`rescan`), without forcing a probe of each (that blocked the loop for hundreds of milliseconds at every VT switch; the kernel probed them when it sent the change, and changes made while switched away came as udev changes too; only the start force-probes, `kms::probe_on`). `hotplug::plan` compares the new reading with the old one, for the connectors limen has outputs for, and gives one action per connector; every other output is left alone:
 
 | Connector | Action |
 |---|---|
@@ -222,6 +222,7 @@ The test machine: RTX 4060, NVIDIA 620.73.04, one monitor (Samsung Odyssey G40B 
 | 2 (`~/limen-run-2`) | defaults | 10-bit XB30 at 60 Hz |
 | 3 (`~/limen-run-3`) | `--drm-mode 1920x1080@240` | 10-bit XB30 at 240 Hz (the 239.757 Hz timing, clock 565220) |
 | session (`~/victi-drm-session`) | the full session: limen, metator, victi-shell (bar, launcher, notifications), xwayland-satellite, `[[output]] mode = "1920x1080@240"` | everything came up; the bar reported 240 Hz; one VT switch away and back (10:52:09 to 10:52:11.9) re-tested and re-modeset the output (`TEST_ONLY modeset accepted`, a modeset at 240 Hz) and got the input devices back |
+| display manager | the VictiDE session chosen in SDDM and logged into | the session came up (recorded in `victi-session/docs/session.md` and its manual) |
 
 What these runs found, fixed since:
 
@@ -367,6 +368,15 @@ The correctness fixes on the DRM side are proven only with the fake display of `
 7. **Screenshot.** `limen debug NAME screenshot` during an animation: right picture, and the next frames right.
 8. **Direct scan-out.** With a full-screen client scanned out, turn the output off and on, and unplug it: the client gets its buffers back, nothing is logged about framebuffers.
 9. **A lost device.** Not to be provoked on a machine in use. If a GPU reset happens (an Xid in `dmesg`): `the GPU device is lost; making a new one` then `the GPU device was replaced`, every output with a modeset, clients carry on.
+
+## Checklist for the next supervised run (2026-11-29)
+
+Changes of the fixes work on the DRM side, proven only by unit tests (`atomic::tests::modesets_do_not_block_the_loop`, `planes::tests::a_cursor_picture_is_swapped_in_once_the_gpu_drew_it`) and by reading. From a text console as before, `RUST_LOG=limen::backend::drm=debug,limen=info`:
+
+1. **Modesets that do not block.** The first modeset at start, a `--drm-mode` change through `wlr-randr`, and the resume modeset after a VT switch: each must still show the frame (no `commit failed`, in particular no `EBUSY`), and the `modeset` line must be followed by a page flip (`flips` in `state` growing). With two monitors: changing the mode of one must not make the other stutter (its `missed_vblanks` stays).
+2. **Rescans without a forced probe.** Five VT switches away and back: the time from `session active` to the first `TEST_ONLY modeset accepted` (275 ms in the first session run) should drop to a few milliseconds. Unplug the monitor's cable while switched away and plug it back (or plug a second one in): limen must still see it after the switch back (`monitor connected`/`output added`), as before. A monitor plugged in while limen runs: `monitor connected` within a second.
+3. **The cursor plane's images.** Only on a GPU that can render and export a LINEAR ARGB8888 cursor image (the RTX 4060 cannot: `no cursor plane` is logged and the composed cursor is used; nothing to check there). With `--drm-cursor-plane` on such a GPU, an animated cursor (a busy spinner from a GTK program loading): it animates, never shows a half-drawn or stale image for more than a frame, and the frame times (`render_budget_us`) do not grow with it.
+4. **Lock and state file.** `limen --features` lists `launcher-fd`; under the session launcher, lock the session and `cat "$XDG_RUNTIME_DIR"/wayland-*.state` (or the `LIMEN_STATE_FILE=` path from limen's output): `locked`; after the unlock `unlocked`.
 
 ## Running it later
 

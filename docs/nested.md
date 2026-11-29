@@ -114,6 +114,10 @@ The host seat's events go into limen's input path (`Limen::inject`), as libinput
 
 The lock's questions to the backend (`Backend::frame_shown`, `docs/architecture.md`, The session lock): a committed frame counts as shown when the host's presentation feedback says so (feedback comes in commit order, so older frames are done too), or at its frame callback on a host without `wp_presentation`. While the host says the window is `suspended` (the `xdg_toplevel` state of xdg-shell 6, read from each configure; `output_visible` is false then), a committed frame is enough: the host shows the last committed buffer when it shows the window again. A window hidden without that state waits for a real presentation. When a lock starts and ends, the renderer's kept images are dropped, and the next frame is committed without waiting for the host's frame callback where presenting never waits in the driver (shm, WSI Mailbox or Immediate), so the host holds a lock frame even for a window it gives no callbacks.
 
+### A lost GPU device
+
+As on the other backends (`docs/gpu-errors.md`): frames go on without drawing, and a new device takes over. Each window's swapchain is dropped and made again on a new Vulkan surface (the old swapchain goes on a thread, waited for at most `GPU_WAIT`); a window on the shm path keeps its buffers and gets a new staging buffer; every output draws and presents its next frame in full. The debug socket's `state` has `gpu` (`device`, `lost`, `recoveries`, `attempts`, `given_up`); with `LIMEN_TEST_HOOKS=1`, `test-lose-gpu now|submit` loses the device for tests.
+
 ### The debug socket
 
 `state` has a `backend` object; for nested: the adapter, the presentation path (`present.path` `wsi` or `shm`, format, present mode), logical and buffer size, scale and frames presented of the first window (as with one window), `windows` with the same for every window (its output, title, frames shown, suspended), the windows with the pointer and the keyboard focus, the grab, and the host's optional protocols. `outputs` lists `NESTED-1` ... with their areas in the layout and per-output frame counts; `screenshot PATH NESTED-2` writes one output's last frame.
@@ -142,6 +146,7 @@ The scenario tests (`tests/nested`):
 - `input_in_the_second_window_reaches_its_output`: a client on `NESTED-2` at nested (740, 50); host pointer motion 150, 80 into the second window enters it at (50, 30) (nested pointer at 790, 80), further motion and a button reach it, a key reaches it through the focused second window; the pointer moved into the first window is at the first output's coordinates; Ctrl+Alt+G shows in both titles and confines the pointer to the focused `NESTED-2`, and its G never reaches the client;
 - `frames_follow_each_host_window`: idle, neither output commits a frame; a 1.5 s motion on each output is drawn on each at the host's pace (about 90 frames each on the GPU; on lavapipe 66 to 90 for the second); with the second window hidden by the host's window manager, a motion on each output draws about 90 frames on `NESTED-1` and 2 on `NESTED-2` in 2 s; shown again, `NESTED-2` draws and its motion ends;
 - `closing_one_of_two_windows_stops_the_nested_limen`: the host closes the second window; the nested limen exits with status 0 and both windows go;
+- `a_lost_device_is_replaced_in_a_nested_limen` / `..._through_shm`: the nested limen's device is lost (at a submission, or at once); a new one takes over, the window presents through the same path again, and the host shows the nested frame pixel for pixel;
 - `grab_under_niri` (ignored by default; needs `niri`): `cargo test --test nested -- --ignored niri`.
 
 Not verified:

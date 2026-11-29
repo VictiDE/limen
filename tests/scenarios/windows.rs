@@ -181,3 +181,64 @@ fn closing_a_window_gives_its_column_back() {
     compositor.save(&frame, "frame");
     assert_pixel(&frame, 1000, 360, RED, 1);
 }
+
+/// A layer surface unmapped with a null buffer can be mapped again: its
+/// next commit without a buffer is an initial commit, answered with a
+/// configure, and the buffer it then attaches shows (the stub client's
+/// `--layer-remap`). The unmapped surface reserves nothing meanwhile.
+#[test]
+fn a_layer_surface_maps_again_after_unmapping() {
+    let mut c = Compositor::start_fallback("layer-remap");
+    let client = c.spawn_client(&[
+        "--layer",
+        "bar=00ff00",
+        "--layer-anchor",
+        "top,left,right",
+        "--layer-size",
+        "0x32",
+        "--layer-exclusive",
+        "32",
+        "--layer-remap",
+        "0.3",
+    ]);
+    c.run_until("the bar mapped", |c| {
+        c.client(client).has_line("layer-configure bar 1280 32")
+            && c.state.scene.layers().any(|l| l.mapped)
+    });
+    c.settle();
+    assert_eq!(
+        c.state.scene.usable_area(),
+        Rectangle::new((0, 32).into(), (1280, 688).into())
+    );
+    assert_pixel(&c.frame(), 640, 16, GREEN, 1);
+
+    c.run_until("the bar unmapped by its client", |c| {
+        c.client(client).has_line("layer-remap bar")
+    });
+    // The configure answering the new initial commit, then the buffer.
+    c.run_until("the bar configured again and mapped", |c| {
+        let configures = c
+            .client(client)
+            .lines()
+            .iter()
+            .filter(|l| l.as_str() == "layer-configure bar 1280 32")
+            .count();
+        configures == 2 && c.state.scene.layers().any(|l| l.mapped)
+    });
+    c.settle();
+    assert_eq!(
+        c.state.scene.usable_area(),
+        Rectangle::new((0, 32).into(), (1280, 688).into())
+    );
+    assert_pixel(&c.frame(), 640, 16, GREEN, 1);
+    let lines = c.client(client).lines();
+    let unmapped = lines
+        .iter()
+        .position(|l| l == "layer-unmapped bar")
+        .unwrap();
+    let second = lines
+        .iter()
+        .rposition(|l| l == "layer-configure bar 1280 32")
+        .unwrap();
+    assert!(second > unmapped, "{lines:?}");
+}

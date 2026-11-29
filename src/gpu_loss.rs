@@ -14,7 +14,8 @@
 //! - makes a new device and everything that lives on it: the renderer
 //!   (pipelines, the dmabuf importer), the backend's images (headless
 //!   targets; DRM scan-out buffers, each output with a modeset; the nested
-//!   backend cannot yet), the cursor images, the capture pipelines; every
+//!   backend's Vulkan surfaces and swapchains, or its shm staging buffer),
+//!   the cursor images, the capture pipelines; every
 //!   output paints its next frame in full, and each surface's buffer is
 //!   imported again from what the surface holds (shm contents, dmabufs) at
 //!   its next draw. Clients are told nothing.

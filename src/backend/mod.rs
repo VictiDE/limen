@@ -464,10 +464,7 @@ impl Backend {
                 Ok(gpu)
             }
             Self::Drm(b) => b.recreate_gpu(),
-            Self::Nested(_) => anyhow::bail!(
-                "the nested backend cannot make a new GPU device yet (its window's \
-                 swapchain would have to be made again on it)"
-            ),
+            Self::Nested(b) => b.recreate_gpu(),
         }
     }
 
