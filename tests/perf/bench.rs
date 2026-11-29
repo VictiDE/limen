@@ -159,6 +159,7 @@ fn all_scenes() -> Vec<(&'static str, Build)> {
         ("blink-2160-bar", |n| {
             scenes::desktop(n, "3840x2160", true, true)
         }),
+        ("clock-1440-bar", |n| scenes::clock(n, "2560x1440")),
         ("spring-1440-bar", |n| scenes::spring(n, "2560x1440")),
         ("video-1440", |n| scenes::video(n, "2560x1440")),
         ("glass-frames-20", |n| scenes::glass_frames(n, "2560x1440")),
