@@ -11,7 +11,7 @@
 //!
 //! | Request | Reply / effect |
 //! |---|---|
-//! | `state` | the scene: output, usable area, windows, shell surfaces, layers, focus, window manager, motion (see [`state`]) |
+//! | `state` | the scene: output, usable area, windows, shell surfaces, layers, focus, window manager, motion, live captures per output and window (see [`state`]) |
 //! | `screenshot PATH` | writes the last rendered frame as PNG |
 //! | `dump DIR` | writes `DIR/state.json` and `DIR/frame.png` (the directory is created) |
 //! | `key CODE press\|release` | a key event by Linux code, as from a keyboard |
@@ -367,6 +367,7 @@ impl Limen {
             "windows": windows,
             "shells": shells,
             "layers": layers,
+            "capture": self.capture_json(),
         })
     }
 }
