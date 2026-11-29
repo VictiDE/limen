@@ -89,7 +89,7 @@ fn shm_pixels(
             let start = offset + row * stride;
             let line = &bytes[start..start + w as usize * 4];
             if opaque {
-                for p in line.chunks_exact(4) {
+                for p in line.as_chunks::<4>().0 {
                     out.extend_from_slice(&[p[0], p[1], p[2], 255]);
                 }
             } else {

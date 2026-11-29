@@ -571,8 +571,8 @@ mod tests {
     /// type 'd'.
     #[test]
     fn closefb_is_the_kernels_ioctl() {
-        let iowr = (3u64 << 30) | (8 << 16) | (u64::from(b'd') << 8) | 0xD0;
-        assert_eq!(u64::from(DRM_IOCTL_MODE_CLOSEFB), iowr);
+        let iowr: libc::c_ulong = (3 << 30) | (8 << 16) | ((b'd' as libc::c_ulong) << 8) | 0xD0;
+        assert_eq!(DRM_IOCTL_MODE_CLOSEFB, iowr);
     }
 
     fn h<T: From<control::RawResourceHandle>>(id: u32) -> T {
