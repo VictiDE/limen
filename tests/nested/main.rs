@@ -41,8 +41,9 @@ use serde_json::Value;
 use smithay::backend::input::AxisSource;
 use support::{
     vram,
-    wm::{Property, TestWm},
+    wm::{Property, TestWm, WmState},
 };
+use wayland_client::QueueHandle;
 
 /// The host's background: not limen's default, so the nested window
 /// stands out.
@@ -1110,4 +1111,722 @@ fn nested_lock_waits_for_the_host_to_show_it() {
     lock.roundtrip(&mut c).unwrap();
     wait_nested(&mut c, &n, "the unlock", |s| s["lock"]["locked"] == false);
     assert_host_shows_nested_frame(&mut c, &n, "nested-lock-hidden", "unlocked");
+}
+
+// Several nested outputs (`--nested-outputs N`): one host window each.
+
+/// x, y, width, height.
+type Rect = (i32, i32, i32, i32);
+
+/// Where the host's window manager puts limen's two windows, in the host's
+/// layout (one 1280x720 output).
+const WINDOW_1: Rect = (0, 0, 640, 480);
+const WINDOW_2: Rect = (640, 40, 600, 400);
+
+/// The host window manager's window whose title starts with `title` (the
+/// grab adds to the title).
+fn titled(wm: &WmState, title: &str) -> Option<usize> {
+    wm.windows
+        .iter()
+        .position(|w| !w.closed && w.title.as_deref().is_some_and(|t| t.starts_with(title)))
+}
+
+/// Places the window titled `title`: position and proposed size.
+fn place_titled(
+    wm: &mut WmState,
+    qh: &QueueHandle<WmState>,
+    title: &str,
+    rect: Rect,
+) -> Option<usize> {
+    let index = titled(wm, title)?;
+    let node = wm.node(index, qh);
+    node.set_position(rect.0, rect.1);
+    wm.windows[index].object.propose_size(rect.2, rect.3);
+    Some(index)
+}
+
+/// The host's toplevel whose title starts with `title`.
+fn host_window(
+    c: &Compositor,
+    title: &str,
+) -> smithay::utils::Rectangle<i32, smithay::utils::Logical> {
+    c.state
+        .scene
+        .toplevels()
+        .find(|n| n.title().is_some_and(|t| t.starts_with(title)))
+        .unwrap_or_else(|| panic!("the host has no window {title:?}"))
+        .geometry()
+}
+
+/// The host's window manager for two nested outputs: limen's windows at
+/// `rects`, the second one hidden while `hidden` is set, the keyboard focus
+/// on the window titled `focus`.
+struct TwoWindows {
+    wm: usize,
+    rects: Rc<Cell<[Rect; 2]>>,
+    hidden: Rc<Cell<bool>>,
+}
+
+fn two_window_host(name: &str, focus: Option<&'static str>) -> (Compositor, TwoWindows) {
+    let mut c = host(name);
+    let wm = c.connect_wm();
+    let rects = Rc::new(Cell::new([WINDOW_1, WINDOW_2]));
+    let hidden = Rc::new(Cell::new(false));
+    let (policy_rects, policy_hidden) = (Rc::clone(&rects), Rc::clone(&hidden));
+    c.wm(wm).state.policy = Some(Box::new(move |wm, qh| {
+        let [first, second] = policy_rects.get();
+        place_titled(wm, qh, "limen NESTED-1", first);
+        if let Some(index) = place_titled(wm, qh, "limen NESTED-2", second) {
+            let node = wm.node(index, qh);
+            if policy_hidden.get() {
+                node.hide();
+            } else {
+                node.show();
+            }
+        }
+        if let Some(index) = focus.and_then(|title| titled(wm, title)) {
+            let window = wm.windows[index].object.clone();
+            wm.seats[0].object.focus_window(&window);
+        }
+    }));
+    (c, TwoWindows { wm, rects, hidden })
+}
+
+/// Waits until the host shows both of limen's windows at their proposed
+/// size.
+fn wait_for_two_host_windows(c: &mut Compositor) {
+    c.run_until("the host to show both windows", |c| {
+        let shown = c
+            .state
+            .scene
+            .toplevels()
+            .filter(|n| {
+                n.app_id().as_deref() == Some("limen")
+                    && n.is_visible()
+                    && n.proposed_size.is_none_or(|s| s == n.committed_size())
+            })
+            .count();
+        shown == 2 && c.state.frame_is_current()
+    });
+}
+
+/// The nested outputs' names and areas.
+fn output_rects(state: &Value) -> Vec<(String, Value)> {
+    state["outputs"]
+        .as_array()
+        .map(|outputs| {
+            outputs
+                .iter()
+                .map(|o| {
+                    (
+                        o["name"].as_str().unwrap_or_default().to_string(),
+                        o["rect"].clone(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn rects(list: &[(&str, [i32; 4])]) -> Vec<(String, Value)> {
+    list.iter()
+        .map(|(name, r)| (name.to_string(), serde_json::json!(r)))
+        .collect()
+}
+
+/// The frames committed to output `name` so far (the debug state's
+/// per-output `frames`).
+fn output_frames(state: &Value, name: &str) -> u64 {
+    state["outputs"]
+        .as_array()
+        .and_then(|o| o.iter().find(|o| o["name"] == name))
+        .and_then(|o| o["frames"].as_u64())
+        .unwrap_or_else(|| panic!("no output {name}: {state}"))
+}
+
+/// Waits until the host's window titled `title` shows the nested limen's
+/// last frame of `output`, pixel for pixel (within 1).
+fn assert_host_window_shows_output(
+    c: &mut Compositor,
+    n: &Nested,
+    test: &str,
+    stage: &str,
+    title: &str,
+    output: &str,
+) {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        c.dispatch(Duration::from_millis(10));
+        if !c.state.frame_is_current() || n.state(c)["settled"] != true {
+            continue;
+        }
+        let label = format!("{test}-{stage}-{output}-nested");
+        let path = n.runtime_dir.join(format!("{label}.png"));
+        debug_request(
+            c,
+            &n.debug,
+            &format!("screenshot {} {output}", path.display()),
+        );
+        let nested = RgbaImage::load_png(&path).expect("loading the nested screenshot");
+        let _ = nested.save_png(&artifacts_dir().join(format!("{label}.png")));
+        let geometry = host_window(c, title);
+        let host = c.frame();
+        let rect = (
+            geometry.loc.x as u32,
+            geometry.loc.y as u32,
+            geometry.size.w as u32,
+            geometry.size.h as u32,
+        );
+        let same_size = (rect.2, rect.3) == (nested.width, nested.height);
+        let off = if same_size {
+            differing(&crop(&host, rect), &nested, 1)
+        } else {
+            usize::MAX
+        };
+        if off == 0 {
+            c.save(&host, &format!("{stage}-host"));
+            return;
+        }
+        if Instant::now() >= deadline {
+            c.save(&host, &format!("{stage}-host"));
+            panic!(
+                "the host window {title:?} does not show {output}: window {rect:?}, nested frame \
+                 {}x{}, {off} pixels differ",
+                nested.width, nested.height
+            );
+        }
+    }
+}
+
+/// Pixels of `image` within 3 of the sRGB colour `rgb`.
+fn pixels_of(image: &RgbaImage, rgb: [u8; 3]) -> usize {
+    image
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[..3].iter().zip(rgb).all(|(a, b)| a.abs_diff(b) <= 3))
+        .count()
+}
+
+fn window_rect(r: smithay::utils::Rectangle<i32, smithay::utils::Logical>) -> (u32, u32, u32, u32) {
+    (
+        r.loc.x as u32,
+        r.loc.y as u32,
+        r.size.w as u32,
+        r.size.h as u32,
+    )
+}
+
+/// A nested window manager that puts client windows (by app id) at fixed
+/// rects in the nested layout and focuses `focus`.
+fn place_nested(
+    c: &mut Compositor,
+    n: &Nested,
+    places: &'static [(&'static str, Rect)],
+    focus: Option<&'static str>,
+) -> usize {
+    let wm = n.connect_wm(c);
+    c.wm(wm).state.policy = Some(Box::new(move |wm, qh| {
+        for (app_id, rect) in places {
+            wm.place(app_id, qh, *rect);
+        }
+        if let Some(index) = focus.and_then(|f| wm.window_index(f)) {
+            let window = wm.windows[index].object.clone();
+            wm.seats[0].object.focus_window(&window);
+        }
+    }));
+    wm
+}
+
+/// `--nested-outputs 2`: two host windows (titles `limen NESTED-1` and
+/// `limen NESTED-2`, app id `limen`), two outputs side by side in the
+/// nested layout, each with its own `wl_output` global; each host window
+/// shows its own output's frame, pixel for pixel, and a client placed on
+/// the second output shows in the second window only. On the default
+/// presentation path (Vulkan WSI, one swapchain per window).
+#[test]
+fn two_nested_outputs_are_two_host_windows() {
+    two_host_windows("nested-two", &[], "wsi");
+}
+
+/// The same through the wl_shm fallback (buffers per window).
+#[test]
+fn two_nested_outputs_are_two_host_windows_through_shm() {
+    two_host_windows("nested-two-shm", &["--nested-present", "shm"], "shm");
+}
+
+fn two_host_windows(name: &str, present: &[&str], expected_path: &str) {
+    let (mut c, _host_wm) = two_window_host(name, None);
+    let mut args = vec!["--nested-outputs", "2"];
+    args.extend_from_slice(present);
+    let n = Nested::start(&mut c, name, &args);
+    let nested_wm = place_nested(
+        &mut c,
+        &n,
+        &[
+            ("left", (100, 100, 300, 200)),
+            ("right", (690, 60, 400, 250)),
+        ],
+        None,
+    );
+    n.spawn_client(
+        &mut c,
+        &["--window", "left=ff0000", "--window", "right=0000ff"],
+    );
+    let state = wait_nested(&mut c, &n, "two outputs and two windows", |s| {
+        output_rects(s)
+            == rects(&[
+                ("NESTED-1", [0, 0, 640, 480]),
+                ("NESTED-2", [640, 0, 600, 400]),
+            ])
+            && visible_windows(s).len() == 2
+    });
+    wait_for_two_host_windows(&mut c);
+    let present = &state["backend"]["windows"];
+    eprintln!("nested windows: {present}");
+    for (i, output) in ["NESTED-1", "NESTED-2"].iter().enumerate() {
+        let o = &state["outputs"][i];
+        assert_eq!(o["name"], *output);
+        assert_eq!(o["make"], "VictiDE");
+        assert_eq!(o["model"], "limen nested");
+        assert_eq!(present[i]["output"], *output);
+        assert_eq!(present[i]["title"], format!("limen {output}"));
+        assert_eq!(present[i]["present"]["path"], expected_path);
+    }
+    assert_eq!(state["outputs"][0]["primary"], true);
+
+    // The host: two windows of app id limen, told apart by their titles.
+    let mut titles: Vec<String> = c
+        .state
+        .scene
+        .toplevels()
+        .filter(|n| n.app_id().as_deref() == Some("limen"))
+        .filter_map(|n| n.title())
+        .collect();
+    titles.sort();
+    assert_eq!(titles, ["limen NESTED-1", "limen NESTED-2"]);
+
+    // Two wl_output globals, one per output.
+    c.run_until("the nested window manager to see both outputs", |c| {
+        let outputs = &c.wm(nested_wm).state.outputs;
+        outputs
+            .iter()
+            .filter(|o| !o.removed && o.wl_output.is_some())
+            .count()
+            == 2
+    });
+    let outputs = &c.wm(nested_wm).state.outputs;
+    let mut names: Vec<_> = outputs.iter().filter_map(|o| o.name.clone()).collect();
+    names.sort();
+    assert_eq!(names, ["NESTED-1", "NESTED-2"]);
+    assert_ne!(outputs[0].wl_output, outputs[1].wl_output);
+
+    assert_host_window_shows_output(&mut c, &n, name, "first", "limen NESTED-1", "NESTED-1");
+    assert_host_window_shows_output(&mut c, &n, name, "second", "limen NESTED-2", "NESTED-2");
+    // The client on NESTED-2 (nested x 690 is 50 into it) is in the second
+    // window and nowhere in the first; the one on NESTED-1 the other way
+    // round.
+    let host = c.frame();
+    let first = crop(&host, window_rect(host_window(&c, "limen NESTED-1")));
+    let second = crop(&host, window_rect(host_window(&c, "limen NESTED-2")));
+    assert_eq!(
+        pixels_of(&first, [0, 0, 255]),
+        0,
+        "the blue window shows in the first window"
+    );
+    assert_eq!(
+        pixels_of(&second, [255, 0, 0]),
+        0,
+        "the red window shows in the second window"
+    );
+    assert!(
+        pixels_of(&second, [0, 0, 255]) >= 390 * 240,
+        "the blue window is not in the second window"
+    );
+    assert!(
+        pixels_of(&first, [255, 0, 0]) >= 290 * 190,
+        "the red window is not in the first window"
+    );
+    let second_rect = window_rect(host_window(&c, "limen NESTED-2"));
+    let blue_at = |x: u32, y: u32| {
+        let i = (((second_rect.1 + y) * host.width + second_rect.0 + x) * 4) as usize;
+        pixels_of(
+            &RgbaImage {
+                width: 1,
+                height: 1,
+                pixels: host.pixels[i..i + 4].to_vec(),
+            },
+            [0, 0, 255],
+        ) == 1
+    };
+    // The blue window's top-left corner is 50, 60 into the second window.
+    assert!(blue_at(55, 65) && !blue_at(45, 55) && !blue_at(55, 55) && !blue_at(45, 65));
+}
+
+/// The host resizes one window: only its output takes a new mode; the one
+/// to its right moves along; each window shows its new frame.
+#[test]
+fn host_resize_of_one_window_changes_only_its_output() {
+    let (mut c, host_wm) = two_window_host("nested-two-resize", None);
+    let n = Nested::start(&mut c, "two-resize", &["--nested-outputs", "2"]);
+    place_nested(
+        &mut c,
+        &n,
+        &[
+            ("left", (100, 100, 300, 200)),
+            ("right", (690, 60, 300, 200)),
+        ],
+        None,
+    );
+    n.spawn_client(
+        &mut c,
+        &["--window", "left=ff0000", "--window", "right=0000ff"],
+    );
+    let before = wait_nested(&mut c, &n, "two outputs", |s| {
+        output_rects(s)
+            == rects(&[
+                ("NESTED-1", [0, 0, 640, 480]),
+                ("NESTED-2", [640, 0, 600, 400]),
+            ])
+            && visible_windows(s).len() == 2
+    });
+    wait_for_two_host_windows(&mut c);
+
+    // The second window smaller: NESTED-1 stays as it is.
+    host_wm.rects.set([WINDOW_1, (640, 40, 500, 300)]);
+    c.wm(host_wm.wm).request_update();
+    let after = wait_nested(&mut c, &n, "the second output's new size", |s| {
+        output_rects(s)
+            == rects(&[
+                ("NESTED-1", [0, 0, 640, 480]),
+                ("NESTED-2", [640, 0, 500, 300]),
+            ])
+    });
+    assert_eq!(after["outputs"][0]["mode"], before["outputs"][0]["mode"]);
+    assert_eq!(after["outputs"][1]["mode"][0], 500);
+    assert_eq!(after["outputs"][1]["mode"][1], 300);
+    assert_eq!(
+        after["backend"]["windows"][0]["buffer_size"],
+        serde_json::json!([640, 480])
+    );
+    assert_eq!(
+        after["backend"]["windows"][1]["buffer_size"],
+        serde_json::json!([500, 300])
+    );
+    assert_eq!(
+        after["outputs"][1]["usable_area"],
+        serde_json::json!([640, 0, 500, 300])
+    );
+    wait_for_two_host_windows(&mut c);
+    assert_host_window_shows_output(
+        &mut c,
+        &n,
+        "nested-two-resize",
+        "second-smaller",
+        "limen NESTED-2",
+        "NESTED-2",
+    );
+    assert_host_window_shows_output(
+        &mut c,
+        &n,
+        "nested-two-resize",
+        "first-same",
+        "limen NESTED-1",
+        "NESTED-1",
+    );
+
+    // The first window narrower: NESTED-2 moves left with it.
+    host_wm.rects.set([(0, 0, 560, 480), (640, 40, 500, 300)]);
+    c.wm(host_wm.wm).request_update();
+    wait_nested(&mut c, &n, "the first output's new size", |s| {
+        output_rects(s)
+            == rects(&[
+                ("NESTED-1", [0, 0, 560, 480]),
+                ("NESTED-2", [560, 0, 500, 300]),
+            ])
+    });
+    wait_for_two_host_windows(&mut c);
+    assert_host_window_shows_output(
+        &mut c,
+        &n,
+        "nested-two-resize",
+        "first-narrower",
+        "limen NESTED-1",
+        "NESTED-1",
+    );
+    assert_host_window_shows_output(
+        &mut c,
+        &n,
+        "nested-two-resize",
+        "second-moved",
+        "limen NESTED-2",
+        "NESTED-2",
+    );
+}
+
+/// Pointer positions in the second window are local to it: the nested
+/// limen adds its output's place in the layout, so a client on NESTED-2
+/// gets the right position; keys reach it through the window with the
+/// host's keyboard focus; the grab covers both windows and confines the
+/// pointer to the focused one.
+#[test]
+fn input_in_the_second_window_reaches_its_output() {
+    let (mut c, _host_wm) = two_window_host("nested-two-input", Some("limen NESTED-2"));
+    let n = Nested::start(&mut c, "two-input", &["--nested-outputs", "2"]);
+    place_nested(
+        &mut c,
+        &n,
+        &[("target", (740, 50, 300, 200))],
+        Some("target"),
+    );
+    let client = n.spawn_client(&mut c, &["--window", "target=00ff00"]);
+    wait_for_line(&mut c, client, "keyboard-enter target");
+    wait_nested(&mut c, &n, "the target on NESTED-2", |s| {
+        output_rects(s)
+            == rects(&[
+                ("NESTED-1", [0, 0, 640, 480]),
+                ("NESTED-2", [640, 0, 600, 400]),
+            ])
+            && visible_windows(s).len() == 1
+    });
+    wait_for_two_host_windows(&mut c);
+
+    c.state.tap(KEY_B);
+    wait_for_line(&mut c, client, &format!("key target {KEY_B} released"));
+
+    // Host (790, 120) is 150, 80 into the second window: nested (790, 80),
+    // the target's (50, 30).
+    let (wx, wy) = (WINDOW_2.0 as f64, WINDOW_2.1 as f64);
+    c.state.pointer_to(wx + 150.0, wy + 80.0);
+    wait_for_line(&mut c, client, "pointer-enter target 50 30");
+    c.state.pointer_to(wx + 250.5, wy + 130.0);
+    wait_for_line(&mut c, client, "pointer-motion target 150.5 80");
+    c.state.button(BTN_LEFT, true);
+    c.state.button(BTN_LEFT, false);
+    wait_for_line(
+        &mut c,
+        client,
+        &format!("button target {BTN_LEFT} released"),
+    );
+    let state = n.state(&mut c);
+    assert_eq!(state["pointer"], serde_json::json!([890.5, 130.0]));
+    assert_eq!(state["backend"]["pointer_window"], "NESTED-2");
+    assert_eq!(state["backend"]["keyboard_window"], "NESTED-2");
+
+    // Into the first window: positions are the first output's.
+    c.state.pointer_to(100.0, 100.0);
+    wait_for_line(&mut c, client, "pointer-leave target");
+    let state = wait_nested(&mut c, &n, "the pointer in the first window", |s| {
+        s["backend"]["pointer_window"] == "NESTED-1"
+    });
+    assert_eq!(state["pointer"], serde_json::json!([100.0, 100.0]));
+
+    // The grab: both titles say so, the pointer is confined to the window
+    // with the keyboard focus.
+    let titles = |c: &Compositor| {
+        let mut t: Vec<String> = c
+            .state
+            .scene
+            .toplevels()
+            .filter(|n| n.app_id().as_deref() == Some("limen"))
+            .filter_map(|n| n.title())
+            .collect();
+        t.sort();
+        t
+    };
+    let ctrl_alt_g = |c: &mut Compositor| {
+        c.state.key(KEY_LEFTCTRL, true);
+        c.state.key(KEY_LEFTALT, true);
+        c.state.tap(KEY_G);
+        c.state.key(KEY_LEFTALT, false);
+        c.state.key(KEY_LEFTCTRL, false);
+    };
+    ctrl_alt_g(&mut c);
+    c.run_until("the grab in both titles", |c| {
+        titles(c)
+            == [
+                "limen NESTED-1 [input grabbed: Ctrl+Alt+G releases]",
+                "limen NESTED-2 [input grabbed: Ctrl+Alt+G releases]",
+            ]
+    });
+    let grab = &n.state(&mut c)["backend"]["grab"];
+    assert_eq!(grab["on"], true);
+    assert_eq!(grab["confined_to"], "NESTED-2");
+    ctrl_alt_g(&mut c);
+    c.run_until("the grab to end", |c| {
+        titles(c) == ["limen NESTED-1", "limen NESTED-2"]
+    });
+    let lines = c.client(client).lines();
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.starts_with(&format!("key target {KEY_G} "))),
+        "the grab key reached the client: {lines:?}"
+    );
+}
+
+/// Each output follows its own window's frame callbacks: with both
+/// windows shown, a motion on each output is drawn at the host's pace on
+/// each; with the second window hidden by the host, its output draws
+/// (almost) nothing while the first goes on; shown again, it catches up.
+#[test]
+fn frames_follow_each_host_window() {
+    let (mut c, host_wm) = two_window_host("nested-two-pacing", None);
+    let n = Nested::start(&mut c, "two-pacing", &["--nested-outputs", "2"]);
+    let nested_wm = n.connect_wm(&mut c);
+    let targets = Rc::new(Cell::new([(0, 0), (640, 0)]));
+    let policy_targets = Rc::clone(&targets);
+    c.wm(nested_wm).state.policy = Some(Box::new(move |wm, qh| {
+        for (i, name) in ["mover1", "mover2"].iter().enumerate() {
+            let Some(index) = wm.window_index(name) else {
+                continue;
+            };
+            let fresh = wm.windows[index].node.is_none();
+            let node = wm.node(index, qh);
+            if fresh {
+                wm.windows[index].object.propose_size(200, 150);
+            } else {
+                node.set_motion_timed(Property::Position, 1500, 0.0, 0.0, 1.0, 1.0);
+            }
+            let (x, y) = policy_targets.get()[i];
+            node.set_position(x, y);
+        }
+    }));
+    n.spawn_client(
+        &mut c,
+        &["--window", "mover1=ff8000", "--window", "mover2=0080ff"],
+    );
+    wait_nested(&mut c, &n, "both movers", |s| visible_windows(s).len() == 2);
+    wait_for_two_host_windows(&mut c);
+    let frames = |s: &Value| (output_frames(s, "NESTED-1"), output_frames(s, "NESTED-2"));
+
+    // Idle: no frames on either output.
+    c.run_for(Duration::from_millis(300));
+    let idle_start = frames(&n.state(&mut c));
+    c.run_for(Duration::from_millis(700));
+    assert_eq!(
+        frames(&n.state(&mut c)),
+        idle_start,
+        "frames committed while idle"
+    );
+
+    let at_target = |s: &Value, name: &str, to: (i32, i32)| {
+        s["windows"].as_array().unwrap().iter().any(|w| {
+            w["app_id"] == name
+                && w["target"] == serde_json::json!([f64::from(to.0), f64::from(to.1)])
+                && w["moving"] == false
+        })
+    };
+
+    // Both shown: both outputs drawn at the host's pace.
+    let before = frames(&n.state(&mut c));
+    let start = Instant::now();
+    let to = [(300, 200), (940, 150)];
+    targets.set(to);
+    c.wm(nested_wm).request_update();
+    let after = wait_nested(&mut c, &n, "both motions to end", |s| {
+        at_target(s, "mover1", to[0]) && at_target(s, "mover2", to[1])
+    });
+    let took = start.elapsed();
+    let after = frames(&after);
+    let drawn = (after.0 - before.0, after.1 - before.1);
+    eprintln!("both shown: {drawn:?} frames in {took:?}");
+    for d in [drawn.0, drawn.1] {
+        assert!(d >= 10, "a motion drew only {d} frames in {took:?}");
+        assert!(
+            d as f64 <= took.as_secs_f64() * 60.0 * 1.1 + 3.0,
+            "{d} frames in {took:?}: faster than the host's refresh"
+        );
+    }
+
+    // The second window hidden: its output waits for its callbacks, the
+    // first one does not.
+    host_wm.hidden.set(true);
+    c.wm(host_wm.wm).request_update();
+    c.run_until("the host to hide the second window", |c| {
+        c.state
+            .scene
+            .toplevels()
+            .filter(|n| n.app_id().as_deref() == Some("limen"))
+            .filter(|n| n.is_visible())
+            .count()
+            == 1
+    });
+    c.run_for(Duration::from_millis(1100));
+    let before = frames(&n.state(&mut c));
+    targets.set([(0, 0), (640, 0)]);
+    c.wm(nested_wm).request_update();
+    c.run_for(Duration::from_millis(2000));
+    let after = frames(&n.state(&mut c));
+    let drawn = (after.0 - before.0, after.1 - before.1);
+    eprintln!("second hidden: {drawn:?} frames in 2 s");
+
+    assert!(
+        drawn.0 >= 10,
+        "the shown window's output drew only {} frames",
+        drawn.0
+    );
+    assert!(
+        drawn.1 <= 5,
+        "{} frames for the hidden window in 2 s",
+        drawn.1
+    );
+    assert!(
+        n.state(&mut c)["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["app_id"] == "mover1" && w["moving"] == false && w["rect"][0] == 0.0)
+    );
+
+    // Shown again: its frames resume and the motion ends there too.
+    host_wm.hidden.set(false);
+    c.wm(host_wm.wm).request_update();
+    wait_nested(&mut c, &n, "the second motion to end after showing", |s| {
+        s["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["app_id"] == "mover2" && w["moving"] == false && w["rect"][0] == 640.0)
+    });
+    let after_shown = frames(&n.state(&mut c));
+    assert!(
+        after_shown.1 > after.1,
+        "no frames on NESTED-2 after showing it again"
+    );
+}
+
+/// Closing either window stops the nested limen, as closing the only one
+/// does.
+#[test]
+fn closing_one_of_two_windows_stops_the_nested_limen() {
+    let (mut c, _host_wm) = two_window_host("nested-two-close", None);
+    let n = Nested::start(
+        &mut c,
+        "two-close",
+        &["--nested-outputs", "2", "--fallback-placement"],
+    );
+    wait_for_two_host_windows(&mut c);
+    let id = c
+        .state
+        .scene
+        .toplevels()
+        .find(|n| n.title().as_deref() == Some("limen NESTED-2"))
+        .expect("the second window")
+        .id;
+    c.state.close_toplevel(id);
+    let mut status = None;
+    c.run_until("the nested limen to exit", |c| {
+        status = c.client(n.index).try_wait();
+        status.is_some()
+    });
+    assert!(
+        status.unwrap().success(),
+        "the nested limen exited with {}",
+        status.unwrap()
+    );
+    c.run_until("the host to forget both windows", |c| {
+        c.state.scene.toplevels().next().is_none()
+    });
 }
