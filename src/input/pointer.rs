@@ -121,8 +121,13 @@ impl Limen {
         }
         if pressed {
             let modifiers = self.active_modifiers();
-            let matched = self
-                .wm_enabled_pointer_bindings()
+            // No binding triggers while the session is locked.
+            let bindings = if self.scene.lock.is_locked() {
+                Vec::new()
+            } else {
+                self.wm_enabled_pointer_bindings()
+            };
+            let matched = bindings
                 .iter()
                 .rev()
                 .find(|b| b.button == button && b.modifiers == modifiers)
@@ -138,7 +143,7 @@ impl Limen {
                 match surface.owner {
                     Owner::Window(id) | Owner::Decoration(id) => self.wm_window_interaction(id),
                     Owner::Shell(id) => self.wm_shell_interaction(id),
-                    Owner::Layer(_) => {}
+                    Owner::Layer(_) | Owner::Lock => {}
                 }
             }
         }
@@ -192,6 +197,8 @@ impl Limen {
 
     /// Starts or ends a pointer operation (from the window manager's update).
     pub(crate) fn set_pointer_op(&mut self, active: bool) {
+        // While locked the pointer is the lock's: no operation starts.
+        let active = active && !self.scene.lock.is_locked();
         match (active, self.input.pointer_op.is_some()) {
             (true, false) => {
                 self.input.pointer_op = Some(PointerOp {

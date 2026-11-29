@@ -71,7 +71,12 @@ impl Limen {
         };
         let serial = SERIAL_COUNTER.next_serial();
         let time = self.input.time_ms();
-        let bindings = self.wm_enabled_key_bindings();
+        // No binding triggers while the session is locked.
+        let bindings = if self.scene.lock.is_locked() {
+            Vec::new()
+        } else {
+            self.wm_enabled_key_bindings()
+        };
         let swallowed = self.input.swallowed_keys.get(&code).copied();
         let action = keyboard.input(self, keycode, state, serial, time, |_, _, handle| {
             if !pressed {

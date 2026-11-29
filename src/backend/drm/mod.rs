@@ -1385,6 +1385,11 @@ fn input_event(state: &mut Limen, event: RawInput<LibinputInputBackend>) {
                         }
                     });
                 }
+                // Stopping the compositor would end the lock with it, and
+                // from a console login hand the VT back to the user's shell.
+                KeyVerdict::Quit if state.scene.lock.is_locked() => {
+                    tracing::warn!("Ctrl+Alt+Backspace ignored: the session is locked");
+                }
                 KeyVerdict::Quit => {
                     tracing::info!("Ctrl+Alt+Backspace: stopping");
                     state.loop_signal.stop();

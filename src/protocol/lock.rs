@@ -1,0 +1,453 @@
+//! `ext-session-lock-v1`: the screen lock.
+//!
+//! A lock program (`victi-lock`) asks for a lock; from that moment the scene
+//! draws only lock surfaces, on a black background (`scene::lock`), and input
+//! goes only to them. The program is told `locked` once every output shows
+//! such a frame: the first frame submitted after the lock began has been
+//! presented (DRM: its page flip came), or the output shows nothing at all.
+//!
+//! The rules, and where each is kept:
+//!
+//! - Only the current lock may unlock. smithay's handler for
+//!   `ext_session_lock_v1` calls `SessionLockHandler::unlock` even after it
+//!   has posted `invalid_unlock` (an unlock before `locked`), and the handler
+//!   is not told which lock asked. So limen dispatches that interface itself
+//!   ([`Dispatch`] below) and lets an `unlock_and_destroy` through only from
+//!   the current lock after `locked` was sent; any other is a protocol error
+//!   and changes nothing.
+//! - A second lock while the current one's client is alive is refused
+//!   (`finished`), and so are its lock surfaces, which are never shown.
+//! - The lock client going away, or destroying its lock without unlocking,
+//!   leaves the session locked and the outputs black. A new lock may then
+//!   take over (it is told `locked` at once if the outputs are already
+//!   covered).
+//! - On lock: pointer grabs and pointer operations end, pointer and keyboard
+//!   focus move to the lock surfaces (or nowhere), key and pointer bindings
+//!   stop matching (`input`), the window manager is told `session_locked`,
+//!   and the renderer forgets its earlier frames (`Backend::forget_frames`).
+//!   Ctrl+Alt+Backspace of the DRM backend is ignored; its VT switch keys
+//!   still work.
+//! - Lock surfaces are configured to their output's size, and again when it
+//!   changes.
+//!
+//! The lock state is shown in the debug socket's `state` (`lock`).
+
+use serde_json::{Value, json};
+use smithay::{
+    output::Output,
+    reexports::{
+        wayland_protocols::ext::session_lock::v1::server::{
+            ext_session_lock_manager_v1::ExtSessionLockManagerV1,
+            ext_session_lock_surface_v1::ExtSessionLockSurfaceV1,
+            ext_session_lock_v1::{self, ExtSessionLockV1},
+        },
+        wayland_server::{
+            Client, DataInit, Dispatch, DisplayHandle, Resource, backend::ClientId,
+            protocol::wl_output::WlOutput,
+        },
+    },
+    utils::{SERIAL_COUNTER, Size},
+    wayland::session_lock::{
+        ExtLockSurfaceUserData, LockSurface, SessionLockHandler, SessionLockManagerGlobalData,
+        SessionLockManagerState, SessionLockState, SessionLocker,
+    },
+};
+
+use crate::Limen;
+
+/// The lock as the protocol side sees it.
+#[derive(Debug)]
+pub struct SessionLock {
+    manager: SessionLockManagerState,
+    /// The lock whose surfaces are shown and which may unlock, while its
+    /// client is alive.
+    current: Option<ExtSessionLockV1>,
+    /// Its confirmation, until `locked` is sent.
+    pending: Option<SessionLocker>,
+    /// `locked` was sent to `current`.
+    confirmed: bool,
+    /// The lock a `get_lock_surface` request is being handled for.
+    handling: Option<ExtSessionLockV1>,
+    /// The first frame submitted after the lock began: once it is presented,
+    /// the outputs are covered.
+    first_lock_frame: Option<u64>,
+    /// What the window manager was last told: its session and whether the
+    /// session was locked.
+    reported_to_wm: Option<(u64, bool)>,
+    /// The keyboard target last worked out while locked.
+    focus: Option<smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>,
+    /// How many locks were taken over from a client that went away.
+    pub takeovers: u64,
+    /// Tests: every rendered frame, read back, and whether it was made while
+    /// locked ([`Limen::record_lock_frames`]).
+    pub frames: Option<Vec<RecordedFrame>>,
+}
+
+/// One rendered frame, kept for tests.
+#[derive(Debug, Clone)]
+pub struct RecordedFrame {
+    /// The number the backend gave it.
+    pub number: u64,
+    pub locked: bool,
+    /// `locked` had been sent when it was made.
+    pub confirmed: bool,
+    pub image: crate::render::capture::RgbaImage,
+}
+
+impl SessionLock {
+    pub fn new(display: &DisplayHandle) -> Self {
+        // Any client may lock, as with every ext-session-lock compositor: a
+        // lock only keeps others out, it lets nobody in.
+        let manager = SessionLockManagerState::new::<Limen, _>(display, |_| true);
+        Self {
+            manager,
+            current: None,
+            pending: None,
+            confirmed: false,
+            handling: None,
+            first_lock_frame: None,
+            reported_to_wm: None,
+            focus: None,
+            takeovers: 0,
+            frames: None,
+        }
+    }
+
+    /// Whether the current lock's client is still there.
+    pub fn client_alive(&self) -> bool {
+        self.current.as_ref().is_some_and(|l| l.is_alive())
+    }
+
+    /// Whether `locked` has been sent to the current lock.
+    pub fn confirmed(&self) -> bool {
+        self.confirmed && self.client_alive()
+    }
+}
+
+/// The lock surface size for an output: its logical size.
+fn output_size(output: &Output) -> Size<u32, smithay::utils::Logical> {
+    let size = output
+        .current_mode()
+        .map(|m| m.size.to_logical(output.current_scale().integer_scale()))
+        .unwrap_or_default();
+    Size::from((size.w.max(1) as u32, size.h.max(1) as u32))
+}
+
+impl Limen {
+    /// Called after every dispatch: confirms a lock once the outputs are
+    /// covered, notices a lock client that went away, keeps lock surfaces
+    /// configured to their output and focus on them.
+    pub(crate) fn lock_after_dispatch(&mut self) {
+        let lock = &mut self.session_lock;
+        if lock.current.as_ref().is_some_and(|l| !l.is_alive()) {
+            tracing::warn!("the lock client went away without unlocking; the session stays locked");
+            lock.current = None;
+            // Its confirmation goes to an object that no longer exists.
+            lock.pending = None;
+            lock.confirmed = false;
+        }
+        if !self.scene.lock.is_locked() {
+            return;
+        }
+        if self.scene.lock.prune() {
+            self.mark_changed();
+        }
+        self.lock_configure_surfaces();
+        self.lock_try_confirm();
+        let target = self
+            .scene
+            .lock
+            .keyboard_target(&self.backend.output().clone());
+        if target != self.session_lock.focus {
+            self.session_lock.focus = target;
+            self.refresh_keyboard_focus();
+            self.update_pointer_focus();
+        }
+    }
+
+    /// Tests: from now on every rendered frame is read back and kept in
+    /// `session_lock.frames`, so a test can look at each one, not only the
+    /// last. Slow; for small outputs.
+    pub fn record_lock_frames(&mut self) {
+        self.session_lock.frames.get_or_insert_with(Vec::new);
+    }
+
+    /// After a frame was rendered (`output_due`).
+    pub(crate) fn lock_record_frame(&mut self, locked: bool) {
+        if self.session_lock.frames.is_none() {
+            return;
+        }
+        let image = match self.read_last_frame() {
+            Ok(image) => image,
+            Err(e) => {
+                tracing::error!("reading a frame back for the record: {e:#}");
+                return;
+            }
+        };
+        let frame = RecordedFrame {
+            number: self.backend.frames_submitted(),
+            locked,
+            confirmed: self.session_lock.confirmed(),
+            image,
+        };
+        if let Some(frames) = &mut self.session_lock.frames {
+            frames.push(frame);
+        }
+    }
+
+    /// Sends `locked` when every output is covered.
+    fn lock_try_confirm(&mut self) {
+        let lock = &mut self.session_lock;
+        if lock.pending.is_none() || !lock.current.as_ref().is_some_and(|l| l.is_alive()) {
+            return;
+        }
+        let covered = !self.backend.output_visible()
+            || lock
+                .first_lock_frame
+                .is_some_and(|n| self.backend.frames_presented() >= n);
+        if covered && let Some(locker) = lock.pending.take() {
+            locker.lock();
+            lock.confirmed = true;
+            tracing::info!("session locked");
+        }
+    }
+
+    /// Gives every lock surface its output's size, when it differs from the
+    /// one last sent.
+    fn lock_configure_surfaces(&mut self) {
+        for entry in self.scene.lock.entries_mut() {
+            if !entry.surface.alive() {
+                continue;
+            }
+            let size = output_size(&entry.output);
+            if entry.configured != Some((size.w, size.h)) {
+                entry.configured = Some((size.w, size.h));
+                entry.surface.with_pending_state(|s| s.size = Some(size));
+                entry.surface.send_configure();
+            }
+        }
+    }
+
+    /// The session becomes locked: the scene shows only lock surfaces, input
+    /// is taken away from the session.
+    fn lock_begin(&mut self) {
+        tracing::info!("locking the session");
+        self.scene.lock.lock();
+        self.session_lock.first_lock_frame = Some(self.backend.frames_submitted() + 1);
+        self.backend.forget_frames();
+        self.session_lock.focus = None;
+
+        // The pointer: no implicit grab keeps a window under it, no pointer
+        // operation sends its motion to the window manager.
+        self.input.pointer_op = None;
+        if let Some(pointer) = self.seat.get_pointer()
+            && pointer.is_grabbed()
+        {
+            let time = self.input.time_ms();
+            pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), time);
+        }
+        if let Some(keyboard) = self.seat.get_keyboard()
+            && keyboard.is_grabbed()
+        {
+            keyboard.unset_grab(self);
+        }
+        self.refresh_keyboard_focus();
+        self.update_pointer_focus();
+        self.mark_changed();
+    }
+
+    /// The current lock unlocked: back to the normal scene.
+    fn lock_end(&mut self) {
+        tracing::info!("session unlocked");
+        self.scene.lock.unlock();
+        let lock = &mut self.session_lock;
+        lock.current = None;
+        lock.pending = None;
+        lock.confirmed = false;
+        lock.first_lock_frame = None;
+        lock.focus = None;
+        self.backend.forget_frames();
+        self.refresh_keyboard_focus();
+        self.update_pointer_focus();
+        self.mark_changed();
+    }
+
+    /// Whether the window manager should hear `session_locked` or
+    /// `session_unlocked` in its next update.
+    pub(crate) fn wm_lock_report_due(&self) -> bool {
+        let Some(session) = &self.wm.session else {
+            return false;
+        };
+        let locked = self.scene.lock.is_locked();
+        match self.session_lock.reported_to_wm {
+            Some((id, reported)) if id == session.id => reported != locked,
+            // A new window manager hears of a lock in its first update.
+            _ => locked,
+        }
+    }
+
+    /// Sends the lock state to the window manager if it changed; called
+    /// while an update's events are sent.
+    pub(crate) fn wm_report_lock(
+        &mut self,
+        manager: &limen_protocols::window_management::server::limen_window_manager_v1::LimenWindowManagerV1,
+        session: u64,
+    ) {
+        let due = self.wm_lock_report_due();
+        let locked = self.scene.lock.is_locked();
+        if due {
+            if locked {
+                manager.session_locked();
+            } else {
+                manager.session_unlocked();
+            }
+        }
+        self.session_lock.reported_to_wm = Some((session, locked));
+    }
+
+    /// The lock in the debug socket's `state`.
+    pub fn lock_debug_state(&self) -> Value {
+        let lock = &self.session_lock;
+        let surfaces: Vec<Value> = self
+            .scene
+            .lock
+            .entries()
+            .iter()
+            .filter(|e| e.surface.alive())
+            .map(|e| {
+                let size = crate::scene::tree::surface_size(e.surface.wl_surface());
+                json!({
+                    "output": e.output.name(),
+                    "configured": e.configured.map(|(w, h)| [w, h]),
+                    "size": [size.w, size.h],
+                })
+            })
+            .collect();
+        json!({
+            "locked": self.scene.lock.is_locked(),
+            "confirmed": lock.confirmed(),
+            "client": lock.client_alive(),
+            "surfaces": surfaces,
+            "takeovers": lock.takeovers,
+        })
+    }
+}
+
+impl SessionLockHandler for Limen {
+    fn lock_state(&mut self) -> &mut SessionLockManagerState {
+        &mut self.session_lock.manager
+    }
+
+    fn lock(&mut self, confirmation: SessionLocker) {
+        if self.session_lock.client_alive() {
+            // Another lock holds the session; dropping the confirmation
+            // sends `finished`.
+            tracing::warn!("a second lock was refused: the session is already locked");
+            drop(confirmation);
+            return;
+        }
+        let was_locked = self.scene.lock.is_locked();
+        let lock = &mut self.session_lock;
+        lock.current = Some(confirmation.ext_session_lock().clone());
+        lock.pending = Some(confirmation);
+        lock.confirmed = false;
+        if was_locked {
+            // Taking over a lock whose client went away: the outputs are
+            // already black, so it is confirmed as soon as they are covered.
+            lock.takeovers += 1;
+            tracing::info!("a new lock client takes over the locked session");
+            self.mark_changed();
+        } else {
+            self.lock_begin();
+        }
+        self.lock_try_confirm();
+    }
+
+    fn unlock(&mut self) {
+        // Reached only through the check in `Dispatch` below.
+        self.lock_end();
+    }
+
+    fn new_surface(&mut self, surface: LockSurface, output: WlOutput) {
+        let lock = &self.session_lock;
+        let current = lock.handling.is_some() && lock.handling == lock.current;
+        if !current {
+            // A refused lock's surface: never configured, never shown.
+            return;
+        }
+        let Some(output) = Output::from_resource(&output) else {
+            tracing::debug!("a lock surface for an output that is gone");
+            return;
+        };
+        let size = output_size(&output);
+        // smithay sends the configure after this returns.
+        surface.with_pending_state(|s| s.size = Some(size));
+        self.scene.lock.add(surface, output);
+        if let Some(entry) = self.scene.lock.entries_mut().last_mut() {
+            entry.configured = Some((size.w, size.h));
+        }
+        self.mark_changed();
+    }
+}
+
+// The manager global, the manager and lock surfaces go to smithay as they
+// are; `ext_session_lock_v1` goes through the check below first.
+smithay::reexports::wayland_server::delegate_global_dispatch!(Limen: [
+    ExtSessionLockManagerV1: SessionLockManagerGlobalData
+] => SessionLockManagerState);
+smithay::reexports::wayland_server::delegate_dispatch!(Limen: [
+    ExtSessionLockManagerV1: ()
+] => SessionLockManagerState);
+smithay::reexports::wayland_server::delegate_dispatch!(Limen: [
+    ExtSessionLockSurfaceV1: ExtLockSurfaceUserData
+] => SessionLockManagerState);
+
+impl Dispatch<ExtSessionLockV1, SessionLockState> for Limen {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        lock: &ExtSessionLockV1,
+        request: ext_session_lock_v1::Request,
+        data: &SessionLockState,
+        dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let is_current = state.session_lock.current.as_ref() == Some(lock);
+        match &request {
+            ext_session_lock_v1::Request::UnlockAndDestroy => {
+                if !(is_current && state.session_lock.confirmed) {
+                    tracing::warn!("an unlock from a lock that does not hold the session");
+                    lock.post_error(
+                        ext_session_lock_v1::Error::InvalidUnlock,
+                        "this lock does not hold a locked session",
+                    );
+                    return;
+                }
+            }
+            ext_session_lock_v1::Request::GetLockSurface { .. } => {
+                state.session_lock.handling = Some(lock.clone());
+            }
+            ext_session_lock_v1::Request::Destroy if is_current => {
+                // Destroyed without unlocking: the session stays locked,
+                // as when the client goes away (`lock_after_dispatch`).
+                tracing::warn!("the lock was destroyed without unlocking");
+            }
+            _ => {}
+        }
+        <SessionLockManagerState as Dispatch<ExtSessionLockV1, SessionLockState, Self>>::request(
+            state, client, lock, request, data, dh, data_init,
+        );
+        state.session_lock.handling = None;
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        client: ClientId,
+        lock: &ExtSessionLockV1,
+        data: &SessionLockState,
+    ) {
+        <SessionLockManagerState as Dispatch<ExtSessionLockV1, SessionLockState, Self>>::destroyed(
+            state, client, lock, data,
+        );
+    }
+}
