@@ -7,7 +7,9 @@
 //!   frame.
 //! - [`placement`]: the fallback column layout, used only with
 //!   `--fallback-placement` while no window manager has placed a window.
+//! - [`capture`]: a window's surfaces drawn alone, for screen capture.
 
+pub mod capture;
 pub mod node;
 pub mod placement;
 pub mod transaction;
