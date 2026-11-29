@@ -12,6 +12,15 @@
 //! window manager. Only one may be bound at a time; a second bind, by the
 //! same or another privileged client, gets `already_bound`.
 //!
+//! The socket serves one client at a time: a connection made while another
+//! client of that socket is connected is not served (it waits, unread)
+//! until that client is gone. So a program that got hold of the socket's
+//! name cannot bind the global in the moment a window manager restarts
+//! while it runs, nor learn anything there while it runs: it is the next
+//! window manager only after the current one has gone, in the order of
+//! connection. The window manager itself must not pass the socket on to
+//! the programs it starts (metator gives them the client socket).
+//!
 //! # The update sequence
 //!
 //! limen keeps, per announced object, what it last told the window manager.
@@ -383,6 +392,10 @@ struct ConfigureHold {
 /// The protocol's state in limen.
 pub struct WmState {
     pub global: GlobalId,
+    /// The client of the window manager's socket being served, and the
+    /// connections waiting for it to go.
+    socket_client: Option<Client>,
+    socket_waiting: std::collections::VecDeque<std::os::unix::net::UnixStream>,
     pub session: Option<WmSession>,
     pub timeouts: HoldTimeouts,
     next_session: u64,
@@ -412,6 +425,8 @@ impl WmState {
         let global = display.create_global::<Limen, LimenWindowManagerV1, ()>(VERSION, ());
         Self {
             global,
+            socket_client: None,
+            socket_waiting: std::collections::VecDeque::new(),
             session: None,
             timeouts,
             next_session: 1,
@@ -588,6 +603,51 @@ fn pending_content_size(surface: &WlSurface) -> Option<Size<i32, Logical>> {
 }
 
 impl Limen {
+    /// A connection to the window manager's socket: served if no other
+    /// client of that socket is connected, else kept waiting.
+    pub(crate) fn wm_socket_accepted(&mut self, stream: std::os::unix::net::UnixStream) {
+        self.wm.socket_waiting.push_back(stream);
+        if self.wm.socket_waiting.len() > 1 || self.wm_socket_client_alive() {
+            tracing::warn!(
+                waiting = self.wm.socket_waiting.len(),
+                "a connection to the window manager's socket waits until its client is gone"
+            );
+        }
+        self.wm_socket_admit();
+    }
+
+    fn wm_socket_client_alive(&self) -> bool {
+        self.wm.socket_client.as_ref().is_some_and(|client| {
+            self.display_handle
+                .backend_handle()
+                .get_client_data(client.id())
+                .is_ok()
+        })
+    }
+
+    /// Serves the next waiting connection once the client of the window
+    /// manager's socket is gone. Called when one connects and after every
+    /// dispatch.
+    pub(crate) fn wm_socket_admit(&mut self) {
+        if self.wm_socket_client_alive() {
+            return;
+        }
+        self.wm.socket_client = None;
+        while let Some(stream) = self.wm.socket_waiting.pop_front() {
+            let data = ClientState {
+                privileged: true,
+                ..ClientState::default()
+            };
+            match self.display_handle.insert_client(stream, Arc::new(data)) {
+                Ok(client) => {
+                    self.wm.socket_client = Some(client);
+                    return;
+                }
+                Err(err) => tracing::warn!("cannot add a client: {err}"),
+            }
+        }
+    }
+
     /// Sequence check for an "update state" request: posts `sequence_order`
     /// and returns false outside an update.
     pub(crate) fn wm_check_update(&self, session: u64) -> bool {
@@ -973,6 +1033,9 @@ impl Limen {
     /// Starts an update if the window manager is idle and something changed.
     /// Called after every dispatch.
     pub(crate) fn wm_maybe_start_update(&mut self) {
+        if !self.wm.socket_waiting.is_empty() {
+            self.wm_socket_admit();
+        }
         let Some(session) = &self.wm.session else {
             return;
         };
