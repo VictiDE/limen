@@ -53,6 +53,9 @@ pub(crate) fn dispatch_clients(display: &mut Display<Limen>, state: &mut Limen) 
         let result = catch_unwind(AssertUnwindSafe(|| {
             backend.dispatch_single_client(state, id.clone())
         }));
+        if let Ok(Ok(requests)) = &result {
+            crate::protocol::limits::count_objects(&state.display_handle, id.clone(), *requests);
+        }
         if let Err(panic) = result {
             let message = panic_message(panic.as_ref());
             tracing::error!(

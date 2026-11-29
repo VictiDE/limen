@@ -455,3 +455,56 @@ fn a_dmabuf_smaller_than_its_image_fails() {
         .roundtrip(&mut compositor)
         .expect("a new client works");
 }
+
+/// At most `MAX_DMABUFS` live dmabuf `wl_buffer`s per client: beyond it
+/// `create` answers `failed` (and `create_immed` would be a protocol
+/// error); a buffer destroyed makes room again, and another client is not
+/// affected.
+#[test]
+fn a_client_gets_a_limited_number_of_dmabufs() {
+    let _turn = gpu_turn();
+    let Some((mut compositor, mut client, dmabuf, allocator)) = setup("dmabuf-limit") else {
+        return;
+    };
+    let max = limen::protocol::limits::MAX_DMABUFS;
+    // One dmabuf, wrapped again and again: each wl_buffer is an import.
+    let buffer = solid(&client, &allocator, (16, 16), RED);
+    let mut buffers = Vec::new();
+    for i in 0..max {
+        buffers.push(client.create_immed(&dmabuf, &buffer));
+        if i % 64 == 63 {
+            client.roundtrip(&mut compositor).expect("still connected");
+        }
+    }
+    client.roundtrip(&mut compositor).expect("within the limit");
+    let create = |client: &DmabufClient| {
+        let params = client.params(&dmabuf, &buffer);
+        params.create(
+            16,
+            16,
+            Fourcc::Xrgb8888 as u32,
+            zwp_linux_buffer_params_v1::Flags::empty(),
+        );
+        params
+    };
+    let over = create(&client);
+    client.roundtrip(&mut compositor).expect("still connected");
+    assert_eq!(
+        client.state.created.last(),
+        Some(&(over.id(), Created::Failed))
+    );
+    // Room again once one goes.
+    buffers.pop().unwrap().destroy();
+    client.roundtrip(&mut compositor).expect("still connected");
+    let again = create(&client);
+    client.roundtrip(&mut compositor).expect("still connected");
+    assert!(matches!(
+        client.state.created.last(),
+        Some((id, Created::Buffer(_))) if *id == again.id()
+    ));
+    // Another client has its own count.
+    let mut other = DmabufClient::connect(&mut compositor);
+    let other_dmabuf = other.dmabuf(&mut compositor);
+    let _mine = other.create_immed(&other_dmabuf, &buffer);
+    other.roundtrip(&mut compositor).expect("another client is not limited");
+}
