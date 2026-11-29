@@ -6,6 +6,11 @@
 //! `/tmp/victi-test-limen-*` with its own socket, so tests run in parallel.
 //! Rendering uses a software Vulkan adapter (lavapipe) unless
 //! `LIMEN_TEST_GPU=hardware` is set.
+//!
+//! Every compositor is watched ([`Watch`]): if a test makes no progress for
+//! 90 s (a call that never returns, such as a GPU wait), the process
+//! prints what each test was doing and every thread's backtrace and is
+//! killed, instead of hanging the run.
 
 use std::{
     io::{BufRead, BufReader},
@@ -18,7 +23,10 @@ use std::{
 use calloop::EventLoop;
 use limen::{Limen, Options, render::capture::RgbaImage};
 
-use crate::support::wm::TestWm;
+use crate::support::{
+    watchdog::{PhaseOnDrop, Watch},
+    wm::TestWm,
+};
 
 /// How long any wait may take before the test fails.
 pub const TIMEOUT: Duration = Duration::from_secs(30);
@@ -71,6 +79,8 @@ impl Drop for RuntimeDir {
 pub struct ChildProcess {
     child: Child,
     lines: Arc<Mutex<Vec<String>>>,
+    /// Its stderr, if the command piped it; read until it closes.
+    stderr: Option<std::thread::JoinHandle<String>>,
 }
 
 impl ChildProcess {
@@ -85,7 +95,27 @@ impl ChildProcess {
                 sink.lock().unwrap().push(line);
             }
         });
-        Self { child, lines }
+        let stderr = child.stderr.take().map(|mut stderr| {
+            std::thread::spawn(move || {
+                let mut text = String::new();
+                let _ = std::io::Read::read_to_string(&mut stderr, &mut text);
+                text
+            })
+        });
+        Self {
+            child,
+            lines,
+            stderr,
+        }
+    }
+
+    /// Everything the process wrote to stderr, if the command piped it.
+    /// Waits until the pipe closes: call it after [`Self::wait`].
+    pub fn stderr(&mut self) -> String {
+        self.stderr
+            .take()
+            .map(|reader| reader.join().unwrap_or_default())
+            .unwrap_or_default()
     }
 
     /// Every line printed so far.
@@ -133,6 +163,8 @@ impl Drop for ChildProcess {
 /// A headless compositor driven by the test thread, with stub clients as
 /// child processes and test window managers pumped after every turn.
 pub struct Compositor {
+    // Dropped first: the watchdog names the teardown.
+    _stopping: PhaseOnDrop,
     // Clients go first so that they are stopped before the compositor.
     clients: Vec<ChildProcess>,
     pub wms: Vec<Option<TestWm>>,
@@ -140,6 +172,8 @@ pub struct Compositor {
     pub event_loop: EventLoop<'static, Limen>,
     runtime_dir: RuntimeDir,
     name: String,
+    // Dropped last, after the compositor is gone.
+    watch: Watch,
 }
 
 impl Compositor {
@@ -156,6 +190,7 @@ impl Compositor {
 
     pub fn start_with(name: &str, configure: impl FnOnce(&mut Options)) -> Self {
         init_logging();
+        let watch = Watch::new("starting the compositor (and its GPU device)");
         let runtime_dir = RuntimeDir::new(name);
         let mut options = Options {
             socket: Some(format!("limen-{name}")),
@@ -172,13 +207,16 @@ impl Compositor {
         configure(&mut options);
         let event_loop = EventLoop::try_new().expect("creating the event loop");
         let state = Limen::new(&event_loop, options).expect("starting limen");
+        watch.phase("running the test");
         Self {
+            _stopping: watch.phase_on_drop("stopping the compositor"),
             clients: Vec::new(),
             wms: Vec::new(),
             state,
             event_loop,
             runtime_dir,
             name: name.to_string(),
+            watch,
         }
     }
 
@@ -227,6 +265,7 @@ impl Compositor {
 
     /// One turn of the event loop, then the window managers read and answer.
     pub fn dispatch(&mut self, timeout: Duration) {
+        self.watch.beat();
         self.event_loop
             .dispatch(Some(timeout), &mut self.state)
             .expect("dispatching the event loop");
@@ -340,9 +379,13 @@ impl Compositor {
 
     /// Reads the last frame back.
     pub fn frame(&self) -> RgbaImage {
-        self.state
+        self.watch.phase("reading the frame back from the GPU");
+        let frame = self
+            .state
             .read_last_frame()
-            .expect("reading the frame back")
+            .expect("reading the frame back");
+        self.watch.phase("running the test");
+        frame
     }
 
     /// Saves `image` as `target/scenarios/<test name>-<label>.png`.

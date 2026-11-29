@@ -7,6 +7,7 @@ mod harness;
 mod reference;
 #[path = "../support/mod.rs"]
 mod support;
+mod watchdog;
 mod windows;
 mod wm;
 
