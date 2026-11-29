@@ -1,0 +1,420 @@
+//! Attacks on the lock's keyboard, from a security review:
+//! Ordinary clients that try to get the keys typed into the
+//! lock screen, the password.
+//!
+//! - An `xdg_popup` grab takes the keyboard. Held when the lock starts;
+//!   asked for while locked with a stale serial or with serials guessed
+//!   from the global counter; with the serial of another client's press.
+//!   And the other requests that name a press: `wl_data_device.start_drag`.
+//!
+//! Every test types a password while locked and checks every key: the lock
+//! surface gets each one, no other client gets any (nor a keyboard
+//! `enter`). limen's own check (`input::focus`) panics in debug builds if a
+//! key ever reaches its delivery point for a surface that may not have it,
+//! so a test passing also says that no path got that far.
+
+use limen::backend::TestInput;
+use wayland_client::protocol::{
+    wl_data_device_manager::WlDataDeviceManager, wl_output::WlOutput, wl_seat::WlSeat,
+    wl_surface::WlSurface,
+};
+use wayland_protocols::{
+    ext::session_lock::v1::client::{
+        ext_session_lock_manager_v1::ExtSessionLockManagerV1,
+        ext_session_lock_surface_v1::ExtSessionLockSurfaceV1,
+        ext_session_lock_v1::ExtSessionLockV1,
+    },
+    xdg::shell::client::xdg_wm_base::XdgWmBase,
+};
+
+use crate::{
+    client::{ClientState, TestClient, Window, pid},
+    harness::Compositor,
+};
+
+const BTN_LEFT: u32 = 0x110;
+const KEY_Z: u32 = 44;
+/// What the user types at the lock: "hunter2" and Enter, as evdev codes.
+const PASSWORD: [u32; 8] = [35, 22, 49, 20, 18, 19, 3, 28];
+
+/// A lock client with one lock surface drawn, told `locked`, with the
+/// keyboard on its surface.
+pub struct Locker {
+    pub client: TestClient,
+    pub lock: ExtSessionLockV1,
+    pub surface: WlSurface,
+    _role: ExtSessionLockSurfaceV1,
+}
+
+/// A connection for a lock program: the way the session launcher gives
+/// one to victi-lock.
+pub fn connect_locker(c: &mut Compositor) -> TestClient {
+    TestClient::connect(c)
+}
+
+impl Locker {
+    /// Locks, draws the lock surface and waits for `locked` and the
+    /// keyboard.
+    pub fn lock(c: &mut Compositor) -> Self {
+        let client = connect_locker(c);
+        Self::lock_with(c, client)
+    }
+
+    pub fn lock_with(c: &mut Compositor, mut client: TestClient) -> Self {
+        let (_seat, _pointer, _keyboard) = client.seat();
+        let output: WlOutput = client.bind(4);
+        let manager: ExtSessionLockManagerV1 = client.bind(1);
+        let lock = manager.lock(&client.qh, ());
+        let surface = client.surface();
+        let role = lock.get_lock_surface(&surface, &output, &client.qh, ());
+        client.pump_until(c, "the lock surface's configure", |s, _| {
+            s.values.contains_key("lock-configure")
+        });
+        let configure = client.state.values["lock-configure"].clone();
+        let v: Vec<i32> = configure.split(' ').map(|v| v.parse().unwrap()).collect();
+        role.ack_configure(v[0] as u32);
+        let blue = client.solid(v[1], v[2], 0x0000ff);
+        surface.attach(Some(&blue), 0, 0);
+        surface.commit();
+        let enter = format!("keyboard-enter {}", pid(&surface));
+        client.pump_until(c, "locked and the keyboard", |s, _| {
+            s.has("session-locked") && s.has(&enter)
+        });
+        Self {
+            client,
+            lock,
+            surface,
+            _role: role,
+        }
+    }
+
+    pub fn unlock(mut self, c: &mut Compositor) {
+        self.lock.unlock_and_destroy();
+        self.client.roundtrip(c).unwrap();
+    }
+}
+
+/// The key lines (`key N pressed|released`) of a log from `mark` on.
+fn keys_since(state: &ClientState, mark: usize) -> Vec<String> {
+    state.log[mark..]
+        .iter()
+        .filter(|l| l.starts_with("key ") || l.starts_with("im-key "))
+        .cloned()
+        .collect()
+}
+
+/// Types `keys` while locked and checks every one: the lock gets each
+/// press and release in order; none of `others` gets a key or a keyboard
+/// enter from `marks` on.
+fn type_at_the_lock(
+    c: &mut Compositor,
+    locker: &mut Locker,
+    others: &mut [(&mut TestClient, usize)],
+    keys: &[u32],
+) {
+    let lock_mark = locker.client.state.log.len();
+    for &key in keys {
+        c.state.tap(key);
+        // Each key through the whole loop, so that a grab some client asks
+        // for between two keys could take effect.
+        c.dispatch(std::time::Duration::ZERO);
+        for (client, _) in others.iter_mut() {
+            client.roundtrip(c).unwrap();
+        }
+    }
+    locker.client.roundtrip(c).unwrap();
+    for (client, _) in others.iter_mut() {
+        client.roundtrip(c).unwrap();
+    }
+    c.run_for(std::time::Duration::from_millis(50));
+    for (client, mark) in others.iter_mut() {
+        client.roundtrip(c).unwrap();
+        let keys = keys_since(&client.state, *mark);
+        assert!(
+            keys.is_empty(),
+            "a client other than the lock got keys while locked: {keys:?}"
+        );
+        let enters: Vec<&String> = client.state.log[*mark..]
+            .iter()
+            .filter(|l| l.starts_with("keyboard-enter"))
+            .collect();
+        assert!(
+            enters.is_empty(),
+            "a client other than the lock got the keyboard while locked: {enters:?}"
+        );
+    }
+    let expected: Vec<String> = keys
+        .iter()
+        .flat_map(|k| [format!("key {k} pressed"), format!("key {k} released")])
+        .collect();
+    assert_eq!(
+        keys_since(&locker.client.state, lock_mark),
+        expected,
+        "the lock did not get every key"
+    );
+}
+
+/// The serial of a button press on `window` (the pointer is moved there
+/// first); the button is released again.
+fn press_serial(c: &mut Compositor, client: &mut TestClient, app_id: &str) -> u32 {
+    let g = c.window_geometry(app_id);
+    c.state
+        .pointer_to(f64::from(g.loc.x + 20), f64::from(g.loc.y + 20));
+    let mark = client.state.log.len();
+    c.state.button(BTN_LEFT, true);
+    client.pump_until(c, "the press", |s, _| {
+        s.log[mark..].iter().any(|l| l == "button 272 pressed")
+    });
+    let serial = client.state.input_serial;
+    c.state.button(BTN_LEFT, false);
+    client.roundtrip(c).unwrap();
+    serial
+}
+
+/// An unmapped popup of `parent` that asks for a grab with `serial` before
+/// its first commit, as the protocol wants it.
+fn grabbing_popup(
+    client: &mut TestClient,
+    wm_base: &XdgWmBase,
+    parent: &Window,
+    seat: &WlSeat,
+    serial: u32,
+) {
+    let surface = client.surface();
+    let xdg = wm_base.get_xdg_surface(&surface, &client.qh, ());
+    let positioner = client.positioner((40, 40), (0, 0, 10, 10));
+    let popup = xdg.get_popup(Some(&parent.xdg), &positioner, &client.qh, ());
+    popup.grab(seat, serial);
+    surface.commit();
+}
+
+/// A client that holds a popup grab when the lock starts (it took it
+/// with its own click, as menus do) hears none of the keys typed into the
+/// lock, and no grab survives the lock's start.
+#[test]
+fn a_popup_grab_held_when_the_lock_starts_gets_no_keys() {
+    let mut c = Compositor::start_fallback("attack-held-grab");
+    let mut attacker = TestClient::connect(&mut c);
+    let (seat, _pointer, _keyboard) = attacker.seat();
+    let window = attacker.window(&mut c, "attacker", 0x202020);
+    let serial = press_serial(&mut c, &mut attacker, "attacker");
+    let positioner = attacker.positioner((60, 40), (0, 0, 10, 10));
+    let menu = attacker.popup(&mut c, Some(&window.xdg), &positioner, 0xffff00, |p| {
+        p.grab(&seat, serial)
+    });
+    // Unlocked the grab works: the menu has the keyboard.
+    c.state.tap(KEY_Z);
+    attacker.roundtrip(&mut c).unwrap();
+    assert!(
+        attacker
+            .state
+            .has(&format!("keyboard-enter {}", pid(&menu.surface)))
+            && attacker.state.has(&format!("key {KEY_Z} pressed")),
+        "the menu's grab did not take the keyboard: {:?}",
+        attacker.state.log
+    );
+
+    let mark = attacker.state.log.len();
+    let mut locker = Locker::lock(&mut c);
+    let keyboard = c.state.seat.get_keyboard().unwrap();
+    let pointer = c.state.seat.get_pointer().unwrap();
+    assert!(
+        !keyboard.is_grabbed(),
+        "a keyboard grab survived the lock's start"
+    );
+    assert!(
+        !pointer.is_grabbed(),
+        "a pointer grab survived the lock's start"
+    );
+    type_at_the_lock(&mut c, &mut locker, &mut [(&mut attacker, mark)], &PASSWORD);
+    locker.unlock(&mut c);
+}
+
+/// Grabs asked for while locked with the attacker's own press from
+/// before the lock (a stale serial, still among the latest presses). Not
+/// granted; no key reaches the attacker.
+#[test]
+fn a_popup_grab_with_a_stale_serial_while_locked_gets_no_keys() {
+    let mut c = Compositor::start_fallback("attack-stale-grab");
+    let mut attacker = TestClient::connect(&mut c);
+    let (seat, _pointer, _keyboard) = attacker.seat();
+    let window = attacker.window(&mut c, "attacker", 0x202020);
+    let wm_base: XdgWmBase = attacker.bind(6);
+    let own_press = press_serial(&mut c, &mut attacker, "attacker");
+    let mark = attacker.state.log.len();
+    let mut locker = Locker::lock(&mut c);
+    grabbing_popup(&mut attacker, &wm_base, &window, &seat, own_press);
+    attacker.roundtrip(&mut c).unwrap();
+    assert!(
+        attacker.state.log[mark..]
+            .iter()
+            .any(|l| l.starts_with("popup-done")),
+        "a popup grab with a stale serial was granted while locked"
+    );
+    type_at_the_lock(&mut c, &mut locker, &mut [(&mut attacker, mark)], &PASSWORD);
+    locker.unlock(&mut c);
+}
+
+/// Grabs asked for while locked with every serial a little ahead of
+/// the last one the attacker saw, so that one of them is a key typed into
+/// the lock (the counter is global, and a refused grab costs only a
+/// `popup_done`). None is granted; no key reaches the attacker, also with
+/// grabs asked for between the keys.
+#[test]
+fn popup_grabs_with_guessed_serials_while_locked_get_no_keys() {
+    let mut c = Compositor::start_fallback("attack-guessed-grab");
+    let mut attacker = TestClient::connect(&mut c);
+    let (seat, _pointer, _keyboard) = attacker.seat();
+    let window = attacker.window(&mut c, "attacker", 0x202020);
+    let wm_base: XdgWmBase = attacker.bind(6);
+    let mark = attacker.state.log.len();
+    let mut locker = Locker::lock(&mut c);
+    // A key typed into the lock: its serial is one the attacker never saw.
+    c.state.tap(KEY_Z);
+    locker.client.roundtrip(&mut c).unwrap();
+    let last_seen = attacker.state.input_serial;
+    let mut granted = None;
+    for serial in last_seen + 1..=last_seen + 1500 {
+        let done = attacker.state.log.len();
+        grabbing_popup(&mut attacker, &wm_base, &window, &seat, serial);
+        attacker.roundtrip(&mut c).unwrap();
+        if !attacker.state.log[done..]
+            .iter()
+            .any(|l| l.starts_with("popup-done"))
+        {
+            granted = Some(serial);
+            break;
+        }
+    }
+    // Typing shows what a granted grab gets.
+    type_at_the_lock(&mut c, &mut locker, &mut [(&mut attacker, mark)], &PASSWORD);
+    assert_eq!(
+        granted, None,
+        "a popup grab with a guessed serial was granted while locked"
+    );
+    // Grabs asked for between the keys.
+    for i in 0..8 {
+        grabbing_popup(
+            &mut attacker,
+            &wm_base,
+            &window,
+            &seat,
+            last_seen + 1501 + i,
+        );
+        type_at_the_lock(&mut c, &mut locker, &mut [(&mut attacker, mark)], &[KEY_Z]);
+    }
+    locker.unlock(&mut c);
+}
+
+/// The serial of a press another client got grabs nothing, unlocked
+/// (that would steal the focused application's keyboard) and locked (the
+/// lock's key presses).
+#[test]
+fn a_serial_of_another_clients_press_grabs_nothing() {
+    let mut c = Compositor::start_fallback("attack-foreign-serial");
+    let mut attacker = TestClient::connect(&mut c);
+    let (seat, _pointer, _keyboard) = attacker.seat();
+    let window = attacker.window(&mut c, "attacker", 0x202020);
+    let wm_base: XdgWmBase = attacker.bind(6);
+    // The victim is the newest window: it has the keyboard.
+    let mut victim = TestClient::connect(&mut c);
+    let (_vseat, _vpointer, _vkeyboard) = victim.seat();
+    let victim_window = victim.window(&mut c, "victim", 0x404040);
+    victim.pump_until(&mut c, "the victim's keyboard", |s, _| {
+        s.has(&format!("keyboard-enter {}", pid(&victim_window.surface)))
+    });
+    let vmark = victim.state.log.len();
+    c.state.key(KEY_Z, true);
+    victim.pump_until(&mut c, "the victim's key", |s, _| {
+        s.has(&format!("key {KEY_Z} pressed"))
+    });
+    let victim_serial = victim.state.input_serial;
+    c.state.key(KEY_Z, false);
+    victim.roundtrip(&mut c).unwrap();
+
+    let mark = attacker.state.log.len();
+    grabbing_popup(&mut attacker, &wm_base, &window, &seat, victim_serial);
+    attacker.roundtrip(&mut c).unwrap();
+    assert!(
+        attacker.state.log[mark..]
+            .iter()
+            .any(|l| l.starts_with("popup-done")),
+        "a grab with another client's serial was granted: {:?}",
+        &attacker.state.log[mark..]
+    );
+    for &key in &PASSWORD {
+        c.state.tap(key);
+    }
+    attacker.roundtrip(&mut c).unwrap();
+    victim.roundtrip(&mut c).unwrap();
+    assert!(keys_since(&attacker.state, mark).is_empty());
+    assert_eq!(
+        keys_since(&victim.state, vmark).len(),
+        2 + 2 * PASSWORD.len()
+    );
+
+    // Locked: the serial of a key the lock got.
+    let mut locker = Locker::lock(&mut c);
+    let lmark = locker.client.state.log.len();
+    c.state.key(KEY_Z, true);
+    locker.client.pump_until(&mut c, "the lock's key", |s, _| {
+        s.log[lmark..]
+            .iter()
+            .any(|l| l == &format!("key {KEY_Z} pressed"))
+    });
+    let lock_serial = locker.client.state.input_serial;
+    c.state.key(KEY_Z, false);
+    locker.client.roundtrip(&mut c).unwrap();
+    let mark = attacker.state.log.len();
+    grabbing_popup(&mut attacker, &wm_base, &window, &seat, lock_serial);
+    attacker.roundtrip(&mut c).unwrap();
+    let vmark = victim.state.log.len();
+    type_at_the_lock(
+        &mut c,
+        &mut locker,
+        &mut [(&mut attacker, mark), (&mut victim, vmark)],
+        &PASSWORD,
+    );
+    locker.unlock(&mut c);
+}
+
+/// `wl_data_device.start_drag` with the serial of a press on the lock
+/// surface (the implicit grab's serial, which smithay alone checks) starts
+/// no drag: the lock keeps its pointer, and gets the release.
+#[test]
+fn a_drag_needs_a_press_of_its_own_client() {
+    let mut c = Compositor::start_fallback("attack-drag");
+    let mut attacker = TestClient::connect(&mut c);
+    let (seat, _pointer, _keyboard) = attacker.seat();
+    let window = attacker.window(&mut c, "attacker", 0x202020);
+    let manager: WlDataDeviceManager = attacker.bind(3);
+    let device = manager.get_data_device(&seat, &attacker.qh, ());
+    let mut locker = Locker::lock(&mut c);
+    c.state.pointer_to(100.0, 100.0);
+    let lmark = locker.client.state.log.len();
+    c.state.button(BTN_LEFT, true);
+    locker
+        .client
+        .pump_until(&mut c, "the lock's press", |s, _| {
+            s.log[lmark..].iter().any(|l| l == "button 272 pressed")
+        });
+    let lock_serial = locker.client.state.input_serial;
+    let source = manager.create_data_source(&attacker.qh, ());
+    source.offer("text/plain".into());
+    device.start_drag(Some(&source), &window.surface, None, lock_serial);
+    attacker.roundtrip(&mut c).unwrap();
+    c.state.pointer_to(120.0, 110.0);
+    c.state.button(BTN_LEFT, false);
+    locker.client.roundtrip(&mut c).unwrap();
+    assert!(
+        locker.client.state.log[lmark..]
+            .iter()
+            .any(|l| l == "button 272 released"),
+        "a drag took the lock's pointer: {:?}",
+        &locker.client.state.log[lmark..]
+    );
+    assert!(!c.state.seat.get_pointer().unwrap().is_grabbed());
+    let mark = attacker.state.log.len();
+    type_at_the_lock(&mut c, &mut locker, &mut [(&mut attacker, mark)], &PASSWORD);
+    locker.unlock(&mut c);
+}

@@ -45,8 +45,9 @@ use smithay::{
             ext_session_lock_v1::{self, ExtSessionLockV1},
         },
         wayland_server::{
-            Client, DataInit, Dispatch, DisplayHandle, Resource, backend::ClientId,
-            protocol::wl_output::WlOutput,
+            Client, DataInit, Dispatch, DisplayHandle, Resource,
+            backend::ClientId,
+            protocol::{wl_output::WlOutput, wl_surface::WlSurface},
         },
     },
     utils::{SERIAL_COUNTER, Size},
@@ -167,6 +168,10 @@ impl Limen {
         if self.scene.lock.prune() {
             self.mark_changed();
         }
+        // A grab some request installed during this dispatch ends here at
+        // the latest (popup and input-method grabs are refused while locked
+        // anyway); the focus is checked again.
+        self.lock_guard_keyboard();
         self.lock_configure_surfaces();
         self.lock_try_confirm();
         let target = self.scene.lock.keyboard_target(
@@ -183,6 +188,76 @@ impl Limen {
                 self.lock_replay_keys();
             }
         }
+    }
+
+    /// The lock's keyboard invariant, checked where every key, `enter` and
+    /// `modifiers` event is sent (`input::focus`): while the session is
+    /// locked, a surface may have the keyboard only if it is a live lock
+    /// surface of the lock that holds the session, from that lock's client.
+    /// With no live holder (the lock program died) no surface may. Unlocked,
+    /// any surface may (focus is the window manager's business).
+    pub(crate) fn allowed_keyboard_target(&self, surface: &WlSurface) -> bool {
+        if !self.scene.lock.is_locked() {
+            return true;
+        }
+        let Some(holder) = self.session_lock.current.as_ref().filter(|l| l.is_alive()) else {
+            return false;
+        };
+        surface.is_alive()
+            && surface.id().same_client_as(&holder.id())
+            && self
+                .scene
+                .lock
+                .entries()
+                .iter()
+                .any(|e| e.surface.alive() && e.surface.wl_surface() == surface)
+    }
+
+    /// Keeps the keyboard where the invariant above allows, while locked:
+    /// ends any keyboard grab (a popup's, the input method's: nothing may
+    /// grab the keyboard while locked, and a grab decides where keys go
+    /// without asking the focus) and moves the focus off any surface that
+    /// may not have it. Called when the lock begins or is taken over, after
+    /// every dispatch, and before every key.
+    pub(crate) fn lock_guard_keyboard(&mut self) {
+        if !self.scene.lock.is_locked() {
+            return;
+        }
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        if keyboard.is_grabbed() {
+            tracing::info!("a keyboard grab while locked: ended");
+            keyboard.unset_grab(self);
+        }
+        let wanted = self
+            .session_lock
+            .focus
+            .clone()
+            .filter(|s| self.allowed_keyboard_target(s));
+        if keyboard.current_focus().map(|f| f.0) != wanted {
+            self.input.keyboard_focus = wanted.clone();
+            keyboard.set_focus(self, wanted.map(Into::into), SERIAL_COUNTER.next_serial());
+        }
+    }
+
+    /// Whether the keyboard is as the invariant wants it right before a key
+    /// is forwarded (just after [`Self::lock_guard_keyboard`]): no grab, and
+    /// a focus that is allowed or none. False only through a bug; the key is
+    /// then dropped (and debug builds panic).
+    pub(crate) fn lock_keyboard_clear(&self) -> bool {
+        if !self.scene.lock.is_locked() {
+            return true;
+        }
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return true;
+        };
+        let clear = !keyboard.is_grabbed()
+            && keyboard
+                .current_focus()
+                .is_none_or(|f| self.allowed_keyboard_target(&f.0));
+        debug_assert!(clear, "a key while locked with a grab or a foreign focus");
+        clear
     }
 
     /// While locked and the lock surface cannot take keys yet (no buffer),
@@ -323,20 +398,24 @@ impl Limen {
         // handed out; window captures go black.
         self.capture_poll();
 
-        // The pointer: no implicit grab keeps a window under it, no pointer
-        // operation sends its motion to the window manager.
+        // Every grab ends. The keyboard's first: a popup's pointer grab,
+        // when it ends, hands the keyboard back to the popup's root, which
+        // it must not do while locked. Then the pointer: no implicit grab
+        // keeps a window under it, no drag goes on, no pointer operation
+        // sends its motion to the window manager.
         self.input.pointer_op = None;
+        if let Some(keyboard) = self.seat.get_keyboard()
+            && keyboard.is_grabbed()
+        {
+            keyboard.unset_grab(self);
+        }
         if let Some(pointer) = self.seat.get_pointer()
             && pointer.is_grabbed()
         {
             let time = self.input.time_ms();
             pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), time);
         }
-        if let Some(keyboard) = self.seat.get_keyboard()
-            && keyboard.is_grabbed()
-        {
-            keyboard.unset_grab(self);
-        }
+        self.lock_guard_keyboard();
         self.refresh_keyboard_focus();
         self.update_pointer_focus();
         self.mark_changed();

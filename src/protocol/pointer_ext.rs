@@ -376,7 +376,11 @@ impl Limen {
                 };
                 let origin = point - local;
                 let serial = SERIAL_COUNTER.next_serial();
-                self.clients.note_press(serial);
+                if let Some(client) =
+                    smithay::reexports::wayland_server::Resource::client(&surface.surface)
+                {
+                    self.clients.note_press(serial, client.id());
+                }
                 self.clients
                     .pointer
                     .touch_focus
