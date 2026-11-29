@@ -19,7 +19,7 @@ use smithay::{
             wl_compositor::WlCompositor,
             wl_region::{self, WlRegion},
             wl_subcompositor::{self, WlSubcompositor},
-            wl_subsurface::WlSubsurface,
+            wl_subsurface::{self, WlSubsurface},
             wl_surface::{self, WlSurface},
         },
     },
@@ -462,7 +462,46 @@ delegate_global_dispatch!(Limen: [WlCompositor: ()] => CompositorState);
 delegate_global_dispatch!(Limen: [WlSubcompositor: ()] => CompositorState);
 delegate_dispatch!(Limen: [WlCompositor: ()] => CompositorState);
 delegate_dispatch!(Limen: [WlCallback: ()] => CompositorState);
-delegate_dispatch!(Limen: [WlSubsurface: SubsurfaceUserData] => CompositorState);
+/// `place_above` and `place_below` with the subsurface itself as the
+/// sibling: smithay takes it out of its parent's list and inserts it one
+/// past where it was, beyond the end (a panic). The protocol's answer is
+/// `bad_surface`: a surface is no sibling of itself.
+impl Dispatch<WlSubsurface, SubsurfaceUserData> for Limen {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        resource: &WlSubsurface,
+        request: wl_subsurface::Request,
+        data: &SubsurfaceUserData,
+        dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let wl_subsurface::Request::PlaceAbove { sibling }
+        | wl_subsurface::Request::PlaceBelow { sibling } = &request
+            && sibling == data.surface()
+        {
+            resource.post_error(
+                wl_subsurface::Error::BadSurface,
+                "a subsurface is no sibling of itself",
+            );
+            return;
+        }
+        <CompositorState as Dispatch<WlSubsurface, SubsurfaceUserData, Self>>::request(
+            state, client, resource, request, data, dh, data_init,
+        );
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        client: smithay::reexports::wayland_server::backend::ClientId,
+        resource: &WlSubsurface,
+        data: &SubsurfaceUserData,
+    ) {
+        <CompositorState as Dispatch<WlSubsurface, SubsurfaceUserData, Self>>::destroyed(
+            state, client, resource, data,
+        );
+    }
+}
 
 #[cfg(test)]
 mod tests {

@@ -1109,3 +1109,28 @@ fn extreme_coordinates_everywhere() {
     assert_eq!(c.state.guard.caught, 0, "{:?}", c.state.guard.last);
     assert!(f.error.is_none(), "{:?}", f.error);
 }
+
+/// `wl_subsurface.place_above(itself)`: smithay removes the subsurface from
+/// its parent's list and inserts it one past where it was, beyond the end
+/// of the list: a panic (release builds too; the guard caught it). The
+/// protocol's answer is `bad_surface`. Found by the fuzzer (seed 1612).
+#[test]
+fn subsurface_placed_above_itself() {
+    for request in ["place_above", "place_below"] {
+        let (mut c, mut f) = start("regress-place-above-itself");
+        let (root, _, _) = mapped_toplevel(&mut c, &mut f, 50, 50);
+        let sub = f.global("wl_subcompositor").unwrap();
+        let child = f.surface().unwrap();
+        let ss = f
+            .req(sub, "get_subsurface", vec![new(), O(child), O(root)])
+            .unwrap();
+        f.req(ss, request, vec![O(child)]);
+        sync(&mut c, &mut f);
+        assert_eq!(c.state.guard.caught, 0, "{:?}", c.state.guard.last);
+        let error = f.error.clone().expect("an error");
+        assert_eq!(
+            (error.interface.as_str(), error.name),
+            ("wl_subsurface", Some("bad_surface"))
+        );
+    }
+}
