@@ -393,6 +393,82 @@ pub fn add_framebuffer(card: &Card, image: &ScanoutImage) -> io::Result<Framebuf
     }
 }
 
+/// A client's dmabuf as a framebuffer, shown as `fourcc` (its own format
+/// or its variant without alpha, the same layout): for direct scan-out.
+pub fn add_client_framebuffer(
+    card: &Card,
+    dmabuf: &smithay::backend::allocator::dmabuf::Dmabuf,
+    fourcc: DrmFourcc,
+) -> io::Result<Framebuffer> {
+    use smithay::backend::allocator::Buffer as _;
+    let fd = dmabuf
+        .handles()
+        .next()
+        .ok_or_else(|| io::Error::other("a dmabuf without planes"))?;
+    let handle = card.prime_fd_to_buffer(fd)?;
+    struct Client<'a> {
+        dmabuf: &'a smithay::backend::allocator::dmabuf::Dmabuf,
+        fourcc: DrmFourcc,
+        handle: GemHandle,
+    }
+    impl PlanarBuffer for Client<'_> {
+        fn size(&self) -> (u32, u32) {
+            let s = self.dmabuf.size();
+            (s.w as u32, s.h as u32)
+        }
+        fn format(&self) -> DrmFourcc {
+            self.fourcc
+        }
+        fn modifier(&self) -> Option<DrmModifier> {
+            match u64::from(self.dmabuf.format().modifier) {
+                MOD_INVALID => None,
+                m => Some(DrmModifier::from(m)),
+            }
+        }
+        fn pitches(&self) -> [u32; 4] {
+            let mut out = [0; 4];
+            for (o, p) in out.iter_mut().zip(self.dmabuf.strides()) {
+                *o = p;
+            }
+            out
+        }
+        fn handles(&self) -> [Option<GemHandle>; 4] {
+            let mut out = [None; 4];
+            for o in out.iter_mut().take(self.dmabuf.num_planes()) {
+                *o = Some(self.handle);
+            }
+            out
+        }
+        fn offsets(&self) -> [u32; 4] {
+            let mut out = [0; 4];
+            for (o, p) in out.iter_mut().zip(self.dmabuf.offsets()) {
+                *o = p;
+            }
+            out
+        }
+    }
+    let planar = Client {
+        dmabuf,
+        fourcc,
+        handle,
+    };
+    let flags = if planar.modifier().is_some() {
+        FbCmd2Flags::MODIFIERS
+    } else {
+        FbCmd2Flags::empty()
+    };
+    match card.add_planar_framebuffer(&planar, flags) {
+        Ok(fb) => Ok(Framebuffer {
+            fb,
+            imported: Some(handle),
+        }),
+        Err(e) => {
+            let _ = card.close_buffer(handle);
+            Err(e)
+        }
+    }
+}
+
 pub fn remove_framebuffer(card: &Card, fb: Framebuffer) {
     if let Err(e) = card.destroy_framebuffer(fb.fb) {
         tracing::warn!("DRM_IOCTL_MODE_RMFB: {e}");

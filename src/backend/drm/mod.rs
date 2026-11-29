@@ -43,6 +43,7 @@ pub mod hotplug;
 pub mod input;
 pub mod kms;
 pub mod mode;
+pub mod planes;
 pub mod probe;
 pub mod readback;
 pub mod session;
@@ -139,6 +140,9 @@ pub struct DrmOptions {
     /// Draw a frame as soon as it is asked for, not as late as the
     /// measured frame time allows (`--drm-draw-at-once`).
     pub draw_at_once: bool,
+    /// Show a full-screen client buffer on the primary plane without
+    /// composing (`--drm-direct-scanout`; off until proven on a display).
+    pub direct_scanout: bool,
     pub input: InputConfig,
 }
 
@@ -227,6 +231,9 @@ struct DrmOutput {
     drawing: Option<(Duration, Option<Duration>)>,
     /// When the GPU finished the last submitted frame.
     gpu_done: Arc<std::sync::Mutex<Option<Duration>>>,
+    /// Client buffers scanned out directly, with the commit that showed
+    /// each: held until a later commit is on the screen.
+    direct: Vec<(u64, Framebuffer, smithay::backend::renderer::utils::Buffer)>,
     /// Commits made so far; the flip watchdog checks it still waits for
     /// the same one.
     commits: u64,
@@ -911,6 +918,99 @@ impl DrmBackend {
         }
     }
 
+    /// Whether direct scan-out is on (`--drm-direct-scanout`).
+    pub fn direct_scanout_enabled(&self) -> bool {
+        self.options.direct_scanout
+    }
+
+    /// What the primary plane of `output` takes, and the mode's size.
+    pub fn primary_plane_formats(
+        &self,
+        output: &Output,
+    ) -> Option<(formats::PlaneFormats, (u32, u32))> {
+        let o = self.get(output)?;
+        let surface = o.surface.as_ref()?;
+        let plane = self.kms.planes.iter().find(|p| p.handle == surface.plane)?;
+        Some((plane.formats.clone(), surface.size()))
+    }
+
+    /// Shows `dmabuf` (as `fourcc`) on `output`'s primary plane instead of
+    /// a composed frame: a framebuffer of it, a `TEST_ONLY` commit, then the
+    /// flip. `buffer` is held until a later frame is on the screen.
+    /// Returns false (and changes nothing) if the driver does not take it:
+    /// the frame is then composed.
+    pub fn present_direct(
+        &mut self,
+        output: &Output,
+        dmabuf: &smithay::backend::allocator::dmabuf::Dmabuf,
+        fourcc: u32,
+        buffer: smithay::backend::renderer::utils::Buffer,
+        feedback: OutputPresentationFeedback,
+    ) -> Result<(), OutputPresentationFeedback> {
+        let Some(i) = self.index(output) else {
+            return Err(feedback);
+        };
+        let o = &self.outputs[i];
+        let Some(surface) = o.surface.as_ref() else {
+            return Err(feedback);
+        };
+        if o.machine.needs_modeset || !o.machine.should_render() && surface.drawing.is_none() {
+            return Err(feedback);
+        }
+        let Ok(code) = drm_fourcc::DrmFourcc::try_from(fourcc) else {
+            return Err(feedback);
+        };
+        let fb = match kms::add_client_framebuffer(&self.card, dmabuf, code) {
+            Ok(fb) => fb,
+            Err(e) => {
+                tracing::debug!(
+                    output = o.name,
+                    "no framebuffer of the client's buffer: {e}"
+                );
+                return Err(feedback);
+            }
+        };
+        let pipe = surface.pipe();
+        let frame = PlaneFrame::full(object_id(fb.fb), surface.size());
+        let request = match planes::build_frame(&self.kms.props, pipe, Some(&frame), None, None) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::debug!("direct scan-out request: {e}");
+                kms::remove_framebuffer(&self.card, fb);
+                return Err(feedback);
+            }
+        };
+        let test = AtomicCommitFlags::TEST_ONLY;
+        if let Err(e) = kms::commit(&self.card, &request, test) {
+            tracing::debug!(
+                output = o.name,
+                "the driver refuses the client's buffer: {e}"
+            );
+            kms::remove_framebuffer(&self.card, fb);
+            return Err(feedback);
+        }
+        let flags = AtomicCommitFlags::NONBLOCK | AtomicCommitFlags::PAGE_FLIP_EVENT;
+        if let Err(e) = kms::commit(&self.card, &request, flags) {
+            tracing::debug!(output = o.name, "direct scan-out commit: {e}");
+            kms::remove_framebuffer(&self.card, fb);
+            return Err(feedback);
+        }
+        self.kms.props.apply(&request);
+        let o = &mut self.outputs[i];
+        // The drawing slot goes back unused (`end_frame`); the swapchain's
+        // images do not hold this frame, so the next composed frame is
+        // painted in full.
+        o.render_state.reset_damage();
+        o.machine.committed();
+        if let Some(mut old) = o.feedback.replace(feedback) {
+            old.discarded();
+        }
+        self.arm_flip_watchdog(i);
+        let o = &mut self.outputs[i];
+        o.direct.push((o.commits, fb, buffer));
+        Ok(())
+    }
+
     pub fn frame_parts(
         &mut self,
         output: &Output,
@@ -1247,6 +1347,7 @@ impl DrmBackend {
             frame_timer: None,
             drawing: None,
             gpu_done: Arc::new(std::sync::Mutex::new(None)),
+            direct: Vec::new(),
             render_state: OutputRenderState::default(),
             fallback: None,
             feedback: None,
@@ -1809,6 +1910,16 @@ impl DrmBackend {
         if let Some(token) = o.flip_watchdog.take() {
             self.handle.remove(token);
         }
+        // Client buffers no longer on the screen go back to their clients.
+        let on_screen = o.flipped_commit;
+        let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut o.direct)
+            .into_iter()
+            .partition(|(commit, _, _)| *commit < on_screen);
+        o.direct = kept;
+        for (_, fb, _buffer) in gone {
+            kms::remove_framebuffer(&self.card, fb);
+        }
+        let o = &mut self.outputs[i];
         let presented = o.clock.presented(time, frame);
         if presented.vblanks > 1 {
             tracing::trace!(
