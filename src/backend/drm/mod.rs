@@ -2362,7 +2362,22 @@ impl DrmBackend {
             .find(SlotState::Queued)
             .or_else(|| surface.swapchain.find(SlotState::OnScreen))
             .context("no frame shown yet")?;
-        let image = &surface.swapchain.buffer(slot).image;
+        let buffer = surface.swapchain.buffer(slot);
+        if buffer.released.replace(false) {
+            // It was handed to KMS after its frame (`VK_QUEUE_FAMILY_FOREIGN`,
+            // `GENERAL`): taken back first, as before a frame draws into it,
+            // so that the copy's layouts are the image's. It
+            // stays ours; the frame that next draws into it hands it over
+            // again.
+            let acquire = alloc::ownership_barriers(
+                &self.ctx,
+                &self.device,
+                &[buffer.image.raw],
+                alloc::Ownership::Acquire,
+            );
+            self.gpu.submit([acquire]);
+        }
+        let image = &buffer.image;
         readback::read_texture(&self.gpu, &image.texture, image.format.swap_rb)
     }
 
