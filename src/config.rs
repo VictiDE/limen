@@ -139,6 +139,19 @@ pub fn apply_to_options(options: &mut Options, config: &LimenConfig) {
 }
 
 impl Limen {
+    /// Applies the settings at start: what [`Limen::apply_config`] applies,
+    /// and Num Lock.
+    pub fn apply_config_at_start(&mut self, config: &LimenConfig) {
+        self.apply_config(config);
+        if config.input.keyboard.numlock
+            && let Some(keyboard) = self.seat.get_keyboard()
+        {
+            let mut mods = keyboard.modifier_state();
+            mods.num_lock = true;
+            keyboard.set_modifier_state(mods);
+        }
+    }
+
     /// Applies the settings that can change while limen runs. Called at
     /// start and on every change of the file.
     pub fn apply_config(&mut self, config: &LimenConfig) {
