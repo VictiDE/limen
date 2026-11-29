@@ -18,6 +18,9 @@
 mod harness;
 #[path = "../support/mod.rs"]
 mod support;
+// The watchdog's own test, so that this target is shown to be watched too.
+#[path = "../scenarios/watchdog.rs"]
+mod watchdog;
 
 mod client;
 
@@ -635,7 +638,9 @@ fn keys_typed_before_the_lock_surface_shows_reach_it() {
     assert!(lock.state.keyboard.is_empty(), "{:?}", lock.state.keyboard);
     lock.draw(LOCK_BLUE);
     lock.run_until(&mut c, "the keys at the lock", |s, _| {
-        s.keyboard.iter().any(|l| l == &format!("key {KEY_B} released"))
+        s.keyboard
+            .iter()
+            .any(|l| l == &format!("key {KEY_B} released"))
     });
     let keys: Vec<&String> = lock
         .state

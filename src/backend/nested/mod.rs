@@ -40,6 +40,7 @@ pub mod shm;
 use std::{
     os::fd::OwnedFd,
     ptr::NonNull,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -81,7 +82,10 @@ use crate::{
     backend::{Backend, drm::readback},
     input::InputEvent,
     render::{
-        GpuDevice, OutputEncoding, RenderTarget, capture::RgbaImage, frame::OutputRenderState,
+        GpuDevice, OutputEncoding, RenderTarget,
+        capture::RgbaImage,
+        device::{GPU_WAIT, create_bounded, wait_for_gpu},
+        frame::OutputRenderState,
     },
 };
 
@@ -131,8 +135,10 @@ pub struct NestedBackend {
     queue: EventQueue<Host>,
     conn: Connection,
 
+    /// The device the renderer draws with too; every submission and
+    /// present goes through its submission lock.
+    gpu: Arc<GpuDevice>,
     device: wgpu::Device,
-    gpu_queue: wgpu::Queue,
     adapter: String,
     output: Output,
     output_global: GlobalId,
@@ -238,7 +244,7 @@ impl NestedBackend {
         options: NestedOptions,
         default_size: (u32, u32),
         software: bool,
-    ) -> anyhow::Result<(GpuDevice, Self)> {
+    ) -> anyhow::Result<(Arc<GpuDevice>, Self)> {
         let (conn, mut queue, mut host) = Host::connect()?;
         tracing::info!(protocols = ?host.protocols(), "nested: connected to the host compositor");
         // Seat capabilities, the keymap, the dmabuf feedback, the clock.
@@ -301,7 +307,9 @@ impl NestedBackend {
                 }
             })?;
         let adapter_name = adapter.get_info().name;
-        let gpu = GpuDevice::from_adapter(instance, adapter)?;
+        let gpu = Arc::new(create_bounded(move || {
+            GpuDevice::from_adapter(instance, adapter)
+        })?);
 
         // The first configure.
         let mut pending_ack = None;
@@ -398,7 +406,7 @@ impl NestedBackend {
             queue,
             conn,
             device: gpu.device.clone(),
-            gpu_queue: gpu.queue.clone(),
+            gpu: Arc::clone(&gpu),
             adapter: adapter_name,
             output,
             output_global,
@@ -538,22 +546,15 @@ impl NestedBackend {
         let qh = self.queue.handle();
         let host = &self.host;
         let pending_ack = &mut self.pending_ack;
-        let outcome = presenter.present(
-            &self.device,
-            &self.gpu_queue,
-            texture,
-            &host.surface,
-            &qh,
-            || {
-                if let Some(serial) = pending_ack.take() {
-                    host.xdg_surface.ack_configure(serial);
-                }
-                host.surface.frame(&qh, FrameTag);
-                if let Some(p) = &host.presentation {
-                    p.feedback(&host.surface, &qh, PresentTag(id));
-                }
-            },
-        );
+        let outcome = presenter.present(&self.gpu, texture, &host.surface, &qh, || {
+            if let Some(serial) = pending_ack.take() {
+                host.xdg_surface.ack_configure(serial);
+            }
+            host.surface.frame(&qh, FrameTag);
+            if let Some(p) = &host.presentation {
+                p.feedback(&host.surface, &qh, PresentTag(id));
+            }
+        });
         match outcome {
             Ok(PresentOutcome::Committed) => {
                 self.callback_pending = true;
@@ -657,7 +658,7 @@ impl NestedBackend {
     /// Reads back the last rendered frame.
     pub fn read_last_frame(&self) -> anyhow::Result<RgbaImage> {
         let (texture, _) = self.frame.as_ref().context("no frame rendered yet")?;
-        readback::read_texture(&self.device, &self.gpu_queue, texture, false)
+        readback::read_texture(&self.gpu, texture, false)
     }
 
     /// Why limen has to stop, if the host went away.
@@ -1184,9 +1185,17 @@ fn sync_locks(state: &mut Limen, locked: u32, group: u32) {
 
 impl Drop for NestedBackend {
     fn drop(&mut self) {
-        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
         // The Vulkan surface goes before the wl_surface it was made on.
-        self.presenter = None;
+        // Dropping its swapchain makes wgpu-hal wait for the device to be
+        // idle without a bound: wait with one first, and leave the
+        // swapchain to the process's exit if the GPU does not finish.
+        match wait_for_gpu(&self.device, None, GPU_WAIT) {
+            Ok(()) => self.presenter = None,
+            Err(e) => {
+                tracing::error!("{e:#}; leaking the swapchain instead of waiting for the GPU");
+                std::mem::forget(self.presenter.take());
+            }
+        }
         if let Some(i) = self.grab.inhibitor.take() {
             i.destroy();
         }

@@ -9,6 +9,7 @@ mod scanout;
 #[path = "../support/mod.rs"]
 mod support;
 mod views;
+mod watchdog;
 mod windows;
 mod wm;
 

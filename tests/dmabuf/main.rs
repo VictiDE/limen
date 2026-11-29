@@ -9,9 +9,13 @@
 //! Pictures land in `target/scenarios/`.
 //!
 //! Every Vulkan device on NVIDIA takes about 200 MB of video memory, and a
-//! test here runs two or three (the compositor, the client's, a stub
+//! test here uses two or three (the compositor's, the client's, a stub
 //! client's), so the tests take turns ([`gpu_turn`]) instead of running all
-//! at once on a GPU other programs share.
+//! at once on a GPU other programs share. The compositor's and the
+//! in-test client's devices are the two shared devices of the test process
+//! (`harness::hardware_gpu`, `harness::second_gpu`), opened once and never
+//! destroyed; only the stub client, a process of its own, opens one per
+//! test.
 
 // The harness is shared with the scenario tests; not every helper is used
 // here.
@@ -27,11 +31,17 @@ mod scaena;
 #[path = "../support/mod.rs"]
 mod support;
 mod sync;
+// The watchdog's own test, so that this target is shown to be watched too.
+#[path = "../scenarios/watchdog.rs"]
+mod watchdog;
 mod wm_sync;
 
 use harness::Compositor;
 use limen::render::capture::RgbaImage;
 use smithay::backend::allocator::Fourcc;
+
+// `gpu` (shared with the stub client) finds it here.
+use support::vram;
 
 use client::DmabufClient;
 

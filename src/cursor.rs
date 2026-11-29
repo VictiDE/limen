@@ -86,7 +86,9 @@ impl CursorState {
     /// `theme` and `size` are the settings' values; `XCURSOR_THEME` and
     /// `XCURSOR_SIZE` win over them, as they do for clients.
     pub fn new(theme: Option<&str>, size: Option<u32>, draw: bool) -> Self {
-        let env_theme = std::env::var("XCURSOR_THEME").ok().filter(|t| !t.is_empty());
+        let env_theme = std::env::var("XCURSOR_THEME")
+            .ok()
+            .filter(|t| !t.is_empty());
         let env_size = std::env::var("XCURSOR_SIZE")
             .ok()
             .and_then(|s| s.parse::<u32>().ok())
@@ -129,7 +131,12 @@ impl CursorState {
     }
 
     /// The image for `icon` at `scale`, uploaded; loaded the first time.
-    fn named(&mut self, renderer: &Renderer, icon: CursorIcon, scale: f64) -> std::rc::Rc<Uploaded> {
+    fn named(
+        &mut self,
+        renderer: &Renderer,
+        icon: CursorIcon,
+        scale: f64,
+    ) -> std::rc::Rc<Uploaded> {
         let wanted = (f64::from(self.size) * scale).round().max(1.0) as u32;
         let key = (icon.name(), wanted);
         if let Some(Some(found)) = self.images.get(&key) {
@@ -273,7 +280,11 @@ pub fn load_named(theme: &str, icon: CursorIcon, wanted: u32) -> Option<CursorIm
 }
 
 /// Loads `icon` from `theme`, the image nearest to `wanted` pixels.
-pub fn load_icon(theme: &xcursor::CursorTheme, icon: CursorIcon, wanted: u32) -> Option<CursorImage> {
+pub fn load_icon(
+    theme: &xcursor::CursorTheme,
+    icon: CursorIcon,
+    wanted: u32,
+) -> Option<CursorImage> {
     let path = std::iter::once(icon.name())
         .chain(fallback_names(icon).iter().copied())
         .find_map(|name| theme.load_icon(name))?;

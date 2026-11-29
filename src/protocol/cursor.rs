@@ -8,7 +8,8 @@
 //! decorations ask for resize shapes this way.
 
 use smithay::{
-    delegate_cursor_shape, reexports::wayland_server::DisplayHandle,
+    delegate_cursor_shape,
+    reexports::wayland_server::DisplayHandle,
     wayland::{cursor_shape::CursorShapeManagerState, tablet_manager::TabletSeatHandler},
 };
 

@@ -4,21 +4,35 @@
 //!
 //! Each compositor gets a private runtime directory under
 //! `/tmp/victi-test-limen-*` with its own socket, so tests run in parallel.
-//! Rendering uses a software Vulkan adapter (lavapipe) unless
-//! `LIMEN_TEST_GPU=hardware` is set.
+//! Rendering uses a software Vulkan adapter (lavapipe), a device per
+//! compositor, unless `LIMEN_TEST_GPU=hardware` is set; then all
+//! compositors of the test process share one device on the GPU
+//! ([`hardware_gpu`]).
+//!
+//! Every compositor is watched ([`Watch`]): if a test makes no progress for
+//! 90 s (a call that never returns, such as a GPU wait), the process
+//! prints what each test was doing and every thread's backtrace and is
+//! killed, instead of hanging the run.
 
 use std::{
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
 use calloop::EventLoop;
-use limen::{Limen, Options, render::capture::RgbaImage};
+use limen::{
+    Limen, Options,
+    render::{GpuDevice, capture::RgbaImage},
+};
 
-use crate::support::wm::TestWm;
+use crate::support::{
+    vram,
+    watchdog::{PhaseOnDrop, Watch},
+    wm::TestWm,
+};
 
 /// How long any wait may take before the test fails.
 pub const TIMEOUT: Duration = Duration::from_secs(30);
@@ -28,6 +42,62 @@ pub const LAVAPIPE_ICD: &str = "/usr/share/vulkan/icd.d/lvp_icd.json";
 /// Whether tests render on lavapipe (the default) or on the real GPU.
 pub fn software_gpu() -> bool {
     std::env::var("LIMEN_TEST_GPU").as_deref() != Ok("hardware")
+}
+
+/// The GPU device every compositor of this process renders with when
+/// testing on the GPU; created by the first test that needs it and never
+/// destroyed (the driver cleans up when the process exits).
+///
+/// One device per compositor hangs on NVIDIA (driver 620): a thread in
+/// `vkDestroyDevice` joins one of the device's driver threads, which never
+/// finishes, and every other test thread blocks on the driver's
+/// process-wide lock or the Vulkan loader's lock in its next Vulkan call.
+/// A compositor in a session
+/// has one device for its whole life, which is what this gives each test.
+/// A test that needs a second device takes [`second_gpu`].
+pub fn hardware_gpu() -> Arc<GpuDevice> {
+    static GPU: OnceLock<Result<Arc<GpuDevice>, String>> = OnceLock::new();
+    shared_device(&GPU, "the shared GPU device")
+}
+
+/// A second device of this process, independent of the compositors' one:
+/// what a client's driver, or a reader of exported dmabufs, would be. On
+/// the GPU it is created on first use and never destroyed, like
+/// [`hardware_gpu`] (so a test process has at most two); on lavapipe each
+/// call opens a new one.
+pub fn second_gpu() -> Arc<GpuDevice> {
+    static GPU: OnceLock<Result<Arc<GpuDevice>, String>> = OnceLock::new();
+    if software_gpu() {
+        return Arc::new(GpuDevice::new_headless_bounded(true).expect("a second lavapipe device"));
+    }
+    shared_device(&GPU, "the second shared GPU device")
+}
+
+/// The device for a test that draws without a compositor: [`hardware_gpu`]
+/// on the GPU, a new lavapipe device otherwise.
+pub fn test_gpu() -> Arc<GpuDevice> {
+    if software_gpu() {
+        return Arc::new(GpuDevice::new_headless_bounded(true).expect("a lavapipe device"));
+    }
+    hardware_gpu()
+}
+
+/// Opens a device for `cell` once per process, waiting for video memory
+/// if other processes hold it ([`vram`]). Shared devices are opened one at
+/// a time. A failure is kept: every later test fails at once with it.
+fn shared_device(cell: &OnceLock<Result<Arc<GpuDevice>, String>>, what: &str) -> Arc<GpuDevice> {
+    static OPENING: Mutex<()> = Mutex::new(());
+    let device = cell.get_or_init(|| {
+        let _one_at_a_time = OPENING.lock().unwrap_or_else(|e| e.into_inner());
+        vram::retry_while_out_of_memory(what, vram::PATIENCE, || {
+            GpuDevice::new_headless_bounded(false)
+        })
+        .map(Arc::new)
+    });
+    match device {
+        Ok(device) => Arc::clone(device),
+        Err(err) => panic!("creating {what}: {err}"),
+    }
 }
 
 pub fn init_logging() {
@@ -71,10 +141,24 @@ impl Drop for RuntimeDir {
 pub struct ChildProcess {
     child: Child,
     lines: Arc<Mutex<Vec<String>>>,
+    /// Its stderr, if the command piped it; read until it closes.
+    stderr: Option<std::thread::JoinHandle<String>>,
 }
 
 impl ChildProcess {
-    pub fn spawn(mut command: Command) -> Self {
+    pub fn spawn(command: Command) -> Self {
+        Self::spawn_with(command, false)
+    }
+
+    /// [`Self::spawn`], with stderr kept for [`Self::stderr`] and also
+    /// passed on to the test's stderr as it comes.
+    #[allow(dead_code)] // tests/nested
+    pub fn spawn_echoing_stderr(mut command: Command) -> Self {
+        command.stderr(Stdio::piped());
+        Self::spawn_with(command, true)
+    }
+
+    fn spawn_with(mut command: Command, echo_stderr: bool) -> Self {
         command.stdout(Stdio::piped()).stdin(Stdio::null());
         let mut child = command.spawn().expect("spawning a child process");
         let stdout = child.stdout.take().unwrap();
@@ -85,7 +169,37 @@ impl ChildProcess {
                 sink.lock().unwrap().push(line);
             }
         });
-        Self { child, lines }
+        let stderr = child.stderr.take().map(|stderr| {
+            std::thread::spawn(move || {
+                let mut text = String::new();
+                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    if echo_stderr {
+                        // Straight to the fd, as an inherited stderr would.
+                        let _ = std::io::Write::write_all(
+                            &mut std::io::stderr(),
+                            format!("{line}\n").as_bytes(),
+                        );
+                    }
+                    text.push_str(&line);
+                    text.push('\n');
+                }
+                text
+            })
+        });
+        Self {
+            child,
+            lines,
+            stderr,
+        }
+    }
+
+    /// Everything the process wrote to stderr, if the command piped it.
+    /// Waits until the pipe closes: call it after [`Self::wait`].
+    pub fn stderr(&mut self) -> String {
+        self.stderr
+            .take()
+            .map(|reader| reader.join().unwrap_or_default())
+            .unwrap_or_default()
     }
 
     /// Every line printed so far.
@@ -139,6 +253,8 @@ impl Drop for ChildProcess {
 /// A headless compositor driven by the test thread, with stub clients as
 /// child processes and test window managers pumped after every turn.
 pub struct Compositor {
+    // Dropped first: the watchdog names the teardown.
+    _stopping: PhaseOnDrop,
     // Clients go first so that they are stopped before the compositor.
     clients: Vec<ChildProcess>,
     pub wms: Vec<Option<TestWm>>,
@@ -146,6 +262,8 @@ pub struct Compositor {
     pub event_loop: EventLoop<'static, Limen>,
     runtime_dir: RuntimeDir,
     name: String,
+    // Dropped last, after the compositor is gone.
+    watch: Watch,
 }
 
 impl Compositor {
@@ -162,11 +280,13 @@ impl Compositor {
 
     pub fn start_with(name: &str, configure: impl FnOnce(&mut Options)) -> Self {
         init_logging();
+        let watch = Watch::new("starting the compositor (and its GPU device)");
         let runtime_dir = RuntimeDir::new(name);
         let mut options = Options {
             socket: Some(format!("limen-{name}")),
             runtime_dir: Some(runtime_dir.path().to_path_buf()),
             software_gpu: software_gpu(),
+            gpu: (!software_gpu()).then(hardware_gpu),
             ..Options::default()
         };
         // Holds end with the window manager's update; generous timeouts keep
@@ -178,13 +298,16 @@ impl Compositor {
         configure(&mut options);
         let event_loop = EventLoop::try_new().expect("creating the event loop");
         let state = Limen::new(&event_loop, options).expect("starting limen");
+        watch.phase("running the test");
         Self {
+            _stopping: watch.phase_on_drop("stopping the compositor"),
             clients: Vec::new(),
             wms: Vec::new(),
             state,
             event_loop,
             runtime_dir,
             name: name.to_string(),
+            watch,
         }
     }
 
@@ -209,6 +332,15 @@ impl Compositor {
     #[allow(dead_code)] // tests/nested
     pub fn spawn_process(&mut self, command: Command) -> usize {
         self.clients.push(ChildProcess::spawn(command));
+        self.clients.len() - 1
+    }
+
+    /// [`Self::spawn_process`], keeping what the process writes to stderr
+    /// (and passing it on).
+    #[allow(dead_code)] // tests/nested
+    pub fn spawn_process_echoing_stderr(&mut self, command: Command) -> usize {
+        self.clients
+            .push(ChildProcess::spawn_echoing_stderr(command));
         self.clients.len() - 1
     }
 
@@ -247,6 +379,7 @@ impl Compositor {
 
     /// One turn of the event loop, then the window managers read and answer.
     pub fn dispatch(&mut self, timeout: Duration) {
+        self.watch.beat();
         self.event_loop
             .dispatch(Some(timeout), &mut self.state)
             .expect("dispatching the event loop");
@@ -360,9 +493,13 @@ impl Compositor {
 
     /// Reads the last frame back.
     pub fn frame(&self) -> RgbaImage {
-        self.state
+        self.watch.phase("reading the frame back from the GPU");
+        let frame = self
+            .state
             .read_last_frame()
-            .expect("reading the frame back")
+            .expect("reading the frame back");
+        self.watch.phase("running the test");
+        frame
     }
 
     /// Saves `image` as `target/scenarios/<test name>-<label>.png`.
@@ -380,8 +517,10 @@ impl Drop for Compositor {
     /// the destructors that run on a disconnect break the cycle), and with
     /// them the GPU textures they hold, which keep the whole wgpu device
     /// alive: on NVIDIA about 200 MB of video memory per test, until the
-    /// test process runs out.
+    /// test process runs out. (With the device shared on the GPU, the
+    /// textures would pile up in its memory instead.)
     fn drop(&mut self) {
+        self.watch.phase("stopping the clients");
         self.wms.clear();
         for client in &mut self.clients {
             client.terminate();

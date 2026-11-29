@@ -62,8 +62,9 @@ fn bad_arguments_are_rejected() {
 #[test]
 fn headless_binary_serves_clients() {
     let runtime_dir = RuntimeDir::new("cli-run");
-    let screenshot = artifacts_dir().join("cli-run-screenshot.png");
-    let _ = std::fs::remove_file(&screenshot);
+    // In the private runtime directory: two copies of this test (two runs
+    // of the same build) must not share the file.
+    let screenshot = runtime_dir.path().join("screenshot.png");
 
     let mut command = limen_command(&runtime_dir);
     command.args([
@@ -100,8 +101,16 @@ fn headless_binary_serves_clients() {
     );
 
     let image = RgbaImage::load_png(&screenshot).expect("loading the screenshot");
+    keep_for_inspection(&image, "cli-run-screenshot");
     assert_eq!((image.width, image.height), (640, 480));
     assert_pixel(&image, 320, 240, [0, 0, 255], 1);
+}
+
+/// Saves a copy of `image` as `target/scenarios/<name>.png` for people to
+/// look at; nothing reads it back, so runs that overwrite each other's copy
+/// do no harm.
+fn keep_for_inspection(image: &RgbaImage, name: &str) {
+    let _ = image.save_png(&artifacts_dir().join(format!("{name}.png")));
 }
 
 fn wait_for(process: &ChildProcess, line: &str) {
@@ -121,8 +130,7 @@ fn wait_for(process: &ChildProcess, line: &str) {
 #[test]
 fn debug_socket_reports_the_scene_and_takes_input() {
     let runtime_dir = RuntimeDir::new("cli-debug");
-    let screenshot = artifacts_dir().join("cli-debug-screenshot.png");
-    let _ = std::fs::remove_file(&screenshot);
+    let screenshot = runtime_dir.path().join("screenshot.png");
 
     let mut command = limen_command(&runtime_dir);
     command.args([
@@ -201,6 +209,7 @@ fn debug_socket_reports_the_scene_and_takes_input() {
     let (ok, _) = debug(&["screenshot", screenshot.to_str().unwrap()]);
     assert!(ok);
     let image = RgbaImage::load_png(&screenshot).expect("loading the screenshot");
+    keep_for_inspection(&image, "cli-debug-screenshot");
     assert_pixel(&image, 320, 240, [0, 255, 0], 1);
 
     // Input goes in as from a device.

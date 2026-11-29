@@ -14,10 +14,17 @@
 //! Where the Vulkan driver cannot export dmabufs (some lavapipe builds) the
 //! tests say so on stderr and pass. They never become DRM master and never
 //! commit anything.
+//!
+//! The second device that reads the dmabufs back is the test process's
+//! second shared device (`harness::second_gpu`); tests that draw without a
+//! compositor use the compositors' device (`harness::test_gpu`). No test
+//! here opens or destroys a device of its own on the GPU: that is what
+//! deadlocks the NVIDIA driver.
 
 use std::{
     os::fd::AsFd,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -26,7 +33,7 @@ use limen::{
     backend::drm::{
         alloc::{self, ScanoutImage},
         formats::{MOD_LINEAR, modifier_name, scanout_format},
-        gpu::{AdapterChoice, VulkanCtx, create_gpu},
+        gpu::VulkanCtx,
         kms::{self, Card},
         readback::{decode_rows, read_texture},
         sync::{SyncFdExporter, can_export_sync_fd, sync_file_status, wait_sync_file},
@@ -34,20 +41,16 @@ use limen::{
     render::{
         GpuDevice, OutputEncoding, RenderTarget, Transfer,
         capture::RgbaImage,
+        device::GPU_WAIT,
         frame::{FrameOutcome, OutputRenderState, render_frame},
     },
 };
 use smithay::reexports::{drm::control::Device as _, gbm};
 
-use crate::harness::{Compositor, software_gpu};
-
-fn adapter() -> AdapterChoice {
-    if software_gpu() {
-        AdapterChoice::Software
-    } else {
-        AdapterChoice::Hardware
-    }
-}
+use crate::{
+    harness::{Compositor, second_gpu, software_gpu, test_gpu},
+    support::watchdog::Watch,
+};
 
 /// The first render node, for GBM and PRIME.
 fn render_node() -> Option<PathBuf> {
@@ -108,8 +111,7 @@ fn draw_into(c: &mut Compositor, image: &ScanoutImage) {
     c.state
         .renderer
         .gpu
-        .device
-        .poll(wgpu::PollType::wait_indefinitely())
+        .wait_idle(GPU_WAIT)
         .expect("waiting for the GPU");
 }
 
@@ -222,7 +224,7 @@ fn scanout_image_matches_the_headless_frame() {
         return;
     };
     // An independent device that only reads the dmabuf.
-    let reader = create_gpu(adapter()).expect("a second Vulkan device");
+    let reader = second_gpu();
     let reader_ctx = VulkanCtx::new(&reader).ok();
     let node = render_node();
     eprintln!(
@@ -254,8 +256,8 @@ fn scanout_image_matches_the_headless_frame() {
         let label = format!("{fourcc}").to_lowercase();
 
         let gpu = &c.state.renderer.gpu;
-        let same = read_texture(&gpu.device, &gpu.queue, &image.texture, format.swap_rb)
-            .expect("reading the texture back");
+        let same =
+            read_texture(gpu, &image.texture, format.swap_rb).expect("reading the texture back");
         let (d, at) = max_difference(&headless, &same);
         eprintln!("  the same texture through wgpu: max difference {d} at {at:?}");
         assert!(
@@ -274,7 +276,7 @@ fn scanout_image_matches_the_headless_frame() {
                 wgpu::TextureUses::COPY_SRC,
             )
             .unwrap_or_else(|e| panic!("{fourcc}: importing the dmabuf: {e:#}"));
-            let read = read_texture(&reader.device, &reader.queue, &texture, format.swap_rb)
+            let read = read_texture(&reader, &texture, format.swap_rb)
                 .expect("reading the imported dmabuf");
             let (d, at) = max_difference(&headless, &read);
             c.save(&read, &format!("{label}-reimported"));
@@ -367,12 +369,12 @@ fn gbm_scanout_image_matches_the_headless_frame() {
     );
     draw_into(&mut c, &image);
     let gpu = &c.state.renderer.gpu;
-    let same = read_texture(&gpu.device, &gpu.queue, &image.texture, false).expect("reading back");
+    let same = read_texture(gpu, &image.texture, false).expect("reading back");
     let (d, at) = max_difference(&headless, &same);
     eprintln!("the imported texture through wgpu: max difference {d} at {at:?}");
     assert!(d <= 2, "the GBM image differs by {d} at {at:?}");
     // The dmabuf in a second Vulkan device.
-    let reader = create_gpu(adapter()).expect("a second Vulkan device");
+    let reader = second_gpu();
     let texture = alloc::import_dmabuf(
         &reader.device,
         &image.dmabuf,
@@ -381,7 +383,7 @@ fn gbm_scanout_image_matches_the_headless_frame() {
         wgpu::TextureUses::COPY_SRC,
     )
     .expect("importing the GBM dmabuf into a second device");
-    let read = read_texture(&reader.device, &reader.queue, &texture, false).expect("reading back");
+    let read = read_texture(&reader, &texture, false).expect("reading back");
     let (d, at) = max_difference(&headless, &read);
     eprintln!("re-imported into a second Vulkan device: max difference {d} at {at:?}");
     assert!(d <= 2, "the re-imported GBM image differs by {d} at {at:?}");
@@ -405,7 +407,8 @@ fn gbm_scanout_image_matches_the_headless_frame() {
 /// kernel, and signals; the semaphore serves frame after frame.
 #[test]
 fn sync_file_from_a_wgpu_submission_signals() {
-    let gpu = create_gpu(adapter()).expect("a Vulkan device");
+    let _watch = Watch::new("exporting sync files");
+    let gpu = test_gpu();
     let Some(ctx) = vulkan_ctx(&gpu, "the sync file test") else {
         return;
     };
@@ -452,10 +455,8 @@ fn sync_file_from_a_wgpu_submission_signals() {
                 ..Default::default()
             });
         }
-        exporter.stage(&gpu.queue);
-        gpu.queue.submit([encoder.finish()]);
-        let fd = exporter
-            .export(&gpu.queue)
+        let (_, fd) = exporter.submit(&gpu, [encoder.finish()]);
+        let fd = fd
             .expect("exporting the sync file")
             .expect("the submission took the semaphore");
         let status = sync_file_status(fd.as_fd()).expect("SYNC_IOC_FILE_INFO on the exported fd");
@@ -470,16 +471,123 @@ fn sync_file_from_a_wgpu_submission_signals() {
             status.name, status.fences, status.status, after.status
         );
     }
-    // A stage without a submit yields nothing and leaves the semaphore
-    // usable.
-    exporter.stage(&gpu.queue);
-    assert!(exporter.export(&gpu.queue).unwrap().is_none());
-    exporter.stage(&gpu.queue);
-    gpu.queue.submit(std::iter::empty::<wgpu::CommandBuffer>());
-    let fd = exporter.export(&gpu.queue).unwrap();
-    if let Some(fd) = fd {
+    // An empty submission signals too (or the driver says it already
+    // has), and the semaphore stays usable.
+    let (_, fd) = exporter.submit(&gpu, std::iter::empty::<wgpu::CommandBuffer>());
+    if let Some(fd) = fd.unwrap() {
         assert!(wait_sync_file(fd.as_fd(), Duration::from_secs(10)).unwrap());
     }
+}
+
+/// A sync file exported on a device other threads submit to at the same
+/// time covers its own submission: the semaphore is staged and submitted
+/// under the device's submission lock, so another thread's submission
+/// (here: empty ones, as fast as they come) cannot take it and signal it
+/// early. Each frame is real work (about 15 ms on an RTX 4060); when its
+/// sync file signals, the frame's own submission must be done. With the
+/// other threads submitting past the lock (`gpu.queue.submit`), this fails
+/// on the first frame or so.
+#[test]
+fn sync_file_covers_its_own_submission_on_a_shared_device() {
+    let _watch = Watch::new("exporting sync files while other threads submit");
+    let gpu = test_gpu();
+    let Some(ctx) = vulkan_ctx(&gpu, "the shared sync file test") else {
+        return;
+    };
+    if !can_export_sync_fd(&ctx) {
+        eprintln!("SKIPPED: {} cannot export sync files", gpu.info.name);
+        return;
+    }
+    // Stops the other threads however the test ends.
+    struct Stop(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopper = Stop(Arc::clone(&stop));
+    let others: Vec<_> = (0..3)
+        .map(|_| {
+            let gpu = Arc::clone(&gpu);
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let encoder = gpu
+                        .device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+                    gpu.submit([encoder.finish()]);
+                    std::thread::yield_now();
+                }
+            })
+        })
+        .collect();
+    let mut exporter = SyncFdExporter::new(&ctx).expect("an exportable semaphore");
+    // Less on lavapipe, where it is CPU time of a shared machine.
+    let (size, clears, frames) = if software_gpu() {
+        (1024, 8, 10)
+    } else {
+        (4096, 32, 40)
+    };
+    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("work"),
+        size: wgpu::Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut exported = 0;
+    for frame in 0..frames {
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        for i in 0..clears {
+            let _ = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            g: f64::from(i) / f64::from(clears),
+                            ..wgpu::Color::BLACK
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+        }
+        let (index, fd) = exporter.submit(&gpu, [encoder.finish()]);
+        if let Some(fd) = fd.expect("exporting the sync file") {
+            assert!(
+                wait_sync_file(fd.as_fd(), Duration::from_secs(10)).unwrap(),
+                "frame {frame}: the sync file did not signal within 10 s"
+            );
+            exported += 1;
+        }
+        // The frame is done (the sync file signalled, or the driver said it
+        // had already). A little slack: wgpu's own fence is signalled in
+        // the same batch, a moment apart.
+        gpu.wait_for(Some(index), Duration::from_millis(2))
+            .unwrap_or_else(|e| {
+                panic!("frame {frame}: its sync file signalled before the frame was done: {e:#}")
+            });
+    }
+    drop(stopper);
+    for other in others {
+        other.join().unwrap();
+    }
+    eprintln!("{exported} of {frames} frames had a sync file to wait for");
 }
 
 /// The exported dmabuf imports into the DRM driver (PRIME on the render
@@ -487,7 +595,8 @@ fn sync_file_from_a_wgpu_submission_signals() {
 /// (`ADDFB2` with its modifier) that is removed again. Never takes master.
 #[test]
 fn exported_image_becomes_a_framebuffer() {
-    let gpu = create_gpu(adapter()).expect("a Vulkan device");
+    let _watch = Watch::new("allocating a scan-out image");
+    let gpu = test_gpu();
     let Some(ctx) = vulkan_ctx(&gpu, "the framebuffer test") else {
         return;
     };
@@ -578,7 +687,7 @@ fn swapchain_frames_with_ownership_transfers() {
                 &[images[slot].raw],
                 alloc::Ownership::Acquire,
             );
-            gpu.queue.submit([acquire]);
+            gpu.submit([acquire]);
         }
         draw_into(&mut c, &images[slot]);
         let gpu = &c.state.renderer.gpu;
@@ -588,21 +697,26 @@ fn swapchain_frames_with_ownership_transfers() {
             &[images[slot].raw],
             alloc::Ownership::Release,
         );
-        if let Some(e) = &mut exporter {
-            e.stage(&gpu.queue);
+        match &mut exporter {
+            Some(e) => {
+                let (index, fd) = e.submit(gpu, [release]);
+                match fd.unwrap() {
+                    Some(fd) => {
+                        assert!(wait_sync_file(fd.as_fd(), Duration::from_secs(10)).unwrap())
+                    }
+                    // Signalled already.
+                    None => gpu.wait_for(Some(index), Duration::ZERO).unwrap(),
+                }
+            }
+            None => {
+                gpu.submit([release]);
+            }
         }
-        gpu.queue.submit([release]);
         released[slot] = true;
-        if let Some(e) = &mut exporter {
-            let fd = e.export(&gpu.queue).unwrap().expect("a sync file");
-            assert!(wait_sync_file(fd.as_fd(), Duration::from_secs(10)).unwrap());
-        }
     }
     let gpu = &c.state.renderer.gpu;
-    gpu.device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .unwrap();
-    let reader = create_gpu(adapter()).expect("a second Vulkan device");
+    gpu.wait_idle(GPU_WAIT).unwrap();
+    let reader = second_gpu();
     if !VulkanCtx::new(&reader).is_ok_and(|r| r.dmabuf_import) {
         eprintln!("SKIPPED the read back: the second device cannot import dmabufs");
         return;
@@ -616,7 +730,7 @@ fn swapchain_frames_with_ownership_transfers() {
             wgpu::TextureUses::COPY_SRC,
         )
         .unwrap();
-        let read = read_texture(&reader.device, &reader.queue, &texture, false).unwrap();
+        let read = read_texture(&reader, &texture, false).unwrap();
         let (d, at) = max_difference(&headless, &read);
         eprintln!("image {i}: max difference {d} at {at:?}");
         assert!(d <= 2, "image {i} differs by {d} at {at:?}");

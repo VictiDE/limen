@@ -52,13 +52,21 @@ fn the_lock_gets_nothing_of_the_session_and_gives_nothing() {
     app.roundtrip(&mut c).unwrap();
     let source = dm.create_data_source(&app.qh, ());
     source.offer(TEXT.into());
-    app.state.offered.insert(source.id(), b"session secret".to_vec());
+    app.state
+        .offered
+        .insert(source.id(), b"session secret".to_vec());
     device.set_selection(Some(&source), app.state.input_serial);
     let inhibitors: ZwpKeyboardShortcutsInhibitManagerV1 = app.bind(1);
     let _inhibitor = inhibitors.inhibit_shortcuts(&window.surface, &seat, &app.qh, ());
     let constraints: ZwpPointerConstraintsV1 = app.bind(1);
-    let _lock_pointer =
-        constraints.lock_pointer(&window.surface, &pointer, None, Lifetime::Persistent, &app.qh, ());
+    let _lock_pointer = constraints.lock_pointer(
+        &window.surface,
+        &pointer,
+        None,
+        Lifetime::Persistent,
+        &app.qh,
+        (),
+    );
     let cursor = app.surface();
     let magenta = app.solid(16, 16, 0xff00ff);
     cursor.attach(Some(&magenta), 0, 0);
@@ -68,7 +76,13 @@ fn the_lock_gets_nothing_of_the_session_and_gives_nothing() {
     assert!(app.state.has("inhibitor-active"), "{:?}", app.state.log);
     assert!(app.state.has("locked"), "{:?}", app.state.log);
     c.settle();
-    assert_pixel(&c.frame(), at.0 as u32 + 2, at.1 as u32 + 2, rgb(0xff00ff), 1);
+    assert_pixel(
+        &c.frame(),
+        at.0 as u32 + 2,
+        at.1 as u32 + 2,
+        rgb(0xff00ff),
+        1,
+    );
 
     // A clipboard manager watches.
     let mut manager = TestClient::connect(&mut c);
@@ -93,7 +107,11 @@ fn the_lock_gets_nothing_of_the_session_and_gives_nothing() {
     });
     let configure = lock.state.values["lock-configure"].clone();
     let mut parts = configure.split(' ').map(|v| v.parse::<i32>().unwrap());
-    let (serial, w, h) = (parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap());
+    let (serial, w, h) = (
+        parts.next().unwrap(),
+        parts.next().unwrap(),
+        parts.next().unwrap(),
+    );
     role.ack_configure(serial as u32);
     let blue = lock.solid(w, h, 0x0000ff);
     lock_surface.attach(Some(&blue), 0, 0);
@@ -107,9 +125,18 @@ fn the_lock_gets_nothing_of_the_session_and_gives_nothing() {
     assert!(app.state.has("inhibitor-inactive"), "{:?}", app.state.log);
     assert!(app.state.has("unlocked"), "{:?}", app.state.log);
     // The lock has the keyboard but no clipboard.
-    assert!(lock.state.log.iter().any(|l| l.starts_with("keyboard-enter")));
     assert!(
-        !lock.state.log.iter().any(|l| l.starts_with("selection text")),
+        lock.state
+            .log
+            .iter()
+            .any(|l| l.starts_with("keyboard-enter"))
+    );
+    assert!(
+        !lock
+            .state
+            .log
+            .iter()
+            .any(|l| l.starts_with("selection text")),
         "the lock was offered the session's clipboard: {:?}",
         lock.state.log
     );
@@ -117,7 +144,11 @@ fn the_lock_gets_nothing_of_the_session_and_gives_nothing() {
     let frame = c.frame();
     c.save(&frame, "locked");
     let p = frame.pixel(at.0 as u32 + 2, at.1 as u32 + 2);
-    assert_ne!(&p[..3], &rgb(0xff00ff), "a session cursor surface over the lock");
+    assert_ne!(
+        &p[..3],
+        &rgb(0xff00ff),
+        "a session cursor surface over the lock"
+    );
 
     // A virtual keyboard does not type into the lock.
     let (fd, size) = lock.state.keymap.take().expect("a keymap");
@@ -137,13 +168,19 @@ fn the_lock_gets_nothing_of_the_session_and_gives_nothing() {
     // A selection the lock sets does not stay.
     let lock_source = lock_dm.create_data_source(&lock.qh, ());
     lock_source.offer(TEXT.into());
-    lock.state.offered.insert(lock_source.id(), b"password".to_vec());
+    lock.state
+        .offered
+        .insert(lock_source.id(), b"password".to_vec());
     lock_device.set_selection(Some(&lock_source), lock.state.input_serial);
     lock.roundtrip(&mut c).unwrap();
     c.run_for(std::time::Duration::from_millis(50));
     manager.roundtrip(&mut c).unwrap();
     assert_eq!(
-        manager.state.with_prefix("control-selection").last().map(String::as_str),
+        manager
+            .state
+            .with_prefix("control-selection")
+            .last()
+            .map(String::as_str),
         Some("control-selection none"),
         "{:?}",
         manager.state.log
@@ -155,7 +192,10 @@ fn the_lock_gets_nothing_of_the_session_and_gives_nothing() {
     c.settle();
     app.roundtrip(&mut c).unwrap();
     let inhibitor_events = app.state.with_prefix("inhibitor");
-    assert_eq!(inhibitor_events.last().map(String::as_str), Some("inhibitor-active"));
+    assert_eq!(
+        inhibitor_events.last().map(String::as_str),
+        Some("inhibitor-active")
+    );
 }
 
 impl Dispatch<ExtSessionLockV1, ()> for ClientState {
@@ -190,9 +230,10 @@ impl Dispatch<ExtSessionLockSurfaceV1, ()> for ClientState {
             height,
         } = event
         {
-            state
-                .values
-                .insert("lock-configure".into(), format!("{serial} {width} {height}"));
+            state.values.insert(
+                "lock-configure".into(),
+                format!("{serial} {width} {height}"),
+            );
         }
     }
 }

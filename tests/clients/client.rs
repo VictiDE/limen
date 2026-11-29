@@ -214,12 +214,7 @@ impl TestClient {
 
     /// A wl_shm buffer of `width` x `height` pixels; `pixel(x, y)` gives
     /// B, G, R, A (premultiplied). `Argb8888`.
-    pub fn buffer(
-        &self,
-        width: i32,
-        height: i32,
-        pixel: impl Fn(i32, i32) -> [u8; 4],
-    ) -> WlBuffer {
+    pub fn buffer(&self, width: i32, height: i32, pixel: impl Fn(i32, i32) -> [u8; 4]) -> WlBuffer {
         let shm: WlShm = self.bind(1);
         let mut bytes = Vec::with_capacity((width * height * 4) as usize);
         for y in 0..height {
@@ -538,15 +533,18 @@ impl Dispatch<XdgPopup, ()> for ClientState {
                 width,
                 height,
             } => {
-                state.configure.insert(popup.id(), vec![x, y, width, height]);
                 state
-                    .log
-                    .push(format!("popup-configure {} {x} {y} {width} {height}", pid(popup)));
+                    .configure
+                    .insert(popup.id(), vec![x, y, width, height]);
+                state.log.push(format!(
+                    "popup-configure {} {x} {y} {width} {height}",
+                    pid(popup)
+                ));
             }
             xdg_popup::Event::PopupDone => state.log.push(format!("popup-done {}", pid(popup))),
-            xdg_popup::Event::Repositioned { token } => {
-                state.log.push(format!("popup-repositioned {} {token}", pid(popup)))
-            }
+            xdg_popup::Event::Repositioned { token } => state
+                .log
+                .push(format!("popup-repositioned {} {token}", pid(popup))),
             _ => {}
         }
     }

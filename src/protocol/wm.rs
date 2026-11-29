@@ -662,6 +662,7 @@ impl Limen {
             }
             let data = ClientState {
                 privileged: true,
+                gone: Some(Arc::clone(&self.clients.selection.client_gone)),
                 ..ClientState::default()
             };
             match self.display_handle.insert_client(stream, Arc::new(data)) {
@@ -1462,7 +1463,13 @@ impl Limen {
         let [output_make, output_model, output_serial] = self.backend.output_identity();
         let seat_global = self.seat.global().as_ref().and_then(global_name);
         let windows = self.announceable_windows();
-        type Announced = (NodeId, Option<WindowReport>, String, Option<CurrentNode>, Option<String>);
+        type Announced = (
+            NodeId,
+            Option<WindowReport>,
+            String,
+            Option<CurrentNode>,
+            Option<String>,
+        );
         let window_reports: Vec<Announced> = windows
             .iter()
             .map(|id| {

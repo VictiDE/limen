@@ -548,11 +548,17 @@ fn another_process_waits_on_the_window_manager_socket() {
         .env_remove("WAYLAND_SOCKET");
     c.spawn_process(command);
     c.run_for(Duration::from_millis(300));
-    assert_eq!(c.state.scene.toplevels().count(), 0, "a program of another process was served");
+    assert_eq!(
+        c.state.scene.toplevels().count(),
+        0,
+        "a program of another process was served"
+    );
     assert!(c.state.wm.is_bound());
     // The window manager goes: the waiting program is served.
     c.disconnect_wm(wm);
-    c.run_until("the waiting program's window", |c| c.state.scene.toplevels().count() == 1);
+    c.run_until("the waiting program's window", |c| {
+        c.state.scene.toplevels().count() == 1
+    });
 }
 
 /// (h) Opacity, scale and a rounded clip, at sampled pixels.
@@ -966,7 +972,11 @@ fn a_held_buffer_waits_for_its_update_also_after_a_busy_one() {
     });
     c.run_for(Duration::from_millis(200));
     assert!(committed_at.elapsed() > Duration::from_millis(400));
-    assert_eq!(committed(&c), (300, 200).into(), "released before its update was finished");
+    assert_eq!(
+        committed(&c),
+        (300, 200).into(),
+        "released before its update was finished"
+    );
     c.wm(wm).finish_update();
     c.wm(wm).state.auto_finish = true;
     c.run_until("the new size", |c| committed(c) == (600, 200).into());

@@ -57,6 +57,7 @@ impl SecurityContextHandler for Limen {
             .insert_source(source, move |stream, _, state| {
                 let data = ClientState {
                     security_context: Some(context.clone()),
+                    gone: Some(Arc::clone(&state.clients.selection.client_gone)),
                     ..ClientState::default()
                 };
                 if let Err(err) = state.display_handle.insert_client(stream, Arc::new(data)) {

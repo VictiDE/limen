@@ -38,15 +38,25 @@ fn settings_apply_at_start_and_live() {
         o.fallback_placement = true;
         o.clients.config.dir = Some(dir.clone());
     });
-    assert_eq!(c.state.backend.output().current_scale().fractional_scale(), 1.5);
+    assert_eq!(
+        c.state.backend.output().current_scale().fractional_scale(),
+        1.5
+    );
     assert_eq!(c.state.scene.output_area.size.w, 853);
     assert_eq!(c.state.clients.cursor.size(), 32);
     assert_eq!(c.state.renderer.max_blur_sigma, Some(4.0));
-    assert_eq!(limen::motion::Motion::default(), limen::motion::Motion::Instant);
+    assert_eq!(
+        limen::motion::Motion::default(),
+        limen::motion::Motion::Instant
+    );
     let mut client = TestClient::connect(&mut c);
     let (_seat, _pointer, _keyboard) = client.seat();
     client.roundtrip(&mut c).unwrap();
-    assert!(client.state.has("repeat-info 30 250"), "{:?}", client.state.log);
+    assert!(
+        client.state.has("repeat-info 30 250"),
+        "{:?}",
+        client.state.log
+    );
     let keyboard = c.state.seat.get_keyboard().unwrap();
     let layout = keyboard.with_xkb_state(&mut c.state, |ctx| {
         let xkb = ctx.xkb().lock().unwrap();
@@ -79,7 +89,10 @@ fn settings_apply_at_start_and_live() {
     // An invalid file keeps the last good settings.
     write(&dir, "[[output]]\nname = \"HEADLESS-1\"\nscale = 9\n");
     c.run_for(Duration::from_millis(400));
-    assert_eq!(c.state.backend.output().current_scale().fractional_scale(), 2.0);
+    assert_eq!(
+        c.state.backend.output().current_scale().fractional_scale(),
+        2.0
+    );
     drop(c);
     let _ = std::fs::remove_dir_all(&dir);
 }

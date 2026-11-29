@@ -12,15 +12,21 @@
 //! are needed.
 //!
 //! The device is opened by `limen::render::GpuDevice`, which enables
-//! `VK_EXT_queue_family_foreign`.
+//! `VK_EXT_queue_family_foreign`. The stub client opens its own; the dmabuf
+//! tests hand in the second device of the test process
+//! ([`GpuAllocator::with_gpu`]), which other test threads may use too:
+//! the raw Vulkan calls here only touch objects this module made, and
+//! submissions go through `GpuDevice::submit`.
 
 use std::{
     os::fd::{FromRawFd, OwnedFd},
     os::unix::fs::FileExt,
+    sync::Arc,
+    time::Duration,
 };
 
 use ash::vk;
-use limen::render::{GpuDevice, dmabuf::format_mapping};
+use limen::render::{GpuDevice, device::GPU_WAIT, dmabuf::format_mapping};
 use smithay::backend::allocator::Fourcc;
 use wgpu::hal::{api::Vulkan, vulkan as hal_vk};
 
@@ -49,7 +55,7 @@ pub struct GpuBuffer {
 
 /// A Vulkan device that makes and fills dmabufs.
 pub struct GpuAllocator {
-    pub gpu: GpuDevice,
+    pub gpu: Arc<GpuDevice>,
     device: ash::Device,
     instance: ash::Instance,
     physical: vk::PhysicalDevice,
@@ -88,12 +94,21 @@ pub fn read_format_table(fd: &OwnedFd, size: u32) -> Result<Vec<(u32, u64)>, Str
 }
 
 impl GpuAllocator {
-    /// Opens the high-performance GPU. Fails on a device that cannot export
+    /// Opens the high-performance GPU, waiting up to `patience` for video
+    /// memory other processes hold. Fails on a device that cannot export
     /// dmabufs.
-    pub fn new() -> Result<Self, String> {
-        let gpu = GpuDevice::new_headless(false).map_err(|e| format!("{e:#}"))?;
+    pub fn new(patience: Duration) -> Result<Self, String> {
+        let gpu =
+            crate::vram::retry_while_out_of_memory("the client's GPU device", patience, || {
+                GpuDevice::new_headless_bounded(false)
+            })?;
+        Self::with_gpu(Arc::new(gpu))
+    }
+
+    /// Makes dmabufs on `gpu`. Fails on a device that cannot export them.
+    pub fn with_gpu(gpu: Arc<GpuDevice>) -> Result<Self, String> {
         // SAFETY: only function tables and handles are taken; they are used
-        // while `gpu` lives, from one thread.
+        // while `gpu` lives, and only on objects this allocator makes.
         let (device, instance, physical, queue_family) = unsafe {
             let hal = gpu.hal_device();
             for needed in [
@@ -405,12 +420,11 @@ impl GpuAllocator {
                 pixels.len()
             ));
         }
-        let queue = &self.gpu.queue;
         if buffer.written {
             // Take it back from the compositor's side.
-            queue.submit([self.barrier(buffer.image, true)]);
+            self.gpu.submit([self.barrier(buffer.image, true)]);
         }
-        queue.write_texture(
+        self.gpu.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &buffer.texture,
                 mip_level: 0,
@@ -426,12 +440,11 @@ impl GpuAllocator {
             buffer.texture.size(),
         );
         // The copy is flushed before the release barrier, in this submit.
-        queue.submit([self.barrier(buffer.image, false)]);
+        let release = self.gpu.submit([self.barrier(buffer.image, false)]);
         buffer.written = true;
         self.gpu
-            .device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|e| format!("waiting for the GPU: {e}"))?;
+            .wait_for(Some(release), GPU_WAIT)
+            .map_err(|e| format!("{e:#}"))?;
         Ok(())
     }
 
