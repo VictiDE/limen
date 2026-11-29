@@ -9,7 +9,7 @@ limen hands frames of an output or of one window to clients, through the standar
 | `ext-image-capture-source-v1` | 1 | sources: an output (`ext_output_image_capture_source_manager_v1`, from a `wl_output`) or a window (`ext_foreign_toplevel_image_capture_source_manager_v1`, from a toplevel handle) |
 | `ext-foreign-toplevel-list-v1` | 1 | the list of windows (title, app id, identifier), for choosing one |
 | `ext-image-copy-capture-v1` | 1 | sessions and frames into shm or dmabuf buffers, damage, presentation time, cursors painted in or as cursor sessions |
-| `wlr-screencopy-unstable-v1` | 3 | the older protocol that many tools still speak (wf-recorder; grim before 1.5): output and region frames on the same core |
+| `wlr-screencopy-unstable-v1` | 3 | the older protocol that many tools still speak (wf-recorder 0.6 speaks only it; grim before 1.5): output and region frames on the same core |
 
 All of them are offered to every client, as wlroots compositors do. Sandboxed clients should not get them; that needs `wp-security-context-v1`, which limen does not have yet.
 
@@ -104,6 +104,7 @@ Being captured is visible inside limen: `Limen::capture_counts()` counts live se
 - the locked policy holds window frames and lets output frames through;
 - the toplevel list follows the scene;
 - grim (if installed): its picture of the output is the screenshot, and of a window (`-T` with the toplevel's identifier) the window alone;
+- wf-recorder (if installed; wlr-screencopy with `copy_with_damage` and the cursor painted in) records raw `bgr0` frames: the first is the screen when it started, a later one the screen after a change, the arrow where the pointer is;
 - on a GPU (`LIMEN_TEST_GPU=hardware`; skipped with a reason on lavapipe): the output captured into dmabufs of every offered format the test allocator can make, read back by importing them into a second Vulkan device, equal to the screenshot (byte for byte with an sRGB view; on the RTX 4060 all of them, 10-bit ones included); a buffer used for ten frames is imported once; a window into a dmabuf equals the window into shm; wlr-screencopy into a dmabuf.
 
 `LIMEN_CAPTURE_PICTURES=DIR` copies the glass pictures there.
