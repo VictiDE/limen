@@ -609,3 +609,49 @@ fn idle_notification_and_inhibitors() {
         s.idle.iter().filter(|l| *l == "idled").count() == 2
     });
 }
+
+/// Keys typed after the lock began but before its surface has a buffer
+/// (the lock program is still drawing its first frame) reach the lock
+/// surface once it has one, in order; a key held since before the lock is
+/// not among them, nor its release.
+#[test]
+fn keys_typed_before_the_lock_surface_shows_reach_it() {
+    let (mut c, _client) = session("lock-early-keys");
+    // Held since before the lock.
+    c.state.key(KEY_LEFTMETA, true);
+    let mut lock = LockClient::connect(&mut c);
+    lock.lock();
+    lock.roundtrip(&mut c).unwrap();
+    lock.make_surfaces();
+    lock.roundtrip(&mut c).unwrap();
+    lock.run_until(&mut c, "the lock surface's configure", |s, _| {
+        s.surfaces.iter().all(|s| s.configure.is_some())
+    });
+    // Typed before the lock surface has a buffer.
+    c.state.key(KEY_LEFTMETA, false);
+    c.state.tap(KEY_A);
+    c.state.tap(KEY_B);
+    lock.roundtrip(&mut c).unwrap();
+    assert!(lock.state.keyboard.is_empty(), "{:?}", lock.state.keyboard);
+    lock.draw(LOCK_BLUE);
+    lock.run_until(&mut c, "the keys at the lock", |s, _| {
+        s.keyboard.iter().any(|l| l == &format!("key {KEY_B} released"))
+    });
+    let keys: Vec<&String> = lock
+        .state
+        .keyboard
+        .iter()
+        .filter(|l| l.starts_with("key "))
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            &format!("key {KEY_A} pressed"),
+            &format!("key {KEY_A} released"),
+            &format!("key {KEY_B} pressed"),
+            &format!("key {KEY_B} released"),
+        ],
+        "{:?}",
+        lock.state.keyboard
+    );
+}

@@ -60,6 +60,10 @@ enum KeyAction {
 impl Limen {
     /// One key event (Linux evdev code).
     pub(crate) fn handle_key(&mut self, code: u32, pressed: bool) {
+        // Typed at a lock that cannot take keys yet: kept for it.
+        if self.lock_holds_key(code, pressed) {
+            return;
+        }
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
         };
