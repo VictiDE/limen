@@ -634,3 +634,24 @@ fn a_touch_held_across_the_lock_goes_no_further() {
     type_at_the_lock(&mut c, &mut locker, &mut [(&mut app, mark)], &[KEY_Z]);
     locker.unlock(&mut c);
 }
+
+/// A sandboxed client's shortcut inhibitor is never activated: the
+/// window manager's bindings cannot be taken away from inside a sandbox.
+#[test]
+fn a_sandboxed_client_cannot_inhibit_shortcuts() {
+    use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1;
+    let mut c = start("attack-inhibit");
+    let mut shell = TestClient::connect(&mut c);
+    let (mut app, _context) = crate::shell::sandboxed_client(&mut c, &mut shell);
+    let (seat, _pointer, _keyboard) = app.seat();
+    let window = app.window(&mut c, "sandboxed", 0x00ff00);
+    app.pump_until(&mut c, "the keyboard", |s, _| {
+        s.has(&format!("keyboard-enter {}", pid(&window.surface)))
+    });
+    let manager: ZwpKeyboardShortcutsInhibitManagerV1 = app.bind(1);
+    let _inhibitor = manager.inhibit_shortcuts(&window.surface, &seat, &app.qh, ());
+    app.roundtrip(&mut c).unwrap();
+    c.run_for(std::time::Duration::from_millis(50));
+    app.roundtrip(&mut c).unwrap();
+    assert!(!app.state.has("inhibitor-active"), "{:?}", app.state.log);
+}
