@@ -75,3 +75,32 @@ fn kiosk_windows_fill_every_output() {
     assert_pixel(&c.output_frame("HEADLESS-2"), 400, 300, [0, 0, 255], 1);
     assert_eq!(c.state.scene.views().count(), 1, "the old view went");
 }
+
+/// Kiosk mode under a session launcher (`--launcher-fd`): still no
+/// window-manager socket, the program's window full-screen; a window
+/// manager the launcher hands in later takes the window over (its views go).
+#[test]
+fn kiosk_mode_works_with_a_launcher_channel() {
+    let mut c = Compositor::start_launched("kiosk-launched", |o| {
+        o.kiosk = true;
+        o.outputs = limen::output::spec::parse_list("640x360,800x600+640+0").unwrap();
+    });
+    assert!(c.state.wm_socket_name.is_empty());
+    let leftovers: Vec<String> = std::fs::read_dir(c.runtime_dir())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with("-wm"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "a window-manager socket: {leftovers:?}"
+    );
+    c.spawn_client(&["--window", "only=00ff00"]);
+    c.wait_for_windows(&["only"]);
+    c.settle();
+    assert_pixel(&c.output_frame("HEADLESS-1"), 320, 180, [0, 255, 0], 1);
+    assert_pixel(&c.output_frame("HEADLESS-2"), 400, 300, [0, 255, 0], 1);
+    assert_eq!(c.state.scene.views().count(), 1);
+    c.connect_wm();
+    assert_eq!(c.state.scene.views().count(), 0, "kiosk views left");
+}
