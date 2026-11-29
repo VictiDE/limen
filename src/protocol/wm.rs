@@ -353,6 +353,11 @@ impl WmState {
         self.session.is_some()
     }
 
+    /// Whether the window manager is inside an update.
+    pub fn in_update(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.update.is_some())
+    }
+
     /// Whether `session` is the bound window manager's.
     pub(crate) fn current(&self, session: u64) -> Option<&WmSession> {
         self.session.as_ref().filter(|s| s.id == session)

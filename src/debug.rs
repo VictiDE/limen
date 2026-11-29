@@ -1,0 +1,405 @@
+//! The debug socket: a private control channel for scenario tests and for
+//! people looking at a running compositor.
+//!
+//! `limen --debug-socket NAME` listens on a Unix socket (a name inside
+//! `$XDG_RUNTIME_DIR`, or an absolute path). It is off unless asked for: who
+//! can connect can read the screen and type into every window, so it belongs
+//! in a private runtime directory, the way tests use it.
+//!
+//! The protocol is one request per line and one reply per request, a single
+//! line of JSON: `{"ok":true,...}` or `{"ok":false,"error":"..."}`.
+//!
+//! | Request | Reply / effect |
+//! |---|---|
+//! | `state` | the scene: output, usable area, windows, shell surfaces, layers, focus, window manager, motion (see [`state`]) |
+//! | `screenshot PATH` | writes the last rendered frame as PNG |
+//! | `dump DIR` | writes `DIR/state.json` and `DIR/frame.png` (the directory is created) |
+//! | `key CODE press\|release` | a key event by Linux code, as from a keyboard |
+//! | `pointer X Y` | moves the pointer to a global position |
+//! | `button CODE press\|release` | a pointer button by Linux code (`BTN_LEFT` = 272) |
+//!
+//! Input goes through the same path as a real device's: bindings, the
+//! input hold, focus. `limen debug NAME REQUEST...` sends one request from
+//! the command line and prints the reply.
+//!
+//! Geometry is in global logical pixels and is what the last state of the
+//! scene draws: `rect` is where a node's box is now (moving or not),
+//! `target` where its position is going. `settled` is true when nothing
+//! moves, every change has been rendered, the window manager is idle and
+//! nothing is held back for it: a scenario waits for it before comparing
+//! pictures.
+
+use std::{
+    io::{self, BufRead, BufReader, Write},
+    os::unix::net::{UnixListener, UnixStream},
+    path::{Path, PathBuf},
+};
+
+use anyhow::Context;
+use calloop::{Interest, LoopHandle, Mode as PollMode, PostAction, generic::Generic};
+use serde_json::{Value, json};
+use smithay::{
+    reexports::wayland_server::protocol::wl_surface::WlSurface,
+    utils::{Logical, Rectangle},
+    wayland::shell::wlr_layer::{ExclusiveZone, KeyboardInteractivity, Layer},
+};
+
+use crate::{
+    Limen,
+    input::{FocusTarget, InputEvent},
+    scene::{NodeId, Placement, tree::surface_size},
+};
+
+/// The listening debug socket. Removing it from disk when dropped.
+#[derive(Debug)]
+pub struct DebugSocket {
+    path: PathBuf,
+}
+
+impl Drop for DebugSocket {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Where a socket option points: an absolute path, or a name in
+/// `$XDG_RUNTIME_DIR`.
+pub fn socket_path(name: &str) -> anyhow::Result<PathBuf> {
+    if name.contains('/') {
+        let path = PathBuf::from(name);
+        anyhow::ensure!(path.is_absolute(), "socket path {name:?} is not absolute");
+        return Ok(path);
+    }
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|d| !d.is_empty())
+        .context("XDG_RUNTIME_DIR is not set")?;
+    Ok(PathBuf::from(dir).join(name))
+}
+
+/// Starts listening on the debug socket and serves it from the event loop.
+pub fn listen(handle: &LoopHandle<'static, Limen>, name: &str) -> anyhow::Result<DebugSocket> {
+    let path = socket_path(name)?;
+    // A socket left over by a compositor that died is in the way; one that
+    // answers belongs to a live one.
+    if path.exists() {
+        anyhow::ensure!(
+            UnixStream::connect(&path).is_err(),
+            "the debug socket {} is in use",
+            path.display()
+        );
+        std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+    }
+    let listener =
+        UnixListener::bind(&path).with_context(|| format!("binding {}", path.display()))?;
+    listener.set_nonblocking(true)?;
+    let socket = DebugSocket { path };
+    handle
+        .insert_source(
+            Generic::new(listener, Interest::READ, PollMode::Level),
+            |_, listener, state| {
+                loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => state.debug_client(stream),
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(e) => {
+                            tracing::warn!("debug socket: {e}");
+                            break;
+                        }
+                    }
+                }
+                Ok(PostAction::Continue)
+            },
+        )
+        .map_err(|e| anyhow::anyhow!("inserting the debug socket: {e}"))?;
+    Ok(socket)
+}
+
+/// One connection: reads lines as they come, answers each.
+struct Connection {
+    reader: BufReader<UnixStream>,
+    line: String,
+}
+
+impl Limen {
+    fn debug_client(&mut self, stream: UnixStream) {
+        if let Err(e) = stream.set_nonblocking(true) {
+            tracing::warn!("debug socket: {e}");
+            return;
+        }
+        let Ok(clone) = stream.try_clone() else {
+            return;
+        };
+        let mut connection = Connection {
+            reader: BufReader::new(clone),
+            line: String::new(),
+        };
+        let source = Generic::new(stream, Interest::READ, PollMode::Level);
+        let inserted = self
+            .loop_handle
+            .insert_source(source, move |_, stream, state| {
+                loop {
+                    match connection.reader.read_line(&mut connection.line) {
+                        Ok(0) => return Ok(PostAction::Remove),
+                        Ok(_) if connection.line.ends_with('\n') => {
+                            let request = std::mem::take(&mut connection.line);
+                            let reply = state.debug_request(request.trim());
+                            // Replies are small; write them in one go.
+                            let mut stream: &UnixStream = stream;
+                            let _ = stream.set_nonblocking(false);
+                            let written = writeln!(stream, "{reply}");
+                            let _ = stream.set_nonblocking(true);
+                            if written.is_err() {
+                                return Ok(PostAction::Remove);
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            return Ok(PostAction::Continue);
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(_) => return Ok(PostAction::Remove),
+                    }
+                }
+            });
+        if let Err(e) = inserted {
+            tracing::warn!("debug socket: cannot serve a connection: {e}");
+        }
+    }
+
+    /// Answers one request line.
+    pub fn debug_request(&mut self, line: &str) -> Value {
+        match self.debug_run(line) {
+            Ok(Value::Object(mut map)) => {
+                map.insert("ok".into(), Value::Bool(true));
+                Value::Object(map)
+            }
+            Ok(other) => json!({ "ok": true, "value": other }),
+            Err(e) => json!({ "ok": false, "error": format!("{e:#}") }),
+        }
+    }
+
+    fn debug_run(&mut self, line: &str) -> anyhow::Result<Value> {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let pressed = |word: &str| match word {
+            "press" | "down" => Ok(true),
+            "release" | "up" => Ok(false),
+            other => Err(anyhow::anyhow!("{other:?} is neither press nor release")),
+        };
+        let number = |word: &str| -> anyhow::Result<f64> {
+            word.parse()
+                .with_context(|| format!("{word:?} is not a number"))
+        };
+        match words.as_slice() {
+            ["state"] => Ok(self.debug_state()),
+            ["screenshot", path] => {
+                self.read_last_frame()?.save_png(Path::new(path))?;
+                Ok(json!({ "path": path }))
+            }
+            ["dump", dir] => {
+                let dir = Path::new(dir);
+                std::fs::create_dir_all(dir)
+                    .with_context(|| format!("creating {}", dir.display()))?;
+                let state = self.debug_state();
+                std::fs::write(
+                    dir.join("state.json"),
+                    serde_json::to_string_pretty(&state)?,
+                )?;
+                self.read_last_frame()?.save_png(&dir.join("frame.png"))?;
+                Ok(json!({ "dir": dir }))
+            }
+            ["key", code, state] => {
+                let code = code.parse().context("the key code is not a number")?;
+                self.inject(InputEvent::Key {
+                    code,
+                    pressed: pressed(state)?,
+                });
+                Ok(json!({}))
+            }
+            ["pointer", x, y] => {
+                self.inject(InputEvent::PointerMotion {
+                    x: number(x)?,
+                    y: number(y)?,
+                });
+                Ok(json!({}))
+            }
+            ["button", code, state] => {
+                let button = code.parse().context("the button code is not a number")?;
+                self.inject(InputEvent::PointerButton {
+                    button,
+                    pressed: pressed(state)?,
+                });
+                Ok(json!({}))
+            }
+            [] => anyhow::bail!("empty request"),
+            _ => anyhow::bail!(
+                "unknown request {line:?} (state, screenshot PATH, dump DIR, \
+                 key CODE press|release, pointer X Y, button CODE press|release)"
+            ),
+        }
+    }
+
+    /// Whether everything has come to rest: see the module documentation.
+    pub fn is_settled(&self) -> bool {
+        self.frame_is_current()
+            && !self.wm.in_update()
+            && self.wm.held() == 0
+            && self.input.hold.is_none()
+            && self.input.queue.is_empty()
+    }
+
+    /// The scene as JSON.
+    pub fn debug_state(&self) -> Value {
+        let output = self.backend.output();
+        let focus_surface = self.input.keyboard_focus.as_ref();
+        let has_focus = |surface: &WlSurface| focus_surface == Some(surface);
+        let stacking = self.scene.stacking();
+        let stack_index = |id: NodeId| stacking.iter().position(|n| *n == id);
+
+        let windows: Vec<Value> = self
+            .scene
+            .toplevels()
+            .map(|node| {
+                let content = node.committed_size();
+                let (position, size) = node.props.current_box(content);
+                json!({
+                    "id": node.id.0,
+                    "identifier": node.identifier,
+                    "app_id": node.app_id(),
+                    "title": node.title(),
+                    "visible": node.is_visible(),
+                    "hidden": node.props.hidden,
+                    "mapped": node.mapped,
+                    "placement": match node.placement {
+                        Placement::None => "none",
+                        Placement::Fallback => "fallback",
+                        Placement::Wm => "wm",
+                    },
+                    "rect": box_json(position, size, node.props.scale.value()[0]),
+                    "target": node.props.position.target(),
+                    "content": [content.w, content.h],
+                    "proposed": node.proposed_size.map(|s| [s.w, s.h]),
+                    "opacity": node.props.opacity.value()[0],
+                    "moving": node.props.is_moving(),
+                    "stack": stack_index(node.id),
+                    "focused": has_focus(node.wl_surface()),
+                    "decorations": node.decorations.iter().map(|d| json!({
+                        "offset": [d.offset.x, d.offset.y],
+                        "above": d.above,
+                        "size": size_json(surface_size(&d.surface)),
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+
+        let shells: Vec<Value> = self
+            .scene
+            .shells()
+            .map(|shell| {
+                let content = surface_size(&shell.surface);
+                let (position, size) = shell.props.current_box(content);
+                json!({
+                    "id": shell.id.0,
+                    "visible": shell.is_visible(),
+                    "rect": box_json(position, size, shell.props.scale.value()[0]),
+                    "stack": stack_index(shell.id),
+                    "focused": has_focus(&shell.surface),
+                })
+            })
+            .collect();
+
+        let layers: Vec<Value> = self
+            .scene
+            .layers()
+            .map(|layer| {
+                let cached = layer.surface.cached_state();
+                json!({
+                    "id": layer.id.0,
+                    "namespace": layer.surface.namespace(),
+                    "layer": match layer.surface.layer() {
+                        Layer::Background => "background",
+                        Layer::Bottom => "bottom",
+                        Layer::Top => "top",
+                        Layer::Overlay => "overlay",
+                    },
+                    "rect": rect_json(self.scene.layer_geometry(layer)),
+                    "mapped": layer.mapped,
+                    "hidden": layer.hidden,
+                    "exclusive_zone": match cached.exclusive_zone {
+                        ExclusiveZone::Exclusive(n) => i64::from(n),
+                        ExclusiveZone::Neutral => 0,
+                        ExclusiveZone::DontCare => -1,
+                    },
+                    "keyboard_interactivity": match cached.keyboard_interactivity {
+                        KeyboardInteractivity::None => "none",
+                        KeyboardInteractivity::Exclusive => "exclusive",
+                        KeyboardInteractivity::OnDemand => "on_demand",
+                    },
+                    "focused": has_focus(layer.surface.wl_surface()),
+                })
+            })
+            .collect();
+
+        let wm_focus = match self.input.wm_focus {
+            FocusTarget::None => json!(null),
+            FocusTarget::Window(id) => json!({ "window": id.0 }),
+            FocusTarget::Shell(id) => json!({ "shell": id.0 }),
+            FocusTarget::Layer(id) => json!({ "layer": id.0 }),
+        };
+
+        json!({
+            "time_ms": self.backend.now().as_secs_f64() * 1000.0,
+            "settled": self.is_settled(),
+            "frames": self.stats.rendered,
+            "output": {
+                "name": output.name(),
+                "rect": rect_json(self.scene.output_area),
+                "scale": output.current_scale().fractional_scale(),
+                "usable_area": rect_json(self.scene.usable_area()),
+            },
+            "wm": {
+                "bound": self.wm.is_bound(),
+                "in_update": self.wm.in_update(),
+                "held": self.wm.held(),
+                "focus": wm_focus,
+            },
+            "pointer": self.input.pointer,
+            "stacking": stacking.iter().map(|id| id.0).collect::<Vec<_>>(),
+            "windows": windows,
+            "shells": shells,
+            "layers": layers,
+        })
+    }
+}
+
+fn rect_json(r: Rectangle<i32, Logical>) -> Value {
+    json!([r.loc.x, r.loc.y, r.size.w, r.size.h])
+}
+
+fn size_json(s: smithay::utils::Size<i32, Logical>) -> Value {
+    json!([s.w, s.h])
+}
+
+/// A node's box as drawn: position rounded as the renderer rounds it, size
+/// with the scale applied.
+fn box_json(position: [f64; 2], size: [f64; 2], scale: f64) -> Value {
+    json!([
+        position[0].round(),
+        position[1].round(),
+        size[0] * scale,
+        size[1] * scale
+    ])
+}
+
+/// `limen debug NAME REQUEST...`: sends one request, prints the reply.
+/// Returns whether the reply said ok.
+pub fn call(name: &str, request: &str) -> anyhow::Result<bool> {
+    let path = socket_path(name)?;
+    let mut stream =
+        UnixStream::connect(&path).with_context(|| format!("connecting to {}", path.display()))?;
+    writeln!(stream, "{request}")?;
+    let mut reply = String::new();
+    BufReader::new(&stream).read_line(&mut reply)?;
+    print!("{reply}");
+    let value: Value = serde_json::from_str(&reply).context("the reply is not JSON")?;
+    Ok(value["ok"] == Value::Bool(true))
+}

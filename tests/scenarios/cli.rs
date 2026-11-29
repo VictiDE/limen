@@ -1,5 +1,6 @@
 //! The `limen` binary: arguments, the headless backend end to end, and the
-//! backends that do not exist yet.
+//! backend that does not exist yet. (`--backend drm` is never started here:
+//! run from a console login it would take over the screen.)
 
 use std::{
     process::Command,
@@ -28,18 +29,16 @@ fn limen_command(runtime_dir: &RuntimeDir) -> Command {
 #[test]
 fn unimplemented_backends_fail_clearly() {
     let runtime_dir = RuntimeDir::new("cli-backends");
-    for backend in ["drm", "nested"] {
-        let output = limen_command(&runtime_dir)
-            .args(["--backend", backend])
-            .output()
-            .expect("running limen");
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(!output.status.success(), "--backend {backend} succeeded");
-        assert!(
-            stderr.contains(&format!("the {backend} backend is not implemented yet")),
-            "unexpected error for {backend}: {stderr}"
-        );
-    }
+    let output = limen_command(&runtime_dir)
+        .args(["--backend", "nested"])
+        .output()
+        .expect("running limen");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "--backend nested succeeded");
+    assert!(
+        stderr.contains("the nested backend is not implemented yet"),
+        "unexpected error: {stderr}"
+    );
 }
 
 #[test]
@@ -110,4 +109,101 @@ fn wait_for(process: &ChildProcess, line: &str) {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// The debug socket: the scene as JSON, a screenshot, injected input, and
+/// a clear error for a bad request, through `limen debug`.
+#[test]
+fn debug_socket_reports_the_scene_and_takes_input() {
+    let runtime_dir = RuntimeDir::new("cli-debug");
+    let screenshot = artifacts_dir().join("cli-debug-screenshot.png");
+    let _ = std::fs::remove_file(&screenshot);
+
+    let mut command = limen_command(&runtime_dir);
+    command.args([
+        "--socket",
+        "limen-dbg",
+        "--size",
+        "640x480",
+        "--fallback-placement",
+        "--debug-socket",
+        "limen-dbg-debug",
+    ]);
+    let mut limen = ChildProcess::spawn(command);
+    wait_for(&limen, "WAYLAND_DISPLAY=limen-dbg");
+
+    let mut client = Command::new(env!("CARGO_BIN_EXE_stub-client"));
+    client
+        .args(["--window", "dbg=00ff00"])
+        .env("XDG_RUNTIME_DIR", runtime_dir.path())
+        .env("WAYLAND_DISPLAY", "limen-dbg")
+        .stderr(std::process::Stdio::null());
+    let mut client = ChildProcess::spawn(client);
+    wait_for(&client, "frame dbg");
+
+    let debug = |request: &[&str]| -> (bool, serde_json::Value) {
+        let output = limen_command(&runtime_dir)
+            .arg("debug")
+            .arg("limen-dbg-debug")
+            .args(request)
+            .output()
+            .expect("running limen debug");
+        let reply = serde_json::from_slice(&output.stdout).expect("a JSON reply");
+        (output.status.success(), reply)
+    };
+
+    let deadline = Instant::now() + TIMEOUT;
+    let state = loop {
+        let (ok, state) = debug(&["state"]);
+        assert!(ok, "{state}");
+        if state["settled"] == true && state["windows"][0]["visible"] == true {
+            break state;
+        }
+        assert!(Instant::now() < deadline, "never settled: {state}");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(state["output"]["rect"], serde_json::json!([0, 0, 640, 480]));
+    assert_eq!(
+        state["output"]["usable_area"],
+        serde_json::json!([0, 0, 640, 480])
+    );
+    let window = &state["windows"][0];
+    assert_eq!(window["app_id"], "dbg");
+    assert_eq!(window["placement"], "fallback");
+    // The box as drawn: where the fallback placement put it, at the size the
+    // client committed.
+    let rect = window["rect"].as_array().unwrap();
+    assert_eq!(rect[2], window["content"][0].as_f64().unwrap());
+    assert_eq!(rect[3], window["content"][1].as_f64().unwrap());
+    // Without a window manager nothing has keyboard focus.
+    assert_eq!(window["focused"], false);
+    assert_eq!(state["wm"]["bound"], false);
+
+    let (ok, _) = debug(&["screenshot", screenshot.to_str().unwrap()]);
+    assert!(ok);
+    let image = RgbaImage::load_png(&screenshot).expect("loading the screenshot");
+    assert_pixel(&image, 320, 240, [0, 255, 0], 1);
+
+    // Input goes in as from a device.
+    assert!(debug(&["pointer", "100", "50.5"]).0);
+    assert_eq!(
+        debug(&["state"]).1["pointer"],
+        serde_json::json!([100.0, 50.5])
+    );
+    assert!(debug(&["key", "48", "press"]).0);
+    assert!(debug(&["key", "48", "release"]).0);
+    assert!(!debug(&["key", "48", "sideways"]).0);
+
+    let (ok, reply) = debug(&["frobnicate"]);
+    assert!(!ok);
+    assert_eq!(reply["ok"], false);
+    assert!(reply["error"].as_str().unwrap().contains("unknown request"));
+
+    limen.terminate();
+    assert!(limen.wait(TIMEOUT).success());
+    client.wait(TIMEOUT);
+    assert!(
+        !runtime_dir.path().join("limen-dbg-debug").exists(),
+        "the debug socket was not removed"
+    );
 }

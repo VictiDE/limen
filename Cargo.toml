@@ -20,13 +20,19 @@ name = "stub-client"
 path = "tools/stub-client/main.rs"
 
 [dependencies]
-# Protocol handling only: no renderers, no backends of smithay.
-smithay = { version = "0.7.0", default-features = false, features = ["wayland_frontend", "desktop"] }
+# Protocol handling only: no renderers. `backend_drm` brings the DRM device
+# types, the dmabuf node and `linux-drm-syncobj-v1`; no KMS code is used yet.
+smithay = { version = "0.7.0", default-features = false, features = ["wayland_frontend", "desktop", "backend_drm"] }
 calloop = { version = "0.14", features = ["signals"] }
 wgpu = { version = "30.0.2", default-features = false, features = ["std", "parking_lot", "vulkan", "wgsl"] }
 pollster = "0.4"
+# Vulkan calls wgpu does not make (dmabuf import, ownership barriers); the
+# same version as wgpu-hal's, so the handles it hands out fit.
+ash = "0.38"
+libc = "0.2"
 bytemuck = { version = "1", features = ["derive"] }
 png = "0.18"
+serde_json = "1"
 anyhow = "1"
 thiserror = "2"
 tracing = "0.1"
@@ -50,3 +56,14 @@ limen-protocols = { path = "../limen-protocols", features = ["client"] }
 rustix = { version = "1", features = ["process"] }
 # The in-test window manager speaks the protocol from the client side.
 limen-protocols = { path = "../limen-protocols", features = ["client"] }
+
+# The DRM backend (src/backend/drm). Its own table so that the lines above
+# stay the same as on other branches; Cargo merges the smithay features.
+[target.'cfg(target_os = "linux")'.dependencies]
+smithay = { version = "0.7.0", default-features = false, features = [
+    "backend_gbm",
+    "backend_libinput",
+    "backend_udev",
+    "backend_session_libseat",
+] }
+drm-fourcc = "2.2"
