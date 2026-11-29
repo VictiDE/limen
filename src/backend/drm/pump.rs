@@ -133,6 +133,20 @@ pub fn start_at(
         .and_then(|budget| clock.render_deadline(now, budget))
 }
 
+/// How long the next frame of an output waits after one that showed no
+/// change (and so was not committed, and no flip will pace the next): until
+/// the vblank it was drawn for, so that unchanged frames come at most once
+/// a refresh; one refresh when no vblank was predicted. Without the wait,
+/// a motion that showed nothing (or an idle output while another one
+/// shows a motion) drew frame after frame until that vblank, every one
+/// sampled at the same time and unchanged (`Backend::frame_unchanged`).
+pub fn unchanged_wait(aimed: Option<Duration>, interval: Duration, now: Duration) -> Duration {
+    match aimed {
+        Some(vblank) => vblank.saturating_sub(now),
+        None => interval,
+    }
+}
+
 /// A page flip showed `drawing`'s frame at `flip`: its render time goes
 /// into the budget (when the GPU time is known; a frame without one is no
 /// sample), and the margin follows whether it made the vblank it aimed
@@ -494,5 +508,15 @@ mod tests {
         for (start, aimed, _) in frames.iter().skip(12) {
             assert!(aimed.unwrap() - *start > us(16_000), "drawn at once");
         }
+    }
+
+    /// An unchanged frame's successor waits for the vblank it was drawn
+    /// for, or a refresh without one; none once that vblank has passed.
+    #[test]
+    fn unchanged_frames_wait_for_their_vblank() {
+        let ms = Duration::from_millis;
+        assert_eq!(unchanged_wait(Some(ms(116)), ms(16), ms(110)), ms(6));
+        assert_eq!(unchanged_wait(Some(ms(116)), ms(16), ms(117)), ms(0));
+        assert_eq!(unchanged_wait(None, ms(16), ms(117)), ms(16));
     }
 }

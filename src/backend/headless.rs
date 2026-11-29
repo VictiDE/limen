@@ -5,7 +5,10 @@
 //! spec names it. Tests add, remove and change outputs while limen runs
 //! ([`Limen::headless_add_output`], [`Limen::headless_remove_output`],
 //! [`Limen::headless_reconfigure`], [`Limen::headless_unplug`] and
-//! [`Limen::headless_plug`]); the debug socket offers the same.
+//! [`Limen::headless_plug`]); the debug socket offers the same. A test can
+//! also power an output off and on ([`Limen::headless_set_power`]), as DPMS
+//! does on DRM: it stays in the layout, with its global, and makes no
+//! frames while off.
 //!
 //! Frames are produced on demand, per output. Something that changes the
 //! picture asks for a frame; each output's timer then fires at its next
@@ -171,6 +174,9 @@ struct HeadlessOutput {
     /// `[[output]] enabled` or `wlr-output-management`: a disabled output
     /// has no global and makes no frames either, but is still a head.
     enabled: bool,
+    /// Tests power outputs off ([`Limen::headless_set_power`]): a powered
+    /// off output keeps its place and global and makes no frames.
+    powered: bool,
     /// A simulated swapchain, when there is one (see the module docs).
     ring: Option<Ring>,
 }
@@ -276,6 +282,7 @@ impl HeadlessBackend {
             sequence: 0,
             connected: true,
             enabled: true,
+            powered: true,
             ring,
         });
         Ok(output)
@@ -317,6 +324,13 @@ impl HeadlessBackend {
     /// Whether the output can show anything: plugged in and enabled.
     pub fn connected(&self, output: &Output) -> bool {
         self.is_active(output)
+    }
+
+    /// Whether the output makes frames now: plugged in, enabled and
+    /// powered on.
+    pub fn presents(&self, output: &Output) -> bool {
+        self.get(output)
+            .is_some_and(|o| o.connected && o.enabled && o.powered)
     }
 
     pub fn output_global(&self, output: &Output) -> Option<&GlobalId> {
@@ -658,7 +672,7 @@ fn sync_global(
 }
 
 fn schedule(o: &mut HeadlessOutput, handle: &LoopHandle<'static, Limen>) {
-    if o.timer.is_some() || !o.connected || !o.enabled {
+    if o.timer.is_some() || !o.connected || !o.enabled || !o.powered {
         return;
     }
     let now = Instant::now();
@@ -780,6 +794,31 @@ impl Limen {
         o.output.set_preferred(o.output.current_mode().unwrap());
         sync_global(o, &self.display_handle, &self.loop_handle);
         self.outputs_changed();
+    }
+
+    /// Powers the output named `name` off or on, as DPMS does: while off
+    /// it stays in the layout (with its global, windows and layer surfaces)
+    /// and makes no frames; back on, it draws its next frame in full.
+    pub fn headless_set_power(&mut self, name: &str, on: bool) -> anyhow::Result<()> {
+        let Backend::Headless(b) = &mut self.backend else {
+            anyhow::bail!("only headless outputs can be powered off this way");
+        };
+        let o = b
+            .outputs
+            .iter_mut()
+            .find(|o| o.output.name() == name)
+            .ok_or_else(|| anyhow::anyhow!("no output named {name}"))?;
+        if o.powered == on {
+            return Ok(());
+        }
+        o.powered = on;
+        if on {
+            o.render_state.forget();
+        } else if let Some(token) = o.timer.take() {
+            self.loop_handle.remove(token);
+        }
+        self.mark_changed();
+        Ok(())
     }
 
     /// Plugs in a new output; returns it.

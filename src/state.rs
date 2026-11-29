@@ -267,10 +267,12 @@ pub struct FrameStats {
     /// submitting frames, frame callbacks), rendered or not.
     pub cpu_time: Duration,
     /// Frames due only because something moved that showed no change, in
-    /// a row (on every output). See [`UNSEEN_MOTION_FRAMES`].
+    /// a row: the most of any output (`Limen::unseen_motion` counts each
+    /// output's). See [`crate::motion::unseen`].
     pub unseen_motion: u64,
-    /// Times motions were ended because they showed nothing for
-    /// [`UNSEEN_MOTION_FRAMES`] frames in a row.
+    /// Times motions were ended because every output that presents showed
+    /// nothing of them for [`UNSEEN_FRAMES`](crate::motion::unseen::UNSEEN_FRAMES)
+    /// frames in a row.
     pub motions_ended_unseen: u64,
 }
 
@@ -289,13 +291,6 @@ pub(crate) fn remove_source_later(
     let later = handle.clone();
     handle.insert_idle(move |_| later.remove(token));
 }
-
-/// A motion that changes nothing on any output for this many frames in a
-/// row is ended on its target: something "moving" must show (no damage, no
-/// frame due). Without it, a value that crawls below a pixel, or moves where
-/// no output shows it, woke limen at every output's refresh rate (soak
-/// a finding).
-pub const UNSEEN_MOTION_FRAMES: u64 = 30;
 
 pub struct Limen {
     pub display_handle: DisplayHandle,
@@ -368,6 +363,9 @@ pub struct Limen {
     pub frame_log: Option<Vec<FrameRecord>>,
     /// Recovery from a lost GPU device (`crate::gpu_loss`).
     pub gpu_recovery: crate::gpu_loss::GpuRecovery,
+    /// Frames that motion asked for and that showed nothing, per output
+    /// (`crate::motion::unseen`).
+    pub unseen_motion: crate::motion::unseen::UnseenMotion<Output>,
     /// The fallback placement is to be done again
     /// (`Limen::windows_changed_later`).
     pub(crate) fallback_dirty: bool,
@@ -641,6 +639,7 @@ impl Limen {
             exit_requested: false,
             frame_log: options.record_frames.then(Vec::new),
             gpu_recovery: Default::default(),
+            unseen_motion: Default::default(),
             fallback_dirty: false,
             launcher: None,
             state_file: None,
@@ -762,12 +761,14 @@ impl Limen {
     }
 
     /// True when every change so far has been looked at by a frame of
-    /// every output, even if something is still moving (with the manual
-    /// clock, motion only goes on when the clock is advanced).
+    /// every output that presents (one powered off makes no frames), even
+    /// if something is still moving (with the manual clock, motion only
+    /// goes on when the clock is advanced).
     pub fn frame_done(&self) -> bool {
         self.scene
             .outputs()
             .iter()
+            .filter(|o| self.backend.output_presents(o))
             .all(|o| self.outputs.evaluated(o) == self.generation)
             && !self.backend.frame_pending()
     }
@@ -1212,25 +1213,40 @@ impl Limen {
 
         self.idle_refresh_inhibit();
 
-        // Something that moves must show: frames that only motion asked
-        // for and that showed no change on any output end it.
-        let mut moving = moving;
-        match outcome {
-            FrameOutcome::Rendered => self.stats.unseen_motion = 0,
-            FrameOutcome::Unchanged if moving && !direct => {
-                self.stats.unseen_motion += 1;
-                if self.stats.unseen_motion >= UNSEEN_MOTION_FRAMES {
-                    tracing::debug!(
-                        "motion showed no change for {UNSEEN_MOTION_FRAMES} frames; it ends on its targets"
-                    );
-                    self.scene.finish_motions();
-                    self.stats.unseen_motion = 0;
-                    self.stats.motions_ended_unseen += 1;
-                    moving = false;
-                }
-            }
-            _ => {}
+        // An output's frames come at most once a refresh, also when they
+        // show nothing (`Backend::frame_unchanged`).
+        if outcome == FrameOutcome::Unchanged && !direct {
+            self.backend.frame_unchanged(output);
         }
+        // Something that moves must show: once the frames that only motion
+        // asked for showed no change on any output that presents, for
+        // `UNSEEN_FRAMES` frames of each in a row, the motions end
+        // (`crate::motion::unseen`).
+        let mut moving = moving;
+        let changed = match outcome {
+            FrameOutcome::Rendered => Some(true),
+            FrameOutcome::Unchanged if !direct => Some(false),
+            _ => None,
+        };
+        if !moving {
+            self.unseen_motion.reset();
+        } else if let Some(changed) = changed {
+            let outputs = self.scene.outputs().to_vec();
+            let backend = &self.backend;
+            if self
+                .unseen_motion
+                .frame(output, changed, &outputs, |o| backend.output_presents(o))
+            {
+                tracing::debug!(
+                    frames = crate::motion::unseen::UNSEEN_FRAMES,
+                    "motion showed no change on any output; it ends on its targets"
+                );
+                self.scene.finish_motions();
+                self.stats.motions_ended_unseen += 1;
+                moving = false;
+            }
+        }
+        self.stats.unseen_motion = self.unseen_motion.most();
         // Keep frames coming while anything moves. With the manual clock,
         // time stands still between steps, so the next step asks instead.
         if moving && !self.backend.clock_is_manual() {
