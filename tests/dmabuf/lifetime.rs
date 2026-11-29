@@ -361,3 +361,33 @@ fn y_invert_flips_the_buffer() {
     assert_pixel(&frame, x, (g.loc.y + 4) as u32, BLUE, 0);
     assert_pixel(&frame, x, (g.loc.y + g.size.h - 4) as u32, RED, 0);
 }
+
+/// A dmabuf smaller than the image its layout
+/// describes (a 64x64 buffer announced as 64x4096) is not imported
+/// (`failed`), whether or not the driver would check: limen compares the
+/// dmabuf's size (`lseek`) with what the image needs. limen goes on.
+#[test]
+fn a_dmabuf_smaller_than_its_image_fails() {
+    let _turn = gpu_turn();
+    let Some((mut compositor, mut client, dmabuf, allocator)) = setup("dmabuf-too-small") else {
+        return;
+    };
+    let buffer = solid(&client, &allocator, (64, 64), RED);
+    let params = client.params(&dmabuf, &buffer);
+    params.create(
+        64,
+        4096,
+        Fourcc::Xrgb8888 as u32,
+        zwp_linux_buffer_params_v1::Flags::empty(),
+    );
+    client.roundtrip(&mut compositor).expect("still connected");
+    assert_eq!(
+        client.state.created.last(),
+        Some(&(params.id(), Created::Failed)),
+        "a dmabuf smaller than its image was imported"
+    );
+    let mut other = DmabufClient::connect(&mut compositor);
+    other
+        .roundtrip(&mut compositor)
+        .expect("a new client works");
+}

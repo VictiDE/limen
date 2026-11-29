@@ -649,6 +649,16 @@ impl TargetImporter {
         let type_index = (0..self.memory_properties.memory_type_count)
             .find(|i| types & (1 << i) != 0)
             .ok_or_else(|| TargetError::Other("no memory type fits the dmabuf".into()))?;
+        // A capture target smaller than the image would be written past its
+        // end by a driver that does not check.
+        let real = crate::render::dmabuf::dmabuf_size(fd)
+            .map_err(|e| TargetError::Other(e.to_string()))?;
+        if real < requirements.size {
+            return Err(TargetError::Other(format!(
+                "the dmabuf has {real} bytes, the image needs {}",
+                requirements.size
+            )));
+        }
         let owned = fd
             .try_clone_to_owned()
             .map_err(|e| TargetError::Other(e.to_string()))?;

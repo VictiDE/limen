@@ -300,6 +300,16 @@ pub enum DmabufError {
     MemoryType,
     #[error("cannot duplicate the dmabuf fd: {0}")]
     Fd(std::io::Error),
+    #[error("the dmabuf has {0} bytes, the image needs {1}")]
+    TooSmall(u64, u64),
+}
+
+/// The size of a dmabuf (`lseek(SEEK_END)`), for checking it against what
+/// an image of the client's layout needs before Vulkan imports it: a driver
+/// that does not check would read (or, for capture targets, write) past
+/// its end.
+pub fn dmabuf_size(fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<u64> {
+    Ok(rustix::fs::seek(fd, rustix::fs::SeekFrom::End(0))?)
 }
 
 impl DmabufError {
@@ -627,6 +637,10 @@ impl DmabufImporter {
         let type_index = (0..self.memory_properties.memory_type_count)
             .find(|i| types & (1 << i) != 0)
             .ok_or(DmabufError::MemoryType)?;
+        let real = dmabuf_size(fd).map_err(DmabufError::Fd)?;
+        if real < requirements.size {
+            return Err(DmabufError::TooSmall(real, requirements.size));
+        }
 
         // Vulkan takes ownership of the fd only on success.
         let owned = fd.try_clone_to_owned().map_err(DmabufError::Fd)?;
