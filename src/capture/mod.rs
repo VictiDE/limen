@@ -817,6 +817,10 @@ impl Limen {
         self.capture
             .wlr_active
             .retain(|_, (_, at)| at.elapsed() < WLR_ACTIVE * 10);
+        let dh = &self.display_handle;
+        self.capture
+            .wlr_last
+            .retain(|client, _| dh.backend_handle().get_client_data(client.clone()).is_ok());
     }
 
     /// Resends constraints of window sessions whose window changed size,
@@ -852,10 +856,11 @@ impl Limen {
     /// when a painted cursor moved under a waiting frame.
     fn capture_track_pointer(&mut self) {
         let pointer = self.input.pointer;
-        if self.capture.last_pointer == Some(pointer) {
-            return;
-        }
+        let moved = self.capture.last_pointer != Some(pointer);
         self.capture.last_pointer = Some(pointer);
+        // Positions are worked out after every dispatch while cursor
+        // sessions exist (a window may move under a still pointer); events
+        // go out only when something changed.
         let scale = f64::from(self.backend.output().current_scale().integer_scale());
         let paused = self.capture_policy() == CapturePolicy::LockSurfacesOnly;
         let image = cursor::image_size(scale);
@@ -887,6 +892,9 @@ impl Limen {
                 _ => (None, (0.0, 0.0)),
             };
             copy::update_cursor_session(cursor, position, area, image);
+        }
+        if !moved {
+            return;
         }
         let painted_waiting = self.capture.frames.values().any(|f| {
             f.state == FrameState::Waiting
