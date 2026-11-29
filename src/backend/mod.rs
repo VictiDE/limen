@@ -417,10 +417,25 @@ impl Backend {
     ///   the window suspended (the host shows the last committed buffer
     ///   when it shows the window again). A window the host hides without
     ///   saying so waits, like DPMS.
+    ///
+    /// On DRM only a page-flip event counts (not the flip watchdog's
+    /// giving up), and a pipe turned off after failed commits shows black
+    /// (`drm::pump::Presentation`).
     pub fn frame_shown(&self, output: &Output, n: u64) -> bool {
         match self {
             Self::Nested(b) => b.frame_shown(output, n),
-            _ => self.frames_presented(output) >= n || !self.output_visible(output),
+            Self::Drm(b) => b.frame_shown(output, n),
+            Self::Headless(_) => self.frames_presented(output) >= n || !self.output_visible(output),
+        }
+    }
+
+    /// The last presentation on `output`'s screen, where the backend knows
+    /// it: its time (`CLOCK_MONOTONIC`) and vblank sequence. What an
+    /// unchanged frame's presentation feedback reports.
+    pub fn last_presented(&self, output: &Output) -> Option<(Duration, u64)> {
+        match self {
+            Self::Drm(b) => b.last_presented(output),
+            Self::Headless(_) | Self::Nested(_) => None,
         }
     }
 

@@ -36,7 +36,7 @@ use limen::{
         gpu::VulkanCtx,
         kms::{self, Card},
         readback::{decode_rows, read_texture},
-        sync::{SyncFdExporter, can_export_sync_fd, sync_file_status, wait_sync_file},
+        sync::{SyncFdExporter, can_export_sync_fd, signal_time, sync_file_status, wait_sync_file},
     },
     render::{
         GpuDevice, OutputEncoding, RenderTarget, Transfer,
@@ -458,6 +458,7 @@ fn sync_file_from_a_wgpu_submission_signals() {
                 ..Default::default()
             });
         }
+        let submitted = limen::backend::drm::clock::monotonic_now();
         let (_, fd) = exporter.submit(&gpu, [encoder.finish()]);
         let fd = fd
             .expect("exporting the sync file")
@@ -469,6 +470,14 @@ fn sync_file_from_a_wgpu_submission_signals() {
         assert!(signalled, "the sync file did not signal within 10 s");
         let after = sync_file_status(fd.as_fd()).unwrap();
         assert_eq!(after.status, 1, "signalled");
+        // When it signalled: the GPU's finish, which the DRM backend's
+        // late-frame budget measures.
+        let done = signal_time(fd.as_fd()).expect("a signal time");
+        let now = limen::backend::drm::clock::monotonic_now();
+        assert!(
+            done >= submitted && done <= now,
+            "signalled at {done:?}, submitted at {submitted:?}, now {now:?}"
+        );
         eprintln!(
             "frame {frame}: sync file on timeline {:?}, {} fence(s), status {} at export, {} after poll",
             status.name, status.fences, status.status, after.status

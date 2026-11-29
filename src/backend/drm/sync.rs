@@ -35,6 +35,69 @@ use crate::render::{
     device::{GPU_WAIT, wait_for_gpu},
 };
 
+/// When the fences of a sync file signalled (`CLOCK_MONOTONIC`, the
+/// kernel's stamp, `SYNC_IOC_FILE_INFO`): the moment the GPU finished the
+/// frame it covers. `None` if it has not signalled (or the kernel does not
+/// say).
+pub fn signal_time(fd: BorrowedFd<'_>) -> Option<Duration> {
+    /// `struct sync_fence_info` from `<linux/sync_file.h>`.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FenceInfo {
+        obj_name: [u8; 32],
+        driver_name: [u8; 32],
+        status: i32,
+        flags: u32,
+        timestamp_ns: u64,
+    }
+    let empty = || SyncFileInfo {
+        name: [0; 32],
+        status: 0,
+        flags: 0,
+        num_fences: 0,
+        pad: 0,
+        sync_fence_info: 0,
+    };
+    let mut info = empty();
+    // SAFETY: a valid sync_file_info for the kernel to fill (num_fences 0
+    // asks for the count only).
+    if unsafe { libc::ioctl(fd.as_raw_fd(), SYNC_IOC_FILE_INFO as _, &mut info) } != 0 {
+        return None;
+    }
+    let count = info.num_fences.min(64) as usize;
+    if count == 0 {
+        return None;
+    }
+    let mut fences = vec![
+        FenceInfo {
+            obj_name: [0; 32],
+            driver_name: [0; 32],
+            status: 0,
+            flags: 0,
+            timestamp_ns: 0,
+        };
+        count
+    ];
+    let mut info = SyncFileInfo {
+        num_fences: count as u32,
+        sync_fence_info: fences.as_mut_ptr() as u64,
+        ..empty()
+    };
+    // SAFETY: `sync_fence_info` points at `num_fences` entries the kernel
+    // fills; they outlive the call.
+    let r = unsafe { libc::ioctl(fd.as_raw_fd(), SYNC_IOC_FILE_INFO as _, &mut info) };
+    if r != 0 || info.status != 1 {
+        return None;
+    }
+    fences
+        .iter()
+        .filter(|f| f.status == 1)
+        .map(|f| f.timestamp_ns)
+        .max()
+        .filter(|ns| *ns > 0)
+        .map(Duration::from_nanos)
+}
+
 /// Whether the device can export a binary semaphore as a sync file.
 pub fn can_export_sync_fd(ctx: &VulkanCtx) -> bool {
     if ctx.semaphore_fd.is_none() {

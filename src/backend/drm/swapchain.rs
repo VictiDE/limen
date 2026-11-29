@@ -16,6 +16,10 @@ pub enum SlotState {
     Queued,
     /// Scanned out now.
     OnScreen,
+    /// Was on the screen, or queued for it, when what the screen shows
+    /// became unknown (a pause; a flip the watchdog stopped waiting for):
+    /// not drawn into until a later flip shows another buffer.
+    Held,
 }
 
 #[derive(Debug)]
@@ -134,18 +138,57 @@ impl<T> Swapchain<T> {
     }
 
     /// The queued buffer's flip completed: it is on screen, the one that
-    /// was on screen is free. Returns false if no buffer was queued.
+    /// was on screen (and any held one) is free. Returns false if no
+    /// buffer was queued.
     pub fn flipped(&mut self) -> bool {
         let Some(queued) = self.find(SlotState::Queued) else {
             return false;
         };
         for slot in &mut self.slots {
-            if slot.state == SlotState::OnScreen {
+            if matches!(slot.state, SlotState::OnScreen | SlotState::Held) {
                 slot.state = SlotState::Free;
             }
         }
         self.slots[queued].state = SlotState::OnScreen;
         true
+    }
+
+    /// The flip watchdog stopped waiting for the queued buffer's flip: it
+    /// counts as on screen, but the one that was on screen may still be
+    /// scanned out, so it is held, not freed.
+    pub fn flip_timed_out(&mut self) {
+        let Some(queued) = self.find(SlotState::Queued) else {
+            return;
+        };
+        for slot in &mut self.slots {
+            if slot.state == SlotState::OnScreen {
+                slot.state = SlotState::Held;
+            }
+        }
+        self.slots[queued].state = SlotState::OnScreen;
+    }
+
+    /// A flip event that belongs to a commit before the queued one (it
+    /// happened before that was made): what it showed is on screen, so the
+    /// held buffers are free; the queued one still waits.
+    pub fn earlier_flip(&mut self) {
+        for slot in &mut self.slots {
+            if slot.state == SlotState::Held {
+                slot.state = SlotState::Free;
+            }
+        }
+    }
+
+    /// Another master takes the screen (a pause): what was on it or queued
+    /// for it may still be scanned out after the resume until limen's
+    /// first flip, so it is held; the rest is free.
+    pub fn hold_shown(&mut self) {
+        for slot in &mut self.slots {
+            slot.state = match slot.state {
+                SlotState::OnScreen | SlotState::Queued | SlotState::Held => SlotState::Held,
+                SlotState::Free | SlotState::Drawing => SlotState::Free,
+            };
+        }
     }
 
     /// Forget what is on screen and what was queued (the CRTC was turned
@@ -240,6 +283,47 @@ mod tests {
         let a = chain.acquire().unwrap();
         assert!(!chain.flipped());
         assert_eq!(chain.state(a), SlotState::Drawing);
+    }
+
+    #[test]
+    fn what_may_still_be_on_screen_is_never_drawn_into() {
+        let mut chain = Swapchain::new(vec![0, 1, 2]);
+        let a = chain.acquire().unwrap();
+        chain.queue(a);
+        chain.flipped();
+        let b = chain.acquire().unwrap();
+        chain.queue(b);
+        // A pause with b's flip in flight: a and b may be scanned out
+        // when the session comes back.
+        chain.hold_shown();
+        assert_eq!(chain.state(a), SlotState::Held);
+        assert_eq!(chain.state(b), SlotState::Held);
+        let c = chain.acquire().unwrap();
+        assert!(c != a && c != b);
+        assert_eq!(chain.acquire(), None, "c is drawing, a and b held");
+        chain.queue(c);
+        assert_eq!(chain.acquire(), None);
+        chain.flipped();
+        assert_eq!(chain.state(c), SlotState::OnScreen);
+        assert_eq!(chain.state(a), SlotState::Free);
+        assert_eq!(chain.state(b), SlotState::Free);
+
+        // The watchdog gives up on d's flip: c stays held, d counts as on
+        // screen; the late event of d (before e was committed) frees c.
+        let d = chain.acquire().unwrap();
+        chain.queue(d);
+        chain.flip_timed_out();
+        assert_eq!(chain.state(c), SlotState::Held);
+        assert_eq!(chain.state(d), SlotState::OnScreen);
+        let e = chain.acquire().unwrap();
+        assert!(e != c && e != d);
+        chain.queue(e);
+        chain.earlier_flip();
+        assert_eq!(chain.state(c), SlotState::Free);
+        assert_eq!(chain.state(e), SlotState::Queued, "still waits");
+        chain.flipped();
+        assert_eq!(chain.state(e), SlotState::OnScreen);
+        assert_eq!(chain.state(d), SlotState::Free);
     }
 
     #[test]

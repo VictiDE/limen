@@ -881,13 +881,26 @@ impl Limen {
                 if cursor_on_plane && let Backend::Drm(b) = &mut self.backend {
                     b.cursor_plane_commit(output);
                 }
-                // What is on screen already shows these commits.
-                feedback.presented(
-                    frame_time,
-                    refresh,
-                    0,
-                    wp_presentation_feedback::Kind::empty(),
-                );
+                // What is on screen already shows these commits: when it
+                // was shown, where the backend knows it (DRM: the last
+                // flip's time and vblank sequence).
+                match self.backend.last_presented(output) {
+                    Some((time, sequence)) => {
+                        use wp_presentation_feedback::Kind;
+                        feedback.presented::<_, Monotonic>(
+                            time,
+                            refresh,
+                            sequence,
+                            Kind::Vsync | Kind::HwClock | Kind::HwCompletion,
+                        );
+                    }
+                    None => feedback.presented(
+                        frame_time,
+                        refresh,
+                        0,
+                        wp_presentation_feedback::Kind::empty(),
+                    ),
+                }
             }
         }
 
