@@ -5,6 +5,7 @@
 //! process and look at its state and its frames directly.
 
 pub mod backend;
+pub mod capture;
 pub mod debug;
 pub mod input;
 pub mod motion;
