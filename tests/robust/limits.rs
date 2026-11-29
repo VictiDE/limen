@@ -328,3 +328,55 @@ fn configures_a_toplevel_never_acks() {
     );
     assert!(f.error.is_none(), "{:?}", f.error);
 }
+
+/// Subsurfaces nested thousands deep: smithay walks the tree on every
+/// commit of a member, so a chain of 1000 cost 6 s of compositor time and
+/// one of 4000 minutes. Nesting is limited; a wide tree is fine.
+#[test]
+fn subsurface_nesting() {
+    use limen::protocol::compositor::MAX_SUBSURFACE_DEPTH;
+    for build_bottom_up in [false, true] {
+        let (mut c, mut f) = start("limits-subsurface-depth");
+        let (root, _, _) = mapped_toplevel(&mut c, &mut f, 50, 50);
+        let sub = f.global("wl_subcompositor").unwrap();
+        let mut chain = vec![root];
+        for _ in 0..MAX_SUBSURFACE_DEPTH + 1 {
+            chain.push(f.surface().unwrap());
+        }
+        let pairs: Vec<usize> = if build_bottom_up {
+            (0..chain.len() - 1).rev().collect()
+        } else {
+            (0..chain.len() - 1).collect()
+        };
+        for (n, i) in pairs.into_iter().enumerate() {
+            f.req(
+                sub,
+                "get_subsurface",
+                vec![N(0), O(chain[i + 1]), O(chain[i])],
+            );
+            if n + 1 < MAX_SUBSURFACE_DEPTH {
+                sync(&mut c, &mut f);
+                assert!(f.error.is_none(), "depth {n}: {:?}", f.error);
+            }
+        }
+        assert_ended_for_memory(&mut c, &mut f);
+    }
+    // Two thousand siblings, each committed.
+    let (mut c, mut f) = start("limits-subsurface-wide");
+    let (root, _, _) = mapped_toplevel(&mut c, &mut f, 50, 50);
+    let sub = f.global("wl_subcompositor").unwrap();
+    let buffer = f.shm_buffer(4, 4, 1).unwrap();
+    let started = std::time::Instant::now();
+    for i in 0..2000 {
+        let s = f.surface().unwrap();
+        f.req(sub, "get_subsurface", vec![N(0), O(s), O(root)]);
+        f.req(s, "attach", vec![O(buffer), I(0), I(0)]);
+        f.req(s, "commit", vec![]);
+        flush_some(&mut c, &mut f, i);
+    }
+    f.req(root, "commit", vec![]);
+    sync(&mut c, &mut f);
+    c.settle();
+    assert!(f.error.is_none(), "{:?}", f.error);
+    eprintln!("2000 subsurfaces committed in {:?}", started.elapsed());
+}
