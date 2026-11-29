@@ -705,6 +705,7 @@ impl Limen {
         self.arrange_fallback();
         self.popups.cleanup();
         self.lock_after_dispatch();
+        self.exclusive_guard_keyboard();
         self.after_dispatch_clients();
         self.wm_maybe_start_update();
         self.release_retired_buffers();

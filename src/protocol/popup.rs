@@ -132,6 +132,19 @@ impl Limen {
             surface.send_popup_done();
             return;
         }
+        // A layer surface that has the keyboard exclusively (the session
+        // menu) keeps it: a grab of any other surface's popup is refused
+        // (it took every key from the menu).
+        if let Some(layer) = self.exclusive_keyboard_layer()
+            && find_popup_root_surface(&PopupKind::Xdg(surface.clone())).ok() != Some(layer)
+        {
+            tracing::debug!(
+                ?serial,
+                "a popup grab while a layer surface has the keyboard exclusively: dismissed"
+            );
+            surface.send_popup_done();
+            return;
+        }
         let own_press = smithay::reexports::wayland_server::Resource::client(surface.wl_surface())
             .is_some_and(|client| self.clients.is_press_for(serial, &client.id()));
         if !own_press {
