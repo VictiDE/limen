@@ -185,6 +185,13 @@ pub fn surface_destroyed(surface: &WlSurface, retirement: &Retirement) {
 /// it back even while the surface is not drawn.
 pub fn surface_committed(surface: &WlSurface, retirement: &Retirement) {
     with_states(surface, |states| {
+        // The renderer state first, then the slot, as `prepare_surface`
+        // takes them (the other order is an AB-BA deadlock as
+        // soon as surfaces are touched from more than one thread).
+        let current = states
+            .data_map
+            .get::<RendererSurfaceStateUserData>()
+            .and_then(|s| s.lock().unwrap().buffer().map(|b| b.id()));
         let Some(slot) = states.data_map.get::<SurfaceTextureSlot>() else {
             return;
         };
@@ -192,10 +199,6 @@ pub fn surface_committed(surface: &WlSurface, retirement: &Retirement) {
         let Some(held) = slot.as_ref().and_then(|t| t.held_buffer()) else {
             return;
         };
-        let current = states
-            .data_map
-            .get::<RendererSurfaceStateUserData>()
-            .and_then(|s| s.lock().unwrap().buffer().map(|b| b.id()));
         if current.as_ref() != Some(&held.id()) {
             retirement.retire(slot.take().unwrap());
         }
