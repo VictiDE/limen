@@ -145,7 +145,7 @@ impl Limen {
             node.initial_commit = true;
             // Its place (the fallback placement), if it is still to be
             // worked out.
-            self.arrange_fallback();
+            self.arrange_fallback_for(id);
             // With a window manager, the initial configure waits for the
             // update that announces the window.
             if !self.hold_initial_configure(id) {

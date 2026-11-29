@@ -917,7 +917,10 @@ fn a_panic_while_locked_exits_with_3_and_the_state_file_stays_locked() {
     }
     let mut limen = harness::ChildProcess::spawn(command);
     pump.run_until("limen to start", |_| {
-        limen.lines().iter().any(|l| l.starts_with("LIMEN_STATE_FILE="))
+        limen
+            .lines()
+            .iter()
+            .any(|l| l.starts_with("LIMEN_STATE_FILE="))
     });
     let state_file = dir.join("limen-process.state");
     assert_eq!(std::fs::read_to_string(&state_file).unwrap(), "unlocked\n");
