@@ -34,6 +34,7 @@ pub mod clients;
 pub mod compositor;
 pub mod cursor;
 pub mod dmabuf;
+pub mod foreign;
 pub mod idle;
 pub mod keyboard_ext;
 pub mod launcher;
