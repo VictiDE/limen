@@ -1032,6 +1032,12 @@ impl Limen {
 
     fn wm_queue(&mut self, event: OneShot) {
         if let Some(session) = &mut self.wm.session {
+            // Clients' requests (a bell, maximize, move) queue here while
+            // an update is open: a bounded number (`protocol::limits`).
+            if session.one_shots.len() >= crate::protocol::limits::MAX_WM_EVENTS {
+                tracing::debug!("the window manager's event queue is full: an event dropped");
+                return;
+            }
             session.one_shots.push(event);
         }
     }

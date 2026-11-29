@@ -87,6 +87,19 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for Limen {
         };
         let id = state.capture.take_id();
         let resource = data_init.init(frame, id);
+        // A client's frames not copied yet are held until it destroys
+        // them: a limited number (`protocol::limits`).
+        let held = state
+            .capture
+            .wlr_frames
+            .values()
+            .filter(|f| f.client.as_ref() == Some(&client.id()))
+            .count();
+        if held >= crate::protocol::limits::MAX_CAPTURE_SESSIONS {
+            tracing::debug!("a client's screencopy frames beyond the limit: failed");
+            resource.failed();
+            return;
+        }
         let Some((output, crop)) = frame_area(&output, region) else {
             resource.failed();
             return;

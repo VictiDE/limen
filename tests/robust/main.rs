@@ -25,6 +25,7 @@ mod watchdog;
 
 mod client;
 mod generator;
+mod limits;
 mod proto;
 mod regress;
 mod rng;

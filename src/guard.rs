@@ -29,10 +29,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use smithay::reexports::wayland_server::{
-    Display,
-    backend::{ClientId, InvalidId},
-};
+use smithay::reexports::wayland_server::Display;
 
 use crate::Limen;
 
@@ -64,35 +61,15 @@ pub(crate) fn dispatch_clients(display: &mut Display<Limen>, state: &mut Limen) 
             );
             state.guard.caught += 1;
             state.guard.last = Some(message.clone());
-            if let Err(err) = disconnect(&state.display_handle, id, &message) {
-                tracing::error!("cannot disconnect the client: {err}");
-            }
+            // 3: wl_display.error.implementation.
+            crate::protocol::limits::display_error(
+                &state.display_handle,
+                id,
+                3,
+                &format!("internal compositor error while handling a request: {message}"),
+            );
         }
     }
-}
-
-/// Ends `client` with `wl_display.implementation`.
-fn disconnect(
-    dh: &smithay::reexports::wayland_server::DisplayHandle,
-    client: ClientId,
-    message: &str,
-) -> Result<(), InvalidId> {
-    let handle = dh.backend_handle();
-    // The client's wl_display: its object 1.
-    let mut display = None;
-    handle.with_all_objects_for(client, |id| {
-        if id.protocol_id() == 1 {
-            display = Some(id);
-        }
-    })?;
-    let Some(display) = display else {
-        return Err(InvalidId);
-    };
-    let text = format!("internal compositor error while handling a request: {message}");
-    let text = std::ffi::CString::new(text.replace('\0', " ")).unwrap_or_default();
-    // 3: wl_display.error.implementation.
-    handle.post_error(display, 3, text);
-    Ok(())
 }
 
 fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {

@@ -258,6 +258,11 @@ impl Dispatch<XdgToplevelIconV1, IconBuilder> for Limen {
                     if d.width != d.height || d.width <= 0 {
                         return Err("the buffer must be a square");
                     }
+                    if d.width > super::limits::MAX_ICON_SIZE {
+                        // Copied, it would cost the compositor its size
+                        // per image, any number of times.
+                        return Ok(None);
+                    }
                     let (w, stride, offset) =
                         (d.width as usize, d.stride as usize, d.offset as usize);
                     let need = offset + stride * (w - 1) + w * 4;
@@ -276,14 +281,21 @@ impl Dispatch<XdgToplevelIconV1, IconBuilder> for Limen {
                             pixels.extend_from_slice(&line);
                         }
                     }
-                    Ok((d.width as u32, pixels))
+                    Ok(Some((d.width as u32, pixels)))
                 });
                 match copied {
-                    Ok(Ok((size, pixels))) => {
+                    Ok(Ok(None)) => {
+                        tracing::debug!("an icon image beyond the size limit: ignored");
+                    }
+                    Ok(Ok(Some((size, pixels)))) => {
                         let mut icon = data.icon.lock().unwrap();
                         // A buffer of the same size and scale replaces the old one.
                         icon.images
                             .retain(|i| !(i.size == size && i.scale == scale));
+                        if icon.images.len() >= super::limits::MAX_ICON_IMAGES {
+                            tracing::debug!("an icon image beyond the image limit: ignored");
+                            return;
+                        }
                         icon.images.push(IconImage {
                             size,
                             scale,

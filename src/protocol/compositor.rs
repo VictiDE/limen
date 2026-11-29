@@ -9,15 +9,17 @@
 
 use smithay::{
     backend::renderer::utils::{on_commit_buffer_handler, with_renderer_surface_state},
-    delegate_shm,
     desktop::PopupKind,
     reexports::wayland_server::{
-        Client, DataInit, Dispatch, DisplayHandle, delegate_dispatch, delegate_global_dispatch,
+        Client, DataInit, Dispatch, DisplayHandle, Resource, delegate_dispatch,
+        delegate_global_dispatch,
         protocol::{
             wl_buffer::WlBuffer,
             wl_callback::WlCallback,
             wl_compositor::WlCompositor,
             wl_region::{self, WlRegion},
+            wl_shm::{self, WlShm},
+            wl_shm_pool::{self, WlShmPool},
             wl_subcompositor::WlSubcompositor,
             wl_subsurface::WlSubsurface,
             wl_surface::{self, WlSurface},
@@ -26,13 +28,15 @@ use smithay::{
     wayland::{
         buffer::BufferHandler,
         compositor::{
-            CompositorClientState, CompositorHandler, CompositorState, RegionUserData,
-            SubsurfaceUserData, SurfaceUserData, get_parent, is_sync_subsurface,
+            CompositorClientState, CompositorHandler, CompositorState, Damage, RegionUserData,
+            SubsurfaceUserData, SurfaceAttributes, SurfaceUserData, get_parent, is_sync_subsurface,
+            with_states,
         },
-        shm::{ShmHandler, ShmState},
+        shm::{ShmBufferUserData, ShmHandler, ShmPoolUserData, ShmState},
     },
 };
 
+use super::limits;
 use crate::{Limen, scene::tree::track_surface_offset, state::ClientState};
 
 // Pre-commit hooks of toplevels (size holds) and of window-manager surfaces
@@ -52,6 +56,18 @@ impl CompositorHandler for Limen {
     }
 
     fn new_surface(&mut self, surface: &WlSurface) {
+        if let Some(client) = surface.client()
+            && let Some(counts) = limits::of(&client)
+            && !limits::take(
+                &self.display_handle,
+                &client,
+                &counts.surfaces,
+                limits::MAX_SURFACES,
+                "surfaces",
+            )
+        {
+            return;
+        }
         track_surface_offset(surface);
         super::dmabuf::add_dmabuf_pre_commit_hook(surface);
         super::surface::add_subsurface_position_hook(surface);
@@ -205,6 +221,24 @@ impl Dispatch<WlRegion, RegionUserData> for Limen {
         dh: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
+        if matches!(
+            request,
+            wl_region::Request::Add { .. } | wl_region::Request::Subtract { .. }
+        ) && let Some(counts) = limits::of(client)
+        {
+            let mut rects = counts.region_rects.lock().unwrap();
+            let n = rects.entry(resource.id().protocol_id()).or_default();
+            *n += 1;
+            if *n > limits::MAX_REGION_RECTS {
+                drop(rects);
+                let what = format!(
+                    "more than {} rectangles in a region",
+                    limits::MAX_REGION_RECTS
+                );
+                limits::exceeded(dh, client, &what);
+                return;
+            }
+        }
         let request = match request {
             wl_region::Request::Add {
                 x,
@@ -247,6 +281,13 @@ impl Dispatch<WlRegion, RegionUserData> for Limen {
         resource: &WlRegion,
         data: &RegionUserData,
     ) {
+        limits::with_id(&state.display_handle, client.clone(), |counts| {
+            counts
+                .region_rects
+                .lock()
+                .unwrap()
+                .remove(&resource.id().protocol_id());
+        });
         <CompositorState as Dispatch<WlRegion, RegionUserData, Self>>::destroyed(
             state, client, resource, data,
         );
@@ -263,6 +304,45 @@ impl Dispatch<WlSurface, SurfaceUserData> for Limen {
         dh: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
+        match &request {
+            wl_surface::Request::Frame { .. } => {
+                let pending = with_states(resource, |states| {
+                    states
+                        .cached_state
+                        .get::<SurfaceAttributes>()
+                        .pending()
+                        .frame_callbacks
+                        .len()
+                });
+                if pending >= limits::MAX_PENDING_FRAME_CALLBACKS {
+                    let what = format!(
+                        "more than {} frame callbacks before a commit",
+                        limits::MAX_PENDING_FRAME_CALLBACKS
+                    );
+                    limits::exceeded(dh, client, &what);
+                    return;
+                }
+            }
+            wl_surface::Request::Damage { .. } | wl_surface::Request::DamageBuffer { .. } => {
+                // Beyond the limit the whole buffer counts as damaged.
+                let full = with_states(resource, |states| {
+                    let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+                    let damage = &mut attributes.pending().damage;
+                    if damage.len() < limits::MAX_PENDING_DAMAGE {
+                        return false;
+                    }
+                    damage.clear();
+                    damage.push(Damage::Buffer(smithay::utils::Rectangle::from_size(
+                        (COORDINATE_LIMIT, COORDINATE_LIMIT).into(),
+                    )));
+                    true
+                });
+                if full {
+                    return;
+                }
+            }
+            _ => {}
+        }
         let request = match request {
             wl_surface::Request::Damage {
                 x,
@@ -305,11 +385,119 @@ impl Dispatch<WlSurface, SurfaceUserData> for Limen {
         resource: &WlSurface,
         data: &SurfaceUserData,
     ) {
+        limits::with_id(&state.display_handle, client.clone(), |counts| {
+            limits::give_back(&counts.surfaces);
+        });
         <CompositorState as Dispatch<WlSurface, SurfaceUserData, Self>>::destroyed(
             state, client, resource, data,
         );
     }
 }
+
+/// wl_shm: pools and buffers are counted against the client's limits
+/// (each holds the pool's fd and mapping).
+impl Dispatch<WlShm, ()> for Limen {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        resource: &WlShm,
+        request: wl_shm::Request,
+        data: &(),
+        dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let wl_shm::Request::CreatePool { .. } = request
+            && let Some(counts) = limits::of(client)
+            && !limits::take(
+                dh,
+                client,
+                &counts.shm_pools,
+                limits::MAX_SHM_POOLS,
+                "shm pools",
+            )
+        {
+            return;
+        }
+        <ShmState as Dispatch<WlShm, (), Self>>::request(
+            state, client, resource, request, data, dh, data_init,
+        );
+    }
+}
+
+impl Dispatch<WlShmPool, ShmPoolUserData> for Limen {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        resource: &WlShmPool,
+        request: wl_shm_pool::Request,
+        data: &ShmPoolUserData,
+        dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let wl_shm_pool::Request::CreateBuffer { .. } = request
+            && let Some(counts) = limits::of(client)
+            && !limits::take(
+                dh,
+                client,
+                &counts.shm_buffers,
+                limits::MAX_SHM_BUFFERS,
+                "shm buffers",
+            )
+        {
+            return;
+        }
+        <ShmState as Dispatch<WlShmPool, ShmPoolUserData, Self>>::request(
+            state, client, resource, request, data, dh, data_init,
+        );
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        client: smithay::reexports::wayland_server::backend::ClientId,
+        resource: &WlShmPool,
+        data: &ShmPoolUserData,
+    ) {
+        limits::with_id(&state.display_handle, client.clone(), |counts| {
+            limits::give_back(&counts.shm_pools);
+        });
+        <ShmState as Dispatch<WlShmPool, ShmPoolUserData, Self>>::destroyed(
+            state, client, resource, data,
+        );
+    }
+}
+
+impl Dispatch<WlBuffer, ShmBufferUserData> for Limen {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        resource: &WlBuffer,
+        request: smithay::reexports::wayland_server::protocol::wl_buffer::Request,
+        data: &ShmBufferUserData,
+        dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        <ShmState as Dispatch<WlBuffer, ShmBufferUserData, Self>>::request(
+            state, client, resource, request, data, dh, data_init,
+        );
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        client: smithay::reexports::wayland_server::backend::ClientId,
+        resource: &WlBuffer,
+        data: &ShmBufferUserData,
+    ) {
+        limits::with_id(&state.display_handle, client.clone(), |counts| {
+            limits::give_back(&counts.shm_buffers);
+        });
+        <ShmState as Dispatch<WlBuffer, ShmBufferUserData, Self>>::destroyed(
+            state, client, resource, data,
+        );
+    }
+}
+
+// smithay's `delegate_shm!`, with the dispatch above.
+delegate_global_dispatch!(Limen: [WlShm: ()] => ShmState);
 
 // smithay's `delegate_compositor!`, without wl_region and wl_surface (above).
 delegate_global_dispatch!(Limen: [WlCompositor: ()] => CompositorState);
@@ -318,7 +506,6 @@ delegate_dispatch!(Limen: [WlCompositor: ()] => CompositorState);
 delegate_dispatch!(Limen: [WlCallback: ()] => CompositorState);
 delegate_dispatch!(Limen: [WlSubcompositor: ()] => CompositorState);
 delegate_dispatch!(Limen: [WlSubsurface: SubsurfaceUserData] => CompositorState);
-delegate_shm!(Limen);
 
 #[cfg(test)]
 mod tests {

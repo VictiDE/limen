@@ -10,7 +10,9 @@
 //! of limen's seat that is no older than the last keyboard enter (the
 //! client asking for it had the keyboard, as when a launcher starts an app
 //! or a chat opens a link), and it is used within [`TOKEN_LIFETIME`]. Each
-//! token is good for one request.
+//! token is good for one request; tokens nobody used are forgotten after
+//! their lifetime, and a client keeps at most
+//! [`MAX_ACTIVATION_TOKENS`](super::limits::MAX_ACTIVATION_TOKENS).
 
 use std::time::Duration;
 
@@ -46,8 +48,21 @@ impl XdgActivationHandler for Limen {
                     .is_some_and(|enter| serial.is_no_older_than(&enter))
         });
         data.user_data.insert_if_missing(|| Accepted(accepted));
-        // Every token is kept: a request with one limen does not accept
-        // still makes the window urgent.
+        // Tokens nobody used go after their lifetime, and a client keeps
+        // a limited number (smithay keeps every token until it is used).
+        self.activation_state
+            .retain_tokens(|_, d| d.timestamp.elapsed() < TOKEN_LIFETIME);
+        let mine = self
+            .activation_state
+            .tokens()
+            .filter(|(_, d)| d.client_id.is_some() && d.client_id == data.client_id)
+            .count();
+        if mine >= super::limits::MAX_ACTIVATION_TOKENS {
+            tracing::debug!("a client's activation tokens beyond the limit: refused");
+            return false;
+        }
+        // Every other token is kept: a request with one limen does not
+        // accept still makes the window urgent.
         true
     }
 

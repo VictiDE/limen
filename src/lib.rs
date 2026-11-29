@@ -49,6 +49,7 @@ pub fn run(options: Options, extras: RunExtras) -> anyhow::Result<()> {
     // SIGHUP would otherwise kill limen without its teardown.
     let signals = Signals::new(&[Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP])
         .context("blocking signals")?;
+    raise_fd_limit();
     let mut state = Limen::new(&event_loop, options)?;
     let _debug = extras
         .debug_socket
@@ -90,4 +91,29 @@ pub fn run(options: Options, extras: RunExtras) -> anyhow::Result<()> {
         anyhow::bail!("{error}");
     }
     Ok(())
+}
+
+/// Raises the soft limit of open files to the hard one. Clients' shm pools,
+/// dmabufs and security-context listeners are fds limen holds; with the
+/// usual soft limit of 1024 one client could use them all up and leave none
+/// for other clients and the GPU driver. Per-client limits
+/// (`docs/limits.md`) keep each client far below the hard limit.
+fn raise_fd_limit() {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: plain system calls with a valid pointer to a local.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 && limit.rlim_cur < limit.rlim_max
+        {
+            let wanted = libc::rlimit {
+                rlim_cur: limit.rlim_max,
+                rlim_max: limit.rlim_max,
+            };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &wanted) != 0 {
+                tracing::warn!("cannot raise the limit of open files");
+            }
+        }
+    }
 }

@@ -553,7 +553,9 @@ fn popup_grab_with_another_clients_press() {
 #[test]
 fn layer_surfaces_with_absurd_margins_and_sizes() {
     let (mut c, mut f) = start("regress-layer-numbers");
-    let cases: [(u32, (u32, u32), [i32; 4], i32); 6] = [
+    // Anchor, size, margins, exclusive zone.
+    type Case = (u32, (u32, u32), [i32; 4], i32);
+    let cases: [Case; 6] = [
         (4, (1, 1), [0, 0, 0, i32::MIN], 30),
         (2 | 1 | 8, (0x8000_0000, 0), [0, 0, 0, 0], 30),
         (1, (0, 30), [i32::MIN, 0, 0, 0], 30),

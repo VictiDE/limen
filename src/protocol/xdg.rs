@@ -36,6 +36,27 @@ use smithay::{
 use super::compositor::COORDINATE_LIMIT;
 use crate::{Limen, protocol::wm::WindowRequest, state::initial_toplevel_states};
 
+/// The configure the protocol asks for in reply to a state request, unless
+/// the client has left [`MAX_PENDING_CONFIGURES`](super::limits::MAX_PENDING_CONFIGURES)
+/// unacked (smithay keeps each one until it is acked).
+fn reply_configure(surface: &ToplevelSurface) {
+    if !surface.is_initial_configure_sent() {
+        return;
+    }
+    let pending = with_states(surface.wl_surface(), |states| {
+        states
+            .data_map
+            .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()
+            .map_or(0, |d| d.lock().unwrap().pending_configures().len())
+    });
+    if pending < super::limits::MAX_PENDING_CONFIGURES {
+        surface.send_configure();
+    }
+}
+
+/// Marks a surface that has the window's pre-commit hook.
+struct WindowPreCommitHook;
+
 impl XdgShellHandler for Limen {
     fn xdg_shell_state(&mut self) -> &mut XdgShellState {
         &mut self.xdg_shell_state
@@ -45,10 +66,19 @@ impl XdgShellHandler for Limen {
         if self.fallback_placement && !self.wm.is_bound() {
             surface.with_pending_state(initial_toplevel_states);
         }
-        // A commit with a new size waits for the window manager.
-        add_pre_commit_hook::<Limen, _>(surface.wl_surface(), |state, _, surface| {
-            state.window_pre_commit(surface)
+        // A commit with a new size waits for the window manager. Once per
+        // surface: a surface whose toplevel is destroyed may get a new one,
+        // and hooks are never removed.
+        let first = with_states(surface.wl_surface(), |states| {
+            states
+                .data_map
+                .insert_if_missing_threadsafe(|| WindowPreCommitHook)
         });
+        if first {
+            add_pre_commit_hook::<Limen, _>(surface.wl_surface(), |state, _, surface| {
+                state.window_pre_commit(surface)
+            });
+        }
         self.scene.add_toplevel(Window::new_wayland_window(surface));
         self.windows_changed();
     }
@@ -98,16 +128,12 @@ impl XdgShellHandler for Limen {
         self.toplevel_request(&surface, WindowRequest::Maximize);
         // The configure the protocol requires in reply; the window manager
         // decides the states.
-        if surface.is_initial_configure_sent() {
-            surface.send_configure();
-        }
+        reply_configure(&surface);
     }
 
     fn unmaximize_request(&mut self, surface: ToplevelSurface) {
         self.toplevel_request(&surface, WindowRequest::Unmaximize);
-        if surface.is_initial_configure_sent() {
-            surface.send_configure();
-        }
+        reply_configure(&surface);
     }
 
     fn fullscreen_request(
@@ -122,16 +148,12 @@ impl XdgShellHandler for Limen {
             .and_then(smithay::output::Output::from_resource)
             .filter(|o| self.scene.has_output(o));
         self.toplevel_request(&surface, WindowRequest::Fullscreen(output));
-        if surface.is_initial_configure_sent() {
-            surface.send_configure();
-        }
+        reply_configure(&surface);
     }
 
     fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
         self.toplevel_request(&surface, WindowRequest::ExitFullscreen);
-        if surface.is_initial_configure_sent() {
-            surface.send_configure();
-        }
+        reply_configure(&surface);
     }
 
     fn minimize_request(&mut self, surface: ToplevelSurface) {

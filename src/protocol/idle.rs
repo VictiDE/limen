@@ -55,11 +55,13 @@ impl Limen {
     pub(crate) fn idle_refresh_inhibit(&mut self) {
         self.idle.inhibitors.retain(|s| s.is_alive());
         let inhibited = !self.idle.inhibitors.is_empty() && {
-            let drawn = self.scene.visible_surfaces();
-            self.idle
-                .inhibitors
-                .iter()
-                .any(|i| drawn.iter().any(|d| &d.surface == i))
+            let drawn: std::collections::HashSet<_> = self
+                .scene
+                .visible_surfaces()
+                .into_iter()
+                .map(|d| d.surface.id())
+                .collect();
+            self.idle.inhibitors.iter().any(|i| drawn.contains(&i.id()))
         };
         self.idle.notifier.set_is_inhibited(inhibited);
     }
@@ -78,13 +80,31 @@ impl IdleNotifierHandler for Limen {
 
 impl IdleInhibitHandler for Limen {
     fn inhibit(&mut self, surface: WlSurface) {
+        // A client has a limited number (`protocol::limits`): each one is
+        // looked at after every frame.
+        if let Some(client) = surface.client() {
+            let mine = self
+                .idle
+                .inhibitors
+                .iter()
+                .filter(|s| s.client().is_some_and(|c| c.id() == client.id()))
+                .count();
+            if mine >= super::limits::MAX_IDLE_INHIBITORS {
+                let what = format!(
+                    "more than {} idle inhibitors",
+                    super::limits::MAX_IDLE_INHIBITORS
+                );
+                super::limits::exceeded(&self.display_handle, &client, &what);
+                return;
+            }
+        }
         self.idle.inhibitors.push(surface);
         self.idle_refresh_inhibit();
     }
 
     fn uninhibit(&mut self, surface: WlSurface) {
         if let Some(i) = self.idle.inhibitors.iter().position(|s| *s == surface) {
-            self.idle.inhibitors.remove(i);
+            self.idle.inhibitors.swap_remove(i);
         }
         self.idle_refresh_inhibit();
     }
