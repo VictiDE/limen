@@ -87,6 +87,9 @@ pub enum HostEvent {
         size: (i32, i32),
         bounds: Option<(i32, i32)>,
         serial: u32,
+        /// The `suspended` state (xdg-shell 6): the host shows the window
+        /// nowhere and sends it no frame callbacks.
+        suspended: bool,
     },
     /// The host asks the window to close.
     Close,
@@ -181,6 +184,7 @@ pub struct Host {
     /// The first configure came.
     pub configured: bool,
     pending_size: (i32, i32),
+    pending_suspended: bool,
     bounds: Option<(i32, i32)>,
     axis: AxisAccumulator,
     pub events: Vec<HostEvent>,
@@ -274,6 +278,7 @@ impl Host {
             pointer_version: 0,
             configured: false,
             pending_size: (0, 0),
+            pending_suspended: false,
             bounds: None,
             axis: AxisAccumulator::default(),
             events: Vec::new(),
@@ -433,6 +438,7 @@ impl Dispatch<XdgSurface, ()> for Host {
                 size: host.pending_size,
                 bounds: host.bounds,
                 serial,
+                suspended: host.pending_suspended,
             });
         }
     }
@@ -448,8 +454,13 @@ impl Dispatch<XdgToplevel, ()> for Host {
         _: &QueueHandle<Self>,
     ) {
         match event {
-            xdg_toplevel::Event::Configure { width, height, .. } => {
+            xdg_toplevel::Event::Configure {
+                width,
+                height,
+                states,
+            } => {
                 host.pending_size = (width, height);
+                host.pending_suspended = has_state(&states, xdg_toplevel::State::Suspended);
             }
             xdg_toplevel::Event::ConfigureBounds { width, height } => {
                 host.bounds = Some((width, height));
@@ -847,3 +858,12 @@ delegate_noop!(Host: WpCursorShapeDeviceV1);
 delegate_noop!(Host: ignore WlShm);
 delegate_noop!(Host: ignore ZxdgToplevelDecorationV1);
 delegate_noop!(Host: ignore ZwpLinuxDmabufV1);
+
+/// Whether an `xdg_toplevel.configure` states array holds `state`.
+pub fn has_state(states: &[u8], state: xdg_toplevel::State) -> bool {
+    states
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|c| u32::from_ne_bytes(*c) == state as u32)
+}

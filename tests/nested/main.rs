@@ -11,6 +11,8 @@
 
 #![allow(dead_code)]
 
+#[path = "../lock/client.rs"]
+mod client;
 #[path = "../scenarios/harness.rs"]
 mod harness;
 #[path = "../support/mod.rs"]
@@ -872,4 +874,238 @@ fn which(program: &str) -> Result<PathBuf, ()> {
                 .find(|path| path.is_file())
         })
         .ok_or(())
+}
+
+/// A pixel the nested session could have drawn: its background
+/// (0x20, 0x28, 0x38) and the red window both have red in them; the lock
+/// is blue on black.
+fn is_session_pixel(p: &[u8]) -> bool {
+    p[0] > 12 || p[1] > 12
+}
+
+fn session_pixels(image: &RgbaImage) -> usize {
+    image
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| is_session_pixel(&p[..]))
+        .count()
+}
+
+/// The session lock inside a nested limen: `locked` comes only after the
+/// host has shown a locked frame; from the first host frame that shows the
+/// lock until the unlock, no host frame shows a session pixel where the
+/// window is, and no frame the nested limen renders while locked has one;
+/// the host shows the lock surface, then the session again after the
+/// unlock.
+#[test]
+fn session_lock_inside_a_nested_limen() {
+    let mut c = host("nested-lock");
+    c.state.record_lock_frames();
+    let n = Nested::start(&mut c, "lock", &["--fallback-placement"]);
+    n.spawn_client(&mut c, &["--window", "red=ff0000"]);
+    wait_nested(&mut c, &n, "the window", |s| visible_windows(s).len() == 1);
+    c.wait_for_windows(&["limen"]);
+    n.present_path(&mut c);
+    assert_host_shows_nested_frame(&mut c, &n, "nested-lock", "session");
+    debug_request(&mut c, &n.debug, "record-frames");
+    let geometry = c.window_geometry("limen");
+    let rect = (
+        geometry.loc.x as u32,
+        geometry.loc.y as u32,
+        geometry.size.w as u32,
+        geometry.size.h as u32,
+    );
+    let host_frames_before = c.state.session_lock.frames.as_ref().unwrap().len();
+
+    let socket = n.runtime_dir.join(&n.socket);
+    let mut lock = client::LockClient::connect_to(&mut c, &socket);
+    lock.lock();
+    lock.make_surfaces();
+    lock.roundtrip(&mut c).unwrap();
+    lock.draw(0xff_00_00_c0);
+    lock.run_until(&mut c, "locked", |s, _| s.locked);
+
+    // When `locked` arrives, the host has already drawn a frame with the
+    // window locked.
+    let clean_at = |c: &Compositor| {
+        c.state.session_lock.frames.as_ref().unwrap()[host_frames_before..]
+            .iter()
+            .position(|f| session_pixels(&crop(&f.image, rect)) == 0)
+            .map(|i| i + host_frames_before)
+    };
+    let first_clean = clean_at(&c).expect("`locked` came before the host showed a locked frame");
+
+    let size = [rect.2, rect.3];
+    lock.run_until(&mut c, "the lock surface on the host", |_, c| {
+        let state = n.state(c);
+        state["settled"] == true
+            && state["lock"]["surfaces"][0]["size"] == serde_json::json!(size)
+            && c.state.frame_is_current()
+            && {
+                let host = c.frame();
+                let window = crop(&host, rect);
+                session_pixels(&window) == 0
+                    && differing(
+                        &window,
+                        &RgbaImage {
+                            width: window.width,
+                            height: window.height,
+                            pixels: [0u8, 0, 0xc0, 0xff]
+                                .repeat((window.width * window.height) as usize),
+                        },
+                        2,
+                    ) == 0
+            }
+    });
+    let host = c.frame();
+    c.save(&host, "locked-host");
+
+    // Every host frame since the first locked one: nothing of the session.
+    for (i, frame) in c.state.session_lock.frames.as_ref().unwrap()[first_clean..]
+        .iter()
+        .enumerate()
+    {
+        let leaked = session_pixels(&crop(&frame.image, rect));
+        if leaked > 0 {
+            let path = c.save(&frame.image, &format!("leak-host-{i}"));
+            panic!(
+                "host frame {} shows {leaked} session pixels ({})",
+                first_clean + i,
+                path.display()
+            );
+        }
+    }
+    // Every frame the nested limen rendered while locked: nothing of it.
+    let dir = artifacts_dir().join("nested-lock-frames");
+    let _ = std::fs::remove_dir_all(&dir);
+    let recorded = debug_request(
+        &mut c,
+        &n.debug,
+        &format!("recorded-frames {}", dir.display()),
+    );
+    let frames = recorded["frames"].as_array().unwrap();
+    let locked: Vec<&Value> = frames.iter().filter(|f| f["locked"] == true).collect();
+    assert!(
+        locked.len() >= 2,
+        "only {} nested frames while locked",
+        locked.len()
+    );
+    for f in &locked {
+        let image = RgbaImage::load_png(Path::new(f["path"].as_str().unwrap())).unwrap();
+        assert_eq!(
+            session_pixels(&image),
+            0,
+            "nested frame {f} shows the session"
+        );
+    }
+    // The first locked frame was made before `locked` was sent.
+    assert_eq!(locked[0]["confirmed"], false);
+
+    lock.unlock();
+    lock.roundtrip(&mut c).unwrap();
+    wait_nested(&mut c, &n, "the unlock", |s| s["lock"]["locked"] == false);
+    assert_host_shows_nested_frame(&mut c, &n, "nested-lock", "unlocked");
+    assert!(session_pixels(&crop(&c.frame(), rect)) > 1000);
+}
+
+/// Whether a host pixel is one of the nested session's colours: the red
+/// window or the nested background.
+fn is_session_colour(p: &[u8]) -> bool {
+    let near = |c: [u8; 3]| p[..3].iter().zip(c).all(|(a, b)| a.abs_diff(b) <= 3);
+    near([255, 0, 0]) || near([0x20, 0x28, 0x38])
+}
+
+/// A lock that starts while the host hides the window (without saying it
+/// is suspended): `locked` waits until the host shows the window and
+/// presents a locked frame, and the first host frame that shows the
+/// window again already shows the lock, not the session it had before.
+#[test]
+fn nested_lock_waits_for_the_host_to_show_it() {
+    let mut c = host("nested-lock-hidden");
+    let host_wm = c.connect_wm();
+    let hidden = Rc::new(Cell::new(false));
+    let policy_hidden = Rc::clone(&hidden);
+    c.wm(host_wm).state.policy = Some(Box::new(move |wm, qh| {
+        wm.place("limen", qh, (0, 0, 640, 480));
+        if let Some(index) = wm.window_index("limen") {
+            let node = wm.node(index, qh);
+            if policy_hidden.get() {
+                node.hide();
+            } else {
+                node.show();
+            }
+        }
+    }));
+    c.state.record_lock_frames();
+    let n = Nested::start(&mut c, "lock-hidden", &["--fallback-placement"]);
+    n.spawn_client(&mut c, &["--window", "red=ff0000"]);
+    wait_nested(&mut c, &n, "the window", |s| visible_windows(s).len() == 1);
+    c.wait_for_windows(&["limen"]);
+    n.present_path(&mut c);
+    assert_host_shows_nested_frame(&mut c, &n, "nested-lock-hidden", "session");
+    let rect = (0, 0, 640, 480);
+
+    hidden.set(true);
+    c.wm(host_wm).request_update();
+    c.run_until("the host to hide the window", |c| {
+        c.state.scene.toplevels().all(|n| !n.is_visible()) && c.state.frame_is_current()
+    });
+    let hidden_from = c.state.session_lock.frames.as_ref().unwrap().len();
+
+    let socket = n.runtime_dir.join(&n.socket);
+    let mut lock = client::LockClient::connect_to(&mut c, &socket);
+    lock.lock();
+    lock.make_surfaces();
+    lock.roundtrip(&mut c).unwrap();
+    lock.draw(0xff_00_00_c0);
+    let deadline = Instant::now() + Duration::from_millis(2500);
+    while Instant::now() < deadline {
+        lock.pump(&mut c).unwrap();
+    }
+    assert!(
+        !lock.state.locked,
+        "`locked` came while the host showed nothing of the lock"
+    );
+    assert_eq!(n.state(&mut c)["lock"]["confirmed"], false);
+
+    hidden.set(false);
+    c.wm(host_wm).request_update();
+    lock.run_until(&mut c, "locked once shown", |s, _| s.locked);
+    lock.run_until(&mut c, "the lock on the host", |_, c| {
+        c.state.frame_is_current() && {
+            let window = crop(&c.frame(), rect);
+            session_pixels(&window) == 0 && window.pixels[..3] == [0, 0, 0xc0]
+        }
+    });
+    c.save(&c.frame(), "locked-host");
+
+    // Every host frame since the window was hidden: the session's colours
+    // never where the window is (hidden, the host's background is there;
+    // shown again, the lock).
+    let frames = c.state.session_lock.frames.as_ref().unwrap();
+    for (i, frame) in frames[hidden_from..].iter().enumerate() {
+        let window = crop(&frame.image, rect);
+        let leaked = window
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| is_session_colour(&p[..]))
+            .count();
+        if leaked > 0 {
+            let path = c.save(&frame.image, &format!("leak-host-{i}"));
+            panic!(
+                "host frame {} shows {leaked} pixels of the nested session ({})",
+                hidden_from + i,
+                path.display()
+            );
+        }
+    }
+
+    lock.unlock();
+    lock.roundtrip(&mut c).unwrap();
+    wait_nested(&mut c, &n, "the unlock", |s| s["lock"]["locked"] == false);
+    assert_host_shows_nested_frame(&mut c, &n, "nested-lock-hidden", "unlocked");
 }

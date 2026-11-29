@@ -96,6 +96,10 @@ The host seat's events go into limen's input path (`Limen::inject`), as libinput
 - Without `--backend`: `nested` when `WAYLAND_DISPLAY` is set and not empty (inside a Wayland session), else `drm` (a console). `BackendKind::automatic`.
 - The library default (`Options::default()`, used by the in-process tests) stays `headless`; the scenario tests that start the binary pass `--backend headless`; `victi-session`'s launcher always passes `--backend` (default `drm`, `--backend nested` for a session in a window).
 
+### The session lock
+
+The lock's questions to the backend (`Backend::frame_shown`, `docs/architecture.md`, The session lock): a committed frame counts as shown when the host's presentation feedback says so (feedback comes in commit order, so older frames are done too), or at its frame callback on a host without `wp_presentation`. While the host says the window is `suspended` (the `xdg_toplevel` state of xdg-shell 6, read from each configure; `output_visible` is false then), a committed frame is enough: the host shows the last committed buffer when it shows the window again. A window hidden without that state waits for a real presentation. When a lock starts and ends, the renderer's kept images are dropped, and the next frame is committed without waiting for the host's frame callback where presenting never waits in the driver (shm, WSI Mailbox or Immediate), so the host holds a lock frame even for a window it gives no callbacks.
+
 ### The debug socket
 
 `state` has a `backend` object; for nested: the adapter, the presentation path (`present.path` `wsi` or `shm`, format, present mode), logical and buffer size, scale, frames presented, the grab, and the host's optional protocols.
@@ -117,6 +121,8 @@ The scenario tests (`tests/nested`):
 - `host_input_reaches_a_nested_client`: a key, motion (with surface coordinates), a button and a wheel step injected into the host reach a client inside; Ctrl+Alt+G toggles the grab and shows in the title, and its G never reaches the client;
 - `nested_limen_stops_when_the_window_is_closed` (status 0, sockets removed, clients gone) and `..._when_the_host_dies` (host SIGKILLed: status 1, the message, socket removed);
 - `frames_follow_the_host`: no frame drawn, presented or composed by the host while nothing changes; a 1.5 s animation is drawn at the host's pace (about 90 frames at the host's 60 Hz, never faster); with the window hidden by the host's window manager, no frames at all;
+- `session_lock_inside_a_nested_limen`: an in-test lock client locks the nested limen; `locked` comes after the host drew a locked frame, no host frame shows a session pixel from then until the unlock, nor any nested frame made while locked; the host shows the lock surface, then the session again;
+- `nested_lock_waits_for_the_host_to_show_it`: the host's window manager hides the window, the lock starts: no `locked` while hidden; shown again, `locked` comes and the first host frame with the window shows the lock;
 - `grab_under_niri` (ignored by default; needs `niri`): `cargo test --test nested -- --ignored niri`.
 
 Not verified:

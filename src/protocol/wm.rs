@@ -1054,7 +1054,11 @@ impl Limen {
     /// pointer operation runs (nothing to report then).
     fn trackable_pointer_window(&self) -> Option<Option<NodeId>> {
         let session = self.wm.session.as_ref()?;
-        if !session.pointer_tracking || self.input.pointer_op.is_some() {
+        // While locked the pointer is the lock's: nothing is reported.
+        if !session.pointer_tracking
+            || self.input.pointer_op.is_some()
+            || self.scene.lock.is_locked()
+        {
             return None;
         }
         let window = self
@@ -1184,7 +1188,10 @@ impl Limen {
                 .output
                 .as_ref()
                 .is_none_or(|(_, r)| r.as_ref() != Some(&self.output_report()));
-        if output_changed || (session.seat.is_none() && !session.seat_destroyed) {
+        if output_changed
+            || (session.seat.is_none() && !session.seat_destroyed)
+            || self.wm_lock_report_due()
+        {
             return true;
         }
         let windows = self.announceable_windows();
@@ -1240,7 +1247,9 @@ impl Limen {
             _ => None,
         };
         let under_pointer = self.window_under_pointer();
-        let tracking_paused = self.input.pointer_op.is_some();
+        // Paused during a pointer operation, and while locked (the pointer
+        // is the lock's).
+        let tracking_paused = self.input.pointer_op.is_some() || self.scene.lock.is_locked();
         let layers = self.announceable_layers();
         let layer_reports: Vec<(NodeId, Option<LayerReport>, String)> = layers
             .iter()
@@ -1255,9 +1264,17 @@ impl Limen {
                 )
             })
             .collect();
+        if let Some(session) = &self.wm.session {
+            let (manager, id) = (session.manager.clone(), session.id);
+            self.wm_report_lock(&manager, id);
+        }
+        // While locked the pointer is the lock's: its position is not told.
         let pointer = self.input.pointer;
-        let pointer_changed = self.input.reported_pointer != Some(pointer);
-        self.input.reported_pointer = Some(pointer);
+        let pointer_changed =
+            !self.scene.lock.is_locked() && self.input.reported_pointer != Some(pointer);
+        if pointer_changed {
+            self.input.reported_pointer = Some(pointer);
+        }
         let pointer_op = self
             .input
             .pointer_op

@@ -221,8 +221,75 @@ impl Backend {
         }
     }
 
+    /// Frames handed to the output so far (the number of the last one).
+    pub fn frames_submitted(&self) -> u64 {
+        match self {
+            Self::Headless(b) => b.frames_submitted(),
+            Self::Drm(b) => b.frames_submitted(),
+            Self::Nested(b) => b.frames_submitted(),
+        }
+    }
+
+    /// The number of the last frame that is on the screen: shown by a page
+    /// flip (DRM), or at once (headless), or when the host's presentation
+    /// feedback (else its frame callback) says so (nested).
+    pub fn frames_presented(&self) -> u64 {
+        match self {
+            Self::Headless(b) => b.frames_submitted(),
+            Self::Drm(b) => b.frames_presented(),
+            Self::Nested(b) => b.frames_presented(),
+        }
+    }
+
+    /// Whether the output can show anything at all: connected and driven
+    /// (headless, DRM), not suspended by the host (nested).
+    pub fn output_visible(&self) -> bool {
+        match self {
+            Self::Headless(b) => b.connected(),
+            Self::Drm(b) => b.output_visible(),
+            Self::Nested(b) => b.output_visible(),
+        }
+    }
+
+    /// Whether frame `n` (or a later one) is on the screen, or is sure to be
+    /// the first thing the output shows when it shows anything again. The
+    /// session lock sends `locked` once the first locked frame is.
+    ///
+    /// - headless, DRM: presented; or the output is unplugged (it gets a
+    ///   newly drawn frame when it comes back). An output that is merely
+    ///   powered off (DPMS) counts as showing its last frame, and waits.
+    /// - nested: presented by the host; or committed while the host has
+    ///   the window suspended (the host shows the last committed buffer
+    ///   when it shows the window again). A window the host hides without
+    ///   saying so waits, like DPMS.
+    pub fn frame_shown(&self, n: u64) -> bool {
+        match self {
+            Self::Nested(b) => b.frame_shown(n),
+            _ => self.frames_presented() >= n || !self.output_visible(),
+        }
+    }
+
+    /// Makes the next frame paint in full and drops what the renderer keeps
+    /// from earlier frames (the glass backdrop images), so nothing drawn
+    /// before can be read by a later frame. The session lock calls it when
+    /// it starts and when it ends.
+    pub fn forget_frames(&mut self) {
+        match self {
+            Self::Headless(b) => b.frame_parts().1.forget(),
+            Self::Drm(b) => b.forget_frames(),
+            Self::Nested(b) => b.forget_frames(),
+        }
+    }
+
     /// The headless backend, if that is what runs.
     pub fn as_headless(&self) -> Option<&HeadlessBackend> {
+        match self {
+            Self::Headless(b) => Some(b),
+            Self::Drm(_) | Self::Nested(_) => None,
+        }
+    }
+
+    pub fn as_headless_mut(&mut self) -> Option<&mut HeadlessBackend> {
         match self {
             Self::Headless(b) => Some(b),
             Self::Drm(_) | Self::Nested(_) => None,

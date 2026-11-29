@@ -169,6 +169,15 @@ pub struct NestedBackend {
     callback_feedback: Vec<OutputPresentationFeedback>,
     /// Frames committed to the host.
     presented: u64,
+    /// The last committed frame (by its number in `presented`) the host
+    /// has shown: its presentation feedback said `presented`, or, on a
+    /// host without `wp_presentation`, its frame callback came.
+    shown: u64,
+    /// Committed frames waiting for their presentation feedback: the
+    /// feedback's id and the frame's number.
+    commits: Vec<(u64, u64)>,
+    /// The host said the window is `suspended` (shown nowhere).
+    suspended: bool,
 
     keys: BackendKeys,
     grab: Grab,
@@ -307,15 +316,18 @@ impl NestedBackend {
         let mut logical = (default_size.0 as i32, default_size.1 as i32);
         let mut fractional_120 = None;
         let mut buffer_scale = None;
+        let mut suspended = false;
         for event in std::mem::take(&mut host.events) {
             match event {
                 HostEvent::Configure {
                     size,
                     bounds,
                     serial,
+                    suspended: s,
                 } => {
                     logical = configured_size(size, None, default_size, bounds);
                     pending_ack = Some(serial);
+                    suspended = s;
                 }
                 HostEvent::PreferredScale(v) => fractional_120 = Some(v),
                 HostEvent::PreferredBufferScale(n) => buffer_scale = Some(n),
@@ -417,6 +429,9 @@ impl NestedBackend {
             feedback: Vec::new(),
             callback_feedback: Vec::new(),
             presented: 0,
+            shown: 0,
+            commits: Vec::new(),
+            suspended,
             keys: BackendKeys::default(),
             grab: Grab::default(),
             exit_error: None,
@@ -546,6 +561,12 @@ impl NestedBackend {
                 self.presented_once = true;
                 self.presented += 1;
                 if self.host.presentation.is_some() {
+                    // A host that never answers (a hidden window) must not
+                    // make this grow without end.
+                    if self.commits.len() >= 64 {
+                        self.commits.remove(0);
+                    }
+                    self.commits.push((id, self.presented));
                     self.feedback.push((id, feedback));
                 } else {
                     self.callback_feedback.push(feedback);
@@ -570,6 +591,44 @@ impl NestedBackend {
         }
         if let Err(e) = self.conn.flush() {
             tracing::warn!("nested: writing to the host: {e}");
+        }
+    }
+
+    /// Frames committed to the host so far (`Backend::frames_submitted`).
+    pub fn frames_submitted(&self) -> u64 {
+        self.presented
+    }
+
+    /// The last committed frame the host has shown.
+    pub fn frames_presented(&self) -> u64 {
+        self.shown
+    }
+
+    /// Whether the host shows the window anywhere: not while it says the
+    /// window is suspended. A host without the `suspended` state (or a
+    /// window merely hidden without it) counts as showing it.
+    pub fn output_visible(&self) -> bool {
+        !self.suspended
+    }
+
+    /// Whether frame `n` (or a later one) is what the host shows, or the
+    /// first thing it will show: shown, or committed while the window is
+    /// suspended (the host shows a window's last committed buffer when it
+    /// shows it again). See `Backend::frame_shown`.
+    pub fn frame_shown(&self, n: u64) -> bool {
+        frame_shown(self.shown, self.presented, self.suspended, n)
+    }
+
+    /// See `Backend::forget_frames`. Also lets the next frame be committed
+    /// without waiting for the host's frame callback of the last one,
+    /// where presenting never waits in the driver: a hidden window may get
+    /// no callbacks, and the lock frame must be the host's buffer before
+    /// the window is shown again.
+    pub fn forget_frames(&mut self) {
+        self.render_state.forget();
+        if self.presenter.as_ref().is_some_and(Presenter::never_waits) {
+            self.callback_pending = false;
+            self.wake(&self.handle.clone());
         }
     }
 
@@ -773,6 +832,12 @@ impl NestedBackend {
     }
 }
 
+/// Whether frame `n` is shown or will be shown first (see
+/// `NestedBackend::frame_shown`).
+fn frame_shown(shown: u64, committed: u64, suspended: bool, n: u64) -> bool {
+    shown >= n || (suspended && committed >= n)
+}
+
 /// The scale to use from what the host said.
 fn scale_for(host: &Host, fractional_120: Option<u32>, buffer_scale: Option<i32>) -> HostScale {
     let fractional = if host.fractional.is_some() && host.viewport.is_some() {
@@ -853,8 +918,16 @@ fn handle_event(state: &mut Limen, event: HostEvent) {
             size,
             bounds,
             serial,
+            suspended,
         } => {
             let changed = with_nested(state, |b| {
+                if b.suspended != suspended {
+                    tracing::debug!(
+                        suspended,
+                        "nested: the host suspends the window or shows it"
+                    );
+                    b.suspended = suspended;
+                }
                 let logical =
                     configured_size(size, Some(b.geometry.logical), b.default_size, bounds);
                 if logical == b.geometry.logical && b.presented_once && b.pending_ack.is_none() {
@@ -883,6 +956,10 @@ fn handle_event(state: &mut Limen, event: HostEvent) {
         HostEvent::FrameDone => {
             with_nested(state, |b| {
                 b.callback_pending = false;
+                if b.host.presentation.is_none() {
+                    // The callback rides on the last commit.
+                    b.shown = b.presented;
+                }
                 for mut f in std::mem::take(&mut b.callback_feedback) {
                     f.presented::<_, Monotonic>(
                         smithay::utils::Clock::<Monotonic>::new().now(),
@@ -902,6 +979,11 @@ fn handle_event(state: &mut Limen, event: HostEvent) {
             flags,
         } => {
             let changed = with_nested(state, |b| {
+                if let Some(&(_, n)) = b.commits.iter().find(|(f, _)| *f == id) {
+                    b.shown = b.shown.max(n);
+                }
+                // Feedback comes in commit order: older ones are done too.
+                b.commits.retain(|(f, _)| *f > id);
                 b.answer_feedback(id, time, refresh, seq, flags);
                 // The host's refresh is the output's.
                 let mhz = if refresh.is_zero() {
@@ -922,6 +1004,7 @@ fn handle_event(state: &mut Limen, event: HostEvent) {
         }
         HostEvent::Discarded { id } => {
             with_nested(state, |b| {
+                b.commits.retain(|(f, _)| *f != id);
                 if let Some(i) = b.feedback.iter().position(|(f, _)| *f == id) {
                     let (_, mut f) = b.feedback.swap_remove(i);
                     f.discarded();
@@ -1127,5 +1210,34 @@ impl Drop for NestedBackend {
             f.discarded();
         }
         let _ = self.conn.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{frame_shown, host::has_state};
+    use wayland_protocols::xdg::shell::client::xdg_toplevel::State;
+
+    #[test]
+    fn a_frame_counts_as_shown_once_presented_or_committed_while_suspended() {
+        // Frame 3 committed, only frame 2 presented: not yet.
+        assert!(!frame_shown(2, 3, false, 3));
+        assert!(frame_shown(3, 3, false, 3));
+        assert!(frame_shown(4, 4, false, 3));
+        // Suspended: committed is enough, the host shows it first.
+        assert!(frame_shown(2, 3, true, 3));
+        // Suspended but not committed yet: not shown.
+        assert!(!frame_shown(2, 2, true, 3));
+    }
+
+    #[test]
+    fn toplevel_states_are_read() {
+        let states: Vec<u8> = [State::Activated as u32, State::Suspended as u32]
+            .iter()
+            .flat_map(|s| s.to_ne_bytes())
+            .collect();
+        assert!(has_state(&states, State::Suspended));
+        assert!(!has_state(&states, State::Fullscreen));
+        assert!(!has_state(&[], State::Suspended));
     }
 }

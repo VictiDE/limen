@@ -31,6 +31,31 @@ impl OutputRenderState {
     pub fn reset_damage(&mut self) {
         self.damage.reset();
     }
+
+    /// Makes the next frame paint in full and drops the glass backdrop
+    /// images, which keep pixels of earlier frames outside the area a
+    /// capture writes. They are made again (cleared) by the next capture.
+    pub fn forget(&mut self) {
+        self.damage.reset();
+        self.glass = GlassOutputState::default();
+    }
+
+    /// The working image of the last rendered frame (linear light) and the
+    /// present pass's bind group that reads it: what screen capture
+    /// converts into clients' buffers (`crate::capture`).
+    pub fn last_frame(&self) -> Option<LastFrame<'_>> {
+        self.working.as_ref().map(|w| LastFrame {
+            size: w.size,
+            present_input: &w.present_input,
+        })
+    }
+}
+
+/// See [`OutputRenderState::last_frame`].
+#[derive(Debug, Clone, Copy)]
+pub struct LastFrame<'a> {
+    pub size: (u32, u32),
+    pub present_input: &'a wgpu::BindGroup,
 }
 
 #[derive(Debug)]
@@ -69,6 +94,40 @@ pub fn render_frame(
     background: LinearRgba,
     surfaces: &[SceneSurface],
 ) -> FrameOutcome {
+    render(
+        renderer,
+        state,
+        target.size,
+        Some(target),
+        scale,
+        background,
+        surfaces,
+    )
+}
+
+/// Like [`render_frame`] without the present pass: composes `surfaces` into
+/// the working image of `state` only, for an image that is not an output's
+/// (a window captured alone, see `crate::capture`).
+pub fn render_working(
+    renderer: &mut Renderer,
+    state: &mut OutputRenderState,
+    size: (u32, u32),
+    scale: f64,
+    background: LinearRgba,
+    surfaces: &[SceneSurface],
+) -> FrameOutcome {
+    render(renderer, state, size, None, scale, background, surfaces)
+}
+
+fn render(
+    renderer: &mut Renderer,
+    state: &mut OutputRenderState,
+    size: (u32, u32),
+    target: Option<RenderTarget<'_>>,
+    scale: f64,
+    background: LinearRgba,
+    surfaces: &[SceneSurface],
+) -> FrameOutcome {
     let importer = Importer {
         gpu: &renderer.gpu,
         layout: &renderer.compose.texture_layout,
@@ -83,7 +142,7 @@ pub fn render_frame(
         .collect();
 
     let description = FrameDescription {
-        size: target.size,
+        size,
         background: [background.r, background.g, background.b, background.a],
         surfaces: prepared.iter().map(|p| p.drawn.clone()).collect(),
     };
@@ -91,8 +150,8 @@ pub fn render_frame(
         return FrameOutcome::Unchanged;
     }
 
-    if state.working.as_ref().is_none_or(|w| w.size != target.size) {
-        state.working = Some(create_working_image(renderer, target.size));
+    if state.working.as_ref().is_none_or(|w| w.size != size) {
+        state.working = Some(create_working_image(renderer, size));
     }
     let working = state.working.as_ref().unwrap();
 
@@ -123,20 +182,22 @@ pub fn render_frame(
         Working {
             texture: &working.texture,
             view: &working.view,
-            size: target.size,
+            size,
         },
         background,
         &quads,
         &glass,
     );
-    renderer.present.encode(
-        &renderer.gpu.device,
-        &mut encoder,
-        &working.present_input,
-        target.view,
-        target.format,
-        target.encoding,
-    );
+    if let Some(target) = target {
+        renderer.present.encode(
+            &renderer.gpu.device,
+            &mut encoder,
+            &working.present_input,
+            target.view,
+            target.format,
+            target.encoding,
+        );
+    }
 
     // Client dmabufs come from the client's driver before the frame and go
     // back after it, in the same submission (see `render::dmabuf`).
