@@ -944,6 +944,7 @@ impl<T> CaptureGpu<T> {
                     target.format,
                     target.encoding,
                     None,
+                    input.size,
                 );
                 if let Some((cursor, pass)) = cursor {
                     pass.encode(
@@ -967,12 +968,42 @@ impl<T> CaptureGpu<T> {
                 job._target = Some(target);
             }
             Target::Shm(wl_buffer) => {
-                let crop = crop.unwrap_or(Crop {
+                let mut crop = crop.unwrap_or(Crop {
                     x: 0,
                     y: 0,
                     width: input.size.0,
                     height: input.size.1,
                 });
+                // The crop was worked out for the output's mode when the
+                // client asked; the mode may have shrunk since. A copy
+                // reaching outside the image would make wgpu drop the
+                // whole submission: only what is inside is copied.
+                let wanted = crate::render::damage::Rect::new(
+                    crop.x as i32,
+                    crop.y as i32,
+                    (crop.x + crop.width) as i32,
+                    (crop.y + crop.height) as i32,
+                );
+                match crate::render::passes::clip(&wanted, input.size) {
+                    Some(r) => {
+                        crop = Crop {
+                            x: r.x0 as u32,
+                            y: r.y0 as u32,
+                            width: r.width(),
+                            height: r.height(),
+                        }
+                    }
+                    // Nothing of it is left: one pixel, so that the frame
+                    // still completes.
+                    None => {
+                        crop = Crop {
+                            x: 0,
+                            y: 0,
+                            width: 1,
+                            height: 1,
+                        }
+                    }
+                }
                 let (texture, view) = self.staging.entry(input.size).or_insert_with(|| {
                     let texture = device.create_texture(&wgpu::TextureDescriptor {
                         label: Some("capture staging"),
@@ -1001,6 +1032,7 @@ impl<T> CaptureGpu<T> {
                     SHM_STAGING,
                     OutputEncoding::default(),
                     None,
+                    input.size,
                 );
                 if let Some((cursor, pass)) = cursor {
                     pass.encode(
@@ -1114,14 +1146,26 @@ impl<T> CaptureGpu<T> {
         self.jobs.drain(..).map(|job| job.tag).collect()
     }
 
+    /// Gives up every job in flight (the device is lost): each fails, and
+    /// nothing of them is touched on the GPU again.
+    pub fn abandon(&mut self) -> Vec<(T, JobResult)> {
+        self.readbacks.clear();
+        self.jobs
+            .drain(..)
+            .map(|job| (job.tag, JobResult::Failed("the GPU device was lost".into())))
+            .collect()
+    }
+
     /// Takes the jobs the GPU has finished (writing shm buffers on the way)
     /// and those past their deadline. Never waits.
-    pub fn poll(&mut self, device: &wgpu::Device) -> Vec<(T, JobResult)> {
+    pub fn poll(&mut self, gpu: &crate::render::GpuDevice) -> Vec<(T, JobResult)> {
         if self.jobs.is_empty() {
             return Vec::new();
         }
-        if let Err(err) = device.poll(wgpu::PollType::Poll) {
-            tracing::warn!("polling the GPU: {err}");
+        if !gpu.poll() {
+            // Lost (this poll used to panic): nothing in
+            // flight will finish.
+            return self.abandon();
         }
         let now = Instant::now();
         let mut finished = Vec::new();

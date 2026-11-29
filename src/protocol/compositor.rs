@@ -68,6 +68,13 @@ impl CompositorHandler for Limen {
         }
         track_surface_offset(surface);
         super::dmabuf::add_dmabuf_pre_commit_hook(surface);
+        // Its client buffer waits for the GPU when it goes.
+        smithay::wayland::compositor::add_destruction_hook::<Limen, _>(
+            surface,
+            |state, surface| {
+                crate::render::import::surface_destroyed(surface, &state.renderer.retirement);
+            },
+        );
         super::surface::add_subsurface_position_hook(surface);
         // The scale to draw at, before the first buffer: the primary
         // output's until the surface is somewhere (`protocol::surface`).

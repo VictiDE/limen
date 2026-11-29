@@ -597,6 +597,9 @@ pub fn buffer_damage_to_frame(
 #[derive(Debug, Default)]
 pub struct DamageTracker {
     last: Option<FrameDescription>,
+    /// The description `last` replaced: the last frame that was drawn,
+    /// when the newest one turns out to have failed (`render::errors`).
+    previous: Option<FrameDescription>,
 }
 
 impl DamageTracker {
@@ -613,15 +616,21 @@ impl DamageTracker {
             Some(last) => diff(last, &frame, contents),
         };
         if damage != Damage::None {
-            self.last = Some(frame);
+            self.previous = self.last.replace(frame);
         }
         damage
+    }
+
+    /// The frame before the last one (see [`Self::previous`] field).
+    pub fn previous(&self) -> Option<&FrameDescription> {
+        self.previous.as_ref()
     }
 
     /// Forgets the last frame, so the next one is painted in full (for
     /// example after a failed submission or a lost device).
     pub fn reset(&mut self) {
         self.last = None;
+        self.previous = None;
     }
 }
 

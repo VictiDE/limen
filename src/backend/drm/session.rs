@@ -13,11 +13,15 @@
 //!   at once.
 //! - Connector gone: no frames; back (or another one): modeset and a frame.
 //! - Power off: one commit turns the CRTC off; power on is a modeset.
-//! - Commit failures: the next frame retries with a modeset; after
-//!   [`MAX_FAILURES`] in a row the output stops trying until something
-//!   changes (resume, hotplug, power).
+//! - Commit failures: the next frame retries with a modeset, after a wait
+//!   (`pump::retry_delay`, the backend's retry timer calls
+//!   [`OutputMachine::retry_due`]); for as long as commits fail. After
+//!   [`MAX_FAILURES`] in a row the backend also turns the pipe off, so the
+//!   screen does not keep a stale picture. Something that
+//!   changes the situation (resume, hotplug, power) tries at once.
 
-/// Consecutive failed commits before an output gives up.
+/// Consecutive failed commits after which the pipe is turned off while
+/// the retries go on.
 pub const MAX_FAILURES: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +37,8 @@ pub struct OutputMachine {
     /// A power-off commit is due.
     pub power_off_due: bool,
     pub failures: u32,
+    /// A commit failed: the next waits for the retry timer.
+    pub backoff: bool,
 }
 
 impl OutputMachine {
@@ -46,10 +52,12 @@ impl OutputMachine {
             frame_wanted: true,
             power_off_due: false,
             failures: 0,
+            backoff: false,
         }
     }
 
-    fn stuck(&self) -> bool {
+    /// Whether commits failed so often that the pipe should be off.
+    pub fn failing(&self) -> bool {
         self.failures >= MAX_FAILURES
     }
 
@@ -60,7 +68,12 @@ impl OutputMachine {
             && self.power_on
             && !self.flip_pending
             && self.frame_wanted
-            && !self.stuck()
+            && !self.backoff
+    }
+
+    /// The wait after a failed commit is over: the next frame may try.
+    pub fn retry_due(&mut self) {
+        self.backoff = false;
     }
 
     /// Whether a power-off commit should be made now.
@@ -83,17 +96,20 @@ impl OutputMachine {
         self.flip_pending = true;
         self.needs_modeset = false;
         self.failures = 0;
+        self.backoff = false;
     }
 
+    /// A commit (or the rebuild before it) failed: the frame is tried
+    /// again, a modeset, once the retry timer says so.
     pub fn commit_failed(&mut self) {
         self.failures += 1;
         self.needs_modeset = true;
-        // Retry with the next frame (a modeset), unless stuck.
         self.frame_wanted = true;
-        if self.stuck() {
+        self.backoff = true;
+        if self.failures == MAX_FAILURES {
             tracing::error!(
-                "{} commits failed in a row; the output stops until the session, the \
-                 connector or power changes",
+                "{} commits failed in a row; the pipe is turned off and commits are tried \
+                 again, less and less often",
                 self.failures
             );
         }
@@ -120,6 +136,7 @@ impl OutputMachine {
         self.needs_modeset = true;
         self.flip_pending = false;
         self.failures = 0;
+        self.backoff = false;
         self.frame_wanted = true;
         // A power-off still applies; the modeset waits for power on.
     }
@@ -128,6 +145,7 @@ impl OutputMachine {
         self.connected = connected;
         self.needs_modeset = true;
         self.failures = 0;
+        self.backoff = false;
         if connected {
             self.frame_wanted = true;
         } else {
@@ -141,6 +159,7 @@ impl OutputMachine {
         self.needs_modeset = true;
         self.frame_wanted = true;
         self.failures = 0;
+        self.backoff = false;
     }
 
     pub fn set_power(&mut self, on: bool) {
@@ -149,6 +168,7 @@ impl OutputMachine {
         }
         self.power_on = on;
         self.failures = 0;
+        self.backoff = false;
         if on {
             self.power_off_due = false;
             self.needs_modeset = true;
@@ -354,21 +374,27 @@ mod tests {
     }
 
     #[test]
-    fn gives_up_after_repeated_failures() {
+    fn failed_commits_wait_for_their_retry_and_never_give_up() {
         let mut m = running();
         m.request_frame();
-        for _ in 0..MAX_FAILURES {
+        for n in 1..=MAX_FAILURES * 3 {
             assert!(m.should_render());
             m.commit_failed();
             assert!(m.needs_modeset);
+            assert!(!m.should_render(), "the retry timer comes first");
+            assert_eq!(m.failing(), n >= MAX_FAILURES);
+            m.retry_due();
         }
-        assert!(!m.should_render());
-        // A VT switch round trip tries again.
+        assert!(m.should_render(), "still trying");
+        // A VT switch round trip tries at once.
+        m.commit_failed();
         m.pause();
         m.resume();
         assert!(m.should_render());
         m.commit_failed();
+        m.retry_due();
         frame(&mut m);
         assert_eq!(m.failures, 0);
+        assert!(!m.failing());
     }
 }

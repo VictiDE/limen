@@ -9,6 +9,7 @@ pub mod capture;
 pub mod config;
 pub mod cursor;
 pub mod debug;
+pub mod gpu_loss;
 pub mod guard;
 pub mod input;
 pub mod motion;

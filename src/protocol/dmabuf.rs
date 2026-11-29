@@ -35,7 +35,7 @@
 
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use smithay::{
@@ -45,13 +45,14 @@ use smithay::{
     },
     delegate_dmabuf, delegate_drm_syncobj,
     reexports::{
-        calloop::Interest,
+        calloop::{Interest, RegistrationToken},
         wayland_server::{Resource, protocol::wl_surface::WlSurface},
     },
     utils::DeviceFd,
     wayland::{
         compositor::{
-            BufferAssignment, SurfaceAttributes, add_blocker, add_pre_commit_hook, with_states,
+            BufferAssignment, SurfaceAttributes, add_blocker, add_destruction_hook,
+            add_pre_commit_hook, with_states,
         },
         dmabuf::{
             DmabufFeedbackBuilder, DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier,
@@ -209,11 +210,68 @@ fn set_commit_readiness(surface: &WlSurface, ready: Option<Arc<AtomicBool>>) {
     });
 }
 
+/// The waits of a surface's commits for their buffers: event sources (an
+/// eventfd or a dmabuf fd each) that end when the buffer is ready. They go
+/// with the surface, and there are at most [`MAX_WAITS`] (a
+/// wait for an acquire point that is never signalled stayed in the loop,
+/// with its fd, for good).
+#[derive(Debug, Default)]
+struct PendingWaits(Mutex<Vec<(u64, RegistrationToken)>>);
+
+/// Commits of one surface that may wait for their buffers at once. A
+/// commit beyond that is not held back: its client gets its own unready
+/// pixels, and cannot pile up fds in the compositor.
+pub const MAX_WAITS: usize = 8;
+
+static NEXT_WAIT: AtomicU64 = AtomicU64::new(1);
+
+fn waits_of(surface: &WlSurface) -> usize {
+    with_states(surface, |states| {
+        states
+            .data_map
+            .get::<PendingWaits>()
+            .map_or(0, |w| w.0.lock().unwrap().len())
+    })
+}
+
+fn set_wait(surface: &WlSurface, id: u64, token: Option<RegistrationToken>) {
+    with_states(surface, |states| {
+        states
+            .data_map
+            .insert_if_missing_threadsafe(PendingWaits::default);
+        let mut waits = states
+            .data_map
+            .get::<PendingWaits>()
+            .unwrap()
+            .0
+            .lock()
+            .unwrap();
+        match token {
+            Some(token) => waits.push((id, token)),
+            None => waits.retain(|(w, _)| *w != id),
+        }
+    });
+}
+
 /// Holds a commit that attaches a dmabuf until the buffer is ready to be
 /// read: its acquire point, or its implicit fences (see the module docs).
 /// When the wait ends, the window manager's holds that wait for this commit
 /// are looked at again (`Limen::wm_commit_ready`).
 pub(crate) fn add_dmabuf_pre_commit_hook(surface: &WlSurface) {
+    // Waits still pending when the surface goes are removed with it (their
+    // fds closed, the client they hold let go).
+    add_destruction_hook::<Limen, _>(surface, |state, surface| {
+        let waits = with_states(surface, |states| {
+            states
+                .data_map
+                .get::<PendingWaits>()
+                .map(|w| std::mem::take(&mut *w.0.lock().unwrap()))
+                .unwrap_or_default()
+        });
+        for (_, token) in waits {
+            state.loop_handle.remove(token);
+        }
+    });
     add_pre_commit_hook::<Limen, _>(surface, |state, _dh, surface| {
         set_commit_readiness(surface, None);
         let (dmabuf, acquire) = with_states(surface, |states| {
@@ -241,9 +299,22 @@ pub(crate) fn add_dmabuf_pre_commit_hook(surface: &WlSurface) {
         let Some(client) = surface.client() else {
             return;
         };
+        if waits_of(surface) >= MAX_WAITS {
+            tracing::debug!(
+                surface = ?surface.id(),
+                "{MAX_WAITS} commits wait for their buffers already; not holding this one"
+            );
+            return;
+        }
         let ready = Arc::new(AtomicBool::new(false));
         let flag = ready.clone();
+        let id = NEXT_WAIT.fetch_add(1, Ordering::Relaxed);
+        let weak = surface.downgrade();
         let cleared = move |state: &mut Limen| {
+            // The source removes itself after it fires.
+            if let Ok(surface) = weak.upgrade() {
+                set_wait(&surface, id, None);
+            }
             flag.store(true, Ordering::Release);
             let dh = state.display_handle.clone();
             if let Some(data) = client.get_data::<ClientState>() {
@@ -259,7 +330,8 @@ pub(crate) fn add_dmabuf_pre_commit_hook(surface: &WlSurface) {
                         Ok(())
                     });
                     match inserted {
-                        Ok(_) => {
+                        Ok(token) => {
+                            set_wait(surface, id, Some(token));
                             add_blocker(surface, blocker);
                             set_commit_readiness(surface, Some(ready));
                         }
@@ -277,7 +349,8 @@ pub(crate) fn add_dmabuf_pre_commit_hook(surface: &WlSurface) {
                 Ok(())
             });
             match inserted {
-                Ok(_) => {
+                Ok(token) => {
+                    set_wait(surface, id, Some(token));
                     add_blocker(surface, blocker);
                     set_commit_readiness(surface, Some(ready));
                 }
