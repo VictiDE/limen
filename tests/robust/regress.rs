@@ -430,3 +430,65 @@ fn security_context_listeners_that_do_not_listen() {
     drop(close_w);
     assert!(f.error.is_none(), "{:?}", f.error);
 }
+
+/// An input method that takes the keyboard grab while the session is
+/// locked: smithay grants `grab_keyboard` at any time, and the lock ended
+/// grabs only when it began, so every key typed into the lock (the
+/// password) went to that client.
+#[test]
+fn input_method_keyboard_grab_while_locked() {
+    use limen::backend::TestInput;
+    let (mut c, mut ime) = start("regress-ime-lock");
+    mapped_toplevel(&mut c, &mut ime, 100, 100);
+    let runtime = c.runtime_dir().to_path_buf();
+    let mut lock = Fuzzer::connect(&c.state.socket_path, 2, "lock", &runtime);
+    lock.get_registry();
+    sync(&mut c, &mut lock);
+    let manager = lock.global("ext_session_lock_manager_v1").unwrap();
+    let output = lock.global("wl_output").unwrap();
+    let seat = lock.global("wl_seat").unwrap();
+    lock.req(seat, "get_keyboard", vec![new()]);
+    let l = lock.req(manager, "lock", vec![new()]).unwrap();
+    let surface = lock.surface().unwrap();
+    let lock_surface = lock
+        .req(l, "get_lock_surface", vec![new(), O(surface), O(output)])
+        .unwrap();
+    sync(&mut c, &mut lock);
+    let serial = lock.info(lock_surface).configure.unwrap();
+    let (w, h) = lock.info(lock_surface).size.unwrap();
+    lock.req(lock_surface, "ack_configure", vec![U(serial)]);
+    let buffer = lock.shm_buffer(w, h, 1).unwrap();
+    lock.req(surface, "attach", vec![O(buffer), I(0), I(0)]);
+    lock.req(surface, "commit", vec![]);
+    sync(&mut c, &mut lock);
+    c.run_until("the lock to be confirmed", |c| {
+        c.state.scene.lock.is_locked()
+    });
+    while !lock.seen.contains_key(&("ext_session_lock_v1", "locked")) {
+        lock.pump(&mut c);
+    }
+    // The input method grabs the keyboard after the lock began.
+    let manager = ime.global("zwp_input_method_manager_v2").unwrap();
+    let seat = ime.global("wl_seat").unwrap();
+    let im = ime
+        .req(manager, "get_input_method", vec![O(seat), new()])
+        .unwrap();
+    ime.req(im, "grab_keyboard", vec![new()]);
+    sync(&mut c, &mut ime);
+    for key in [30, 31, 32] {
+        c.state.key(key, true);
+        c.state.key(key, false);
+    }
+    sync(&mut c, &mut ime);
+    sync(&mut c, &mut lock);
+    assert_eq!(
+        ime.seen.get(&("zwp_input_method_keyboard_grab_v2", "key")),
+        None,
+        "the input method got keys typed into the lock"
+    );
+    assert_eq!(
+        lock.seen.get(&("wl_keyboard", "key")),
+        Some(&6),
+        "the lock got the keys"
+    );
+}
