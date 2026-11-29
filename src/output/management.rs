@@ -354,10 +354,64 @@ impl Limen {
     /// and the pointer stays inside the layout. The window manager hears
     /// `removed` and moves the windows that were on it; without one, the
     /// fallback placement lays them out again.
+    /// Every entry limen keeps for an output, as (where it is kept, the
+    /// output's name). For tests, which check that an unplugged output
+    /// leaves none behind (`tests/robust/outputs.rs`). Settings a tool gave
+    /// an output by name (`OutputsState::overrides`) are not listed: they
+    /// are meant to outlive it, for when the monitor comes back; nor are
+    /// objects of clients that refer to an output (they hold it weakly, or
+    /// stop referring to it when it goes, see `protocol::output_management`
+    /// and `capture`).
+    pub fn output_residue(&self) -> Vec<(&'static str, String)> {
+        let mut out: Vec<(&'static str, String)> = Vec::new();
+        out.extend(self.scene.outputs().iter().map(|o| ("scene", o.name())));
+        out.extend(
+            self.scene
+                .layer_zones
+                .iter()
+                .map(|(o, _)| ("layer zones", o.name())),
+        );
+        out.extend(
+            self.scene
+                .layers()
+                .map(|l| ("layer surfaces", l.output.name())),
+        );
+        out.extend(
+            self.scene
+                .lock
+                .entries()
+                .iter()
+                .map(|e| ("lock surfaces", e.output.name())),
+        );
+        out.extend(
+            self.outputs
+                .evaluated
+                .iter()
+                .map(|(o, _)| ("frame generations", o.name())),
+        );
+        out.extend(
+            self.outputs
+                .laid_out
+                .iter()
+                .map(|(o, ..)| ("layout", o.name())),
+        );
+        out.extend(
+            self.unseen_motion
+                .outputs()
+                .map(|o| ("unseen motion", o.name())),
+        );
+        out.extend(self.capture_output_entries());
+        out.extend(self.wm_output_entries());
+        out.extend(self.output_management_entries());
+        out.extend(self.lock_output_entries());
+        out
+    }
+
     fn output_left(&mut self, output: &Output) {
         tracing::info!(output = output.name(), "output removed");
         self.scene.remove_output(output);
         self.outputs.evaluated.retain(|(o, _)| o != output);
+        self.lock_output_removed(output);
         let layers: Vec<_> = self
             .scene
             .layers()

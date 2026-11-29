@@ -1215,7 +1215,9 @@ impl Limen {
 
     /// `output` left the layout: its sessions stop (`stopped`, a waiting
     /// frame fails with `stopped`), its cursor sessions are told the cursor
-    /// left, and its waiting wlr-screencopy frames fail.
+    /// left, and its waiting wlr-screencopy frames fail. Nothing kept here
+    /// for it stays (its frame serial and damage history; the sessions,
+    /// which live until their clients destroy them, no longer refer to it).
     pub(crate) fn capture_output_removed(&mut self, output: &Output) {
         let ids: Vec<u64> = self
             .capture
@@ -1226,6 +1228,9 @@ impl Limen {
             .collect();
         for id in ids {
             copy::stop_session(&mut self.capture, id);
+            if let Some(session) = self.capture.sessions.get_mut(&id) {
+                session.source = SourceKind::Gone;
+            }
         }
         for cursor in self.capture.cursor_sessions.values_mut() {
             if matches!(&cursor.source, SourceKind::Output(o) if o == output) {
@@ -1242,6 +1247,39 @@ impl Limen {
             }
         }
         self.capture.output_serial.remove(&output.name());
+        self.capture.output_damage.remove(&output.name());
+    }
+
+    /// Entries kept for outputs by capture, by output name: frame serials,
+    /// damage histories, sessions and wlr-screencopy frames (see
+    /// `Limen::output_residue`).
+    pub(crate) fn capture_output_entries(&self) -> Vec<(&'static str, String)> {
+        let c = &self.capture;
+        let mut out: Vec<(&'static str, String)> = Vec::new();
+        out.extend(
+            c.output_serial
+                .keys()
+                .map(|n| ("capture frame serials", n.clone())),
+        );
+        out.extend(
+            c.output_damage
+                .keys()
+                .map(|n| ("capture damage histories", n.clone())),
+        );
+        out.extend(c.sessions.values().filter_map(|s| match &s.source {
+            SourceKind::Output(o) => Some(("capture sessions", o.name())),
+            _ => None,
+        }));
+        out.extend(c.cursor_sessions.values().filter_map(|s| match &s.source {
+            SourceKind::Output(o) => Some(("capture cursor sessions", o.name())),
+            _ => None,
+        }));
+        out.extend(
+            c.wlr_frames
+                .values()
+                .map(|f| ("screencopy frames", f.output.name())),
+        );
+        out
     }
 
     /// Sends cursor sessions where the pointer is, and asks for a frame

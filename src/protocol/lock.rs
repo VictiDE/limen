@@ -280,6 +280,16 @@ fn output_size(output: &Output) -> Size<u32, smithay::utils::Logical> {
 }
 
 impl Limen {
+    /// The outputs the session lock keeps entries for (the first locked
+    /// frame each must show), by name; see `Limen::output_residue`.
+    pub(crate) fn lock_output_entries(&self) -> Vec<(&'static str, String)> {
+        self.session_lock
+            .first_lock_frames
+            .iter()
+            .map(|(o, _)| ("first lock frames", o.name()))
+            .collect()
+    }
+
     /// Called after every dispatch: confirms a lock once the outputs are
     /// covered, notices a lock client that went away, keeps lock surfaces
     /// configured to their output and focus on them.
@@ -513,6 +523,15 @@ impl Limen {
         frames.retain(|(o, _)| o != output);
         frames.push((output.clone(), n));
         self.backend.forget_frames();
+    }
+
+    /// An output left the layout: its first locked frame is no longer
+    /// waited for (an output that comes back is waited for again,
+    /// `lock_output_added`).
+    pub(crate) fn lock_output_removed(&mut self, output: &Output) {
+        self.session_lock
+            .first_lock_frames
+            .retain(|(o, _)| o != output);
     }
 
     /// Gives every lock surface its output's size, when it differs from the

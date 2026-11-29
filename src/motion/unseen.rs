@@ -90,6 +90,11 @@ impl<K: PartialEq + Clone> UnseenMotion<K> {
         self.counts.iter().map(|(_, c)| *c).max().unwrap_or(0)
     }
 
+    /// The outputs with a count.
+    pub fn outputs(&self) -> impl Iterator<Item = &K> {
+        self.counts.iter().map(|(k, _)| k)
+    }
+
     /// Outputs with a count (for tests: a removed output keeps nothing).
     pub fn len(&self) -> usize {
         self.counts.len()

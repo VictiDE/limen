@@ -20,11 +20,15 @@
 //!   again at once. Settings a configuration head leaves unset keep their
 //!   value.
 //! - Sandboxed clients (`wp_security_context_v1`) do not see the global.
+//! - The objects a client holds (heads, modes, configurations) refer to
+//!   their output weakly: a head of an unplugged output is `finished`, and
+//!   a client that keeps it (one bound at version 1 or 2 cannot release it)
+//!   keeps no output alive.
 
 use std::sync::Mutex;
 
 use smithay::{
-    output::{Mode, Output},
+    output::{Mode, Output, WeakOutput},
     reexports::{
         wayland_protocols_wlr::output_management::v1::server::{
             zwlr_output_configuration_head_v1::{self, ZwlrOutputConfigurationHeadV1},
@@ -120,14 +124,14 @@ impl OutputManagementState {
 /// A mode object's data: the head's output and the mode.
 #[derive(Debug, Clone)]
 pub struct ModeData {
-    output: Output,
+    output: WeakOutput,
     mode: Mode,
 }
 
 /// A head object's data.
 #[derive(Debug, Clone)]
 pub struct HeadData {
-    output: Output,
+    output: WeakOutput,
 }
 
 /// What a configuration says of one head.
@@ -146,14 +150,14 @@ struct HeadChange {
 #[derive(Debug)]
 pub struct ConfigData {
     serial: u32,
-    heads: Mutex<Vec<(Output, std::sync::Arc<Mutex<HeadChange>>)>>,
+    heads: Mutex<Vec<(WeakOutput, std::sync::Arc<Mutex<HeadChange>>)>>,
     used: Mutex<bool>,
 }
 
 /// A configuration head object's data.
 #[derive(Debug)]
 pub struct ConfigHeadData {
-    output: Output,
+    output: WeakOutput,
     change: std::sync::Arc<Mutex<HeadChange>>,
 }
 
@@ -190,6 +194,27 @@ fn transform_from_wl(
 }
 
 impl Limen {
+    /// The outputs the output-management protocol keeps entries for (heads
+    /// of bound managers, the state last sent), by name; see
+    /// `Limen::output_residue`.
+    pub(crate) fn output_management_entries(&self) -> Vec<(&'static str, String)> {
+        let om = &self.output_management;
+        let mut out: Vec<(&'static str, String)> = om
+            .last
+            .iter()
+            .map(|(o, _)| ("output management state", o.name()))
+            .collect();
+        for manager in &om.managers {
+            out.extend(
+                manager
+                    .heads
+                    .iter()
+                    .map(|h| ("output management heads", h.output.name())),
+            );
+        }
+        out
+    }
+
     /// The heads as they are now.
     fn head_states(&self) -> Vec<(Output, HeadState)> {
         self.backend
@@ -265,10 +290,13 @@ impl Limen {
     /// Checks a configuration against the heads; `Err` says why it fails.
     fn check_configuration(&self, data: &ConfigData) -> Result<Vec<(Output, HeadChange)>, String> {
         let heads = data.heads.lock().unwrap();
-        let changes: Vec<(Output, HeadChange)> = heads
-            .iter()
-            .map(|(o, c)| (o.clone(), c.lock().unwrap().clone()))
-            .collect();
+        let mut changes: Vec<(Output, HeadChange)> = Vec::new();
+        for (output, change) in heads.iter() {
+            let Some(output) = output.upgrade() else {
+                return Err("an output of the configuration is gone".into());
+            };
+            changes.push((output, change.lock().unwrap().clone()));
+        }
         if !changes.iter().any(|(_, c)| c.enabled) {
             return Err("every output would be off".into());
         }
@@ -372,7 +400,7 @@ fn update_manager(
                     dh,
                     version,
                     HeadData {
-                        output: output.clone(),
+                        output: output.downgrade(),
                     },
                 ) else {
                     continue;
@@ -429,7 +457,7 @@ fn update_manager(
                 dh,
                 version,
                 ModeData {
-                    output: output.clone(),
+                    output: output.downgrade(),
                     mode: *mode,
                 },
             ) else {
@@ -637,14 +665,19 @@ impl Dispatch<ZwlrOutputConfigurationV1, ConfigData> for Limen {
                 *data.used.lock().unwrap() = true;
                 let apply = matches!(request, Request::Apply);
                 // Every head must be named.
-                let named: Vec<Output> = data
+                let named: Vec<WeakOutput> = data
                     .heads
                     .lock()
                     .unwrap()
                     .iter()
                     .map(|(o, _)| o.clone())
                     .collect();
-                if state.backend.outputs().iter().any(|o| !named.contains(o)) {
+                if state
+                    .backend
+                    .outputs()
+                    .iter()
+                    .any(|o| !named.iter().any(|n| o == n))
+                {
                     if data.serial != state.output_management.serial {
                         // A head appeared since the client's serial.
                         config.cancelled();
