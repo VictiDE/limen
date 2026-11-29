@@ -242,12 +242,11 @@ impl Limen {
             }
             ["dump", dir] => {
                 let dir = Path::new(dir);
-                std::fs::create_dir_all(dir)
-                    .with_context(|| format!("creating {}", dir.display()))?;
+                crate::render::capture::private_dir(dir)?;
                 let state = self.debug_state();
-                std::fs::write(
-                    dir.join("state.json"),
-                    serde_json::to_string_pretty(&state)?,
+                crate::render::capture::write_private(
+                    &dir.join("state.json"),
+                    serde_json::to_string_pretty(&state)?.as_bytes(),
                 )?;
                 self.read_last_frame()?.save_png(&dir.join("frame.png"))?;
                 Ok(json!({ "dir": dir }))
@@ -322,8 +321,7 @@ impl Limen {
             }
             ["recorded-frames", dir] => {
                 let dir = Path::new(dir);
-                std::fs::create_dir_all(dir)
-                    .with_context(|| format!("creating {}", dir.display()))?;
+                crate::render::capture::private_dir(dir)?;
                 let frames = self
                     .session_lock
                     .frames
