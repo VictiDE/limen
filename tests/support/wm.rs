@@ -432,8 +432,9 @@ impl WmState {
 #[allow(dead_code, reason = "used by the materials tests only")]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Glass {
-    pub rect: (i32, i32, i32, i32),
+    pub rect: (f64, f64, f64, f64),
     pub radius: f64,
+    pub opacity: f64,
     pub blur: f64,
     /// sRGB colour (straight alpha) and amount.
     pub tint: Option<([u8; 4], f64)>,
@@ -446,9 +447,11 @@ pub struct Glass {
 #[allow(dead_code, reason = "used by the materials tests only")]
 impl Glass {
     pub fn new(rect: (i32, i32, i32, i32), blur: f64) -> Self {
+        let (x, y, w, h) = rect;
         Self {
-            rect,
+            rect: (f64::from(x), f64::from(y), f64::from(w), f64::from(h)),
             radius: 0.0,
+            opacity: 1.0,
             blur,
             tint: None,
             refraction: (0.0, 0.0),
@@ -460,6 +463,9 @@ impl Glass {
         let (x, y, w, h) = self.rect;
         let r = self.radius;
         region.set_rounded_rect(x, y, w, h, r, r, r, r);
+        if self.opacity != 1.0 {
+            region.set_opacity(self.opacity);
+        }
         region.set_blur(self.blur);
         if let Some((c, amount)) = self.tint {
             let channel = |c: u8| u32::from(c) * 0x0101_0101;

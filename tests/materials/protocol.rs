@@ -49,6 +49,8 @@ struct ClientState {
     globals: Vec<(u32, String, u32)>,
     synced: bool,
     contrast: Vec<limen_material_manager_v1::Contrast>,
+    /// The fill colour of every `contrast` event, as sent.
+    fills: Vec<[u32; 3]>,
     capabilities: Vec<ext_background_effect_manager_v1::Capability>,
 }
 
@@ -161,7 +163,7 @@ fn toplevel(
     )
 }
 
-fn shape(x: i32, y: i32, width: i32, height: i32, radii: [f64; 4]) -> Option<RoundedRect> {
+fn shape(x: f64, y: f64, width: f64, height: f64, radii: [f64; 4]) -> Option<RoundedRect> {
     Some(RoundedRect {
         x,
         y,
@@ -172,6 +174,8 @@ fn shape(x: i32, y: i32, width: i32, height: i32, radii: [f64; 4]) -> Option<Rou
 }
 
 /// Region requests take effect with the surface's commit, not before.
+/// Coordinates and sizes are fixed point: fractions arrive as sent (to the
+/// 1/256 of `wl_fixed`).
 #[test]
 fn regions_apply_on_commit() {
     let mut compositor = Compositor::start("materials-commit");
@@ -181,7 +185,8 @@ fn regions_apply_on_commit() {
 
     let materials = manager.get_surface_materials(&window.surface, &client.qh, ());
     let region = materials.get_region(&client.qh, ());
-    region.set_rounded_rect(10, 20, 300, 40, 12.0, 12.0, 0.0, 6.5);
+    region.set_rounded_rect(10.5, 20.25, 300.0, 39.75, 12.0, 12.0, 0.0, 6.5);
+    region.set_opacity(0.75);
     region.set_blur(24.5);
     region.set_refraction(8.0, 16.25);
     region.set_frost(0.25);
@@ -198,7 +203,11 @@ fn regions_apply_on_commit() {
     let regions = current_regions(&server);
     assert_eq!(regions.len(), 1);
     let r: &MaterialRegion = &regions[0];
-    assert_eq!(r.shape, shape(10, 20, 300, 40, [12.0, 12.0, 0.0, 6.5]));
+    assert_eq!(
+        r.shape,
+        shape(10.5, 20.25, 300.0, 39.75, [12.0, 12.0, 0.0, 6.5])
+    );
+    assert_eq!(r.opacity, 0.75);
     assert_eq!(r.blur, 24.5);
     assert_eq!(r.refraction, (8.0, 16.25));
     assert_eq!(r.frost, 0.25);
@@ -208,14 +217,16 @@ fn regions_apply_on_commit() {
 
     // A change waits for the next commit too.
     region.set_blur(4.0);
-    region.set_rounded_rect(0, 0, 50, 50, 0.0, 0.0, 0.0, 0.0);
+    region.set_rounded_rect(0.0, 0.0, 50.0, 50.0, 0.0, 0.0, 0.0, 0.0);
     client.roundtrip(&mut compositor).unwrap();
     assert_eq!(current_regions(&server)[0].blur, 24.5);
     window.surface.commit();
     client.roundtrip(&mut compositor).unwrap();
     let r = &current_regions(&server)[0];
     assert_eq!(r.blur, 4.0);
-    assert_eq!(r.shape, shape(0, 0, 50, 50, [0.0; 4]));
+    assert_eq!(r.shape, shape(0.0, 0.0, 50.0, 50.0, [0.0; 4]));
+    // The opacity stays.
+    assert_eq!(r.opacity, 0.75);
 
     // A commit with nothing new keeps the regions.
     window.surface.commit();
@@ -328,7 +339,8 @@ fn compositor_surface(compositor: &Compositor, surface: &WlSurface) -> ServerSur
     found.expect("the surface is in the scene")
 }
 
-/// The contrast event: once on binding, and again on every change.
+/// The contrast event: once on binding, and again on every change, with the
+/// colour every region is filled with in high contrast (sRGB #202020).
 #[test]
 fn contrast_is_announced_and_follows_the_setting() {
     let mut compositor = Compositor::start("materials-contrast");
@@ -338,6 +350,7 @@ fn contrast_is_announced_and_follows_the_setting() {
     client.roundtrip(&mut compositor).unwrap();
     use limen_material_manager_v1::Contrast;
     assert_eq!(client.state.contrast, [Contrast::Normal]);
+    assert_eq!(client.state.fills, [[0x2020_2020; 3]]);
     assert_eq!(
         client.state.capabilities,
         [ext_background_effect_manager_v1::Capability::Blur]
@@ -346,6 +359,7 @@ fn contrast_is_announced_and_follows_the_setting() {
     compositor.state.set_high_contrast(true);
     client.roundtrip(&mut compositor).unwrap();
     assert_eq!(client.state.contrast, [Contrast::Normal, Contrast::High]);
+    assert_eq!(client.state.fills, [[0x2020_2020; 3]; 2]);
     // Blur behind third-party surfaces is withdrawn in high contrast.
     assert_eq!(
         client.state.capabilities.last(),
@@ -361,6 +375,7 @@ fn contrast_is_announced_and_follows_the_setting() {
     let _manager: LimenMaterialManagerV1 = late.bind(1);
     late.roundtrip(&mut compositor).unwrap();
     assert_eq!(late.state.contrast, [Contrast::High]);
+    assert_eq!(late.state.fills, [[0x2020_2020; 3]]);
 }
 
 /// The `--high-contrast` option starts the compositor in high contrast.
@@ -406,15 +421,20 @@ fn protocol_errors() {
     let shape_error = limen_material_region_v1::Error::InvalidShape as u32;
     let value_error = limen_material_region_v1::Error::InvalidValue as u32;
     type Case<'a> = (&'a dyn Fn(&LimenMaterialRegionV1), u32);
-    let region_cases: [Case<'_>; 6] = [
+    let region_cases: [Case<'_>; 8] = [
         (
-            &|r| r.set_rounded_rect(0, 0, -1, 10, 0.0, 0.0, 0.0, 0.0),
+            &|r| r.set_rounded_rect(0.0, 0.0, -1.0, 10.0, 0.0, 0.0, 0.0, 0.0),
             shape_error,
         ),
         (
-            &|r| r.set_rounded_rect(0, 0, 10, 10, 0.0, -2.0, 0.0, 0.0),
+            &|r| r.set_rounded_rect(0.0, 0.0, 10.0, -0.25, 0.0, 0.0, 0.0, 0.0),
             shape_error,
         ),
+        (
+            &|r| r.set_rounded_rect(0.0, 0.0, 10.0, 10.0, 0.0, -2.0, 0.0, 0.0),
+            shape_error,
+        ),
+        (&|r| r.set_opacity(1.25), value_error),
         (&|r| r.set_blur(-1.0), value_error),
         (&|r| r.set_frost(1.5), value_error),
         (&|r| r.set_tint(0, 0, 0, 0, -0.25), value_error),
@@ -448,7 +468,8 @@ fn regions_of_a_destroyed_surface_are_inert() {
     surface.destroy();
     client.roundtrip(&mut compositor).unwrap();
     region.set_blur(5.0);
-    region.set_rounded_rect(0, 0, 10, 10, 0.0, 0.0, 0.0, 0.0);
+    region.set_rounded_rect(0.0, 0.0, 10.0, 10.0, 0.0, 0.0, 0.0, 0.0);
+    region.set_opacity(0.5);
     let _another = materials.get_region(&client.qh, ());
     region.destroy();
     materials.destroy();
@@ -543,9 +564,13 @@ impl Dispatch<LimenMaterialManagerV1, ()> for ClientState {
     ) {
         if let limen_material_manager_v1::Event::Contrast {
             contrast: WEnum::Value(contrast),
+            fill_red,
+            fill_green,
+            fill_blue,
         } = event
         {
             state.contrast.push(contrast);
+            state.fills.push([fill_red, fill_green, fill_blue]);
         }
     }
 }
