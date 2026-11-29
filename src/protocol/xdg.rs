@@ -29,7 +29,7 @@ impl XdgShellHandler for Limen {
     }
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
-        if self.fallback_placement && !self.wm.is_bound() {
+        if self.fallback_placement && !self.kiosk && !self.wm.is_bound() {
             surface.with_pending_state(initial_toplevel_states);
         }
         // A commit with a new size waits for the window manager.

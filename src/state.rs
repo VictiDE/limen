@@ -118,6 +118,9 @@ pub struct Options {
     pub explicit_sync: bool,
     /// The client protocols: output scale, cursor.
     pub clients: crate::protocol::clients::ClientOptions,
+    /// Kiosk placement (`--kiosk`, see `crate::kiosk`): every toplevel
+    /// full-screen, without a window manager.
+    pub kiosk: bool,
 }
 
 impl Default for Options {
@@ -143,6 +146,7 @@ impl Default for Options {
             dmabuf: true,
             explicit_sync: true,
             clients: Default::default(),
+            kiosk: false,
         }
     }
 }
@@ -241,6 +245,11 @@ pub struct Limen {
     pub idle: Idle,
     pub input: InputState,
     pub fallback_placement: bool,
+    /// Kiosk placement (`crate::kiosk`).
+    pub kiosk: bool,
+    pub(crate) kiosk_placement: crate::kiosk::KioskPlacement,
+    /// The kiosk's program, once started.
+    pub(crate) kiosk_child: Option<crate::kiosk::KioskChild>,
     pub materials: MaterialsState,
     pub dmabuf_state: DmabufState,
     /// The dmabuf and explicit-sync globals; empty when the GPU cannot
@@ -479,7 +488,10 @@ impl Limen {
             session_lock,
             idle,
             input: InputState::default(),
-            fallback_placement: options.fallback_placement,
+            fallback_placement: options.fallback_placement || options.kiosk,
+            kiosk: options.kiosk,
+            kiosk_placement: Default::default(),
+            kiosk_child: None,
             scene: Scene::new(),
             outputs: Default::default(),
             renderer,
@@ -609,6 +621,10 @@ impl Limen {
     /// are put into equal columns while no window manager is bound.
     pub(crate) fn windows_changed(&mut self) {
         if !self.fallback_placement || self.wm.is_bound() {
+            return;
+        }
+        if self.kiosk {
+            self.kiosk_arrange();
             return;
         }
         for (id, geometry) in placement::arrange(&self.scene) {

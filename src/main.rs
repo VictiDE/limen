@@ -12,6 +12,7 @@ usage: limen [--backend headless|drm|nested] [--socket NAME] [--wm-socket NAME]
              [--scale S] [--draw-cursor] [--xwayland [--xwayland-command PATH]]
              [--config-dir DIR | --no-config]
              [DRM options] [--nested-present auto|wsi|shm]
+             [--kiosk -- COMMAND [ARG...]]
        limen debug NAME REQUEST...
        limen --drm-probe [--drm-device PATH] [--drm-connector NAME] [--drm-mode MODE]
              [--drm-format FORMAT]
@@ -44,6 +45,9 @@ usage: limen [--backend headless|drm|nested] [--socket NAME] [--wm-socket NAME]
   --no-explicit-sync    do not offer wp_linux_drm_syncobj_manager_v1
   --debug-socket        serve the debug socket (state as JSON, screenshots, injected input)
                         under this name in $XDG_RUNTIME_DIR, or at this absolute path
+  --kiosk -- COMMAND    run COMMAND as the one client: its windows full-screen on every
+                        output, no window manager needed; SIGTERM goes to it, and limen
+                        exits with its exit status when it exits (login screen, one app)
 
   limen debug NAME REQUEST...  send one request to a debug socket and print the reply:
                         state | screenshot PATH | dump DIR | key CODE press|release |
@@ -172,9 +176,24 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
             "--nested-present" => options.nested.present = value("--nested-present")?.parse()?,
             "--no-dmabuf" => options.dmabuf = false,
             "--no-explicit-sync" => options.explicit_sync = false,
+            "--kiosk" => {
+                options.kiosk = true;
+                extras.kiosk.get_or_insert_with(Vec::new);
+            }
+            "--" => {
+                let command: Vec<String> = args.by_ref().collect();
+                match &mut extras.kiosk {
+                    Some(kiosk) if !command.is_empty() => *kiosk = command,
+                    Some(_) => return Err("--kiosk -- needs a program".to_string()),
+                    None => return Err(format!("-- comes after --kiosk\n{USAGE}")),
+                }
+            }
             "-h" | "--help" => return Err(USAGE.to_string()),
             other => return Err(format!("unknown argument {other:?}\n{USAGE}")),
         }
+    }
+    if extras.kiosk.as_ref().is_some_and(Vec::is_empty) {
+        return Err("--kiosk needs a program: --kiosk -- COMMAND [ARG...]".to_string());
     }
     options.backend = backend.unwrap_or_else(|| {
         BackendKind::automatic(std::env::var("WAYLAND_DISPLAY").ok().as_deref())
@@ -233,7 +252,12 @@ fn main() -> ExitCode {
             format: options.drm.format,
         })
     } else {
-        limen::run(options, extras)
+        match limen::run_to_exit(options, extras) {
+            // Kiosk mode: the program's status.
+            Ok(Some(status)) => return ExitCode::from(status.clamp(0, 255) as u8),
+            Ok(None) => Ok(()),
+            Err(err) => Err(err),
+        }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -394,6 +418,29 @@ mod tests {
         assert_eq!(options.nested.outputs, 3);
         assert!(parse(&["--outputs", "big"]).is_err());
         assert!(parse(&["--nested-outputs", "0"]).is_err());
+    }
+
+    #[test]
+    fn parses_the_kiosk_command() {
+        let (options, extras) = parse(&[
+            "--backend",
+            "headless",
+            "--kiosk",
+            "--",
+            "foot",
+            "-e",
+            "--x",
+        ])
+        .unwrap();
+        assert!(options.kiosk);
+        assert_eq!(
+            extras.kiosk,
+            Some(vec!["foot".to_string(), "-e".into(), "--x".into()])
+        );
+        assert!(parse(&["--kiosk"]).is_err(), "no program");
+        assert!(parse(&["--kiosk", "--"]).is_err(), "no program");
+        assert!(parse(&["--", "foot"]).is_err(), "-- without --kiosk");
+        assert!(!parse(&[]).unwrap().0.kiosk);
     }
 
     #[test]
