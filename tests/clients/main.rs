@@ -1,7 +1,8 @@
 //! The client-facing protocols, driven by Wayland clients inside the test
 //! (`client.rs`) against a headless compositor: surface extras (viewports,
 //! fractional scale, buffer transforms, input regions, single-pixel buffers,
-//! alpha, content type, tearing, subsurfaces), the cursor, popups, the seat
+//! alpha, content type, tearing, subsurfaces), the cursor, layer-shell
+//! arrangement, popups, the seat
 //! (selections, drag and drop, pointer constraints, input methods), shell
 //! extras, security contexts and Xwayland.
 //!
@@ -22,6 +23,7 @@ mod watchdog;
 mod client;
 mod config;
 mod cursor;
+mod layer;
 mod lock;
 mod popup;
 mod seat;
