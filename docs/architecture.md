@@ -47,7 +47,9 @@ limen/
   · device.rs          wgpu instance, adapter, device (opened through wgpu-hal); device-loss recovery (later)
   · import.rs          client buffers into textures (shm, dmabuf); releasing them after the GPU
   · dmabuf.rs          what the device can import; dmabuf import; ownership barriers
-  · damage.rs          what changed since the last frame (all or nothing for now)
+  · damage.rs          what changed since the last frame: regions of pixels, per surface
+  · profile.rs         what frames cost: counters, GPU timestamps for benchmarks
+  · verify.rs          the damage check: every frame also rendered in full and compared
   · frame.rs           builds and submits one frame for one output
   · color.rs           transfer functions; linear blending
   · capture.rs         reading frames back (screenshots); screen capture itself is in capture/
@@ -124,13 +126,13 @@ limen/
 1. Clients commit buffers; the WM sends the requests of an update. Commits apply to the scene when smithay applies them (unless held, below); the WM's requests collect in a `Transaction` and apply all at once at `update_finish`, between two frames.
 2. Frames are on demand and per output: a change asks the backend for a frame on every output, and the backend says when each output is due one (headless: its timer at its next refresh slot; DRM: after its CRTC's previous page flip; nested: at once, or at its window's frame callback for the frame it still shows).
 3. `motion` advances every animated property to now, and the output's frame samples it at that output's presentation time (see Outputs). While anything moves, the next frame is asked for; once everything has settled, frames stop.
-4. `damage` works out what changed on that output (the surfaces that meet its area). If nothing did, no frame is painted there.
-5. Passes run: compose, with the backdrop capture and the material pass between the surfaces that have glass (see Materials), then present.
+4. `damage` works out what changed on that output, as a region of pixels (see Damage below). If nothing did, no frame is painted there.
+5. Passes run, inside that region only: compose, with the backdrop capture and the material pass between the surfaces that have glass (see Materials), then present into what the output's image misses.
 6. The frame is handed to the backend. Frame callbacks and presentation feedback go out when it is shown.
 
 The WM is never waited for inside this loop.
 
-Damage is all or nothing per output. The output scale is a real (fractional) value: global logical coordinates, from the output's origin, are multiplied by it and each quad edge is rounded to a whole output pixel, so a client drawing at the preferred fractional scale (with a viewport) maps one buffer pixel to one output pixel. Client pixels (shm or dmabuf, see Client buffers) are taken as sRGB-encoded with premultiplied alpha, decoded to linear light in the compose shader and blended in `Rgba16Float`. Each surface is one quad: its rectangle on screen (node position, box fitting, scale), its opacity (the node's, multiplied into each surface rather than into the node as a group, times the surface's `wp_alpha_modifier_v1`), its texture coordinates (an affine map: the viewport's source rectangle through the buffer transform, flipped for `Y_INVERT`) and an optional rounded clip with per-corner radii, evaluated per pixel. A node's translation is rounded to whole pixels, so settled nodes are sharp.
+See Damage below for which pixels a frame repaints. The output scale is a real (fractional) value: global logical coordinates, from the output's origin, are multiplied by it and each quad edge is rounded to a whole output pixel, so a client drawing at the preferred fractional scale (with a viewport) maps one buffer pixel to one output pixel. Client pixels (shm or dmabuf, see Client buffers) are taken as sRGB-encoded with premultiplied alpha, decoded to linear light in the compose shader and blended in `Rgba16Float`. Each surface is one quad: its rectangle on screen (node position, box fitting, scale), its opacity (the node's, multiplied into each surface rather than into the node as a group, times the surface's `wp_alpha_modifier_v1`), its texture coordinates (an affine map: the viewport's source rectangle through the buffer transform, flipped for `Y_INVERT`) and an optional rounded clip with per-corner radii, evaluated per pixel. A node's translation is rounded to whole pixels, so settled nodes are sharp.
 
 ## Window management
 
@@ -240,20 +242,22 @@ Region state is double-buffered with the surface (`SurfaceMaterials` is in smith
 
 ### Damage
 
-Damage is all or nothing today; each drawn surface's description includes its glass regions as drawn (placement, opacity, clip), so a material change repaints, unchanged glass does not, and anything moving under or with glass repaints it, every frame while it moves. With per-region damage, a region becomes dirty when anything changes inside its dependency area (rule 2 above), not only inside its bounds.
+Glass spreads damage: a region's pixels depend on what is behind it within its sample area grown by its capture's margin (which bounds every pass of the ladder), so a region reading anything repainted is drawn again, and the capture it reads is taken again over the area its regions need, which is repainted too (it must hold what is behind the glass at that moment), until nothing more is added (see Damage and occlusion, below). Two exceptions keep glass cheap: a lone capture the last frame left in the pyramid is drawn from as it is while nothing behind it changed (a clock on a glass bar), and brought up to date where something did (a cursor blinking near the bar): the changed rectangles are copied into the base again and each ladder step computed again where it can differ, with the same values a full capture gives wherever that is exact.
 
 ### Costs
 
-Measured on the RTX 4060 (driver 620.73.04) at 1920x1080, release build, wall time per frame with the GPU waited for (`tests/materials/bench.rs`):
+Measured on the RTX 4060 by `tests/perf` (`docs/performance.md`, which has the table and how to rerun it): a glass bar whose backdrop does not change costs nothing per frame beyond the pixels repainted under it; one with a change behind it costs an update of the ladder around the change. The ladder textures take about 4.7 times the size of the working image per output (78 MB at 1920x1080); they are made on the first capture.
 
-| Scene | ms per frame | CPU encoding |
-|---|---|---|
-| a full-screen window, no glass | 0.11 | 0.02 |
-| plus a glass bar (σ 22, full width, 46 px) | 0.29 | 0.09 |
-| plus 9 regions on 2 surfaces (blur, refraction, frost, glass on glass; 2 captures, 26 blur passes) | 0.94 | 0.20 |
-| the same in high contrast | 0.21 | 0.07 |
+## Damage and occlusion
 
-The ladder textures take about 4.7 times the size of the working image per output (78 MB at 1920x1080); they are made on the first capture.
+`render/damage.rs`, `render/frame.rs`, `passes/material.rs::plan_repaint`.
+
+- **What changed.** A frame is described surface by surface (identity, buffer contents, where it lands, texture coordinates, opacity, clip, glass); comparing two descriptions gives a region of pixels: a surface that appeared, went away, moved, faded, was clipped differently, changed its glass or its place in the stacking order (it is not in the longest run of surfaces that kept their order) damages where it was and is; one with new contents damages what its client damaged (`wl_surface.damage`/`damage_buffer`, accumulated since the commit this output last drew; smithay keeps four commits), mapped through viewport, buffer transform and scale and grown by a texel of filtering; a new size, transform or background repaints in full. The cursor is a quad like the others. The region is at most 16 disjoint rectangles (neighbours merge into bounding boxes).
+- **Repaint.** Each quad, glass region and the background (a scissored fill of the background rounded to half floats; a clear when everything is repainted) is drawn inside the region's rectangles only; quads opaque everywhere are drawn without blending. The present pass writes into the output's image only what it misses: the region, and what the frames since the image was last drawn changed (buffer age: 1 for the headless and nested frame images, the swapchain's age on DRM, history of four frames; unknown ages present in full). A window captured alone has its own working image and damage the same way.
+- **Occlusion.** From the top of the frame down, the parts of quads, regions and the background that an opaque quad above covers (no alpha, or the client's opaque region shrunk by a texel where scaled; opacity 1; inside the clip, without rounded corners) are not drawn, unless a capture in between reads them; a capture none of whose regions is drawn is not taken. The cover never grows beyond what is opaque.
+- **Exactness.** Every repainted pixel gets what a full repaint gives it, byte for byte: per-pixel computations do not depend on scissors, captures copy exactly what they read, and the background is written as the same half floats by a clear and by the fill. `LIMEN_VERIFY_DAMAGE=1` renders every frame a second time in full (nothing skipped or kept) and compares working image and output image byte for byte, panicking on a difference; every test target passes in that mode on lavapipe and on the RTX 4060.
+- **Who is told.** Capture clients get the damage since their last frame (`capture.md`), the nested host the frame's damage (shm presentation), the DRM backend's buffer age the history.
+- **Uploads.** An shm surface's texture is reused while its size stays, and only what the client damaged since the contents it holds is uploaded.
 
 ## Client buffers
 

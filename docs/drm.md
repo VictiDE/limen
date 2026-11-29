@@ -47,9 +47,9 @@ wgpu presents to window systems, not to KMS. limen therefore allocates the image
 
 Everything here happens per output: each has its own idle callback, swapchain, commits and flip events.
 
-1. A change asks every output for a frame. An output with no flip pending draws at once (an idle callback); otherwise its flip's completion does.
+1. A change asks every output for a frame. An output with no flip pending draws as late as its measured frame time allows (`clock::RenderBudget`: the slowest of the last 32 frames, from the start of drawing until the GPU was done, plus a margin that doubles when a frame misses the vblank it was drawn for, up to half the refresh interval, and shrinks by 1/32 per frame that makes it, down to 1.5 ms): a timer at the predicted vblank minus that. Until 8 frames are measured, or when the budget does not fit before the next vblank, it draws at once (an idle callback), as before; `--drm-draw-at-once` always does. At 240 Hz (4.17 ms) a frame of the desktop takes well under a millisecond on the RTX 4060 (`docs/performance.md`), so it starts about 2.5 ms before the vblank. Otherwise its flip's completion asks again.
 2. A free buffer is acquired; if KMS had it (released earlier), an acquire barrier moves it from `VK_QUEUE_FAMILY_FOREIGN_EXT` in `GENERAL` back to wgpu's queue in `COLOR_ATTACHMENT_OPTIMAL`.
-3. `Limen::output_due(&output)` renders that output into it with `render_frame`, as headless. Unchanged: the buffer goes back.
+3. `Limen::output_due(&output)` renders that output into it with `render_frame`, as headless: only what changed, and the present pass writes what this buffer misses since it was last drawn (its age, from the swapchain; three buffers). Unchanged: the buffer goes back.
 4. A release barrier hands it to the foreign queue family in `GENERAL`; both in one submission, with the exportable semaphore added to its signal list (`hal::vulkan::Queue::add_signal_semaphore`). After the submit the semaphore is exported as a sync file (`vkGetSemaphoreFdKHR`, `SYNC_FD`). Staging and submitting happen under the device's submission lock (`GpuDevice::submission_lock`, held by every submission limen makes): wgpu-hal gives a staged semaphore to the next submission on the queue, whichever thread makes it (`SyncFdExporter::submit`).
 5. The commit, one atomic request for this output's CRTC: a full modeset (`ALLOW_MODESET | PAGE_FLIP_EVENT`, blocking) when one is needed, else a flip (`NONBLOCK | PAGE_FLIP_EVENT`): the plane's `FB_ID`, `SRC_*`, `CRTC_*` and `IN_FENCE_FD`, and `VRR_ENABLED` when variable refresh was switched since. Without a sync file (`--drm-no-fence`, no `VK_KHR_external_semaphore_fd`, no `IN_FENCE_FD` property, or the driver refused a fence once) limen waits for the GPU on the CPU first.
 6. The page-flip event (`CLOCK_MONOTONIC`, vblank sequence) names its CRTC; it goes to the output that CRTC drives. It moves the buffer on screen, frees the previous one, feeds that output's frame clock and answers its presentation feedback (`Vsync | HwClock | HwCompletion`, the measured refresh interval). If no event comes within a second, that output's watchdog goes on without it and logs it.
@@ -151,10 +151,9 @@ libinput through smithay (`LibinputInputBackend`, devices opened through the ses
 
 - VRR: `VRR_ENABLED` is set per output (settings, `wlr-output-management`, `--drm-vrr`) where the connector says `vrr_capable`; the frame clock does not schedule for it yet.
 - HDR: `render::Transfer` has only sRGB; PQ goes there, with `HDR_OUTPUT_METADATA` and `Colorspace` (already reset by every modeset).
-- Cursor plane, overlay planes, direct scanout of client buffers: not used; the cursor is drawn into each frame, so moving the pointer repaints.
+- Direct scan-out (`--drm-direct-scanout`) and the cursor plane (`--drm-cursor-plane`): written and tested against made-up property tables (`planes.rs`), off by default until the first-run check below passes. Overlay planes: not used. Without the cursor plane the cursor is the frame's last quad; moving it repaints where it was and is.
 - Mirroring, cloning, and mapping a touch screen to its own monitor: not done (see [Limits](#limits)).
-- The cursor is the frame's last quad (`src/cursor.rs`): the client's cursor surface or shape, from the xcursor theme (a built-in arrow without one).
-- `FrameClock::render_deadline` (draw later, closer to the vblank) is not used: frames are drawn as soon as they may be.
+- The cursor is the frame's last quad (`src/cursor.rs`): the client's cursor surface or shape, from the xcursor theme (a built-in arrow without one); with `--drm-cursor-plane`, the same picture drawn into the cursor plane's image.
 
 ## wgpu 30 and wgpu-hal facts this rests on
 
@@ -220,7 +219,7 @@ What these runs found, fixed since:
 - `Unable to become drm master, assuming unprivileged mode` in every log: smithay's `DrmDeviceFd::new` on the render node opened for explicit sync; silenced at that call.
 - At exit, `Failed to signal syncobj release point: invalid input parameter`: the syncobj device (held only weakly by smithay's timelines) went before the clients' buffers; it is now kept until the display is gone.
 
-Still unproven on hardware: VT switching with the new input and session code (and several switches in a row, a switch during a pending flip, a monitor changed while away), a start on an inactive VT with the new code, the `NO INPUT DEVICE` report, several monitors, direct scan-out and a cursor plane (not on this branch), VRR.
+Still unproven on hardware: VT switching with the new input and session code (and several switches in a row, a switch during a pending flip, a monitor changed while away), a start on an inactive VT with the new code, the `NO INPUT DEVICE` report, several monitors, direct scan-out and the cursor plane (written on the work branch, behind flags; see the first-run check below), drawing frames late, VRR.
 
 ## First run
 
@@ -319,11 +318,22 @@ To check that a monitor without a CRTC is handled: `--drm-connector HDMI-A-1` dr
 | after unplugging, the remaining monitor goes dark | `turning the pipe off` warning | the disable commit touched more than its pipe | report the log |
 | motion stutters on one monitor of two with different refresh rates | | presentation-time sampling or flip routing wrong | report `describe()` `refresh_interval_us` of both |
 
+## First run of direct scan-out, the cursor plane and late frames
+
+Neither direct scan-out nor the cursor plane has been on a display; late frames are on by default but were not either. From a text console, as in the first run above, with a full-screen opaque dmabuf client (`stub-client --dmabuf --window v=000000` placed full-screen by the window manager, or mpv with `--vo=gpu-next --gpu-api=vulkan --fs`), `RUST_LOG=limen::backend::drm=debug`:
+
+1. **Late frames.** `limen --backend drm` alone, the pointer moved for 30 s. Check: no `frame missed vblanks` traces beyond the first frames; the debug socket's `state` (`backend.outputs[]`) shows `missed_vblanks` and `late_frames_missed` staying put and `render_budget_us` around 1500 to 3000; the picture keeps up with the pointer at 240 Hz. If frames miss: `--drm-draw-at-once` gives the old behaviour; collect the log for the budget.
+2. **Cursor plane.** Add `--drm-cursor-plane`. Check: `cursor plane` logged with the plane id and size (NVIDIA: 256x256), `cursor_plane` in `state`; the arrow and a client's cursor surface look as before (the antialiased edge may differ by a level or two: the plane blends encoded values), at the pointer's position exactly (compare with a screenshot from `--debug-socket`, which composes the cursor), on both sides of a seam with two monitors; moving the pointer over an idle desktop draws no frames (`frames` in `state` stays, commits go on). Failure modes: no plane found (no `ARGB8888` linear cursor plane: the software cursor stays), `cursor plane commit` errors (EINVAL: the plane wants another size or modifier; collect the log).
+3. **Direct scan-out.** Add `--drm-direct-scanout`, start the full-screen client and keep the pointer still or hidden. Check: no `refuses the client's buffer` lines once full-screen, `direct_scanout: true` in `state`; GPU use near zero (`nvidia-smi`) while the client updates; the picture right, without tearing or stale frames; moving the pointer (without the cursor plane) or opening a popup switches back to composition at once without a glitch; `wl_buffer.release` comes for every buffer once a later frame is on the screen (the client does not run out of buffers). Failure modes: `TEST_ONLY` refused (format, modifier or size the plane does not take: composition goes on, nothing to fix unless it is the client's usual buffer), a frame with a stale or black picture (the fence: the client's commit is held until its buffer is ready, so none is passed; report it), flicker when switching (the next composed frame is painted in full; report it).
+
+Until all three pass, keep the two flags off in `victi-session`.
+
 ## Running it later
 
 ```
 limen --backend drm [--drm-connector HDMI-A-1] [--drm-mode 1920x1080@60] [--drm-format auto|8bit|...] \
-      [--drm-allocator vulkan|gbm] [--drm-no-fence] [--drm-vrr] [--no-tap] [--natural-scroll]
+      [--drm-allocator vulkan|gbm] [--drm-no-fence] [--drm-vrr] [--drm-draw-at-once] \
+      [--drm-direct-scanout] [--drm-cursor-plane] [--no-tap] [--natural-scroll]
 ```
 
 from a console login, with the usual `--socket`, `--wm-socket` and `--fallback-placement`. `victi-session`'s launcher passes `--backend drm`. Without `--drm-connector` every connected monitor is driven; per-monitor settings go in `limen.toml` `[[output]]` entries (matched by connector name or EDID identity) or come from `wlr-output-management` tools.
