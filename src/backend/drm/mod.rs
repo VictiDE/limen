@@ -272,6 +272,10 @@ struct DrmOutput {
     /// The commit whose page flip came last (or that the watchdog gave up
     /// waiting for): the frame on the screen.
     flipped_commit: u64,
+    /// The commit whose page-flip event came last: not advanced by the
+    /// watchdog, so the lock is confirmed only by a frame really on the
+    /// screen (security review).
+    seen_commit: u64,
     flip_watchdog: Option<RegistrationToken>,
 }
 
@@ -910,6 +914,12 @@ impl DrmBackend {
     /// The last committed frame that is on the output's screen.
     pub fn frames_presented(&self, output: &Output) -> u64 {
         self.get(output).map_or(0, |o| o.flipped_commit)
+    }
+
+    /// Frames a page-flip event said are on the screen (the watchdog's
+    /// guesses not counted): what the lock's `locked` waits for.
+    pub fn frames_seen(&self, output: &Output) -> u64 {
+        self.get(output).map_or(0, |o| o.seen_commit)
     }
 
     /// Whether the output's monitor is connected and driven.
@@ -1699,6 +1709,7 @@ impl DrmBackend {
             idle_scheduled: false,
             commits: 0,
             flipped_commit: 0,
+            seen_commit: 0,
             flip_watchdog: None,
         });
         let order: Vec<ObjectId> = self
@@ -2261,6 +2272,7 @@ impl DrmBackend {
             s.swapchain.flipped();
         }
         o.flipped_commit = o.commits;
+        o.seen_commit = o.commits;
         if let Some(token) = o.flip_watchdog.take() {
             self.handle.remove(token);
         }
