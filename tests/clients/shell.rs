@@ -225,7 +225,9 @@ fn the_window_manager_hears_modality_icons_and_the_bell() {
 
 #[test]
 fn security_contexts_hide_privileged_globals() {
-    const PRIVILEGED: [&str; 11] = [
+    const PRIVILEGED: [&str; 12] = [
+        // Sandboxed clients cannot lock.
+        "ext_session_lock_manager_v1",
         "zwlr_output_manager_v1",
         "zwlr_data_control_manager_v1",
         "ext_data_control_manager_v1",

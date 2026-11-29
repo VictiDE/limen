@@ -71,6 +71,8 @@ pub fn run(options: Options, extras: RunExtras) -> anyhow::Result<()> {
     // Tell whoever started us where clients connect; one line each, easy to
     // parse. The window manager connects to the second socket.
     println!("WAYLAND_DISPLAY={}", state.socket_name);
+    // Empty with a launcher channel: the window manager is handed in over
+    // it (`protocol::launcher`), and no window-manager socket exists.
     println!("LIMEN_WM_DISPLAY={}", state.wm_socket_name);
     if let Some(satellite) = &state.clients.xwayland {
         println!("DISPLAY=:{}", satellite.display());

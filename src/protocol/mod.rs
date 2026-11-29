@@ -23,6 +23,8 @@
 //! - [`keyboard_ext`]: text input, input method, virtual keyboard, shortcut
 //!   inhibitors
 //! - [`security`]: security contexts and the predicate for privileged globals
+//! - [`launcher`]: the launcher channel, how the window manager and the
+//!   lock program are handed in (`--launcher-fd`)
 //! - [`shell_ext`]: dialogs, toplevel icons, xdg-foreign, the system bell
 //!
 //! The seat lives in `input::seat`.
@@ -34,6 +36,7 @@ pub mod cursor;
 pub mod dmabuf;
 pub mod idle;
 pub mod keyboard_ext;
+pub mod launcher;
 mod layer;
 pub mod lock;
 pub mod materials;

@@ -131,6 +131,10 @@ impl KeyboardTarget<Limen> for KeyboardFocus {
         {
             data.clients.note_press(serial, client.id());
         }
+        if data.scene.lock.is_locked() {
+            // Allowed while locked: a surface of the current lock.
+            data.session_lock.key_delivered();
+        }
         KeyboardTarget::key(&self.0, seat, data, key, state, serial, time);
     }
 

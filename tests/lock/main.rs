@@ -57,7 +57,7 @@ fn session_pixels(image: &RgbaImage) -> usize {
 /// output with a yellow popup, a green glass bar on the top layer and a
 /// magenta panel on the overlay layer.
 fn session(name: &str) -> (Compositor, usize) {
-    let mut c = Compositor::start_with(name, |o| {
+    let mut c = Compositor::start_launched(name, |o| {
         o.size = SIZE;
         o.fallback_placement = true;
     });
@@ -267,7 +267,7 @@ fn input_goes_only_to_the_lock() {
     use limen_protocols::window_management::client::limen_seat_v1;
     use support::wm::{Tag, WmKeyBinding};
 
-    let mut c = Compositor::start_with("lock-input", |o| o.size = SIZE);
+    let mut c = Compositor::start_launched("lock-input", |o| o.size = SIZE);
     c.state.record_lock_frames();
     let wm = c.connect_wm();
     c.wm(wm).state.policy = Some(Box::new(|wm, qh| {
@@ -380,8 +380,9 @@ fn input_goes_only_to_the_lock() {
 }
 
 /// The lock client dies without unlocking: the session stays locked and
-/// black, input goes nowhere; a new lock client takes over, is told
-/// `locked`, and can unlock.
+/// black, input goes nowhere; a new lock client (the launcher's restarted
+/// lock program) takes over, is told `locked`, and can unlock once a key
+/// was typed into it.
 #[test]
 fn lock_client_dying_keeps_the_session_locked() {
     let (mut c, client) = session("lock-dies");
@@ -422,6 +423,14 @@ fn lock_client_dying_keeps_the_session_locked() {
     let frame = c.frame();
     c.save(&frame, "3-taken-over");
     assert_pixel(&frame, 200, 150, [0, 0, 0xc0], 2);
+    // A lock that took over unlocks only after a key reached it (the
+    // password typed into it).
+    c.state.tap(KEY_B);
+    second.run_until(&mut c, "the key at the new lock", |s, _| {
+        s.keyboard
+            .iter()
+            .any(|l| l == &format!("key {KEY_B} released"))
+    });
     second.unlock();
     second.roundtrip(&mut c).unwrap();
     c.settle();
@@ -479,6 +488,13 @@ fn only_the_holding_lock_can_unlock() {
         "an unlock before `locked` unlocked"
     );
     let mut rescue = lock_and_draw(&mut c, LOCK_BLUE);
+    // It took over: it unlocks once a key reached it.
+    c.state.tap(KEY_B);
+    rescue.run_until(&mut c, "the key at the rescue lock", |s, _| {
+        s.keyboard
+            .iter()
+            .any(|l| l == &format!("key {KEY_B} released"))
+    });
     rescue.unlock();
     rescue.roundtrip(&mut c).unwrap();
     c.settle();
@@ -668,7 +684,7 @@ fn keys_typed_before_the_lock_surface_shows_reach_it() {
 /// surface.
 #[test]
 fn lock_with_two_outputs() {
-    let mut c = Compositor::start_with("lock-two", |o| {
+    let mut c = Compositor::start_launched("lock-two", |o| {
         o.fallback_placement = true;
         o.outputs = limen::output::spec::parse_list("400x300,400x300@2").unwrap();
     });

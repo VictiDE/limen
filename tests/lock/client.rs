@@ -101,7 +101,14 @@ pub struct LockClient {
 }
 
 impl LockClient {
+    /// Connects as the lock program: handed in by the launcher when the
+    /// compositor has a launcher channel (the trusted path), else on the
+    /// main socket.
     pub fn connect(compositor: &mut Compositor) -> Self {
+        if compositor.launched() {
+            let socket = compositor.launch(limen::protocol::launcher::ROLE_LOCK);
+            return Self::from_socket(compositor, socket);
+        }
         let path = compositor.socket_path();
         Self::connect_to(compositor, &path)
     }
@@ -110,6 +117,10 @@ impl LockClient {
     /// `compositor` (its host) is pumped.
     pub fn connect_to(compositor: &mut Compositor, path: &std::path::Path) -> Self {
         let socket = UnixStream::connect(path).expect("connecting");
+        Self::from_socket(compositor, socket)
+    }
+
+    pub fn from_socket(compositor: &mut Compositor, socket: UnixStream) -> Self {
         let conn = Connection::from_socket(socket.try_clone().unwrap()).expect("wrapping");
         let queue = conn.new_event_queue();
         let qh = queue.handle();
