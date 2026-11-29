@@ -1,0 +1,118 @@
+# Screen capture
+
+limen hands frames of an output or of one window to clients, through the standard protocols. PipeWire and D-Bus stay out of the compositor: screen sharing for applications goes through `victi-portal`, an `xdg-desktop-portal` backend that is an ordinary client of these protocols.
+
+## Protocols
+
+| Protocol | Version | What for |
+|---|---|---|
+| `ext-image-capture-source-v1` | 1 | sources: an output (`ext_output_image_capture_source_manager_v1`, from a `wl_output`) or a window (`ext_foreign_toplevel_image_capture_source_manager_v1`, from a toplevel handle) |
+| `ext-foreign-toplevel-list-v1` | 1 | the list of windows (title, app id, identifier), for choosing one |
+| `ext-image-copy-capture-v1` | 1 | sessions and frames into shm or dmabuf buffers, damage, presentation time, cursors painted in or as cursor sessions |
+| `wlr-screencopy-unstable-v1` | 3 | the older protocol that many tools still speak (wf-recorder; grim before 1.5): output and region frames on the same core |
+
+All of them are offered to every client, as wlroots compositors do. Sandboxed clients should not get them; that needs `wp-security-context-v1`, which limen does not have yet.
+
+The code is `src/capture/` (`mod.rs`: state, when frames are due, delivery, policy, counts; `source.rs`; `copy.rs`: ext-image-copy-capture; `screencopy.rs`; `gpu.rs`: targets, conversion, completion; `cursor.rs`) and `src/scene/capture.rs` (a window's surfaces drawn alone).
+
+## What a capture shows
+
+**An output** is the frame limen composed for it. The working image of that frame (linear light, `Rgba16Float`) is converted into the client's buffer by the present pass, the same pass and pipeline that make the output's own image. A capture of the headless output therefore equals its screenshot byte for byte (shm, and dmabuf through sRGB views; see below). The frame is in the output's buffer orientation and its `transform` event says the output's transform (always normal for now: limen has no output transforms yet). The buffer size is the output mode's size in pixels.
+
+**A window** is its surface, subsurfaces and popups drawn alone (`Scene::window_alone`):
+
+- at the window geometry's origin, in a buffer of the window geometry's size times the output's scale; popups are cut at that edge;
+- without the window manager's placement (position, box fitting, scale, opacity, clip): the window as its client drew it;
+- without decorations: those are the window manager's surfaces, not the application's;
+- over the background colour, in a working image of the capture's own, with the normal passes, then converted by the present pass like an output.
+
+Glass on a captured window: a material region shows what is behind its surface, and a window captured alone has nothing behind it but the empty desktop. So its glass blurs, refracts and tints the background colour, never another window or the wallpaper, and is otherwise drawn as on screen (rim light, frost, tint, rounded shape). Glass that is fully clear shows the background colour. The decision keeps captures honest (nothing of other windows leaks into a window share), deterministic, and opaque: every capture has alpha one, in `ARGB8888` too. `tests/capture` checks it: a glass window over a red window shows red on screen and none in its capture.
+
+A window keeps its captures while hidden by the window manager (on another workspace, say), and gets frame callbacks every frame while it is captured, so it keeps drawing. A window that unmaps or closes stops its sessions (`stopped`, and a waiting frame fails with `stopped`) and is closed in the toplevel list.
+
+## When a frame is due
+
+A session's first frame comes at once (at the output's next frame). Every later one waits until the source changed:
+
+- an output: the output rendered a new frame (its damage tracker found a change);
+- a window: the window's own damage tracker, in its capture state, found a change in the window's surfaces (moving or covering the window changes nothing for it);
+- with a painted cursor: also when the pointer moved.
+
+A `capture` request asks the backend for a frame; the frame that serves it is the output's next one (`Limen::output_due` calls `capture::frame_rendered` right after `render_frame`, while the working image is current). So nothing is rendered for a capture that the output does not render anyway, except a captured window's own image.
+
+Damage is reported as the whole buffer: limen's damage is all or nothing for now. When it becomes per region, captures report the same regions. `damage_buffer` from the client is accepted and checked; every capture redraws the whole buffer, which covers it.
+
+wlr-screencopy: `copy` takes the next output frame, `copy_with_damage` the next one that differs from what the same client last copied with it (the first one at once, as wlroots does).
+
+Presentation time is when limen made the frame (`CLOCK_MONOTONIC`); on DRM the scan-out happens at the following vblank.
+
+## Buffers
+
+Every session advertises its constraints when it is made and again when they change (a window resized: `buffer_size`, formats, `done`; a frame whose buffer no longer fits fails with `buffer_constraints`):
+
+- shm: `XRGB8888` and `ARGB8888` (the formats limen's `wl_shm` offers);
+- dmabuf, where the GPU can draw into dmabufs (a device with a DRM render node; not lavapipe): `dmabuf_device` is the render node, and `dmabuf_format` lists, for `XRGB8888`, `ARGB8888`, `XBGR8888`, `ABGR8888`, `XBGR2101010`, `ABGR2101010`, `XRGB2101010` and `ARGB2101010`, every modifier the device can import a dmabuf with as a colour attachment (asked of Vulkan: `VkDrmFormatModifierPropertiesListEXT` with `COLOR_ATTACHMENT`, then `vkGetPhysicalDeviceImageFormatProperties2` for a dma-buf import with that usage). On the RTX 4060 (driver 620.73.04) every format gets the NVIDIA block-linear modifiers.
+
+A cursor image session offers shm `ARGB8888` only. wlr-screencopy frames advertise `XRGB8888` shm and, for whole-output frames with dmabuf support, `XRGB8888` as a dmabuf (the client picks the modifier from `zwp_linux_dmabuf_v1`); region frames are shm only.
+
+### dmabuf: drawn in place
+
+The client's dmabuf is imported as a `VkImage` with `VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT`, the client's modifier and plane layout, colour-attachment usage and its own dedicated memory (the dmabuf), wrapped for wgpu with `texture_from_raw` and `create_texture_from_hal` in the `COLOR_TARGET` state. The present pass draws straight into it: no copy at all. For 8-bit formats the image is created with `MUTABLE_FORMAT` and an `*_SRGB` view where the device allows that for the modifier (asked with a `VkImageFormatListCreateInfo`), so the hardware encodes sRGB exactly as it does for the headless output's `Rgba8UnormSrgb` image: on the RTX 4060 every 8-bit capture into a dmabuf equals the screenshot byte for byte. Where no sRGB view is allowed, and for 10-bit formats, the shader encodes. `XRGB2101010`/`ARGB2101010` are drawn as `A2B10G10R10` with red and blue swapped by the shader, as the DRM backend does for scan-out.
+
+Ownership: before the pass the image is acquired from `VK_QUEUE_FAMILY_FOREIGN_EXT` (old layout `UNDEFINED`: every pixel is drawn), after it released back in `GENERAL`, in the same submission, like scan-out images. Imports are kept per buffer (PipeWire cycles through a few buffers) and forgotten when the client destroys the buffer.
+
+### shm: one readback
+
+The present pass draws into a staging texture in the buffer's byte order (`Bgra8UnormSrgb`), which is copied (cut to the region, for wlr region frames) into a mappable buffer, and from there into the client's memory when the mapping completes.
+
+### Never blocking the loop
+
+Every capture is its own submission. Its completion is noticed by polling the device without waiting (`PollType::Poll`), after every dispatch and from a 1 ms timer while anything is in flight: `on_submitted_work_done` for dmabufs, so `ready` is sent only once the GPU has written the buffer (no implicit fences needed, which NVIDIA does not attach), and the buffer mapping for shm. A capture the GPU has not finished within 2 s fails (`unknown`); the client may retry. A client that disconnects mid-capture leaves a job whose results are dropped.
+
+## Cursors
+
+limen draws no client cursor surfaces yet: the DRM backend draws its own arrow over every frame, the headless backend none. Captures follow the DRM backend's arrow:
+
+- `paint_cursors` (ext) and `overlay_cursor` (wlr): the arrow is drawn into the captured frame by the DRM backend's cursor pass, at the pointer's position (for a window: where the pointer is over the window, through the window manager's placement). Without them, no cursor, also on DRM, where the screen shows one.
+- Cursor sessions: `enter`, `position` (the hotspot, in the source's buffer pixels) and `hotspot` (the arrow's tip, 0,0) when the arrow's image meets the source, `position` when it moves, `leave` when it no longer meets it. The image session's frames are the arrow (14x20 at scale 1, `ARGB8888`, premultiplied), rasterized on the CPU with the shader's outline; it never changes, so after the first frame none is due.
+
+When client cursor surfaces are drawn, both take them from the same place. The DRM backend's `cursor.wgsl` did not compile with the current WGSL rules (a reserved word, `target`, as a field name, and a comparison read as a template list); capture's tests found that, and it is fixed.
+
+## Privacy and the session lock
+
+`Limen::capture_policy()` is the one place that says what a capture may see:
+
+- `Everything`: outputs and windows;
+- `LockSurfacesOnly`, while the session is locked: output captures go on, since the composed frame of a locked output holds only lock surfaces (the scene's rule, see `architecture.md`); window captures get no frames and window cursor sessions no positions until the lock ends, when the waiting frame comes.
+
+The lock does not exist yet; `capture_policy` returns `Everything`, and tests force the policy with `Limen::force_capture_policy`. The lock's branch makes `capture_policy` return `LockSurfacesOnly` while a lock is held; nothing else in capture needs to change.
+
+Being captured is visible inside limen: `Limen::capture_counts()` counts live sessions per output (by name) and per window, cursor sessions included, and wlr-screencopy clients that copied within the last second. The debug socket's `state` has it as `capture`: `{"outputs": {"HEADLESS-1": 2}, "windows": {"3": 1}, "in_flight": 0, "dmabuf": true}`. The shell's indicator can read it through the window-manager protocol later.
+
+## Tests
+
+`tests/capture` (one target), against the headless compositor, from a capture client inside the test (`client.rs`):
+
+- an output captured into shm (`XRGB8888`, `ARGB8888`) equals the screenshot byte for byte, with full damage, a normal transform and a presentation time on the monotonic clock; wlr-screencopy the same, and a region equals the cut-out screenshot;
+- a window captured alone: its pixels where another window covers it on screen, its popup cut at its edge, its own size; a second window the same;
+- glass on a window captured alone shows the background colour, not the red window behind it on screen;
+- damage: no frame of an unchanged scene, a frame after a change; a window frame is not due when another window moves, and is when the window draws;
+- cursors: painted only when asked (the arrow where the pointer is, everything else equal to the screenshot), a painted cursor that moves makes a frame due, cursor sessions on the output and on a window (`enter`, `position`, `hotspot`, `leave`) and the cursor image;
+- clients that go away with frames waiting or in flight, a captured window that goes away (`stopped`, the toplevel closed), and capture going on after;
+- 16 sessions from two clients on the output and on windows at once, every frame right, the counts and the debug state;
+- buffers that do not fit (`buffer_constraints`), new constraints when a window resizes, `duplicate_frame`;
+- the locked policy holds window frames and lets output frames through;
+- the toplevel list follows the scene;
+- grim (if installed): its picture of the output is the screenshot, and of a window (`-T` with the toplevel's identifier) the window alone;
+- on a GPU (`LIMEN_TEST_GPU=hardware`; skipped with a reason on lavapipe): the output captured into dmabufs of every offered format the test allocator can make, read back by importing them into a second Vulkan device, equal to the screenshot (byte for byte with an sRGB view; on the RTX 4060 all of them, 10-bit ones included); a buffer used for ten frames is imported once; a window into a dmabuf equals the window into shm; wlr-screencopy into a dmabuf.
+
+`LIMEN_CAPTURE_PICTURES=DIR` copies the glass pictures there.
+
+## Not yet
+
+- Per-region damage (with limen's damage tracker).
+- Output transforms and fractional scales (captures report the output's transform; windows use the integer scale).
+- Client cursor surfaces (with the cursor plane).
+- `wp-security-context-v1`, so sandboxed clients do not see the capture globals.
+- A notification to the window manager when the counts change, for the shell's indicator.
+- Capturing a window together with its decorations, as an option.

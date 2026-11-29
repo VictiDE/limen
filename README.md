@@ -19,6 +19,7 @@ Milestone 1: the window-manager protocol, motion, layer-shell and materials, hea
 - A debug socket (`--debug-socket NAME`, off by default) for scenario tests and people: the scene as JSON, screenshots, injected keys and pointer. See [Debug socket](#debug-socket).
 - Materials: `limen_materials_v1` and `ext-background-effect-v1`, on any surface: windows and their subsurfaces and popups, decorations, shell surfaces, layer surfaces. Glass is drawn under its surface in the same frame: blur at each region's own Gaussian σ (a half-octave ladder built once per capture), refraction through a rounded bevel, frost, tint, rim light, rounded corners; glass on glass. Glass follows its node: position, box fitting, scale, opacity, clip, show and hide, stacking; region changes are held with the buffer they were committed with. High contrast (`--high-contrast`, or `Limen::set_high_contrast` live) draws opaque fills. See [docs/architecture.md](docs/architecture.md#materials).
 - DRM backend (`--backend drm`): a session on a VT through libseat, one monitor with atomic KMS, scan-out images allocated with Vulkan (GBM as fallback) and drawn by the normal pipeline, `IN_FENCE_FD` sync files, page-flip timing, VT switches (Ctrl+Alt+Fn), hotplug, libinput keyboard, pointer and touchpad, a software cursor. Its GPU side is proven on the RTX 4060 without a display; the first run on the display is still to be done. `--drm-probe` reports what it would do without taking the screen. See [docs/drm.md](docs/drm.md).
+- Screen capture: `ext-image-copy-capture-v1` with `ext-image-capture-source-v1` (outputs, and windows through `ext-foreign-toplevel-list-v1`) and `wlr-screencopy-unstable-v1`; shm with one readback, dmabufs drawn in place on the GPU, damage, presentation time, cursors painted in or as cursor sessions; a window captured alone, its glass over the empty desktop; never blocking the loop on the GPU. An output's capture equals its screenshot byte for byte. grim works against it; `victi-portal` turns it into PipeWire streams. See [docs/capture.md](docs/capture.md).
 - Not yet: the nested backend, the session lock.
 
 ## Running
@@ -65,7 +66,7 @@ Ctrl+Alt+F1..F12 switch VTs, Ctrl+Alt+Backspace stops limen.
 
 | Request | Reply / effect |
 |---|---|
-| `state` | the scene: output and usable area, windows (`rect` as drawn now, `target`, `content`, `visible`, `focused`, `stack`, ...), shell surfaces, layers (`rect`, `layer`, `exclusive_zone`, ...), the window manager (`bound`, `in_update`, `held`, `focus`), the pointer, the stacking order, and `settled` |
+| `state` | the scene: output and usable area, windows (`rect` as drawn now, `target`, `content`, `visible`, `focused`, `stack`, ...), shell surfaces, layers (`rect`, `layer`, `exclusive_zone`, ...), the window manager (`bound`, `in_update`, `held`, `focus`), the pointer, the stacking order, live captures per output and window (`capture`), and `settled` |
 | `screenshot PATH` | the last rendered frame as PNG |
 | `dump DIR` | `DIR/state.json` and `DIR/frame.png` |
 | `key CODE press\|release` | a key by Linux code, through bindings and focus like a real keyboard |
