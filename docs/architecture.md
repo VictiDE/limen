@@ -271,7 +271,7 @@ Both 1 and 2 need `VK_KHR_external_semaphore_fd` in `render/device.rs`'s optiona
 
 While a lock is held, the scene for every output contains only lock surfaces. If the lock client disconnects without unlocking, the outputs stay blank and locked. This rule lives in `scene`, not in the protocol handler, so no other code path can show a window.
 
-Screen capture asks `Limen::capture_policy()` what it may see: while a lock is held it must return `LockSurfacesOnly`, which pauses window captures; output captures go on, since they are the composed frames (see [capture.md](capture.md)).
+Screen capture asks `Limen::capture_policy()` what it may see: while a lock is held it must return `LockSurfacesOnly`, which makes window captures black and cancels captures still on the GPU; output captures go on, since they are the composed frames (see [capture.md](capture.md)).
 
 ## Screen capture
 

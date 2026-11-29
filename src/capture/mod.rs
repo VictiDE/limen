@@ -81,6 +81,14 @@ use crate::{
 
 use gpu::{CaptureGpu, Crop, CursorDraw, JobResult, Target, TargetError};
 
+/// What a window's capture shows while locked: black, opaque.
+const LOCKED_BLACK: LinearRgba = LinearRgba {
+    r: 0.0,
+    g: 0.0,
+    b: 0.0,
+    a: 1.0,
+};
+
 /// What captures may see. Decided in one place, [`Limen::capture_policy`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CapturePolicy {
@@ -228,6 +236,8 @@ pub struct CaptureState {
     output_serial: HashMap<String, u64>,
     last_pointer: Option<[f64; 2]>,
     poll_timer: Option<RegistrationToken>,
+    /// The lock as capture last saw it.
+    locked: bool,
     /// Set by tests; otherwise [`Limen::capture_policy`] decides.
     forced_policy: Option<CapturePolicy>,
     next_id: u64,
@@ -271,6 +281,7 @@ impl CaptureState {
             output_serial: HashMap::new(),
             last_pointer: None,
             poll_timer: None,
+            locked: false,
             forced_policy: None,
             next_id: 1,
         }
@@ -441,12 +452,13 @@ pub fn frame_rendered(
             }
             SourceKind::Output(_) => {}
             SourceKind::Toplevel(node) => {
-                if info.policy == CapturePolicy::LockSurfacesOnly {
-                    continue;
-                }
                 let Some((surfaces, logical)) = scene.window_alone(node) else {
                     continue;
                 };
+                // While locked a window's capture is black: drawn from no
+                // surfaces at all over the locked background.
+                let locked = info.policy == CapturePolicy::LockSurfacesOnly;
+                let surfaces = if locked { Vec::new() } else { surfaces };
                 let size = buffer_size(logical, scale);
                 if capture.sessions[&session_id].sent.map(|c| c.size) != Some(size) {
                     // The window changed size: new constraints, and this
@@ -470,11 +482,14 @@ pub fn frame_rendered(
                     state,
                     size,
                     info.scale,
-                    info.background,
+                    if locked {
+                        LOCKED_BLACK
+                    } else {
+                        info.background
+                    },
                     &surfaces,
                 );
-                let cursor = session
-                    .paint_cursors
+                let cursor = (session.paint_cursors && !locked)
                     .then(|| window_cursor(scene, node, info.pointer, scale))
                     .flatten();
                 let delivered = Delivered {
@@ -757,10 +772,41 @@ impl Limen {
         self.capture.forced_policy.unwrap_or_default()
     }
 
-    /// For tests until the lock exists: makes [`Self::capture_policy`]
-    /// return `policy` (`None`: decide normally).
+    /// For tests until the lock is connected to [`Self::capture_policy`]:
+    /// makes it return `policy` (`None`: decide normally).
     pub fn force_capture_policy(&mut self, policy: Option<CapturePolicy>) {
         self.capture.forced_policy = policy;
+        self.capture_poll();
+        self.schedule_frame();
+    }
+
+    /// The lock started or ended. On lock, nothing captured before it may
+    /// still leave: every capture on the GPU is cancelled (a shm result is
+    /// never written, a dmabuf is overwritten with black after the copy)
+    /// and its frame fails; the next frame of every session is due at once
+    /// and shows the lock (outputs) or black (windows). Windows' glass
+    /// images are dropped either way.
+    fn capture_lock_changed(&mut self, locked: bool) {
+        tracing::debug!(locked, "capture follows the session lock");
+        if locked {
+            for tag in self.capture.gpu.cancel_all(&mut self.renderer) {
+                match tag {
+                    JobTag::Ext { frame, .. } => fail_frame(
+                        &mut self.capture,
+                        frame,
+                        ext_image_copy_capture_frame_v1::FailureReason::Unknown,
+                    ),
+                    JobTag::Wlr { frame, .. } => screencopy::cancel_frame(&mut self.capture, frame),
+                }
+            }
+        }
+        for session in self.capture.sessions.values_mut() {
+            // A fresh render state: the window's working and glass images
+            // from before go.
+            session.window = None;
+            session.last = None;
+        }
+        self.capture.wlr_last.clear();
         self.schedule_frame();
     }
 
@@ -916,6 +962,12 @@ impl Limen {
     /// Hands out the captures the GPU has finished; keeps a 1 ms timer
     /// polling while any are in flight.
     pub fn capture_poll(&mut self) {
+        // Before anything is handed out: did the lock start since?
+        let locked = self.capture_policy() == CapturePolicy::LockSurfacesOnly;
+        if locked != self.capture.locked {
+            self.capture.locked = locked;
+            self.capture_lock_changed(locked);
+        }
         let finished = self.capture.gpu.poll(&self.renderer.gpu.device);
         for (tag, result) in finished {
             match tag {

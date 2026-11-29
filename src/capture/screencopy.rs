@@ -303,6 +303,18 @@ pub fn serve(
     }
 }
 
+/// Fails a wlr frame whose capture was cancelled (the session locked).
+pub fn cancel_frame(capture: &mut CaptureState, id: u64) {
+    if let Some(frame) = capture.wlr_frames.get_mut(&id)
+        && frame.state == FrameState::InFlight
+    {
+        frame.state = FrameState::Done;
+        if frame.resource.is_alive() {
+            frame.resource.failed();
+        }
+    }
+}
+
 /// The GPU finished (or gave up on) wlr frame `id`.
 pub fn finish_frame(capture: &mut CaptureState, id: u64, meta: FrameMeta, result: JobResult) {
     let Some(frame) = capture.wlr_frames.get_mut(&id) else {
