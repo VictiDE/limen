@@ -205,6 +205,28 @@ impl Dispatch<ZwpVirtualKeyboardV1, VirtualKeyboardUserData<Limen>> for Limen {
             tracing::debug!("virtual keyboard input while locked: dropped");
             return;
         }
+        // smithay hands the client's fd to xkbcommon, which maps `size`
+        // bytes of it and reads them: a file shorter than that (a memfd
+        // the client truncated) is SIGBUS in the compositor. The keymap is
+        // copied out with `pread` instead, which cannot fault, and smithay
+        // gets the copy.
+        let request = match request {
+            zwp_virtual_keyboard_v1::Request::Keymap { format, fd, size } => {
+                match copy_keymap(&fd, size) {
+                    Ok(copy) => zwp_virtual_keyboard_v1::Request::Keymap {
+                        format,
+                        fd: copy,
+                        size,
+                    },
+                    Err(why) => {
+                        // smithay ignores a keymap it cannot read too.
+                        tracing::debug!("virtual keyboard keymap ignored: {why}");
+                        return;
+                    }
+                }
+            }
+            other => other,
+        };
         <VirtualKeyboardManagerState as Dispatch<
             ZwpVirtualKeyboardV1,
             VirtualKeyboardUserData<Limen>,
@@ -226,3 +248,31 @@ impl Dispatch<ZwpVirtualKeyboardV1, VirtualKeyboardUserData<Limen>> for Limen {
     }
 }
 delegate_keyboard_shortcuts_inhibit!(Limen);
+
+/// The most a virtual keyboard's keymap may take (a full XKB keymap is
+/// about 60 KiB).
+pub const MAX_KEYMAP_SIZE: u32 = 1 << 20;
+
+/// The `size` bytes of a client's keymap fd, read with `pread` (which
+/// fails instead of faulting where a mapping would), in a memfd of exactly
+/// that size.
+fn copy_keymap(fd: &std::os::fd::OwnedFd, size: u32) -> Result<std::os::fd::OwnedFd, String> {
+    if size == 0 || size > MAX_KEYMAP_SIZE {
+        return Err(format!("{size} bytes"));
+    }
+    let mut bytes = vec![0u8; size as usize];
+    let mut at = 0;
+    while at < bytes.len() {
+        match rustix::io::pread(fd, &mut bytes[at..], at as u64) {
+            Ok(0) => return Err(format!("the file has {at} of {size} bytes")),
+            Ok(n) => at += n,
+            Err(rustix::io::Errno::INTR) => {}
+            Err(err) => return Err(format!("reading it: {err}")),
+        }
+    }
+    let copy = rustix::fs::memfd_create("limen-keymap", rustix::fs::MemfdFlags::CLOEXEC)
+        .map_err(|e| format!("memfd: {e}"))?;
+    let mut file = std::fs::File::from(copy);
+    std::io::Write::write_all(&mut file, &bytes).map_err(|e| format!("copying it: {e}"))?;
+    Ok(file.into())
+}
