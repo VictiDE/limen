@@ -25,7 +25,7 @@
 //! into it; keys and modifiers of virtual keyboards are dropped; shortcut
 //! inhibitors are inactive (no binding triggers while locked anyway).
 //! Shortcut inhibitors are active only while their surface has keyboard
-//! focus.
+//! focus, and never for a sandboxed client.
 
 use smithay::{
     delegate_keyboard_shortcuts_inhibit, delegate_text_input_manager,
@@ -108,7 +108,12 @@ impl Limen {
             text_input.leave();
             text_input.set_focus(None);
         }
-        let wanted = focused.filter(|_| !locked).cloned();
+        // Never for a sandboxed client: it could
+        // take every binding of the window manager away.
+        let wanted = focused
+            .filter(|_| !locked)
+            .filter(|s| !surface_is_restricted(s))
+            .cloned();
         let previous = self.clients.keyboard.inhibiting.take();
         if previous != wanted
             && let Some(old) = previous
@@ -134,6 +139,11 @@ impl Limen {
                 .is_some_and(|inhibitor| inhibitor.is_active())
         })
     }
+}
+
+/// Whether `surface` belongs to a sandboxed client.
+fn surface_is_restricted(surface: &WlSurface) -> bool {
+    smithay::reexports::wayland_server::Resource::client(surface).is_none_or(|c| is_restricted(&c))
 }
 
 impl InputMethodHandler for Limen {
@@ -174,6 +184,7 @@ impl KeyboardShortcutsInhibitHandler for Limen {
     fn new_inhibitor(&mut self, inhibitor: KeyboardShortcutsInhibitor) {
         // Active while its surface has keyboard focus (and not locked).
         if !self.scene.lock.is_locked()
+            && !surface_is_restricted(inhibitor.wl_surface())
             && self.input.keyboard_focus.as_ref() == Some(inhibitor.wl_surface())
         {
             inhibitor.activate();
