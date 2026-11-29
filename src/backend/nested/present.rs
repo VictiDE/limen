@@ -17,6 +17,14 @@
 //!   frame is copied into memory and written into a `wl_shm` buffer
 //!   (`XRGB8888`, up to three, reused when the host releases them); limen
 //!   attaches and commits itself.
+//!
+//! Waits for the GPU are bounded: the shm copy at most `GPU_WAIT`. Vulkan's
+//! WSI acquires with wgpu's one-second timeout, and every submission and
+//! present holds the device's submission lock (`vkQueuePresentKHR` uses the
+//! queue as a submission does). Configuring the swapchain again makes
+//! wgpu-hal call `vkDeviceWaitIdle`, which has no bound: limen first waits
+//! for the GPU itself with a bound and leaves the swapchain as it is (and
+//! tries again later) when the GPU does not finish.
 
 use std::time::Duration;
 
@@ -29,6 +37,10 @@ use wayland_client::{
 use super::{
     host::{Host, SlotTag},
     shm::ShmBuffer,
+};
+use crate::render::{
+    GpuDevice,
+    device::{GPU_WAIT, wait_for_gpu},
 };
 
 /// What `--nested-present` asks for.
@@ -103,16 +115,15 @@ impl Presenter {
     /// callback and presentation feedback of this frame).
     pub fn present(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        gpu: &GpuDevice,
         frame: &wgpu::Texture,
         surface: &WlSurface,
         qh: &QueueHandle<Host>,
         before_commit: impl FnOnce(),
     ) -> anyhow::Result<PresentOutcome> {
         match self {
-            Self::Wsi(w) => w.present(device, queue, frame, before_commit),
-            Self::Shm(s) => s.present(device, queue, frame, surface, qh, before_commit),
+            Self::Wsi(w) => w.present(gpu, frame, before_commit),
+            Self::Shm(s) => s.present(gpu, frame, surface, qh, before_commit),
         }
     }
 
@@ -167,6 +178,8 @@ pub fn choose_present_mode(offered: &[wgpu::PresentMode]) -> wgpu::PresentMode {
 pub struct Wsi {
     surface: wgpu::Surface<'static>,
     pub config: wgpu::SurfaceConfiguration,
+    /// `config` changed but the swapchain was not made again yet.
+    stale: bool,
 }
 
 impl std::fmt::Debug for Wsi {
@@ -230,7 +243,11 @@ impl Wsi {
             offered_modes = ?caps.present_modes,
             "nested: presenting through Vulkan's Wayland WSI"
         );
-        Ok(Self { surface, config })
+        Ok(Self {
+            surface,
+            config,
+            stale: false,
+        })
     }
 
     fn resize(&mut self, device: &wgpu::Device, size: (u32, u32)) {
@@ -240,23 +257,45 @@ impl Wsi {
         }
         self.config.width = size.0;
         self.config.height = size.1;
+        self.stale = true;
+        if let Err(e) = self.configure(device) {
+            tracing::warn!("nested: {e:#}; resizing the swapchain later");
+        }
+    }
+
+    /// Makes the swapchain again from `config`, once the GPU is idle. wgpu
+    /// waits for the device to be idle with `vkDeviceWaitIdle`, without a
+    /// bound; this waits first, at most `GPU_WAIT`, and fails instead.
+    fn configure(&mut self, device: &wgpu::Device) -> anyhow::Result<()> {
+        wait_for_gpu(device, None, GPU_WAIT).context("before making the swapchain again")?;
         self.surface.configure(device, &self.config);
+        self.stale = false;
+        Ok(())
     }
 
     fn present(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        gpu: &GpuDevice,
         frame: &wgpu::Texture,
         before_commit: impl FnOnce(),
     ) -> anyhow::Result<PresentOutcome> {
         use wgpu::CurrentSurfaceTexture as C;
+        let device = &gpu.device;
+        if self.stale
+            && let Err(e) = self.configure(device)
+        {
+            tracing::warn!("nested: {e:#}; trying again shortly");
+            return Ok(PresentOutcome::Retry(Duration::from_millis(100)));
+        }
         let mut reconfigured = false;
         let texture = loop {
             match self.surface.get_current_texture() {
                 C::Success(t) | C::Suboptimal(t) => break t,
                 C::Outdated | C::Lost if !reconfigured => {
-                    self.surface.configure(device, &self.config);
+                    if let Err(e) = self.configure(device) {
+                        tracing::warn!("nested: {e:#}; trying again shortly");
+                        return Ok(PresentOutcome::Retry(Duration::from_millis(100)));
+                    }
                     reconfigured = true;
                 }
                 C::Outdated | C::Lost => {
@@ -282,9 +321,11 @@ impl Wsi {
             texture.texture.as_image_copy(),
             size,
         );
-        queue.submit([encoder.finish()]);
+        // One lock for both: `vkQueuePresentKHR` uses the queue too.
+        let _submitting = gpu.submission_lock();
+        gpu.queue.submit([encoder.finish()]);
         before_commit();
-        queue.present(texture);
+        gpu.queue.present(texture);
         Ok(PresentOutcome::Committed)
     }
 }
@@ -389,13 +430,13 @@ impl Shm {
 
     fn present(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        gpu: &GpuDevice,
         frame: &wgpu::Texture,
         surface: &WlSurface,
         qh: &QueueHandle<Host>,
         before_commit: impl FnOnce(),
     ) -> anyhow::Result<PresentOutcome> {
+        let device = &gpu.device;
         let size = (frame.width(), frame.height());
         if size != self.size {
             self.resize(size);
@@ -435,15 +476,29 @@ impl Shm {
                 depth_or_array_layers: 1,
             },
         );
-        let index_submitted = queue.submit([encoder.finish()]);
+        let index_submitted = gpu.submit([encoder.finish()]);
         let slice = staging.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        device
-            .poll(wgpu::PollType::Wait {
-                submission_index: Some(index_submitted),
-                timeout: Some(Duration::from_secs(2)),
-            })
-            .map_err(|e| anyhow::anyhow!("waiting for the frame copy: {e}"))?;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+        let started = std::time::Instant::now();
+        let mapped = wait_for_gpu(device, Some(index_submitted), GPU_WAIT)
+            .context("waiting for the frame copy")
+            .and_then(|()| {
+                // Another thread polling the device may run the callback a
+                // moment later (see `capture::read_texture_rows`).
+                receiver
+                    .recv_timeout(GPU_WAIT.saturating_sub(started.elapsed()))
+                    .context("the frame copy's map callback did not run")?
+                    .context("mapping the frame copy")
+            });
+        if let Err(e) = mapped {
+            // Its mapping may still be pending: the next frame takes a new
+            // staging buffer.
+            self.staging = None;
+            return Err(e);
+        }
         let slot = self.slots[index].as_mut().unwrap();
         {
             let data = slice
