@@ -410,12 +410,39 @@ impl Dispatch<LimenNodeV1, ObjectData> for Limen {
                     | Request::SetDirectPosition { .. }
                     | Request::EndDirect { .. }
                     | Request::SetGroup { .. }
+                    | Request::SetOutput { .. }
             )
         {
             return;
         }
         let op = match request {
             Request::SetPosition { x, y } => Op::Position(id, [f64::from(x), f64::from(y)]),
+            Request::SetOutput { output, area } => {
+                let confine = match output {
+                    None => None,
+                    Some(output) => {
+                        let Some(d) = output.data::<ObjectData>() else {
+                            return;
+                        };
+                        // The output this window manager's object stands
+                        // for; one it no longer has confines to nothing.
+                        let found = state
+                            .wm
+                            .current(session)
+                            .and_then(|s| s.output_by_id(d.id.0));
+                        let usable =
+                            matches!(area, WEnum::Value(limen_node_v1::ConfineArea::UsableArea));
+                        match found {
+                            Some(output) => Some(crate::scene::node::Confine { output, usable }),
+                            None => Some(crate::scene::node::Confine {
+                                output: crate::output::detached_output(),
+                                usable,
+                            }),
+                        }
+                    }
+                };
+                Op::Confine(id, confine)
+            }
             Request::SetGroup { group: target } => {
                 let target = match target.as_ref().map(|t| t.data::<ObjectData>()) {
                     None => None,

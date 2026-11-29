@@ -68,6 +68,28 @@ pub struct SceneSurface {
     pub opacity: f32,
     pub clip: Option<SceneClip>,
     pub owner: Owner,
+    /// The node's confinement (`limen_node_v1.set_output`), global logical
+    /// coordinates: the surface is drawn and hit only inside it. Popups
+    /// are never confined.
+    pub bounds: Option<[f64; 4]>,
+}
+
+impl SceneSurface {
+    /// The part of `dst` that is drawn: all of it, or what the bounds
+    /// leave (zero-sized when they leave nothing).
+    pub fn drawn(&self) -> [f64; 4] {
+        let [x, y, w, h] = self.dst;
+        match self.bounds {
+            None => self.dst,
+            Some([bx, by, bw, bh]) => {
+                let x0 = x.max(bx);
+                let y0 = y.max(by);
+                let x1 = (x + w).min(bx + bw);
+                let y1 = (y + h).min(by + bh);
+                [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)]
+            }
+        }
+    }
 }
 
 /// A node's box as drawn, for tests and logs.
@@ -462,8 +484,13 @@ impl Scene {
             .chain(self.shells.iter_mut().map(|s| &mut s.props))
             .chain(self.views.iter_mut().map(|v| &mut v.props))
             .filter(|props| props.group == Some(id));
+        let confine = group.props.confine.clone();
         for props in members {
             props.group = None;
+            // A member keeps the group's confinement unless it has its own.
+            if props.confine.is_none() {
+                props.confine = confine.clone();
+            }
             let frozen = props.direct;
             props.position.rebase(value, target, velocity, now, frozen);
         }
@@ -484,6 +511,45 @@ impl Scene {
             .and_then(|g| self.group(g))
             .map(|g| self.sampled(&g.props).position.value())
             .unwrap_or_default()
+    }
+
+    /// The rectangle a node is confined to (its own and its group's
+    /// confinement intersected), global logical coordinates; `None` when it
+    /// is not confined. An output that left the layout confines to
+    /// nothing.
+    pub fn confinement(&self, props: &NodeProps) -> Option<[f64; 4]> {
+        let rect = |c: &super::node::Confine| -> [f64; 4] {
+            if !self.outputs.contains(&c.output) {
+                return [0.0; 4];
+            }
+            let a = if c.usable {
+                self.usable_area_of(&c.output)
+            } else {
+                crate::output::logical_area(&c.output)
+            };
+            [
+                f64::from(a.loc.x),
+                f64::from(a.loc.y),
+                f64::from(a.size.w),
+                f64::from(a.size.h),
+            ]
+        };
+        let own = props.confine.as_ref().map(rect);
+        let group = props
+            .group
+            .and_then(|g| self.group(g))
+            .and_then(|g| g.props.confine.as_ref())
+            .map(rect);
+        match (own, group) {
+            (Some(a), Some(b)) => {
+                let x0 = a[0].max(b[0]);
+                let y0 = a[1].max(b[1]);
+                let x1 = (a[0] + a[2]).min(b[0] + b[2]);
+                let y1 = (a[1] + a[3]).min(b[1] + b[3]);
+                Some([x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)])
+            }
+            (a, b) => a.or(b),
+        }
     }
 
     /// Where a window's content is drawn now (its group counted), before
@@ -760,6 +826,8 @@ impl Scene {
         let clip = Self::clip(&props, &transform);
         let owner = Owner::Window(node.id);
         let decoration = Owner::Decoration(node.id);
+        let bounds = self.confinement(&node.props);
+        let start = out.len();
         for d in node.decorations.iter().filter(|d| !d.above) {
             push_surface_tree(out, &d.surface, d.offset, &transform, None, decoration);
         }
@@ -770,6 +838,11 @@ impl Scene {
         push_surface_tree(out, node.wl_surface(), origin, &transform, clip, owner);
         for d in node.decorations.iter().filter(|d| d.above) {
             push_surface_tree(out, &d.surface, d.offset, &transform, None, decoration);
+        }
+        // Confined: content, subsurfaces and decorations; not the popups,
+        // which may reach past the output's edge (a menu near it).
+        for s in &mut out[start..] {
+            s.bounds = bounds;
         }
         for (popup, popup_offset) in PopupManager::popups_for_surface(node.wl_surface()) {
             let popup_origin = popup_offset - popup.geometry().loc;
@@ -809,6 +882,7 @@ impl Scene {
         let transform = self.transform(&props, content);
         let clip = Self::clip(&props, &transform);
         let origin = Point::default() - window.window.geometry().loc;
+        let start = out.len();
         push_surface_tree(
             out,
             window.wl_surface(),
@@ -817,6 +891,10 @@ impl Scene {
             clip,
             Owner::View(view.id),
         );
+        let bounds = self.confinement(&view.props);
+        for s in &mut out[start..] {
+            s.bounds = bounds;
+        }
     }
 
     fn push_layers(&self, out: &mut Vec<SceneSurface>, layer: Layer) {
@@ -874,6 +952,7 @@ impl Scene {
                 let transform = self.transform(&props, content);
                 let clip = Self::clip(&props, &transform);
                 let owner = Owner::Shell(shell.id);
+                let start = out.len();
                 push_surface_tree(
                     &mut out,
                     &shell.surface,
@@ -882,6 +961,10 @@ impl Scene {
                     clip,
                     owner,
                 );
+                let bounds = self.confinement(&shell.props);
+                for s in &mut out[start..] {
+                    s.bounds = bounds;
+                }
                 // Its popups (`get_popup`), above it, not clipped.
                 for (popup, popup_offset) in PopupManager::popups_for_surface(&shell.surface) {
                     let popup_origin = popup_offset - popup.geometry().loc;
@@ -990,7 +1073,10 @@ impl Scene {
                     let [cx, cy, cw, ch] = c.rect;
                     point.x >= cx && point.y >= cy && point.x < cx + cw && point.y < cy + ch
                 });
-                if !inside || !in_clip || w <= 0.0 || h <= 0.0 {
+                let in_bounds = s.bounds.is_none_or(|[bx, by, bw, bh]| {
+                    point.x >= bx && point.y >= by && point.x < bx + bw && point.y < by + bh
+                });
+                if !inside || !in_clip || !in_bounds || w <= 0.0 || h <= 0.0 {
                     return None;
                 }
                 let local = Point::from((
@@ -1097,6 +1183,7 @@ pub(super) fn push_surface_tree(
                     opacity: transform.opacity,
                     clip,
                     owner,
+                    bounds: None,
                 });
             }
         },

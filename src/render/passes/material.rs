@@ -299,6 +299,10 @@ pub struct SurfaceMapping {
     pub opacity: f32,
     /// The node's rounded clip, in output pixels, if it clips this surface.
     pub clip: Option<QuadClip>,
+    /// The part of the surface that is drawn (a confined node,
+    /// `limen_node_v1.set_output`), in output pixels: x, y, width, height.
+    /// Glass is cut to it like the surface.
+    pub bounds: Option<[f32; 4]>,
 }
 
 /// The glass of one surface, from its committed material state: first the
@@ -351,6 +355,12 @@ pub fn surface_glass(
     let scale = 0.5 * (sx + sy);
     let (ox, oy) = (dx, dy);
     let mut clip = [ox, oy, ox + dw, oy + dh];
+    if let Some([bx, by, bw, bh]) = mapping.bounds {
+        match intersect(clip, [bx, by, bx + bw, by + bh]) {
+            Some(r) => clip = r,
+            None => return Vec::new(),
+        }
+    }
     if let Some(c) = mapping.clip {
         let [cx, cy, cw, ch] = c.rect;
         match intersect(clip, [cx, cy, cx + cw, cy + ch]) {

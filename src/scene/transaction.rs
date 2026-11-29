@@ -42,6 +42,8 @@ pub enum Op {
     EndDirect(NodeId, [f64; 2]),
     /// `limen_node_v1.set_group`: into a group, or out of it.
     Group(NodeId, Option<NodeId>),
+    /// `limen_node_v1.set_output`: confined to an output, or not.
+    Confine(NodeId, Option<super::node::Confine>),
     ProposeSize(NodeId, [i32; 2]),
     States(NodeId, u32),
     DecorationMode(NodeId, u32),
@@ -233,6 +235,11 @@ impl Limen {
                     }
                 }
                 Op::Group(id, group) => self.scene.set_group(id, group),
+                Op::Confine(id, confine) => {
+                    if let Some(props) = self.scene.props_mut(id) {
+                        props.confine = confine;
+                    }
+                }
                 Op::ProposeSize(id, [w, h]) => {
                     if let Some(node) = self.scene.node_mut(id) {
                         let size = (w > 0 || h > 0).then(|| (w, h).into());
