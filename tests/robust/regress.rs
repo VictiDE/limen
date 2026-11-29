@@ -684,3 +684,31 @@ fn foreign_export_of_a_surface_without_a_toplevel() {
         b.error
     );
 }
+
+/// A second tearing control object for a surface: limen posted
+/// `tearing_control_exists` on the wl_surface, where its code reads as
+/// `wl_surface.invalid_scale`.
+#[test]
+fn second_tearing_control_is_the_managers_error() {
+    let (mut c, mut f) = start("regress-tearing");
+    let manager = f.global("wp_tearing_control_manager_v1").unwrap();
+    let s = f.surface().unwrap();
+    let first = f
+        .req(manager, "get_tearing_control", vec![new(), O(s)])
+        .unwrap();
+    // Destroyed, a new one is fine.
+    f.req(first, "destroy", vec![]);
+    f.req(manager, "get_tearing_control", vec![new(), O(s)]);
+    sync(&mut c, &mut f);
+    assert!(f.error.is_none(), "{:?}", f.error);
+    f.req(manager, "get_tearing_control", vec![new(), O(s)]);
+    sync(&mut c, &mut f);
+    let error = f.error.clone().expect("an error");
+    assert_eq!(
+        (error.interface.as_str(), error.name),
+        (
+            "wp_tearing_control_manager_v1",
+            Some("tearing_control_exists")
+        )
+    );
+}

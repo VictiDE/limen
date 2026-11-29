@@ -436,7 +436,7 @@ impl Dispatch<WpTearingControlManagerV1, ()> for Limen {
     fn request(
         _state: &mut Self,
         _client: &Client,
-        _resource: &WpTearingControlManagerV1,
+        resource: &WpTearingControlManagerV1,
         request: wp_tearing_control_manager_v1::Request,
         _data: &(),
         _dhandle: &DisplayHandle,
@@ -457,7 +457,9 @@ impl Dispatch<WpTearingControlManagerV1, ()> for Limen {
                         .swap(true, Ordering::AcqRel)
                 });
                 if exists {
-                    surface.post_error(
+                    // The manager's error (on the wl_surface, its code read
+                    // as wl_surface.invalid_scale).
+                    resource.post_error(
                         wp_tearing_control_manager_v1::Error::TearingControlExists,
                         "the surface already has a tearing control object",
                     );
