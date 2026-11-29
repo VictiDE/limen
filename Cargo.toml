@@ -81,6 +81,14 @@ drm-fourcc = "2.2"
 wayland-client = { version = "0.31.15", features = ["system"] }
 wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
 
+# Per-client limits of the queue of events not yet written
+# (`set_client_max_buffer_size`, for the window manager: protocol::wm).
+# The feature only enables that API; the server stays the pure-Rust one,
+# nothing links libwayland-server.
+[target.'cfg(unix)'.dependencies.wayland-backend]
+version = "0.3.17"
+features = ["libwayland_server_1_23"]
+
 # The client protocols (cursor themes; settings). A table of its own so that
 # the lines above stay the same as on other branches.
 [target.'cfg(not(windows))'.dependencies]

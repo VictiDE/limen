@@ -637,6 +637,7 @@ impl Limen {
         if let Err(err) = self.display_handle.flush_clients() {
             tracing::warn!("flushing clients: {err}");
         }
+        self.wm_flush();
     }
 
     /// Gives clients back the buffers the GPU is done with; while some are

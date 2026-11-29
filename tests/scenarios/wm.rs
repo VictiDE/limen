@@ -1095,6 +1095,350 @@ fn unresponsive_window_manager_is_disconnected() {
     assert_pixel(&c.frame(), 250, 200, RED, 1);
 }
 
+/// Found in a soak run: a window manager that keeps working on an update (here:
+/// a request every 100 ms) is not disconnected after the unresponsive
+/// timeout, only once it stops (a timeout after its last sign of life), or
+/// at the cap of `UNRESPONSIVE_CAP` timeouts.
+#[test]
+fn a_slow_window_manager_keeps_its_connection_while_it_works() {
+    use limen::protocol::wm::UNRESPONSIVE_CAP;
+    const TIMEOUT: Duration = Duration::from_millis(400);
+    let mut c = Compositor::start_with("wm-slow", |o| {
+        o.hold_timeouts.unresponsive = TIMEOUT;
+    });
+    let wm = c.connect_wm();
+    c.wm(wm).state.policy = Some(Box::new(|wm, qh| {
+        wm.place("red", qh, (100, 100, 300, 200));
+    }));
+    c.spawn_client(&["--window", "red=ff0000"]);
+    c.wait_for_windows(&["red"]);
+    c.wm(wm).state.auto_finish = false;
+    c.wm(wm).request_update();
+    c.run_until("the update to start", |c| c.wm(wm).state.in_update);
+    let started = std::time::Instant::now();
+    // Busy for three timeouts, with a request now and then.
+    let mut x = 100;
+    while started.elapsed() < TIMEOUT * 3 {
+        x += 1;
+        let qh = c.wm(wm).qh();
+        c.wm(wm).state.place("red", &qh, (x, 100, 300, 200));
+        c.run_for(Duration::from_millis(100));
+        assert!(
+            c.wm(wm).conn.protocol_error().is_none(),
+            "disconnected after {:?} while sending requests",
+            started.elapsed()
+        );
+    }
+    // Then nothing: disconnected about a timeout later.
+    let quiet = std::time::Instant::now();
+    c.run_until("the protocol error", |c| {
+        c.wm(wm).conn.protocol_error().is_some()
+    });
+    let error = c.wm(wm).conn.protocol_error().unwrap();
+    assert_eq!(
+        error.code,
+        limen_window_manager_v1::Error::Unresponsive as u32
+    );
+    let waited = quiet.elapsed();
+    assert!(
+        waited >= TIMEOUT / 2 && waited < TIMEOUT * 3,
+        "disconnected {waited:?} after its last request"
+    );
+
+    // A window manager that never stops sending but never finishes goes at
+    // the cap.
+    let wm = c.connect_wm();
+    c.wm(wm).state.auto_finish = false;
+    c.wm(wm).request_update();
+    c.run_until("the update to start", |c| c.wm(wm).state.in_update);
+    let started = std::time::Instant::now();
+    let cap = TIMEOUT * UNRESPONSIVE_CAP;
+    while c.wm(wm).conn.protocol_error().is_none() {
+        assert!(started.elapsed() < cap * 2, "never disconnected");
+        x += 1;
+        let qh = c.wm(wm).qh();
+        c.wm(wm).state.place("red", &qh, (x, 100, 300, 200));
+        c.run_for(Duration::from_millis(100));
+    }
+    assert!(
+        started.elapsed() >= cap - TIMEOUT / 2,
+        "disconnected after {:?}, before the cap of {cap:?}",
+        started.elapsed()
+    );
+}
+
+/// Found in a soak run: a window manager that keeps working on an update (here:
+/// a request every 100 ms) is not disconnected after the unresponsive
+/// timeout, only once it stops (a timeout after its last sign of life), or
+/// at the cap of `UNRESPONSIVE_CAP` timeouts.
+#[test]
+fn a_slow_window_manager_keeps_its_connection_while_it_works() {
+    use limen::protocol::wm::UNRESPONSIVE_CAP;
+    const TIMEOUT: Duration = Duration::from_millis(400);
+    let mut c = Compositor::start_with("wm-slow", |o| {
+        o.hold_timeouts.unresponsive = TIMEOUT;
+    });
+    let wm = c.connect_wm();
+    c.wm(wm).state.policy = Some(Box::new(|wm, qh| {
+        wm.place("red", qh, (100, 100, 300, 200));
+    }));
+    c.spawn_client(&["--window", "red=ff0000"]);
+    c.wait_for_windows(&["red"]);
+    c.wm(wm).state.auto_finish = false;
+    c.wm(wm).request_update();
+    c.run_until("the update to start", |c| c.wm(wm).state.in_update);
+    let started = std::time::Instant::now();
+    // Busy for three timeouts, with a request now and then.
+    let mut x = 100;
+    while started.elapsed() < TIMEOUT * 3 {
+        x += 1;
+        let qh = c.wm(wm).qh();
+        c.wm(wm).state.place("red", &qh, (x, 100, 300, 200));
+        c.run_for(Duration::from_millis(100));
+        assert!(
+            c.wm(wm).conn.protocol_error().is_none(),
+            "disconnected after {:?} while sending requests",
+            started.elapsed()
+        );
+    }
+    // Then nothing: disconnected about a timeout later.
+    let quiet = std::time::Instant::now();
+    c.run_until("the protocol error", |c| {
+        c.wm(wm).conn.protocol_error().is_some()
+    });
+    let error = c.wm(wm).conn.protocol_error().unwrap();
+    assert_eq!(
+        error.code,
+        limen_window_manager_v1::Error::Unresponsive as u32
+    );
+    let waited = quiet.elapsed();
+    assert!(
+        waited >= TIMEOUT / 2 && waited < TIMEOUT * 3,
+        "disconnected {waited:?} after its last request"
+    );
+
+    // A window manager that never stops sending but never finishes goes at
+    // the cap.
+    let wm = c.connect_wm();
+    c.wm(wm).state.auto_finish = false;
+    c.wm(wm).request_update();
+    c.run_until("the update to start", |c| c.wm(wm).state.in_update);
+    let started = std::time::Instant::now();
+    let cap = TIMEOUT * UNRESPONSIVE_CAP;
+    while c.wm(wm).conn.protocol_error().is_none() {
+        assert!(started.elapsed() < cap * 2, "never disconnected");
+        x += 1;
+        let qh = c.wm(wm).qh();
+        c.wm(wm).state.place("red", &qh, (x, 100, 300, 200));
+        c.run_for(Duration::from_millis(100));
+    }
+    assert!(
+        started.elapsed() >= cap - TIMEOUT / 2,
+        "disconnected after {:?}, before the cap of {cap:?}",
+        started.elapsed()
+    );
+}
+
+/// Waits until nothing moves and every change is drawn, then checks that
+/// no frame is drawn while nothing changes (found in a soak run).
+fn assert_rests(c: &mut Compositor, what: &str) {
+    c.run_until(&format!("rest after {what}"), |c| {
+        !c.state.scene.is_moving() && c.state.is_settled()
+    });
+    let frames = c.state.stats.rendered;
+    c.run_for(Duration::from_millis(300));
+    assert_eq!(
+        c.state.stats.rendered, frames,
+        "frames drawn with nothing changing after {what}"
+    );
+    let motion = &c.state.debug_state()["motion"];
+    assert_eq!(motion["moving"], false, "{what}: {motion}");
+    assert_eq!(motion["unseen_frames"], 0, "{what}: {motion}");
+}
+
+/// Found in a soak run: a motion that shows nothing (a window crawling off
+/// every output) ends instead of waking limen every frame; the debug state
+/// says so.
+#[test]
+fn motion_that_shows_nothing_ends() {
+    let mut c = Compositor::start("wm-unseen-motion");
+    let wm = c.connect_wm();
+    let target = Rc::new(Cell::new(100));
+    let policy_target = target.clone();
+    c.wm(wm).state.policy = Some(Box::new(move |wm, qh| {
+        let Some(index) = wm.window_index("red") else {
+            return;
+        };
+        let node = wm.node(index, qh);
+        // Soft: it would take minutes to settle 10000 px away.
+        node.set_motion_spring(Property::Position, 0.5, 1.0);
+        node.set_position(policy_target.get(), 100);
+        wm.windows[index].object.propose_size(300, 200);
+    }));
+    c.spawn_client(&["--window", "red=ff0000"]);
+    c.wait_for_windows_shown(&["red"]);
+    target.set(10_000);
+    let started = std::time::Instant::now();
+    c.wm(wm).request_update();
+    c.run_until("the window to start moving", |c| c.state.scene.is_moving());
+    assert_rests(&mut c, "a motion off every output");
+    assert!(
+        started.elapsed() < limen::motion::target::MAX_MOTION,
+        "it ran until the motion limit"
+    );
+    assert!(c.state.stats.motions_ended_unseen >= 1);
+    assert_eq!(c.window_geometry("red").loc.x, 10_000, "not on its target");
+}
+
+/// Found in a soak run: a move cut short (the window manager gone mid-motion
+/// or mid-drag, the client gone mid-motion) leaves nothing moving or held,
+/// and no frames drawn after it.
+#[test]
+fn interrupted_moves_come_to_rest() {
+    const KEY_LEFTMETA: u32 = 125;
+    const BTN_LEFT: u32 = 0x110;
+    let mut c = Compositor::start("wm-interrupted");
+    let start_wm = |c: &mut Compositor, x: Rc<Cell<i32>>, drag: bool| {
+        let wm = c.connect_wm();
+        c.wm(wm).state.policy = Some(Box::new(move |wm, qh| {
+            for app_id in ["red", "blue"] {
+                let Some(index) = wm.window_index(app_id) else {
+                    continue;
+                };
+                let node = wm.node(index, qh);
+                node.set_motion_spring(Property::Position, 20.0, 1.0);
+                let y = if app_id == "red" { 100 } else { 400 };
+                node.set_position(x.get(), y);
+                wm.windows[index].object.propose_size(300, 200);
+            }
+            if drag && wm.pointer_bindings.is_empty() {
+                let object = wm.seats[0].object.get_pointer_binding(
+                    BTN_LEFT,
+                    limen_seat_v1::Modifiers::Mod4,
+                    qh,
+                    Tag,
+                );
+                object.enable();
+                wm.pointer_bindings.push(WmPointerBinding {
+                    object,
+                    pressed: 0,
+                    released: 0,
+                    pressed_on: None,
+                });
+            }
+            if drag && wm.pointer_bindings[0].pressed > 0 && wm.direct_started.is_empty() {
+                wm.seats[0].object.start_pointer_op();
+                if let Some(index) = wm.window_index("red") {
+                    wm.node(index, qh).begin_direct();
+                }
+            }
+        }));
+        wm
+    };
+    let x = Rc::new(Cell::new(100));
+    let wm = start_wm(&mut c, x.clone(), false);
+    let client = c.spawn_client(&["--window", "red=ff0000", "--window", "blue=0000ff"]);
+    c.wait_for_windows_shown(&["red", "blue"]);
+
+    // The window manager goes while its windows are on their way.
+    x.set(800);
+    c.wm(wm).request_update();
+    c.run_until("the move to start", |c| c.state.scene.is_moving());
+    c.disconnect_wm(wm);
+    assert_rests(&mut c, "the window manager went mid-motion");
+
+    // The client goes while its windows are on their way.
+    let x = Rc::new(Cell::new(100));
+    let wm = start_wm(&mut c, x.clone(), false);
+    c.settle();
+    x.set(700);
+    c.wm(wm).request_update();
+    c.run_until("the move to start", |c| c.state.scene.is_moving());
+    c.client(client).terminate();
+    c.run_until("the windows to go", |c| c.state.scene.toplevels().count() == 0);
+    assert_rests(&mut c, "the client went mid-motion");
+    c.disconnect_wm(wm);
+    c.run_until("the window manager to go", |c| !c.state.wm.is_bound());
+
+    // The window manager goes in the middle of a drag.
+    let x = Rc::new(Cell::new(100));
+    let wm = start_wm(&mut c, x, true);
+    c.spawn_client(&["--window", "red=ff0000"]);
+    c.wait_for_windows_shown(&["red"]);
+    c.state.pointer_to(150.0, 150.0);
+    c.state.key(KEY_LEFTMETA, true);
+    c.state.button(BTN_LEFT, true);
+    c.run_until("the drag", |c| c.state.input.pointer_op.is_some());
+    c.state.pointer_to(300.0, 250.0);
+    c.run_for(Duration::from_millis(50));
+    c.disconnect_wm(wm);
+    c.run_until("the window manager to go", |c| !c.state.wm.is_bound());
+    assert!(c.state.input.pointer_op.is_none(), "the drag outlived its window manager");
+    c.state.button(BTN_LEFT, false);
+    c.state.key(KEY_LEFTMETA, false);
+    assert_rests(&mut c, "the window manager went mid-drag");
+}
+
+/// Found in a soak run: an output plugged in while the window manager was busy
+/// sent it more than its socket took, and wayland-backend's 4 KiB queue per
+/// client then disconnected it (no protocol error, a broken pipe). Here the
+/// window manager does not read while limen sends it one large update (64
+/// windows with long names, a new output); it must keep its connection and
+/// get all of it once it reads again.
+#[test]
+fn a_window_manager_that_reads_late_loses_nothing() {
+    let mut c = Compositor::start("wm-late-reader");
+    let wm = c.connect_wm();
+    c.wm(wm).state.auto_finish = false;
+    c.wm(wm).request_update();
+    c.run_until("an update", |c| c.wm(wm).state.in_update);
+    // While it is in that update, the changes pile up in limen.
+    let names: Vec<String> = (0..64)
+        .map(|i| format!("w{i:02}-{}", "x".repeat(1900)))
+        .collect();
+    // Eight clients of eight windows: one client's own requests must fit in
+    // its socket.
+    for chunk in names.chunks(8) {
+        let mut args = Vec::new();
+        for name in chunk {
+            args.push("--window".to_string());
+            args.push(format!("{name}=ff0000"));
+        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        c.spawn_client(&args);
+    }
+    c.run_until("64 windows", |c| c.state.scene.toplevels().count() == 64);
+    c.state
+        .headless_add_output("1024x768@1.5:name=HEADLESS-2".parse().unwrap())
+        .unwrap();
+    // It finishes, and then reads nothing for a while: limen sends the whole
+    // pile (about 260 KB) into a socket that takes less.
+    c.wm(wm).finish_update();
+    let mut sleeping = c.wms[wm].take();
+    c.run_for(Duration::from_millis(500));
+    assert!(c.state.wm.is_bound(), "the window manager was disconnected");
+    c.wms[wm] = sleeping.take();
+    c.wm(wm).state.auto_finish = true;
+    let known = |c: &mut Compositor| -> Vec<String> {
+        c.wm(wm)
+            .state
+            .windows
+            .iter()
+            .filter(|w| !w.closed)
+            .filter_map(|w| w.app_id.clone())
+            .collect()
+    };
+    c.run_until("every window to reach the window manager", |c| {
+        known(c).len() == 64
+    });
+    assert!(c.wm(wm).conn.protocol_error().is_none());
+    assert!(c.state.wm.is_bound());
+    let known = known(&mut c);
+    for name in &names {
+        assert!(known.contains(name), "{} is missing", &name[..4]);
+    }
+}
+
 /// The hold time of a window's new buffer counts from the update that
 /// reports it, not from the commit: a window that commits while the window
 /// manager is busy in an earlier update (redrawing a frame, under load)
