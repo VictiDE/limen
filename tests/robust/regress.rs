@@ -812,9 +812,11 @@ fn dialog_of_a_client_that_goes_holds_nothing() {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let mut s = Session::start("regress-dialog-leak");
-    let base = fds_named("memfd:fuzz");
+    let base = fds_named(&format!("memfd:{}", s.memfds));
     let runtime = s.c.runtime_dir().to_path_buf();
     let mut f = Fuzzer::connect(&s.c.state.socket_path, 0, "dialog", &runtime);
+    f.memfd_name = s.memfds;
+    let memfds = s.memfds;
     f.get_registry();
     sync(&mut s.c, &mut f);
     let (surface, xdg, toplevel) = f.toplevel("dialog").unwrap();
@@ -834,7 +836,7 @@ fn dialog_of_a_client_that_goes_holds_nothing() {
     drop(f);
     s.c.run_until("the client's pools to be closed", |c| {
         c.dispatch(Duration::from_millis(5));
-        fds_named("memfd:fuzz") == base
+        fds_named(&format!("memfd:{memfds}")) == base
     });
     // Modality still works, and a second dialog object is refused.
     let (mut c, mut f) = start("regress-dialog-modal");
@@ -877,9 +879,11 @@ fn activation_token_of_a_client_that_goes_holds_nothing() {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let mut s = Session::start("regress-token-leak");
-    let base = fds_named("memfd:fuzz");
+    let base = fds_named(&format!("memfd:{}", s.memfds));
     let runtime = s.c.runtime_dir().to_path_buf();
     let mut f = Fuzzer::connect(&s.c.state.socket_path, 0, "token", &runtime);
+    f.memfd_name = s.memfds;
+    let memfds = s.memfds;
     f.get_registry();
     sync(&mut s.c, &mut f);
     let (surface, xdg, _) = f.toplevel("token").unwrap();
@@ -903,7 +907,7 @@ fn activation_token_of_a_client_that_goes_holds_nothing() {
     drop(f);
     s.c.run_until("the client's pools to be closed", |c| {
         c.dispatch(Duration::from_millis(5));
-        fds_named("memfd:fuzz") == base
+        fds_named(&format!("memfd:{memfds}")) == base
     });
     assert_eq!(s.c.state.activation_state.tokens().count(), 0);
 }
