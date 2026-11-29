@@ -79,6 +79,12 @@ pub struct SessionLock {
     reported_to_wm: Option<(u64, bool)>,
     /// The keyboard target last worked out while locked.
     focus: Option<smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>,
+    /// Keys pressed while locked before the lock surface could take them
+    /// (it has no buffer yet), and their releases: given to it once it has
+    /// one. Never keys pressed before the lock began.
+    held_keys: std::collections::VecDeque<(u32, bool)>,
+    /// Keys whose press is in `held_keys`.
+    held_down: std::collections::HashSet<u32>,
     /// How many locks were taken over from a client that went away.
     pub takeovers: u64,
     /// Tests: every rendered frame, read back, and whether it was made while
@@ -111,6 +117,8 @@ impl SessionLock {
             first_lock_frame: None,
             reported_to_wm: None,
             focus: None,
+            held_keys: std::collections::VecDeque::new(),
+            held_down: std::collections::HashSet::new(),
             takeovers: 0,
             frames: None,
         }
@@ -126,6 +134,10 @@ impl SessionLock {
         self.confirmed && self.client_alive()
     }
 }
+
+/// How many key events typed before the lock surface has a buffer are kept
+/// for it.
+const HELD_KEYS: usize = 64;
 
 /// The lock surface size for an output: its logical size.
 fn output_size(output: &Output) -> Size<u32, smithay::utils::Logical> {
@@ -165,7 +177,49 @@ impl Limen {
             self.session_lock.focus = target;
             self.refresh_keyboard_focus();
             self.update_pointer_focus();
+            if self.session_lock.focus.is_some() {
+                self.lock_replay_keys();
+            }
         }
+    }
+
+    /// While locked and the lock surface cannot take keys yet (no buffer),
+    /// keeps a key typed since the lock began for it (at most
+    /// [`HELD_KEYS`]); true if the key was kept (or dropped as one too
+    /// many). The release of a key pressed before the lock is not kept: it
+    /// goes through, to nobody.
+    pub(crate) fn lock_holds_key(&mut self, code: u32, pressed: bool) -> bool {
+        if !self.scene.lock.is_locked() || self.session_lock.focus.is_some() {
+            return false;
+        }
+        let lock = &mut self.session_lock;
+        if pressed {
+            if lock.held_keys.len() < HELD_KEYS {
+                lock.held_keys.push_back((code, true));
+                lock.held_down.insert(code);
+            }
+            return true;
+        }
+        if lock.held_down.remove(&code) {
+            lock.held_keys.push_back((code, false));
+            return true;
+        }
+        false
+    }
+
+    /// Gives the lock surface, which has just become able to take them, the
+    /// keys typed for it.
+    fn lock_replay_keys(&mut self) {
+        let keys = std::mem::take(&mut self.session_lock.held_keys);
+        self.session_lock.held_down.clear();
+        for (code, pressed) in keys {
+            self.handle_key(code, pressed);
+        }
+    }
+
+    fn lock_forget_keys(&mut self) {
+        self.session_lock.held_keys.clear();
+        self.session_lock.held_down.clear();
     }
 
     /// Tests: from now on every rendered frame is read back and kept in
@@ -238,6 +292,7 @@ impl Limen {
         self.session_lock.first_lock_frame = Some(self.backend.frames_submitted() + 1);
         self.backend.forget_frames();
         self.session_lock.focus = None;
+        self.lock_forget_keys();
         // Captures already on the GPU are cancelled before anything more is
         // handed out; window captures go black.
         self.capture_poll();
@@ -271,6 +326,7 @@ impl Limen {
         lock.confirmed = false;
         lock.first_lock_frame = None;
         lock.focus = None;
+        self.lock_forget_keys();
         self.backend.forget_frames();
         self.capture_poll();
         self.refresh_keyboard_focus();
