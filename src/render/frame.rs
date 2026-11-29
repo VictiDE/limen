@@ -31,6 +31,14 @@ impl OutputRenderState {
     pub fn reset_damage(&mut self) {
         self.damage.reset();
     }
+
+    /// Makes the next frame paint in full and drops the glass backdrop
+    /// images, which keep pixels of earlier frames outside the area a
+    /// capture writes. They are made again (cleared) by the next capture.
+    pub fn forget(&mut self) {
+        self.damage.reset();
+        self.glass = GlassOutputState::default();
+    }
 }
 
 #[derive(Debug)]
