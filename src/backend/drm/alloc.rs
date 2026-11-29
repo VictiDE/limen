@@ -99,6 +99,110 @@ pub struct ScanoutImage {
     pub allocator: Allocator,
     /// Keeps a GBM buffer (and its GEM handle on the card) alive.
     pub gbm: Option<gbm::BufferObject<()>>,
+    /// The `VkImage` (owned by wgpu-hal), for ownership barriers.
+    pub raw: vk::Image,
+}
+
+/// Which way a scan-out image's ownership moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ownership {
+    /// From KMS (the foreign queue family, `GENERAL`) to wgpu's queue,
+    /// `COLOR_ATTACHMENT_OPTIMAL`: before a frame draws into it.
+    Acquire,
+    /// Back to KMS after the frame (and its cursor) were drawn.
+    Release,
+}
+
+/// A command buffer with the ownership barriers of `images`.
+///
+/// wgpu tracks scan-out images as render targets and never moves them out
+/// of `COLOR_ATTACHMENT_OPTIMAL` (they are only drawn into, read back only
+/// in tests and for a screenshot at exit). Between frames KMS owns them:
+/// limen releases each image to the foreign queue family in `GENERAL`
+/// after the frame that drew it, in the same submission, and acquires it
+/// back before the next frame that draws into it, so wgpu finds it as it
+/// left it. As for client dmabufs (`render::dmabuf`), the barriers are
+/// recorded on an encoder of their own.
+pub fn ownership_barriers(
+    ctx: &VulkanCtx,
+    device: &wgpu::Device,
+    images: &[vk::Image],
+    direction: Ownership,
+) -> wgpu::CommandBuffer {
+    let range = vk::ImageSubresourceRange {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        base_mip_level: 0,
+        level_count: 1,
+        base_array_layer: 0,
+        layer_count: 1,
+    };
+    let barriers: Vec<vk::ImageMemoryBarrier<'_>> = images
+        .iter()
+        .map(|&image| {
+            let barrier = vk::ImageMemoryBarrier::default()
+                .image(image)
+                .subresource_range(range);
+            match direction {
+                Ownership::Acquire => barrier
+                    .src_queue_family_index(ctx.foreign_family)
+                    .dst_queue_family_index(ctx.queue_family)
+                    .old_layout(vk::ImageLayout::GENERAL)
+                    .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .src_access_mask(vk::AccessFlags::empty())
+                    .dst_access_mask(
+                        vk::AccessFlags::COLOR_ATTACHMENT_READ
+                            | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    ),
+                Ownership::Release => barrier
+                    .src_queue_family_index(ctx.queue_family)
+                    .dst_queue_family_index(ctx.foreign_family)
+                    .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .new_layout(vk::ImageLayout::GENERAL)
+                    .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                    .dst_access_mask(vk::AccessFlags::empty()),
+            }
+        })
+        .collect();
+    let (src_stage, dst_stage) = match direction {
+        Ownership::Acquire => (
+            vk::PipelineStageFlags::TOP_OF_PIPE,
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+        ),
+        Ownership::Release => (
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+        ),
+    };
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some(match direction {
+            Ownership::Acquire => "scan-out acquire",
+            Ownership::Release => "scan-out release",
+        }),
+    });
+    // SAFETY: the encoder is used only through the raw API; the images are
+    // kept alive by their wgpu textures, and their layouts are the ones the
+    // previous barrier (or wgpu's render pass) left.
+    unsafe {
+        encoder.as_hal_mut::<Vulkan, _, _>(|hal| {
+            let hal = hal.expect("the encoder is recording");
+            ctx.device.cmd_pipeline_barrier(
+                hal.raw_handle(),
+                src_stage,
+                dst_stage,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &barriers,
+            );
+        });
+    }
+    encoder.finish()
+}
+
+/// The `VkImage` behind a wgpu texture.
+fn raw_image(texture: &wgpu::Texture) -> vk::Image {
+    // SAFETY: the handle is only stored; the texture keeps it alive.
+    unsafe { texture.as_hal::<Vulkan>().map(|t| t.raw_handle()) }.unwrap_or_default()
 }
 
 impl std::fmt::Debug for ScanoutImage {
@@ -456,6 +560,7 @@ pub fn allocate_vulkan(
         format: *format,
         allocator: Allocator::Vulkan,
         gbm: None,
+        raw: image,
     })
 }
 
@@ -584,6 +689,7 @@ pub fn allocate_gbm<T: AsFd>(
         "allocated a scan-out image with GBM"
     );
     Ok(ScanoutImage {
+        raw: raw_image(&texture),
         texture,
         view,
         dmabuf,
