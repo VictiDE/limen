@@ -1,0 +1,599 @@
+//! Several outputs: the layout, windows and glass across a seam, a rotated
+//! output, outputs coming and going with clients alive, the pointer and the
+//! cursor crossing outputs, damage and frame clocks per output, and
+//! `[[output]]` settings applied live.
+//!
+//! Pictures go to `target/scenarios/`; references per output are
+//! `tests/references/outputs-*.png`.
+
+use std::time::Duration;
+
+use limen::{
+    backend::TestInput,
+    input::InputEvent,
+    output::{OutputSpec, spec::parse_list},
+    state::DEFAULT_BACKGROUND,
+};
+use smithay::utils::Transform;
+
+use crate::{
+    harness::{Compositor, assert_pixel},
+    reference::{Tolerance, check_reference},
+    support::wm::Property,
+};
+
+const RED: [u8; 3] = [255, 0, 0];
+const BLUE: [u8; 3] = [0, 0, 255];
+const GREEN: [u8; 3] = [0, 255, 0];
+
+fn bg() -> [u8; 3] {
+    DEFAULT_BACKGROUND.to_array()
+}
+
+fn specs(s: &str) -> Vec<OutputSpec> {
+    parse_list(s).unwrap()
+}
+
+fn area(c: &Compositor, name: &str) -> (i32, i32, i32, i32) {
+    let output = c.state.scene.output_named(name).unwrap();
+    let a = limen::output::logical_area(output);
+    (a.loc.x, a.loc.y, a.size.w, a.size.h)
+}
+
+/// Outputs without a position go left to right after the placed ones; each
+/// has its own area, scale and usable area, and the window manager gets one
+/// `limen_output_v1` for each, with its connector name, identity,
+/// geometry and scale.
+#[test]
+fn outputs_are_laid_out_and_announced() {
+    let mut c = Compositor::start_with("outputs-layout", |o| {
+        o.outputs = specs("1280x720,1920x1080@1.5:make=Acme:model=Wide:serial=7,800x600+-800+0");
+    });
+    let wm = c.connect_wm();
+    c.run_until("three outputs announced", |c| {
+        let s = &c.wm(wm).state;
+        s.outputs.len() == 3 && s.outputs.iter().all(|o| o.usable_area.is_some())
+    });
+    assert_eq!(area(&c, "HEADLESS-1"), (0, 0, 1280, 720));
+    assert_eq!(area(&c, "HEADLESS-2"), (1280, 0, 1280, 720));
+    assert_eq!(area(&c, "HEADLESS-3"), (-800, 0, 800, 600));
+    assert_eq!(
+        c.state.scene.primary_output().unwrap().name(),
+        "HEADLESS-1"
+    );
+    let state = &c.wm(wm).state;
+    let by_name = |n: &str| {
+        state
+            .outputs
+            .iter()
+            .find(|o| o.name.as_deref() == Some(n))
+            .unwrap()
+    };
+    let two = by_name("HEADLESS-2");
+    assert_eq!(two.geometry, Some((1280, 0, 1280, 720)));
+    assert_eq!(two.scale, Some(1.5));
+    assert_eq!(two.usable_area, Some((1280, 0, 1280, 720)));
+    assert_eq!(
+        two.identity,
+        Some([Some("Acme".into()), Some("Wide".into()), Some("7".into())])
+    );
+    assert!(two.wl_output.is_some());
+    assert_eq!(by_name("HEADLESS-3").geometry, Some((-800, 0, 800, 600)));
+    // Each output's frame has its own size.
+    c.settle();
+    let frame = c.output_frame("HEADLESS-2");
+    assert_eq!((frame.width, frame.height), (1920, 1080));
+    let frame = c.output_frame("HEADLESS-3");
+    assert_eq!((frame.width, frame.height), (800, 600));
+    // The debug state lists them.
+    let debug = c.state.debug_state();
+    let outputs = debug["outputs"].as_array().unwrap();
+    assert_eq!(outputs.len(), 3);
+    assert_eq!(outputs[1]["rect"], serde_json::json!([1280, 0, 1280, 720]));
+    assert_eq!(outputs[1]["scale"], 1.5);
+    assert_eq!(debug["output"]["name"], "HEADLESS-1");
+    assert_eq!(debug["layout"], serde_json::json!([-800, 0, 3360, 720]));
+}
+
+/// A window across the seam between an output of scale 1 and one of scale
+/// 1.5 is drawn on both, each part at its output's scale.
+#[test]
+fn window_across_a_seam_is_drawn_on_both_outputs() {
+    let mut c = Compositor::start_with("outputs-seam", |o| {
+        o.outputs = specs("1280x720,1920x1080@1.5");
+    });
+    let wm = c.connect_wm();
+    c.wm(wm).state.policy = Some(Box::new(|wm, qh| {
+        wm.place("span", qh, (1080, 100, 400, 300));
+        wm.place("left", qh, (100, 100, 200, 200));
+        wm.place("right", qh, (2200, 400, 200, 200));
+    }));
+    c.spawn_client(&[
+        "--window",
+        "span=000000",
+        "--pattern",
+        "stripes",
+        "--window",
+        "left=ff0000",
+        "--window",
+        "right=0000ff",
+    ]);
+    c.wait_for_windows_shown(&["span", "left", "right"]);
+    c.settle();
+    let one = c.output_frame("HEADLESS-1");
+    let two = c.output_frame("HEADLESS-2");
+    c.save(&one, "1");
+    c.save(&two, "2");
+    // HEADLESS-1 shows the left half of the window up to its edge, its own
+    // window, and nothing of the other output's.
+    assert_pixel(&one, 150, 150, RED, 1);
+    assert_pixel(&one, 1079, 300, bg(), 1);
+    // The stripes' bottom half: red, green, blue, yellow blocks of 100 px.
+    assert_pixel(&one, 1130, 350, RED, 1);
+    assert_pixel(&one, 1230, 350, GREEN, 1);
+    // HEADLESS-2 shows the right half at 1.5: the blue block from logical
+    // 1280 (its x 0) to 1380 (150 px), then yellow.
+    assert_pixel(&two, 10, (350.0 * 1.5) as u32, BLUE, 1);
+    assert_pixel(&two, 140, (350.0 * 1.5) as u32, BLUE, 1);
+    assert_pixel(&two, 160, (350.0 * 1.5) as u32, [255, 255, 0], 1);
+    assert_pixel(&two, 301, 300, bg(), 1);
+    assert_pixel(&two, ((2300 - 1280) as f64 * 1.5) as u32, 750, BLUE, 1);
+    check_reference("outputs-seam-1", &one, Tolerance::default());
+    check_reference("outputs-seam-2", &two, Tolerance::default());
+    // The layout picture puts them side by side.
+    let layout = c.layout_frame(1.0);
+    assert_eq!((layout.width, layout.height), (2560, 720));
+    c.save(&layout, "layout");
+    assert_pixel(&layout, 1300, 350, BLUE, 1);
+}
+
+/// Glass across a seam blurs what is on the other side too: the layout of
+/// two outputs of scale 1 side by side equals one output as wide as both
+/// showing the same scene.
+#[test]
+fn glass_across_a_seam_matches_one_wide_output() {
+    let scene = |c: &mut Compositor| {
+        let wm = c.connect_wm();
+        c.wm(wm).state.policy = Some(Box::new(|wm, qh| {
+            wm.place("stripes", qh, (1000, 100, 560, 400));
+            wm.place("glass", qh, (1080, 160, 400, 220));
+        }));
+        c.spawn_client(&[
+            "--window",
+            "stripes=000000",
+            "--pattern",
+            "stripes",
+            "--window",
+            "glass=00000000",
+            "--material",
+            "inset=0;radius=24;blur=12;tint=ffffff,0.1;rim=0.6,1.5;refraction=8,20",
+        ]);
+        c.wait_for_windows_shown(&["stripes", "glass"]);
+        c.settle();
+    };
+    let mut two = Compositor::start_with("outputs-glass-two", |o| {
+        o.outputs = specs("1280x720,1280x720");
+    });
+    scene(&mut two);
+    let layout = two.layout_frame(1.0);
+    two.save(&layout, "layout");
+    two.save(&two.output_frame("HEADLESS-1"), "1");
+    two.save(&two.output_frame("HEADLESS-2"), "2");
+    let mut wide = Compositor::start_with("outputs-glass-wide", |o| o.size = (2560, 720));
+    scene(&mut wide);
+    let reference = wide.frame();
+    wide.save(&reference, "frame");
+    assert_eq!(
+        (layout.width, layout.height),
+        (reference.width, reference.height)
+    );
+    // Equal within the dither (one 8-bit step), everywhere, the seam too.
+    let mut worst = 0u8;
+    let mut off = 0usize;
+    for (a, b) in layout
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(reference.pixels.as_chunks::<4>().0)
+    {
+        let d = a.iter().zip(b).map(|(x, y)| x.abs_diff(*y)).max().unwrap();
+        worst = worst.max(d);
+        if d > 2 {
+            off += 1;
+        }
+    }
+    assert!(off == 0, "{off} pixels differ by more than 2 (worst {worst})");
+    // The glass is there on both sides of the seam: not the stripes'
+    // sharp black and white.
+    let seam = layout.pixel(1280, 200);
+    assert!(seam[0] > 40 && seam[0] < 230, "{seam:?}");
+    check_reference("outputs-glass-seam", &layout, Tolerance::default());
+}
+
+/// A rotated output's frame is turned into its mode's orientation: with
+/// transform 90 (the rule of `wl_surface.set_buffer_transform`), the
+/// upright frame's top-left corner is the mode's top-right.
+#[test]
+fn rotated_output_turns_its_frame() {
+    let mut c = Compositor::start_with("outputs-rotated", |o| {
+        o.outputs = specs("640x480:transform=90");
+    });
+    let wm = c.connect_wm();
+    c.wm(wm).state.policy = Some(Box::new(|wm, qh| {
+        wm.place("red", qh, (0, 0, 100, 50));
+        wm.place("blue", qh, (380, 590, 100, 50));
+    }));
+    c.spawn_client(&["--window", "red=ff0000", "--window", "blue=0000ff"]);
+    c.wait_for_windows_shown(&["red", "blue"]);
+    // Upright the output is 480 wide and 640 high.
+    assert_eq!(area(&c, "HEADLESS-1"), (0, 0, 480, 640));
+    c.settle();
+    let frame = c.frame();
+    c.save(&frame, "frame");
+    assert_eq!((frame.width, frame.height), (640, 480));
+    let at = |x, y| limen::output::frame_pixel(Transform::_90, (x, y), (480, 640));
+    assert_eq!(at(20, 20), (619, 20));
+    assert_pixel(&frame, 619, 20, RED, 1);
+    assert_pixel(&frame, 635, 95, RED, 1);
+    assert_pixel(&frame, 585, 5, bg(), 1);
+    assert_eq!(at(450, 620), (19, 450));
+    assert_pixel(&frame, 19, 450, BLUE, 1);
+    assert_pixel(&frame, 320, 240, bg(), 1);
+    check_reference("outputs-rotated", &frame, Tolerance::default());
+    // Every transform puts the red window where `frame_pixel` says.
+    for transform in limen::output::ALL_TRANSFORMS {
+        c.state
+            .headless_reconfigure(
+                "HEADLESS-1",
+                OutputSpec {
+                    transform: Some(transform),
+                    ..OutputSpec::with_size((640, 480))
+                },
+            )
+            .unwrap();
+        c.run_until("the new transform", |c| {
+            c.state.scene.primary_output().unwrap().current_transform() == transform
+        });
+        c.settle();
+        let frame = c.frame();
+        let upright = transform.transform_size(smithay::utils::Size::<u32, smithay::utils::Logical>::from((640, 480)));
+        let (x, y) = limen::output::frame_pixel(transform, (20, 20), (upright.w, upright.h));
+        assert_pixel(&frame, x, y, RED, 1);
+    }
+}
+
+/// Outputs plugged in and out while clients run: the window manager hears
+/// of each (`output`, `removed`); a layer surface on an output that goes is
+/// closed; windows and clients stay; the pointer stays in the layout; a
+/// monitor plugged in again is a new output with the same name.
+#[test]
+fn outputs_come_and_go_with_clients_alive() {
+    let mut c = Compositor::start_with("outputs-hotplug", |o| {
+        o.outputs = specs("1280x720");
+    });
+    let wm = c.connect_wm();
+    c.wm(wm).state.policy = Some(Box::new(|wm, qh| {
+        wm.place("a", qh, (100, 100, 400, 300));
+        wm.place("b", qh, (1400, 100, 300, 200));
+    }));
+    let windows = c.spawn_client(&["--window", "a=ff0000"]);
+    c.wait_for_windows_shown(&["a"]);
+
+    let added = c
+        .state
+        .headless_add_output("1024x768@2".parse().unwrap())
+        .unwrap();
+    assert_eq!(added.name(), "HEADLESS-2");
+    c.run_until("the new output announced", |c| {
+        c.wm(wm).state.outputs.iter().any(|o| {
+            o.name.as_deref() == Some("HEADLESS-2") && o.geometry == Some((1280, 0, 512, 384))
+        })
+    });
+    let bar = c.spawn_client(&[
+        "--layer",
+        "bar=ff00ff00",
+        "--layer-output",
+        "HEADLESS-2",
+        "--layer-anchor",
+        "top,left,right",
+        "--layer-size",
+        "0x30",
+        "--layer-exclusive",
+        "30",
+        "--window",
+        "b=0000ff",
+    ]);
+    c.wait_for_windows_shown(&["b"]);
+    c.run_until("the bar's exclusive zone on HEADLESS-2", |c| {
+        c.wm(wm)
+            .state
+            .outputs
+            .iter()
+            .any(|o| o.name.as_deref() == Some("HEADLESS-2") && o.usable_area == Some((1280, 30, 512, 354)))
+    });
+    // Only HEADLESS-2's usable area changed.
+    assert_eq!(c.state.scene.usable_area().size.h, 720);
+    c.settle();
+    let two = c.output_frame("HEADLESS-2");
+    c.save(&two, "two");
+    assert_eq!((two.width, two.height), (1024, 768));
+    assert_pixel(&two, 500, 20, GREEN, 1);
+    assert_pixel(&two, (1450 - 1280) * 2, 200 * 2, BLUE, 1);
+    let layer_output = c.wm(wm).state.layers[0].output.clone().unwrap();
+    let two_object = c
+        .wm(wm)
+        .state
+        .outputs
+        .iter()
+        .find(|o| o.name.as_deref() == Some("HEADLESS-2"))
+        .unwrap()
+        .object
+        .clone();
+    assert_eq!(layer_output, two_object, "the bar is on HEADLESS-2");
+
+    // Unplugged, with the pointer on it.
+    c.state.pointer_to(1500.0, 300.0);
+    c.state.headless_remove_output("HEADLESS-2").unwrap();
+    c.run_until("HEADLESS-2 removed", |c| {
+        c.wm(wm)
+            .state
+            .outputs
+            .iter()
+            .any(|o| o.name.as_deref() == Some("HEADLESS-2") && o.removed)
+    });
+    c.run_until("the bar closed", |c| c.client(bar).has_line("layer-closed bar"));
+    assert!(c.client(bar).try_wait().is_none(), "the client is alive");
+    assert!(c.client(windows).try_wait().is_none(), "the client is alive");
+    assert!(c.state.scene.toplevels().any(|n| n.app_id().as_deref() == Some("b")));
+    let p = c.state.input.pointer;
+    assert!(p[0] < 1280.0 && p[1] < 720.0, "the pointer is in the layout: {p:?}");
+    assert_eq!(c.state.scene.outputs().len(), 1);
+    c.settle();
+
+    // Plugged in again: a new output object with the same name.
+    c.state
+        .headless_add_output("1024x768@2:name=HEADLESS-2".parse().unwrap())
+        .unwrap();
+    c.run_until("HEADLESS-2 again", |c| {
+        c.wm(wm)
+            .state
+            .outputs
+            .iter()
+            .filter(|o| o.name.as_deref() == Some("HEADLESS-2"))
+            .count()
+            == 2
+    });
+    c.settle();
+    let two = c.output_frame("HEADLESS-2");
+    assert_pixel(&two, (1450 - 1280) * 2, 200 * 2, BLUE, 1);
+}
+
+/// The pointer moves between outputs as the layout lies: across a seam,
+/// along an edge where one output is taller than the other (no corner
+/// traps it); the cursor is drawn on each output it is on, at that
+/// output's scale.
+#[test]
+fn pointer_crosses_outputs() {
+    let mut c = Compositor::start_with("outputs-pointer", |o| {
+        o.outputs = specs("1280x1024,1920x1080@2");
+        o.clients.draw_cursor = true;
+    });
+    c.settle();
+    assert_eq!(area(&c, "HEADLESS-2"), (1280, 0, 960, 540));
+    let relative = |c: &mut Compositor, dx: f64, dy: f64| {
+        c.state.inject(InputEvent::PointerRelative {
+            dx,
+            dy,
+            dx_unaccel: dx,
+            dy_unaccel: dy,
+        });
+        c.state.input.pointer
+    };
+    c.state.pointer_to(1270.0, 300.0);
+    assert_eq!(relative(&mut c, 30.0, 0.0), [1300.0, 300.0]);
+    // Below HEADLESS-2's bottom edge HEADLESS-1 goes on: moving down-right
+    // from HEADLESS-1's corner area stays on HEADLESS-1, against its right
+    // edge.
+    c.state.pointer_to(1270.0, 800.0);
+    assert_eq!(relative(&mut c, 30.0, 0.0), [1279.0, 800.0]);
+    // From HEADLESS-2 down past its bottom: along its bottom edge.
+    c.state.pointer_to(1500.0, 530.0);
+    assert_eq!(relative(&mut c, 0.0, 100.0), [1500.0, 539.0]);
+    // Diagonally out of HEADLESS-2's bottom-left corner into HEADLESS-1.
+    c.state.pointer_to(1285.0, 535.0);
+    assert_eq!(relative(&mut c, -20.0, 20.0), [1265.0, 555.0]);
+    // An absolute position outside the layout lands on its nearest point.
+    c.state.pointer_to(3000.0, -50.0);
+    assert_eq!(c.state.input.pointer, [2239.0, 0.0]);
+
+    // The cursor on the seam: on both outputs.
+    c.state.pointer_to(1276.0, 200.0);
+    c.settle();
+    let one = c.output_frame("HEADLESS-1");
+    let two = c.output_frame("HEADLESS-2");
+    c.save(&one, "1");
+    c.save(&two, "2");
+    let not_bg = |img: &limen::render::capture::RgbaImage, x0: u32, x1: u32, y0: u32, y1: u32| {
+        (y0..y1)
+            .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let p = img.pixel(x, y);
+                p[..3].iter().zip(bg()).any(|(a, b)| a.abs_diff(b) > 8)
+            })
+            .count()
+    };
+    assert!(not_bg(&one, 1270, 1280, 195, 230) > 10, "no cursor on HEADLESS-1");
+    // On HEADLESS-2 (scale 2) the part right of the seam, twice as large.
+    assert!(not_bg(&two, 0, 40, 390, 460) > 20, "no cursor on HEADLESS-2");
+}
+
+/// A frame is rendered on an output only when something it shows changed;
+/// a window moving on one output does not repaint the other.
+#[test]
+fn only_outputs_with_damage_render() {
+    let mut c = Compositor::start_with("outputs-damage", |o| {
+        o.outputs = specs("1280x720,1280x720");
+    });
+    let wm = c.connect_wm();
+    c.wm(wm).state.policy = Some(Box::new(|wm, qh| {
+        wm.place("a", qh, (1500, 100, 300, 200));
+    }));
+    c.spawn_client(&["--window", "a=00ff00"]);
+    c.wait_for_windows_shown(&["a"]);
+    c.settle();
+    let one = c.state.scene.output_named("HEADLESS-1").unwrap().clone();
+    let two = c.state.scene.output_named("HEADLESS-2").unwrap().clone();
+    let before = (
+        c.state.backend.frames_submitted(&one),
+        c.state.backend.frames_submitted(&two),
+    );
+    // Moved within HEADLESS-2, far from the seam.
+    c.wm(wm).state.policy = Some(Box::new(|wm, qh| {
+        wm.place("a", qh, (1700, 300, 300, 200));
+    }));
+    let updates = c.wm(wm).state.updates;
+    c.wm(wm).request_update();
+    c.run_until("the update", |c| {
+        c.wm(wm).state.updates > updates && !c.wm(wm).state.in_update
+    });
+    c.run_until("the move", |c| c.window_geometry("a").loc == (1700, 300).into());
+    c.settle();
+    let after = (
+        c.state.backend.frames_submitted(&one),
+        c.state.backend.frames_submitted(&two),
+    );
+    assert_eq!(after.0, before.0, "HEADLESS-1 was repainted");
+    assert!(after.1 > before.1, "HEADLESS-2 was not repainted");
+}
+
+/// Outputs with different refresh rates each show motion at their own
+/// pace and sample it at their own frame times: a window moving across
+/// both (fast enough to move every frame) is drawn about 144 times a second
+/// on the 144 Hz output and 60 on the other, and all frames of both lie on
+/// one curve (no output's frames use the other's times).
+#[test]
+fn motion_follows_each_outputs_clock() {
+    let mut c = Compositor::start_with("outputs-clocks", |o| {
+        // Small outputs, so that drawing (on the CPU, with lavapipe) keeps up
+        // with 144 Hz.
+        o.outputs = specs("120x600:hz=60,120x600:hz=144");
+        o.record_frames = true;
+    });
+    let wm = c.connect_wm();
+    c.wm(wm).state.policy = Some(Box::new(|wm, qh| {
+        wm.place("a", qh, (60, 0, 120, 20));
+    }));
+    c.spawn_client(&["--window", "a=ff0000"]);
+    c.wait_for_windows_shown(&["a"]);
+    c.settle();
+    let id = c.window_id("a");
+    c.state.frame_log.as_mut().unwrap().clear();
+    c.wm(wm).state.policy = Some(Box::new(|wm, qh| {
+        let index = wm.window_index("a").unwrap();
+        let node = wm.node(index, qh);
+        node.set_motion_timed(Property::Position, 1000, 0.0, 0.0, 1.0, 1.0);
+        node.set_position(60, 560);
+    }));
+    c.wm(wm).request_update();
+    c.run_until("the spring to settle", |c| {
+        c.window_geometry("a").loc == (60, 560).into() && c.state.frame_is_current()
+    });
+    let log = c.state.frame_log.clone().unwrap();
+    let ys = |name: &str| -> Vec<(Duration, f64)> {
+        log.iter()
+            .filter(|f| f.output == name)
+            .filter_map(|f| f.nodes.iter().find(|n| n.id == id).map(|n| (f.time, n.rect[1])))
+            .collect()
+    };
+    let slow = ys("HEADLESS-1");
+    let fast = ys("HEADLESS-2");
+    assert!(slow.len() > 10 && fast.len() > 10, "{} {}", slow.len(), fast.len());
+    // Each output's frames are paced by its own refresh: the 60 Hz one
+    // never faster than every 16.7 ms, the 144 Hz one faster than that
+    // (on a GPU about 2.4 times as many frames; lavapipe under load may
+    // not keep up with every 144 Hz slot).
+    let intervals = |frames: &[(Duration, f64)]| -> Vec<f64> {
+        frames
+            .windows(2)
+            .map(|w| (w[1].0 - w[0].0).as_secs_f64() * 1000.0)
+            .collect()
+    };
+    let slow_min = intervals(&slow).into_iter().fold(f64::MAX, f64::min);
+    let fast_min = intervals(&fast).into_iter().fold(f64::MAX, f64::min);
+    assert!(slow_min > 16.0, "the 60 Hz output drew frames {slow_min} ms apart");
+    assert!(fast_min < 12.0, "the 144 Hz output never drew faster than {fast_min} ms");
+    if !crate::harness::software_gpu() {
+        let ratio = fast.len() as f64 / slow.len() as f64;
+        assert!(ratio > 1.7, "144 Hz drew {} frames, 60 Hz {}", fast.len(), slow.len());
+    }
+    for frames in [&slow, &fast] {
+        assert!(frames.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 <= w[1].1));
+    }
+    let mut all: Vec<(Duration, f64)> = slow.iter().chain(&fast).copied().collect();
+    all.sort_by_key(|(t, _)| *t);
+    assert!(
+        all.windows(2).all(|w| w[0].1 <= w[1].1),
+        "the outputs' frames do not lie on one curve"
+    );
+}
+
+/// `[[output]]` settings apply live: position, transform, scale, mode and
+/// enabled; outputs without a position are placed after the others again.
+#[test]
+fn output_settings_apply_live() {
+    let dir = std::env::temp_dir().join(format!("limen-outputs-config-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let write = |text: &str| {
+        let tmp = dir.join(".limen.toml.tmp");
+        std::fs::write(&tmp, text).unwrap();
+        std::fs::rename(&tmp, dir.join("limen.toml")).unwrap();
+    };
+    write(
+        r#"
+        [[output]]
+        name = "HEADLESS-2"
+        position = { x = -1280, y = 100 }
+        transform = "90"
+        "#,
+    );
+    let mut c = Compositor::start_with("outputs-config", |o| {
+        o.outputs = specs("1280x720,1280x720,640x480");
+        o.clients.config.dir = Some(dir.clone());
+    });
+    c.settle();
+    assert_eq!(area(&c, "HEADLESS-2"), (-1280, 100, 720, 1280));
+    assert_eq!(area(&c, "HEADLESS-1"), (-560, 100, 1280, 720));
+    assert_eq!(area(&c, "HEADLESS-3"), (720, 100, 640, 480));
+
+    write(
+        r#"
+        [[output]]
+        name = "HEADLESS-2"
+        enabled = false
+        [[output]]
+        name = "HEADLESS-3"
+        mode = "800x600"
+        scale = 2.0
+        "#,
+    );
+    c.run_until("HEADLESS-2 disabled", |c| c.state.scene.outputs().len() == 2);
+    c.run_until("the new mode", |c| {
+        c.state
+            .scene
+            .output_named("HEADLESS-3")
+            .and_then(|o| o.current_mode())
+            .is_some_and(|m| m.size == (800, 600).into())
+    });
+    assert_eq!(area(&c, "HEADLESS-1"), (0, 0, 1280, 720));
+    assert_eq!(area(&c, "HEADLESS-3"), (1280, 0, 400, 300));
+    c.settle();
+    assert_eq!(c.output_frame("HEADLESS-3").width, 800);
+
+    write("");
+    c.run_until("HEADLESS-2 back", |c| c.state.scene.outputs().len() == 3);
+    assert_eq!(area(&c, "HEADLESS-2"), (1280, 0, 1280, 720));
+    assert_eq!(area(&c, "HEADLESS-3"), (2560, 0, 640, 480));
+    drop(c);
+    let _ = std::fs::remove_dir_all(&dir);
+}
