@@ -3,10 +3,19 @@
 //! A target change while the value is still moving continues from the
 //! current value (and, for springs, the current velocity), so there is no
 //! jump. The first value is applied without motion.
+//!
+//! A motion that has not arrived [`MAX_MOTION`] after its target last
+//! changed ends there, on its target: a spring the window manager made very
+//! soft or very damped, or a timed curve of minutes, would otherwise keep
+//! limen drawing frames that change next to nothing (found in a soak run).
 
 use std::time::Duration;
 
 use super::{Motion, spring::Spring, timed::Timed};
+
+/// The longest a motion runs towards one target (see the module
+/// documentation).
+pub const MAX_MOTION: Duration = Duration::from_secs(10);
 
 /// When a value counts as arrived: both its distance to the target and its
 /// velocity are below these.
@@ -51,6 +60,8 @@ pub struct Animated<const N: usize> {
     active: Option<Active<N>>,
     /// The time `value` and `velocity` refer to.
     time: Duration,
+    /// When the motion under way started (its target last changed).
+    since: Duration,
     initialized: bool,
     tolerance: Tolerance,
 }
@@ -65,6 +76,7 @@ impl<const N: usize> Animated<N> {
             motion: Motion::default(),
             active: None,
             time: Duration::ZERO,
+            since: Duration::ZERO,
             initialized: false,
             tolerance,
         }
@@ -206,6 +218,7 @@ impl<const N: usize> Animated<N> {
     }
 
     fn start(&mut self, now: Duration) {
+        self.since = now;
         match self.motion {
             Motion::Instant => self.finish(),
             Motion::Spring(spring) => {
@@ -256,6 +269,12 @@ impl<const N: usize> Animated<N> {
                     }
                 }
             }
+        }
+        if self.active.is_some() && now.saturating_sub(self.since) >= MAX_MOTION {
+            tracing::debug!(
+                "a motion did not arrive within {MAX_MOTION:?}; it ends on its target"
+            );
+            self.finish();
         }
         self.is_moving()
     }
@@ -312,6 +331,35 @@ mod tests {
         }
         assert_eq!(a.value(), [400.0]);
         assert_eq!(a.velocity(), [0.0]);
+    }
+
+    /// Found in a soak run: a motion that crawls (a spring with almost no
+    /// stiffness, a timed curve of an hour) ends on its target after
+    /// `MAX_MOTION`; a new target starts a new one.
+    #[test]
+    fn a_motion_ends_on_its_target_after_max_motion() {
+        let mut soft = Animated::with_value([0.0], Tolerance::PIXELS);
+        soft.set_motion(Motion::Spring(Spring {
+            stiffness: 1e-4,
+            damping_ratio: 50.0,
+        }));
+        let mut long = Animated::with_value([0.0], Tolerance::PIXELS);
+        long.set_motion(Motion::Timed(Timed {
+            duration: Duration::from_secs(3600),
+            curve: CubicBezier::LINEAR,
+        }));
+        for a in [&mut soft, &mut long] {
+            a.set_target([500.0], Duration::from_secs(1));
+            assert!(a.advance(Duration::from_secs(1) + MAX_MOTION / 2));
+            assert_ne!(a.value(), [500.0]);
+            assert!(!a.advance(Duration::from_secs(1) + MAX_MOTION));
+            assert_eq!(a.value(), [500.0]);
+            // A new target is a new motion, with its own time.
+            a.set_target([0.0], Duration::from_secs(30));
+            assert!(a.advance(Duration::from_secs(30) + MAX_MOTION / 2));
+            assert!(!a.advance(Duration::from_secs(30) + MAX_MOTION));
+            assert_eq!(a.value(), [0.0]);
+        }
     }
 
     #[test]

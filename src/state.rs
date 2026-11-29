@@ -236,7 +236,20 @@ pub struct FrameStats {
     /// CPU time of every `output_due` so far (building, encoding and
     /// submitting frames, frame callbacks), rendered or not.
     pub cpu_time: Duration,
+    /// Frames due only because something moved that showed no change, in
+    /// a row (on every output). See [`UNSEEN_MOTION_FRAMES`].
+    pub unseen_motion: u64,
+    /// Times motions were ended because they showed nothing for
+    /// [`UNSEEN_MOTION_FRAMES`] frames in a row.
+    pub motions_ended_unseen: u64,
 }
+
+/// A motion that changes nothing on any output for this many frames in a
+/// row is ended on its target: something "moving" must show (no damage, no
+/// frame due). Without it, a value that crawls below a pixel, or moves where
+/// no output shows it, woke limen at every output's refresh rate (soak
+/// a finding).
+pub const UNSEEN_MOTION_FRAMES: u64 = 30;
 
 pub struct Limen {
     pub display_handle: DisplayHandle,
@@ -1095,6 +1108,25 @@ impl Limen {
 
         self.idle_refresh_inhibit();
 
+        // Something that moves must show: frames that only motion asked
+        // for and that showed no change on any output end it.
+        let mut moving = moving;
+        match outcome {
+            FrameOutcome::Rendered => self.stats.unseen_motion = 0,
+            FrameOutcome::Unchanged if moving && !direct => {
+                self.stats.unseen_motion += 1;
+                if self.stats.unseen_motion >= UNSEEN_MOTION_FRAMES {
+                    tracing::debug!(
+                        "motion showed no change for {UNSEEN_MOTION_FRAMES} frames; it ends on its targets"
+                    );
+                    self.scene.finish_motions();
+                    self.stats.unseen_motion = 0;
+                    self.stats.motions_ended_unseen += 1;
+                    moving = false;
+                }
+            }
+            _ => {}
+        }
         // Keep frames coming while anything moves. With the manual clock,
         // time stands still between steps, so the next step asks instead.
         if moving && !self.backend.clock_is_manual() {

@@ -36,8 +36,13 @@
 //! `target` where its position is going. `settled` is true when nothing
 //! moves, every change has been rendered, the window manager is idle and
 //! nothing is held back for it: a scenario waits for it before comparing
-//! pictures. `glass` lists a surface's committed material regions
-//! (`limen_materials_v1`: rect in surface-local logical pixels, opacity);
+//! pictures. `motion` says whether anything moves, how many frames in a
+//! row motion asked for without anything changing (`unseen_frames`; at
+//! `state::UNSEEN_MOTION_FRAMES` the motions end, which `ended_unseen`
+//! counts) and how many frames came out unchanged in all: a frame is drawn
+//! only for a change, and nothing stays "moving" without one. `glass` lists
+//! a surface's committed material regions (`limen_materials_v1`: rect in
+//! surface-local logical pixels, opacity);
 //! `high_contrast` says whether they are drawn as fills.
 
 use std::{
@@ -609,6 +614,12 @@ impl Limen {
             "time_ms": self.backend.now().as_secs_f64() * 1000.0,
             "settled": self.is_settled(),
             "frames": self.stats.rendered,
+            "motion": {
+                "moving": self.scene.is_moving(),
+                "unseen_frames": self.stats.unseen_motion,
+                "ended_unseen": self.stats.motions_ended_unseen,
+                "unchanged_frames": self.stats.unchanged,
+            },
             "backend": self.backend.describe(),
             "high_contrast": self.high_contrast(),
             "output": self.scene.primary_output().map(|o| self.output_json(o)),
