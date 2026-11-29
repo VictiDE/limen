@@ -64,6 +64,8 @@ fn limen_command(runtime_dir: &Path, host_socket: &str) -> Command {
         .env_remove("LIMEN_SOCKET")
         // Any GPU error ends the process (`render::errors`).
         .env("LIMEN_GPU_ERRORS_FATAL", "1")
+        // The debug socket's test hooks (a lost device).
+        .env("LIMEN_TEST_HOOKS", "1")
         .env(
             "RUST_LOG",
             std::env::var("LIMEN_NESTED_LOG").unwrap_or_else(|_| "warn".into()),
@@ -367,6 +369,60 @@ fn nested_frame_reaches_the_host() {
 #[test]
 fn nested_frame_reaches_the_host_through_shm() {
     frame_reaches_the_host("nested-frame-shm", &["--nested-present", "shm"], "shm");
+}
+
+/// A lost GPU device inside a nested limen (`crate::gpu_loss`,
+/// `docs/gpu-errors.md`): a new device takes over, the window's
+/// presentation path is made again on it (a new Vulkan surface and
+/// swapchain, or the shm buffers with a new staging buffer), and the host
+/// shows the nested frame again, pixel for pixel; the clients never notice.
+fn lost_device_is_replaced(name: &str, present: &[&str], expected_path: &str, when: &str) {
+    let mut c = host(name);
+    let mut args = vec!["--fallback-placement"];
+    args.extend_from_slice(present);
+    let n = Nested::start(&mut c, name, &args);
+    let client = n.spawn_client(&mut c, SCENE);
+    wait_nested(&mut c, &n, "three windows", |s| {
+        visible_windows(s).len() == 3
+    });
+    c.wait_for_windows(&["limen"]);
+    assert_eq!(n.present_path(&mut c), expected_path);
+    assert_host_shows_nested_frame(&mut c, &n, name, "before");
+    let before = n.state(&mut c);
+    let device = before["gpu"]["device"].clone();
+
+    debug_request(&mut c, &n.debug, &format!("test-lose-gpu {when}"));
+    let after = wait_nested(&mut c, &n, "a new GPU device", |s| {
+        s["gpu"]["recoveries"].as_u64() >= Some(1) && s["gpu"]["lost"] == false
+    });
+    assert_ne!(after["gpu"]["device"], device, "the same device");
+    assert_eq!(after["gpu"]["given_up"], false);
+    assert_eq!(n.present_path(&mut c), expected_path);
+    // The nested frame on the new device reaches the host.
+    assert_host_shows_nested_frame(&mut c, &n, name, "after");
+    let rendered = after["gpu"]["rendered"].as_u64().unwrap();
+    assert!(
+        n.state(&mut c)["gpu"]["rendered"].as_u64().unwrap() >= rendered,
+        "nothing drawn on the new device"
+    );
+    // The client is still there, its windows shown.
+    assert!(c.client(client).try_wait().is_none(), "the client went");
+    assert_eq!(visible_windows(&n.state(&mut c)).len(), 3);
+}
+
+#[test]
+fn a_lost_device_is_replaced_in_a_nested_limen() {
+    lost_device_is_replaced("nested-loss", &[], "wsi", "submit");
+}
+
+#[test]
+fn a_lost_device_is_replaced_in_a_nested_limen_through_shm() {
+    lost_device_is_replaced(
+        "nested-loss-shm",
+        &["--nested-present", "shm"],
+        "shm",
+        "now",
+    );
 }
 
 /// The host's window manager resizes the window: the nested output takes

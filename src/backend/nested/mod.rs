@@ -266,6 +266,10 @@ pub struct NestedBackend {
     handle: LoopHandle<'static, Limen>,
     /// Wakes the event loop to draw the outputs that are `due`.
     ping: Ping,
+    /// `--nested-present`, for a new device (`recreate_gpu`).
+    present: PresentChoice,
+    /// A software adapter was asked for (tests).
+    software: bool,
 }
 
 impl std::fmt::Debug for NestedBackend {
@@ -325,6 +329,26 @@ fn choose_adapter(
         .iter()
         .find_map(|test| adapters.iter().find(|a| test(a)))
         .cloned()
+}
+
+/// Drops `wsi` presenters on a thread of their own, waiting at most
+/// `GPU_WAIT`; false if they did not go in time (the thread is left to
+/// finish or hang on its own).
+fn drop_bounded(wsi: Vec<present::Wsi>) -> bool {
+    let (done, finished) = std::sync::mpsc::sync_channel(1);
+    let spawned = std::thread::Builder::new()
+        .name("nested swapchain drop".into())
+        .spawn(move || {
+            drop(wsi);
+            let _ = done.send(());
+        });
+    match spawned {
+        Ok(_) => finished.recv_timeout(GPU_WAIT).is_ok(),
+        Err(e) => {
+            tracing::error!("nested: cannot start a thread to drop the swapchains: {e}");
+            false
+        }
+    }
 }
 
 /// How logs and errors name window `index` of `count`.
@@ -609,6 +633,8 @@ impl NestedBackend {
             exit_error: None,
             handle: handle.clone(),
             ping,
+            present: options.present,
+            software,
         };
         for index in 0..count {
             backend.set_window_geometry(index);
@@ -625,6 +651,120 @@ impl NestedBackend {
             );
         }
         Ok((gpu, backend))
+    }
+
+    /// A new GPU device after the old one was lost (`crate::gpu_loss`,
+    /// `docs/gpu-errors.md`), and everything of the windows that lived on
+    /// the old one: each window's Vulkan swapchain is dropped (on a thread,
+    /// waited for at most `GPU_WAIT`: wgpu-hal waits for the old device to
+    /// be idle) and made again on a new Vulkan surface of a new instance;
+    /// the shm path keeps its buffers and only makes a new staging buffer.
+    /// Each output's frame texture and renderer state go, so its next frame
+    /// is drawn and presented in full. A window whose old swapchain could
+    /// not be dropped in time presents through `wl_shm` (`auto`) or the
+    /// recovery fails (`--nested-present wsi`) and is tried again.
+    pub fn recreate_gpu(&mut self) -> anyhow::Result<Arc<GpuDevice>> {
+        let count = self.outputs.len();
+        // Which windows present through WSI on the new device: those that
+        // did (or have no presenter left from a failed try), unless shm is
+        // asked for.
+        let mut wants_wsi = vec![false; count];
+        let mut doomed = Vec::new();
+        for (i, o) in self.outputs.iter_mut().enumerate() {
+            match o.presenter.take() {
+                Some(Presenter::Shm(mut shm)) => {
+                    shm.device_replaced();
+                    o.presenter = Some(Presenter::Shm(shm));
+                }
+                Some(Presenter::Wsi(wsi)) => {
+                    wants_wsi[i] = true;
+                    doomed.push(wsi);
+                }
+                None => wants_wsi[i] = self.present != PresentChoice::Shm,
+            }
+            o.frame = None;
+            o.render_state = OutputRenderState::default();
+            o.frame_wanted = true;
+            o.waiting_for_buffer = false;
+        }
+        if !doomed.is_empty() && !drop_bounded(doomed) {
+            tracing::error!(
+                "nested: the old swapchains were not dropped within {GPU_WAIT:?}; \
+                 their windows present through wl_shm"
+            );
+            anyhow::ensure!(
+                self.present != PresentChoice::Wsi,
+                "the old swapchains still hold the windows (--nested-present wsi)"
+            );
+            wants_wsi.iter_mut().for_each(|w| *w = false);
+        }
+
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+        descriptor.backends = wgpu::Backends::VULKAN;
+        let instance = wgpu::Instance::new(descriptor);
+        let mut surfaces = Vec::with_capacity(count);
+        for (i, window) in self.host.windows.iter().enumerate() {
+            if !wants_wsi[i] {
+                surfaces.push(None);
+                continue;
+            }
+            match vulkan_surface(&instance, &self.conn, &window.surface) {
+                Ok(s) => surfaces.push(Some(s)),
+                Err(e) if self.present == PresentChoice::Auto => {
+                    tracing::warn!(
+                        "nested: no Vulkan surface for {}: {e:#}",
+                        window_label(i, count)
+                    );
+                    surfaces.push(None);
+                }
+                Err(e) => return Err(e.context("making a Vulkan surface again")),
+            }
+        }
+        let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN));
+        let adapter = {
+            let presentable: Vec<&wgpu::Surface<'_>> = surfaces.iter().flatten().collect();
+            choose_adapter(&adapters, &presentable, self.host.main_device, self.software)
+        }
+        .context("no Vulkan adapter for a new device")?;
+        let adapter_name = adapter.get_info().name;
+        let gpu = Arc::new(create_bounded(move || {
+            GpuDevice::from_adapter(instance, adapter)
+        })?);
+        for (i, surface) in surfaces.into_iter().enumerate() {
+            if self.outputs[i].presenter.is_some() {
+                continue;
+            }
+            let choice = if surface.is_none() && self.present != PresentChoice::Shm {
+                // WSI is not possible on this window now: shm (or fail).
+                if self.present == PresentChoice::Wsi {
+                    anyhow::bail!("no Vulkan surface for {}", window_label(i, count));
+                }
+                PresentChoice::Shm
+            } else {
+                self.present
+            };
+            let physical = self.outputs[i].geometry.physical();
+            let presenter = presenter_for(choice, surface, &self.host, &gpu, i, physical)?;
+            let o = &mut self.outputs[i];
+            o.presenter = Some(presenter);
+            // The old swapchain's commit may never call back.
+            o.callback_pending = false;
+        }
+        self.gpu = Arc::clone(&gpu);
+        self.device = gpu.device.clone();
+        self.adapter = adapter_name;
+        for o in &self.outputs {
+            tracing::info!(
+                adapter = %self.adapter,
+                output = o.output.name(),
+                present = ?o.presenter.as_ref().map(Presenter::describe),
+                "nested: the window presents on the new GPU device"
+            );
+        }
+        for index in 0..count {
+            self.wake(index);
+        }
+        Ok(gpu)
     }
 
     fn index_of(&self, output: &Output) -> Option<usize> {
