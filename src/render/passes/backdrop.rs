@@ -220,6 +220,17 @@ fn steps_for(wanted: u32) -> Vec<Step> {
     steps
 }
 
+/// How far (output pixels) each of a step's two passes reads along its
+/// axis.
+fn step_reach(step: Step) -> f32 {
+    match step {
+        Step::A(0) => pass_reach(STORED_A, 1.0),
+        Step::A1FromBase => pass_reach(BASE_TO_A1, 1.0),
+        Step::A(j) => pass_reach(STEP_DOWN, (1u32 << (j - 1)) as f32),
+        Step::B(j) => pass_reach(STEP_ACROSS, (1u32 << j) as f32),
+    }
+}
+
 /// How far a capture of the ladder steps in `wanted` reads around the area
 /// its regions sample: the sum of the reach of every pass, plus the
 /// B-spline's support on the top level.
@@ -227,12 +238,7 @@ pub fn capture_margin(wanted: u32) -> f32 {
     let top = highest_step(wanted);
     let mut margin = 2.0;
     for step in steps_for(wanted) {
-        margin += match step {
-            Step::A(0) => pass_reach(STORED_A, 1.0),
-            Step::A1FromBase => pass_reach(BASE_TO_A1, 1.0),
-            Step::A(j) => pass_reach(STEP_DOWN, (1u32 << (j - 1)) as f32),
-            Step::B(j) => pass_reach(STEP_ACROSS, (1u32 << j) as f32),
-        };
+        margin += step_reach(step);
     }
     if top > 0 {
         let j = (top - 1) / 2;
@@ -747,7 +753,7 @@ impl BackdropPass {
                 Step::B(j) => &pyramid.b_passes[j as usize],
             };
             for pass in pair {
-                if self.encode_pass(encoder, pyramid, pass, grown, stats) {
+                if self.encode_pass(encoder, pyramid, pass, &[grown], stats) {
                     passes += 1;
                 }
             }
@@ -755,21 +761,119 @@ impl BackdropPass {
         passes
     }
 
+    /// Records an update of the capture the pyramid holds, where only the
+    /// rectangles `changed` (inside its copy area) differ in what is behind
+    /// the glass: they are copied into the base again, and each ladder step
+    /// is computed again where it can differ (the changed area grown by the
+    /// reach of the passes so far), its first pass also above and below
+    /// that by the second pass's reach, so that the second reads only what
+    /// the first computed now. Everywhere the full capture is exact, the
+    /// update gives the same values. Returns the number of blur passes.
+    pub fn encode_capture_update(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        pyramid: &Pyramid,
+        working: &wgpu::Texture,
+        capture: &Capture,
+        changed: &[Rect],
+        stats: &mut FrameStats,
+    ) -> u32 {
+        let copy = capture.copy_rect(pyramid.size);
+        let margin = capture_margin(capture.steps);
+        let [x0, y0, x1, y1] = capture.area;
+        let grown = [x0 - margin, y0 - margin, x1 + margin, y1 + margin];
+        let changed: Vec<Rect> = changed.iter().filter_map(|r| r.intersect(&copy)).collect();
+        for r in &changed {
+            let origin = wgpu::Origin3d {
+                x: r.x0 as u32,
+                y: r.y0 as u32,
+                z: 0,
+            };
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: working,
+                    mip_level: 0,
+                    origin,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &pyramid.base,
+                    mip_level: 0,
+                    origin,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: r.width(),
+                    height: r.height(),
+                    depth_or_array_layers: 1,
+                },
+            );
+            stats.pass();
+            stats.pixels += r.area();
+        }
+        let clip = |b: [f32; 4]| -> Option<[f32; 4]> {
+            let r = [
+                b[0].max(grown[0]),
+                b[1].max(grown[1]),
+                b[2].min(grown[2]),
+                b[3].min(grown[3]),
+            ];
+            (r[0] < r[2] && r[1] < r[3]).then_some(r)
+        };
+        let mut passes = 0;
+        let mut reach = 0.0;
+        for step in steps_for(capture.steps) {
+            let pass_reach = step_reach(step);
+            reach += pass_reach;
+            let second: Vec<[f32; 4]> = changed
+                .iter()
+                .filter_map(|r| {
+                    let b = r.bounds();
+                    clip([b[0] - reach, b[1] - reach, b[2] + reach, b[3] + reach])
+                })
+                .collect();
+            let first: Vec<[f32; 4]> = second
+                .iter()
+                .filter_map(|b| clip([b[0], b[1] - pass_reach, b[2], b[3] + pass_reach]))
+                .collect();
+            let [h, v] = match step {
+                Step::A(j) => &pyramid.a_passes[j as usize],
+                Step::A1FromBase => &pyramid.a1_from_base,
+                Step::B(j) => &pyramid.b_passes[j as usize],
+            };
+            if self.encode_pass(encoder, pyramid, h, &first, stats) {
+                passes += 1;
+            }
+            if self.encode_pass(encoder, pyramid, v, &second, stats) {
+                passes += 1;
+            }
+        }
+        passes
+    }
+
+    /// Records `pass` inside each of `areas` (output pixels); false if
+    /// they are all empty.
     fn encode_pass(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         pyramid: &Pyramid,
         pass: &Pass,
-        area: [f32; 4],
+        areas: &[[f32; 4]],
         stats: &mut FrameStats,
     ) -> bool {
-        // The area in the target's texels, rounded outwards.
+        // The areas in the target's texels, rounded outwards.
         let (tx, ty) = (pass.texel.0 as f32, pass.texel.1 as f32);
-        let x0 = ((area[0] / tx).floor().max(0.0) as u32).min(pass.size.0);
-        let y0 = ((area[1] / ty).floor().max(0.0) as u32).min(pass.size.1);
-        let x1 = ((area[2] / tx).ceil().max(0.0) as u32).min(pass.size.0);
-        let y1 = ((area[3] / ty).ceil().max(0.0) as u32).min(pass.size.1);
-        if x1 <= x0 || y1 <= y0 {
+        let scissors: Vec<(u32, u32, u32, u32)> = areas
+            .iter()
+            .filter_map(|area| {
+                let x0 = ((area[0] / tx).floor().max(0.0) as u32).min(pass.size.0);
+                let y0 = ((area[1] / ty).floor().max(0.0) as u32).min(pass.size.1);
+                let x1 = ((area[2] / tx).ceil().max(0.0) as u32).min(pass.size.0);
+                let y1 = ((area[3] / ty).ceil().max(0.0) as u32).min(pass.size.1);
+                (x1 > x0 && y1 > y0).then_some((x0, y0, x1, y1))
+            })
+            .collect();
+        if scissors.is_empty() {
             return false;
         }
         let view = match pass.target {
@@ -792,11 +896,13 @@ impl BackdropPass {
         });
         render.set_pipeline(&self.pipeline);
         render.set_viewport(0.0, 0.0, pass.size.0 as f32, pass.size.1 as f32, 0.0, 1.0);
-        render.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
         render.set_bind_group(0, &pass.bind_group, &[pass.offset]);
-        render.draw(0..3, 0..1);
         stats.pass();
-        stats.draw(u64::from(x1 - x0) * u64::from(y1 - y0));
+        for (x0, y0, x1, y1) in scissors {
+            render.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
+            render.draw(0..3, 0..1);
+            stats.draw(u64::from(x1 - x0) * u64::from(y1 - y0));
+        }
         true
     }
 }

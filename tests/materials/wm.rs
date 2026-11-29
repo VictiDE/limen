@@ -220,12 +220,17 @@ fn glass_bar_shows_the_window_moving_under_it() {
         c.step(FRAME);
         let (x, _) = node_position(&c, id);
         // Every step that moves the window (by a whole pixel: positions are
-        // rounded) is a new frame with one capture for the strip; a step
-        // that leaves it where it was is no frame.
+        // rounded) is a new frame with one capture for the strip, or the
+        // last frame's capture brought up to date where the window moved;
+        // a step that leaves it where it was is no frame.
         let moved = u64::from(x != last);
         assert_eq!(c.state.stats.rendered, rendered + moved, "step {step}");
         let after = c.state.renderer.material_stats();
-        assert_eq!(after.captures, material.captures + moved, "step {step}");
+        assert_eq!(
+            after.captures + after.updates,
+            material.captures + material.updates + moved,
+            "step {step}"
+        );
         last = x;
         if x == 700 {
             break;
