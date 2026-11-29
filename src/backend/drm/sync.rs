@@ -35,6 +35,15 @@ use crate::render::{
     device::{GPU_WAIT, wait_for_gpu},
 };
 
+/// A binary semaphore that can be exported as a sync file.
+fn create_semaphore(ctx: &VulkanCtx) -> anyhow::Result<vk::Semaphore> {
+    let mut export = vk::ExportSemaphoreCreateInfo::default()
+        .handle_types(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
+    let info = vk::SemaphoreCreateInfo::default().push_next(&mut export);
+    // SAFETY: valid create info; destroyed by its exporter.
+    unsafe { ctx.device.create_semaphore(&info, None) }.context("vkCreateSemaphore")
+}
+
 /// When the fences of a sync file signalled (`CLOCK_MONOTONIC`, the
 /// kernel's stamp, `SYNC_IOC_FILE_INFO`): the moment the GPU finished the
 /// frame it covers. `None` if it has not signalled (or the kernel does not
@@ -123,6 +132,10 @@ pub struct SyncFdExporter {
     /// The last submission that signals the semaphore: it must be done
     /// before the semaphore is destroyed.
     last_signal: Option<wgpu::SubmissionIndex>,
+    /// Test hook: the next export fails.
+    fail_next_export: bool,
+    /// Semaphores replaced after a failed export.
+    pub renewals: u64,
 }
 
 impl std::fmt::Debug for SyncFdExporter {
@@ -139,17 +152,40 @@ impl SyncFdExporter {
             can_export_sync_fd(ctx),
             "the Vulkan device cannot export semaphores as sync files"
         );
-        let mut export = vk::ExportSemaphoreCreateInfo::default()
-            .handle_types(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
-        let info = vk::SemaphoreCreateInfo::default().push_next(&mut export);
-        // SAFETY: valid create info; destroyed in Drop.
-        let semaphore =
-            unsafe { ctx.device.create_semaphore(&info, None) }.context("vkCreateSemaphore")?;
         Ok(Self {
             ctx: ctx.clone(),
-            semaphore,
+            semaphore: create_semaphore(ctx)?,
             last_signal: None,
+            fail_next_export: false,
+            renewals: 0,
         })
+    }
+
+    /// Test hook: the next export fails (as `vkGetSemaphoreFdKHR` can, out
+    /// of fds or memory).
+    pub fn fail_next_export(&mut self) {
+        self.fail_next_export = true;
+    }
+
+    /// After a failed export the semaphore keeps its pending signal (only
+    /// an export waits on it); signalling it again would be undefined
+    /// (VUID-vkQueueSubmit-pSignalSemaphores-00067). It is
+    /// replaced: the old one destroyed once its signal is done (waited for
+    /// at most `GPU_WAIT`, else leaked), a new one made.
+    fn renew(&mut self) -> anyhow::Result<()> {
+        let fresh = create_semaphore(&self.ctx)?;
+        let old = std::mem::replace(&mut self.semaphore, fresh);
+        self.renewals += 1;
+        match self.last_signal.take() {
+            Some(index) => match wait_for_gpu(self.ctx.wgpu_device(), Some(index), GPU_WAIT) {
+                // SAFETY: its last signal is done; nothing else uses it.
+                Ok(()) => unsafe { self.ctx.device.destroy_semaphore(old, None) },
+                Err(e) => tracing::error!("{e:#}; leaking the old sync file semaphore"),
+            },
+            // SAFETY: never signalled.
+            None => unsafe { self.ctx.device.destroy_semaphore(old, None) },
+        }
+        Ok(())
     }
 
     /// Submits `buffers` with the semaphore in the submission's signal list
@@ -188,7 +224,18 @@ impl SyncFdExporter {
             return (index, Ok(None));
         }
         self.last_signal = Some(index.clone());
-        (index, self.export())
+        let exported = if std::mem::take(&mut self.fail_next_export) {
+            Err(anyhow::anyhow!("test hook: the export fails"))
+        } else {
+            self.export()
+        };
+        if let Err(e) = &exported {
+            tracing::warn!("exporting a sync file failed ({e:#}); the semaphore is replaced");
+            if let Err(e) = self.renew() {
+                tracing::error!("cannot make a new sync file semaphore: {e:#}");
+            }
+        }
+        (index, exported)
     }
 
     /// The sync file of the semaphore's pending signal.
