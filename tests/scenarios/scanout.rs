@@ -47,7 +47,10 @@ use limen::{
 };
 use smithay::reexports::{drm::control::Device as _, gbm};
 
-use crate::harness::{Compositor, second_gpu, software_gpu, test_gpu};
+use crate::{
+    harness::{Compositor, second_gpu, software_gpu, test_gpu},
+    support::watchdog::Watch,
+};
 
 /// The first render node, for GBM and PRIME.
 fn render_node() -> Option<PathBuf> {
@@ -404,6 +407,7 @@ fn gbm_scanout_image_matches_the_headless_frame() {
 /// kernel, and signals; the semaphore serves frame after frame.
 #[test]
 fn sync_file_from_a_wgpu_submission_signals() {
+    let _watch = Watch::new("exporting sync files");
     let gpu = test_gpu();
     let Some(ctx) = vulkan_ctx(&gpu, "the sync file test") else {
         return;
@@ -483,6 +487,7 @@ fn sync_file_from_a_wgpu_submission_signals() {
 /// own submission must be done.
 #[test]
 fn sync_file_covers_its_own_submission_on_a_shared_device() {
+    let _watch = Watch::new("exporting sync files while other threads submit");
     let gpu = test_gpu();
     let Some(ctx) = vulkan_ctx(&gpu, "the shared sync file test") else {
         return;
@@ -582,6 +587,7 @@ fn sync_file_covers_its_own_submission_on_a_shared_device() {
 /// (`ADDFB2` with its modifier) that is removed again. Never takes master.
 #[test]
 fn exported_image_becomes_a_framebuffer() {
+    let _watch = Watch::new("allocating a scan-out image");
     let gpu = test_gpu();
     let Some(ctx) = vulkan_ctx(&gpu, "the framebuffer test") else {
         return;

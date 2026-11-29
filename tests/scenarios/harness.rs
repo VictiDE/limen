@@ -469,6 +469,7 @@ impl Drop for Compositor {
     /// test process runs out. (With the device shared on the GPU, the
     /// textures would pile up in its memory instead.)
     fn drop(&mut self) {
+        self.watch.phase("stopping the clients");
         self.wms.clear();
         for client in &mut self.clients {
             client.terminate();
