@@ -77,6 +77,10 @@ fn toplevel_icons_apply_on_commit() {
     let buffer = client.solid(32, 32, 0x00ff00);
     icon.add_buffer(&buffer, 1);
     manager.set_icon(&window.toplevel, Some(&icon));
+    // As Qt 6 does: the icon, then its buffer, are destroyed at once. The
+    // icon was copied; the client stays connected.
+    icon.destroy();
+    buffer.destroy();
     client.roundtrip(&mut c).unwrap();
     let server = server_surface(&c, "app");
     assert_eq!(window_extras(&server).icon_name, None, "applied before the commit");

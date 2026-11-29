@@ -12,23 +12,35 @@
 //! - **Modality, icons, the bell.** Kept per window ([`window_extras`]) and
 //!   shown in the debug state; `limen_window_management_v1` has no events
 //!   for them yet.
+//! - **Icons** are served here, not by smithay: smithay's implementation
+//!   keeps the client's buffers and posts `no_buffer` when one is destroyed
+//!   after its icon, because the icon's destructor runs only after the
+//!   client's whole batch of requests; Qt 6 destroys the icon, then the
+//!   buffer, and was disconnected. Here `set_icon` copies the name and the
+//!   pixels (double-buffered, applied with the toplevel's commit), so the
+//!   client may destroy icon and buffers right away.
 
 use smithay::{
     delegate_xdg_dialog, delegate_xdg_foreign, delegate_xdg_system_bell,
-    delegate_xdg_toplevel_icon,
     reexports::{
-        wayland_protocols::xdg::shell::server::xdg_toplevel::XdgToplevel,
-        wayland_server::{DisplayHandle, Resource, protocol::wl_surface::WlSurface},
+        wayland_protocols::xdg::toplevel_icon::v1::server::{
+            xdg_toplevel_icon_manager_v1::{self, XdgToplevelIconManagerV1},
+            xdg_toplevel_icon_v1::{self, XdgToplevelIconV1},
+        },
+        wayland_server::{
+            Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
+            backend::GlobalId, protocol::wl_surface::WlSurface,
+        },
     },
     wayland::{
-        compositor::with_states,
+        compositor::{Cacheable, with_states},
         shell::xdg::{
             ToplevelSurface,
             dialog::{XdgDialogHandler, XdgDialogState},
         },
+        shm::with_buffer_contents,
         xdg_foreign::{XdgForeignHandler, XdgForeignState},
         xdg_system_bell::{XdgSystemBellHandler, XdgSystemBellState},
-        xdg_toplevel_icon::{ToplevelIconCachedState, XdgToplevelIconHandler, XdgToplevelIconManager},
     },
 };
 
@@ -38,7 +50,7 @@ use crate::Limen;
 #[derive(Debug)]
 pub struct ShellGlobals {
     pub dialog: XdgDialogState,
-    pub icon: XdgToplevelIconManager,
+    pub icon: GlobalId,
     pub foreign: XdgForeignState,
     pub bell: XdgSystemBellState,
     /// How often the bell rang, and for which surface last.
@@ -50,7 +62,7 @@ impl ShellGlobals {
     pub fn new(dh: &DisplayHandle) -> Self {
         Self {
             dialog: XdgDialogState::new::<Limen>(dh),
-            icon: XdgToplevelIconManager::new::<Limen>(dh),
+            icon: dh.create_global::<Limen, XdgToplevelIconManagerV1, ()>(1, ()),
             foreign: XdgForeignState::new::<Limen>(dh),
             bell: XdgSystemBellState::new::<Limen>(dh),
             bells: 0,
@@ -80,12 +92,12 @@ pub fn window_extras(surface: &WlSurface) -> WindowExtras {
             .data_map
             .get::<Modal>()
             .is_some_and(|m| m.0.load(std::sync::atomic::Ordering::Acquire));
-        let mut icon = states.cached_state.get::<ToplevelIconCachedState>();
+        let mut icon = states.cached_state.get::<ToplevelIcon>();
         let icon = icon.current();
         WindowExtras {
             modal,
-            icon_name: icon.icon_name().map(str::to_string),
-            icon_buffers: icon.buffers().iter().map(|(_, scale)| *scale).collect(),
+            icon_name: icon.name.clone(),
+            icon_buffers: icon.images.iter().map(|i| i.scale).collect(),
         }
     })
 }
@@ -105,9 +117,155 @@ impl XdgDialogHandler for Limen {
     }
 }
 
-impl XdgToplevelIconHandler for Limen {
-    fn set_icon(&mut self, _toplevel: XdgToplevel, wl_surface: WlSurface) {
-        tracing::debug!(surface = ?wl_surface.id(), "toplevel icon pending");
+/// One image of an icon: a copy of the client's buffer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IconImage {
+    pub size: u32,
+    pub scale: i32,
+    /// Premultiplied B, G, R, A rows.
+    pub pixels: std::sync::Arc<Vec<u8>>,
+}
+
+/// A toplevel's icon, double-buffered with its surface.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ToplevelIcon {
+    pub name: Option<String>,
+    pub images: Vec<IconImage>,
+}
+
+impl Cacheable for ToplevelIcon {
+    fn commit(&mut self, _dh: &DisplayHandle) -> Self {
+        self.clone()
+    }
+
+    fn merge_into(self, into: &mut Self, _dh: &DisplayHandle) {
+        *into = self;
+    }
+}
+
+/// An icon being built; frozen once given to a toplevel.
+#[derive(Debug, Default)]
+pub struct IconBuilder {
+    icon: std::sync::Mutex<ToplevelIcon>,
+    frozen: std::sync::atomic::AtomicBool,
+}
+
+impl GlobalDispatch<XdgToplevelIconManagerV1, ()> for Limen {
+    fn bind(
+        _state: &mut Self,
+        _handle: &DisplayHandle,
+        _client: &Client,
+        resource: New<XdgToplevelIconManagerV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        // No preferred sizes: clients send what they have.
+        data_init.init(resource, ()).done();
+    }
+}
+
+impl Dispatch<XdgToplevelIconManagerV1, ()> for Limen {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        _resource: &XdgToplevelIconManagerV1,
+        request: xdg_toplevel_icon_manager_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        use xdg_toplevel_icon_manager_v1::Request;
+        match request {
+            Request::CreateIcon { id } => {
+                data_init.init(id, IconBuilder::default());
+            }
+            Request::SetIcon { toplevel, icon } => {
+                let Some(surface) = state
+                    .scene
+                    .toplevels()
+                    .find(|n| n.toplevel().xdg_toplevel() == &toplevel)
+                    .map(|n| n.wl_surface().clone())
+                else {
+                    return;
+                };
+                let copy = icon
+                    .as_ref()
+                    .and_then(|i| i.data::<IconBuilder>())
+                    .map(|b| {
+                        b.frozen.store(true, std::sync::atomic::Ordering::Release);
+                        b.icon.lock().unwrap().clone()
+                    })
+                    .unwrap_or_default();
+                with_states(&surface, |states| {
+                    *states.cached_state.get::<ToplevelIcon>().pending() = copy;
+                });
+                state.mark_changed();
+            }
+            Request::Destroy => {}
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<XdgToplevelIconV1, IconBuilder> for Limen {
+    fn request(
+        _state: &mut Self,
+        _client: &Client,
+        icon: &XdgToplevelIconV1,
+        request: xdg_toplevel_icon_v1::Request,
+        data: &IconBuilder,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        use xdg_toplevel_icon_v1::{Error, Request};
+        let frozen = data.frozen.load(std::sync::atomic::Ordering::Acquire);
+        match request {
+            Request::SetName { .. } | Request::AddBuffer { .. } if frozen => {
+                icon.post_error(Error::Immutable, "the icon was already given to a toplevel");
+            }
+            Request::SetName { icon_name } => data.icon.lock().unwrap().name = Some(icon_name),
+            Request::AddBuffer { buffer, scale } => {
+                let copied = with_buffer_contents(&buffer, |ptr, len, d| {
+                    if d.width != d.height || d.width <= 0 {
+                        return Err("the buffer must be a square");
+                    }
+                    let (w, stride, offset) = (d.width as usize, d.stride as usize, d.offset as usize);
+                    let need = offset + stride * (w - 1) + w * 4;
+                    if stride < w * 4 || need > len {
+                        return Err("the buffer does not fit its pool");
+                    }
+                    let mut pixels = Vec::with_capacity(w * w * 4);
+                    for row in 0..w {
+                        // SAFETY: inside the pool's mapping (checked above);
+                        // copied out without a reference, as in
+                        // `render::import`.
+                        unsafe {
+                            let start = ptr.add(offset + row * stride);
+                            let mut line = vec![0u8; w * 4];
+                            std::ptr::copy_nonoverlapping(start, line.as_mut_ptr(), w * 4);
+                            pixels.extend_from_slice(&line);
+                        }
+                    }
+                    Ok((d.width as u32, pixels))
+                });
+                match copied {
+                    Ok(Ok((size, pixels))) => {
+                        let mut icon = data.icon.lock().unwrap();
+                        // A buffer of the same size and scale replaces the old one.
+                        icon.images.retain(|i| !(i.size == size && i.scale == scale));
+                        icon.images.push(IconImage {
+                            size,
+                            scale,
+                            pixels: std::sync::Arc::new(pixels),
+                        });
+                    }
+                    Ok(Err(message)) => icon.post_error(Error::InvalidBuffer, message),
+                    Err(_) => icon.post_error(Error::InvalidBuffer, "the buffer must be wl_shm"),
+                }
+            }
+            Request::Destroy => {}
+            _ => {}
+        }
     }
 }
 
@@ -126,6 +284,5 @@ impl XdgSystemBellHandler for Limen {
 }
 
 delegate_xdg_dialog!(Limen);
-delegate_xdg_toplevel_icon!(Limen);
 delegate_xdg_foreign!(Limen);
 delegate_xdg_system_bell!(Limen);
