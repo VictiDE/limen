@@ -8,7 +8,8 @@ const USAGE: &str = "\
 usage: limen [--backend headless|drm|nested] [--socket NAME] [--wm-socket NAME]
              [--size WxH] [--fallback-placement] [--screenshot-on-exit FILE.png]
              [--debug-socket NAME] [--high-contrast] [--no-dmabuf] [--no-explicit-sync]
-             [--scale S] [--draw-cursor] [DRM options]
+             [--scale S] [--draw-cursor] [--xwayland [--xwayland-command PATH]]
+             [DRM options]
        limen debug NAME REQUEST...
        limen --drm-probe [--drm-device PATH] [--drm-connector NAME] [--drm-mode MODE]
              [--drm-format FORMAT]
@@ -21,6 +22,8 @@ usage: limen [--backend headless|drm|nested] [--socket NAME] [--wm-socket NAME]
   --size                headless output size in pixels (default: 1280x720)
   --scale               headless output scale, fractions allowed (default: 1)
   --draw-cursor         draw the cursor into headless frames (the DRM backend always does)
+  --xwayland            start xwayland-satellite on the first free display and print DISPLAY=:N
+  --xwayland-command    the program serving X11 clients (default: xwayland-satellite)
   --fallback-placement  show windows no window manager has placed, in equal columns
   --screenshot-on-exit  save the last frame as PNG when stopped by SIGINT/SIGTERM
   --high-contrast       draw materials (glass) as opaque fills
@@ -82,6 +85,16 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
                 options.clients.scale = scale;
             }
             "--draw-cursor" => options.clients.draw_cursor = true,
+            "--xwayland" => {
+                options.clients.xwayland.get_or_insert_with(Default::default);
+            }
+            "--xwayland-command" => {
+                options
+                    .clients
+                    .xwayland
+                    .get_or_insert_with(Default::default)
+                    .command = value("--xwayland-command")?;
+            }
             "--screenshot-on-exit" => {
                 extras.screenshot_on_exit = Some(PathBuf::from(value("--screenshot-on-exit")?))
             }

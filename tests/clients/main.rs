@@ -22,6 +22,7 @@ mod popup;
 mod seat;
 mod shell;
 mod surface;
+mod xwayland;
 
 /// B, G, R, A of an opaque `rrggbb`.
 pub fn bgra(rgb: u32) -> [u8; 4] {
