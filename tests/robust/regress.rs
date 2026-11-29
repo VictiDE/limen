@@ -863,3 +863,47 @@ fn dialog_of_a_client_that_goes_holds_nothing() {
     sync(&mut c, &mut f);
     assert_eq!(f.error.as_ref().and_then(|e| e.name), Some("already_used"));
 }
+
+/// An activation token names a surface; smithay keeps tokens (and with
+/// them the surface) until one is used, also after the client went. A
+/// window manager's hold of the client's first buffer, released after the
+/// surface was cleaned up, put the buffer back into the kept surface's
+/// state: its shm pool (fd and mapping) stayed for good. Found by the
+/// window-manager fuzzer (seed 7000).
+#[test]
+fn activation_token_of_a_client_that_goes_holds_nothing() {
+    use crate::session::{Session, fds_named};
+    let _one = crate::session::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut s = Session::start("regress-token-leak");
+    let base = fds_named("memfd:fuzz");
+    let runtime = s.c.runtime_dir().to_path_buf();
+    let mut f = Fuzzer::connect(&s.c.state.socket_path, 0, "token", &runtime);
+    f.get_registry();
+    sync(&mut s.c, &mut f);
+    let (surface, xdg, _) = f.toplevel("token").unwrap();
+    sync(&mut s.c, &mut f);
+    let serial = f.info(xdg).configure.unwrap();
+    f.req(xdg, "ack_configure", vec![U(serial)]);
+    let buffer = f.shm_buffer(120, 80, 0).unwrap();
+    f.req(surface, "attach", vec![O(buffer), I(0), I(0)]);
+    f.req(surface, "commit", vec![]);
+    let activation = f.global("xdg_activation_v1").unwrap();
+    let token = f
+        .req(activation, "get_activation_token", vec![new()])
+        .unwrap();
+    f.req(token, "set_surface", vec![O(surface)]);
+    f.req(token, "commit", vec![]);
+    // A protocol error ends the client before the window manager's update.
+    f.req(xdg, "ack_configure", vec![U(serial)]);
+    sync(&mut s.c, &mut f);
+    assert!(f.error.is_some());
+    drop(std::mem::take(&mut f.memfds));
+    drop(f);
+    s.c.run_until("the client's pools to be closed", |c| {
+        c.dispatch(Duration::from_millis(5));
+        fds_named("memfd:fuzz") == base
+    });
+    assert_eq!(s.c.state.activation_state.tokens().count(), 0);
+}
