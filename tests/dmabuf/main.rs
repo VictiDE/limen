@@ -66,10 +66,12 @@ pub fn skip_without_dmabuf(compositor: &Compositor, test: &str) -> bool {
     if compositor.state.dmabuf_available() {
         return false;
     }
-    eprintln!(
-        "skipping {test}: the compositor's GPU ({}) cannot import dmabufs; \
-         run with LIMEN_TEST_GPU=hardware",
-        compositor.state.renderer.gpu.info.name
+    crate::support::skip::gpu(
+        test,
+        &format!(
+            "the compositor's GPU ({}) cannot import dmabufs; run with LIMEN_TEST_GPU=hardware",
+            compositor.state.renderer.gpu.info.name
+        ),
     );
     true
 }

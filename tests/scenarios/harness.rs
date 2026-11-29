@@ -100,6 +100,12 @@ fn shared_device(cell: &OnceLock<Result<Arc<GpuDevice>, String>>, what: &str) ->
     }
 }
 
+/// Whether tests keep limen's real hold timeouts (`LIMEN_TEST_REAL_HOLDS=1`)
+/// instead of the harness's generous 2 s.
+pub fn real_holds() -> bool {
+    std::env::var("LIMEN_TEST_REAL_HOLDS").is_ok_and(|v| v == "1")
+}
+
 pub fn init_logging() {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
@@ -294,10 +300,13 @@ impl Compositor {
         };
         // Holds end with the window manager's update; generous timeouts keep
         // a busy test host from ending them first. Tests of the timeouts set
-        // their own.
-        options.hold_timeouts.configure = Duration::from_secs(2);
-        options.hold_timeouts.buffer = Duration::from_secs(2);
-        options.hold_timeouts.input = Duration::from_secs(2);
+        // their own. `LIMEN_TEST_REAL_HOLDS=1` keeps the real ones (300 ms),
+        // to run every test at them too.
+        if !real_holds() {
+            options.hold_timeouts.configure = Duration::from_secs(2);
+            options.hold_timeouts.buffer = Duration::from_secs(2);
+            options.hold_timeouts.input = Duration::from_secs(2);
+        }
         configure(&mut options);
         let event_loop = EventLoop::try_new().expect("creating the event loop");
         let state = Limen::new(&event_loop, options).expect("starting limen");

@@ -41,9 +41,12 @@ fn skip(c: &Compositor, test: &str) -> bool {
     if c.state.capture.dmabuf_targets() {
         return false;
     }
-    eprintln!(
-        "skipping {test}: captures cannot go into dmabufs on {}; run with LIMEN_TEST_GPU=hardware",
-        c.state.renderer.gpu.info.name
+    crate::support::skip::gpu(
+        test,
+        &format!(
+            "captures cannot go into dmabufs on {}; run with LIMEN_TEST_GPU=hardware",
+            c.state.renderer.gpu.info.name
+        ),
     );
     true
 }
@@ -117,7 +120,11 @@ fn output_capture_into_dmabufs_equals_the_screenshot() {
             continue;
         };
         if format_mapping(fourcc).is_none() {
-            eprintln!("{fourcc:?}: the test allocator cannot make it, skipped");
+            crate::support::skip::skip(
+                "capture into dmabufs",
+                crate::support::skip::Need::Part,
+                &format!("{fourcc:?}: the test allocator cannot make it"),
+            );
             continue;
         }
         let buffer = allocator

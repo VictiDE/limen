@@ -30,9 +30,9 @@ fn scaena_bar_in_dmabufs() {
     let (Some(scaena), Some(scenes)) =
         (path_from_env("LIMEN_SCAENA"), path_from_env("LIMEN_SCENES"))
     else {
-        eprintln!(
-            "skipping scaena_bar_in_dmabufs: set LIMEN_SCAENA to the scaena binary and \
-             LIMEN_SCENES to a victi-shell checkout"
+        crate::support::skip::program(
+            "scaena_bar_in_dmabufs",
+            "set LIMEN_SCAENA to the scaena binary and LIMEN_SCENES to a victi-shell checkout",
         );
         return;
     };

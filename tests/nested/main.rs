@@ -747,7 +747,7 @@ fn frames_follow_the_host() {
 #[ignore = "needs niri; run by hand"]
 fn grab_under_niri() {
     let Ok(niri) = which("niri") else {
-        eprintln!("no niri on PATH; skipped");
+        crate::support::skip::program("grab_under_niri", "no niri on PATH");
         return;
     };
     let mut c = host("nested-niri");

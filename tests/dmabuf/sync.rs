@@ -75,7 +75,10 @@ fn explicit_sync_waits_and_releases() {
         return;
     }
     if !compositor.state.explicit_sync_available() {
-        eprintln!("skipping explicit_sync_waits_and_releases: no syncobj eventfd on this device");
+        crate::support::skip::gpu(
+            "explicit_sync_waits_and_releases",
+            "no syncobj eventfd on this device",
+        );
         return;
     }
     let render_node = importer(&compositor).support.render_node.clone();
@@ -191,7 +194,7 @@ fn waits_for_acquire_points_never_signalled_leave_no_fds_behind() {
         return;
     }
     if !compositor.state.explicit_sync_available() {
-        eprintln!("skipping {NAME}: no syncobj eventfd on this device");
+        crate::support::skip::gpu(NAME, "no syncobj eventfd on this device");
         return;
     }
     let node = RenderNode(
