@@ -210,7 +210,7 @@ fn vulkan_ctx(gpu: &GpuDevice, what: &str) -> Option<VulkanCtx> {
     match VulkanCtx::new(gpu) {
         Ok(ctx) => Some(ctx),
         Err(e) => {
-            eprintln!("SKIPPED {what} on {}: {e:#}", gpu.info.name);
+            crate::support::skip::gpu(what, &format!("on {}: {e:#}", gpu.info.name));
             None
         }
     }
@@ -245,7 +245,11 @@ fn scanout_image_matches_the_headless_frame() {
         let format = scanout_format(fourcc).unwrap();
         let modifiers = ctx.exportable_modifiers(&format, size);
         if modifiers.is_empty() {
-            eprintln!("{fourcc}: no modifier this driver can render and export; skipped");
+            crate::support::skip::skip(
+                "scan-out images",
+                crate::support::skip::Need::Part,
+                &format!("{fourcc}: no modifier this driver can render and export"),
+            );
             continue;
         }
         let image = alloc::allocate_vulkan(&ctx, size, &format, &modifiers)
@@ -329,9 +333,12 @@ fn scanout_image_matches_the_headless_frame() {
         checked += 1;
     }
     if checked == 0 {
-        eprintln!(
-            "SKIPPED: {} cannot export any scan-out format as a dmabuf",
-            c.state.renderer.gpu.info.name
+        crate::support::skip::gpu(
+            "scan-out images",
+            &format!(
+                "{} cannot export any scan-out format as a dmabuf",
+                c.state.renderer.gpu.info.name
+            ),
         );
     }
 }
@@ -340,11 +347,17 @@ fn scanout_image_matches_the_headless_frame() {
 #[test]
 fn gbm_scanout_image_matches_the_headless_frame() {
     if software_gpu() {
-        eprintln!("SKIPPED: GBM buffers belong to the GPU's driver, not to lavapipe");
+        crate::support::skip::gpu(
+            "gbm_scanout_image_matches_the_headless_frame",
+            "GBM buffers belong to the GPU's driver, not to lavapipe",
+        );
         return;
     }
     let Some(node) = render_node() else {
-        eprintln!("SKIPPED: no render node");
+        crate::support::skip::gpu(
+            "gbm_scanout_image_matches_the_headless_frame",
+            "no render node",
+        );
         return;
     };
     let mut c = showcase("scanout-gbm");
@@ -417,7 +430,10 @@ fn sync_file_from_a_wgpu_submission_signals() {
         return;
     };
     if !can_export_sync_fd(&ctx) {
-        eprintln!("SKIPPED: {} cannot export sync files", gpu.info.name);
+        crate::support::skip::gpu(
+            "sync files",
+            &format!("{} cannot export them", gpu.info.name),
+        );
         return;
     }
     let mut exporter = SyncFdExporter::new(&ctx).expect("an exportable semaphore");
@@ -513,7 +529,10 @@ fn sync_file_covers_its_own_submission_on_a_shared_device() {
         return;
     };
     if !can_export_sync_fd(&ctx) {
-        eprintln!("SKIPPED: {} cannot export sync files", gpu.info.name);
+        crate::support::skip::gpu(
+            "sync files",
+            &format!("{} cannot export them", gpu.info.name),
+        );
         return;
     }
     // Stops the other threads however the test ends.
@@ -622,13 +641,19 @@ fn exported_image_becomes_a_framebuffer() {
     let size = (1920, 1080);
     let modifiers = ctx.exportable_modifiers(&format, size);
     if modifiers.is_empty() {
-        eprintln!("SKIPPED: {} cannot export XRGB8888", gpu.info.name);
+        crate::support::skip::gpu(
+            "exported_image_becomes_a_framebuffer",
+            &format!("{} cannot export XRGB8888", gpu.info.name),
+        );
         return;
     }
     let image = alloc::allocate_vulkan(&ctx, size, &format, &modifiers).expect("allocating");
 
     if software_gpu() {
-        eprintln!("lavapipe dmabufs belong to no DRM driver; PRIME and ADDFB2 not tried");
+        crate::support::skip::gpu(
+            "PRIME and ADDFB2",
+            "lavapipe dmabufs belong to no DRM driver",
+        );
         return;
     }
     let render = render_node().expect("a render node");
@@ -640,16 +665,20 @@ fn exported_image_becomes_a_framebuffer() {
     let _ = render.close_buffer(handle);
 
     let Some(card_path) = limen::backend::drm::probe::default_card() else {
-        eprintln!("no card node; ADDFB2 not tried");
+        crate::support::skip::gpu("ADDFB2", "no card node");
         return;
     };
     let card = match Card::open(&card_path) {
         Ok(card) => card,
         Err(e) => {
-            eprintln!(
-                "SKIPPED ADDFB2: cannot open {} as this user: {e} (errno {})",
-                card_path.display(),
-                e.raw_os_error().unwrap_or(0)
+            crate::support::skip::skip(
+                "ADDFB2",
+                crate::support::skip::Need::Program,
+                &format!(
+                    "cannot open {} as this user: {e} (errno {})",
+                    card_path.display(),
+                    e.raw_os_error().unwrap_or(0)
+                ),
             );
             return;
         }
@@ -687,7 +716,7 @@ fn swapchain_frames_with_ownership_transfers() {
     let format = scanout_format(DrmFourcc::Xrgb8888).unwrap();
     let modifiers = ctx.exportable_modifiers(&format, size);
     if modifiers.is_empty() {
-        eprintln!("SKIPPED: no exportable XRGB8888 modifier");
+        crate::support::skip::gpu("the ownership test", "no exportable XRGB8888 modifier");
         return;
     }
     let images: Vec<ScanoutImage> = (0..3)
@@ -736,7 +765,10 @@ fn swapchain_frames_with_ownership_transfers() {
     gpu.wait_idle(GPU_WAIT).unwrap();
     let reader = second_gpu();
     if !VulkanCtx::new(&reader).is_ok_and(|r| r.dmabuf_import) {
-        eprintln!("SKIPPED the read back: the second device cannot import dmabufs");
+        crate::support::skip::gpu(
+            "the ownership test's read back",
+            "the second device cannot import dmabufs",
+        );
         return;
     }
     for (i, image) in images.iter().enumerate() {

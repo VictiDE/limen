@@ -44,6 +44,18 @@ fn updating() -> bool {
 /// and a difference picture go to `target/scenarios/`.
 #[track_caller]
 pub fn check_reference(name: &str, image: &RgbaImage, tolerance: Tolerance) {
+    // The references are lavapipe's pictures: on lavapipe no pixel may
+    // differ by more than the rounding allowance (a share of differing
+    // pixels could hide a small wrong area, a cursor cell's worth). A GPU
+    // rounds and filters differently and keeps the share.
+    let tolerance = if crate::harness::software_gpu() {
+        Tolerance {
+            mismatched: 0.0,
+            ..tolerance
+        }
+    } else {
+        tolerance
+    };
     let path = reference_path(name);
     if updating() {
         image.save_png(&path).expect("writing the reference");

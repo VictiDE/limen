@@ -133,7 +133,7 @@ fn synced_decoration(name: &str, never_ready: bool) {
         return;
     }
     if !c.state.explicit_sync_available() {
-        eprintln!("skipping {name}: no syncobj eventfd on this device");
+        crate::support::skip::gpu(name, "no syncobj eventfd on this device");
         return;
     }
     let node = RenderNode(
