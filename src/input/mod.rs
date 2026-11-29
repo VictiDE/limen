@@ -1,9 +1,9 @@
 //! Input: keyboard focus, key and pointer bindings, pointer focus and
 //! pointer operations, on smithay's seat (xkbcommon keymaps).
 //!
-//! Events come from a backend. Only the headless backend exists, and its
-//! events come from tests through [`Limen::inject`]; libinput devices come
-//! with the DRM backend, and the nested backend will forward its host's.
+//! Events come from a backend through [`Limen::inject`]: the headless
+//! backend's from tests, the DRM backend's from libinput devices; the nested
+//! backend will forward its host's.
 //!
 //! After a binding triggers, the seat's further input is queued until the
 //! window manager has finished the update that reported the binding (or a
@@ -33,6 +33,15 @@ pub enum InputEvent {
     PointerMotion { x: f64, y: f64 },
     /// A pointer button, by Linux code (`BTN_LEFT` = 0x110).
     PointerButton { button: u32, pressed: bool },
+    /// Scrolling: continuous amounts in logical pixels, wheel steps in
+    /// 1/120 of a detent; `stop` ends a finger scroll (kinetic scrolling).
+    PointerAxis {
+        source: smithay::backend::input::AxisSource,
+        horizontal: f64,
+        vertical: f64,
+        v120: (Option<i32>, Option<i32>),
+        stop: bool,
+    },
 }
 
 /// What the window manager gave keyboard focus to.
@@ -115,6 +124,13 @@ impl Limen {
             InputEvent::PointerButton { button, pressed } => {
                 self.handle_pointer_button(button, pressed)
             }
+            InputEvent::PointerAxis {
+                source,
+                horizontal,
+                vertical,
+                v120,
+                stop,
+            } => self.handle_pointer_axis(source, [horizontal, vertical], v120, stop),
         }
     }
 
