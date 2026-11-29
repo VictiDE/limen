@@ -81,6 +81,19 @@ impl Backend {
         }
     }
 
+    /// The monitor's make, model and serial number, as its EDID says them
+    /// (`None` for what it does not say). The connector name is the
+    /// output's `name()`. The headless output reports what limen calls it
+    /// and has no serial number; the DRM backend will read the EDID.
+    pub fn output_identity(&self) -> [Option<String>; 3] {
+        let properties = self.output().physical_properties();
+        let known = |s: String| (!s.is_empty() && s != "Unknown").then_some(s);
+        let serial = match self {
+            Self::Headless(_) => None,
+        };
+        [known(properties.make), known(properties.model), serial]
+    }
+
     /// Motion time: a duration since an arbitrary start.
     pub fn now(&self) -> Duration {
         match self {

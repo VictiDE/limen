@@ -3,9 +3,11 @@
 //! The window manager's requests inside an update are recorded here, not
 //! applied. `update_finish` applies the whole transaction at once, between
 //! two frames, so no frame ever shows part of an update. Motion parameters
-//! apply first, so that they govern the target changes of the same update
-//! whatever the order of the requests; everything else applies in request
-//! order (which matters only for stacking and for repeated requests).
+//! apply first (a new node object's default motion, then the motion
+//! requests in order), so that they govern the target changes of the same
+//! update whatever the order of the requests; everything else applies in
+//! request order (which matters only for stacking and for repeated
+//! requests).
 
 use smithay::{
     reexports::wayland_protocols::xdg::{
@@ -108,11 +110,22 @@ impl Limen {
         let mut configure = Vec::new();
         let mut focus = None;
 
+        // Motion parameters first. A new node object starts with the default
+        // motion, also for a window a previous window manager moved with
+        // its own; its motion requests come after its `get_node`.
         for op in &transaction.ops {
-            if let Op::Motion(id, properties, motion) = op
-                && let Some(props) = self.scene.props_mut(*id)
-            {
-                props.set_motion(*properties, *motion);
+            match op {
+                Op::Motion(id, properties, motion) => {
+                    if let Some(props) = self.scene.props_mut(*id) {
+                        props.set_motion(*properties, *motion);
+                    }
+                }
+                Op::NodeCreated(id) => {
+                    if let Some(props) = self.scene.props_mut(*id) {
+                        props.set_motion(crate::motion::property::ALL, Motion::default());
+                    }
+                }
+                _ => {}
             }
         }
 

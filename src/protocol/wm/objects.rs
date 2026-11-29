@@ -294,7 +294,21 @@ impl Dispatch<LimenWindowV1, ObjectData> for Limen {
         _resource: &LimenWindowV1,
         data: &ObjectData,
     ) {
-        if let Some(s) = state.wm.current_mut(data.session) {
+        let alive = state
+            .scene
+            .node(data.id)
+            .is_some_and(|n| n.toplevel().alive());
+        let Some(s) = state.wm.current_mut(data.session) else {
+            return;
+        };
+        if alive {
+            // Destroyed before `closed`: the window stays, its node and
+            // decorations are inert, and it is not announced again to this
+            // window manager.
+            if let Some(entry) = s.window_mut(data.id) {
+                entry.closed = true;
+            }
+        } else {
             s.windows.retain(|w| w.id != data.id);
         }
     }
@@ -474,6 +488,23 @@ impl Dispatch<LimenNodeV1, ObjectData> for Limen {
 
     fn destroyed(state: &mut Self, _client: ClientId, resource: &LimenNodeV1, data: &ObjectData) {
         // The node stays where it is; a new node object may be made.
+        // Requests made on it earlier in this update still apply. A direct
+        // mode ends as with `end_direct` and no velocity: with the update in
+        // progress, or at once.
+        if *data.direct.lock().unwrap() && state.wm.current(data.session).is_some() {
+            if state.wm.in_update() {
+                state.wm_push(data.session, Op::EndDirect(data.id, [0.0, 0.0]));
+            } else {
+                let now = state.backend.now();
+                if let Some(props) = state.scene.props_mut(data.id)
+                    && props.direct
+                {
+                    props.direct = false;
+                    props.position.release([0.0, 0.0], now);
+                    state.mark_changed();
+                }
+            }
+        }
         if let Some(s) = state.wm.current_mut(data.session) {
             if let Some(entry) = s.window_mut(data.id)
                 && entry.node.as_ref() == Some(resource)
@@ -637,8 +668,9 @@ impl Dispatch<LimenOutputV1, ObjectData> for Limen {
         _resource: &LimenOutputV1,
         data: &ObjectData,
     ) {
+        // Not announced again to this window manager.
         if let Some(s) = state.wm.current_mut(data.session) {
-            s.output = None;
+            s.output_destroyed = true;
         }
     }
 }

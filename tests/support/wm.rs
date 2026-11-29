@@ -66,6 +66,10 @@ pub struct WmWindow {
     pub app_id: Option<String>,
     pub title: Option<String>,
     pub dimensions: Option<(i32, i32)>,
+    /// `current_node`: x, y, width, height, scale, opacity, shown.
+    pub current: Option<(i32, i32, i32, i32, f64, f64, u32)>,
+    /// `current_clip`: x, y, width, height and the four radii.
+    pub current_clip: Option<(i32, i32, i32, i32, [f64; 4])>,
     pub closed: bool,
     pub node: Option<LimenNodeV1>,
 }
@@ -74,6 +78,9 @@ pub struct WmWindow {
 pub struct WmOutput {
     pub object: LimenOutputV1,
     pub wl_output: Option<u32>,
+    pub name: Option<String>,
+    /// make, model, serial number
+    pub identity: Option<[Option<String>; 3]>,
     pub geometry: Option<(i32, i32, i32, i32)>,
     pub usable_area: Option<(i32, i32, i32, i32)>,
     pub scale: Option<f64>,
@@ -92,6 +99,8 @@ pub struct WmLayer {
 pub struct WmSeat {
     pub object: LimenSeatV1,
     pub wl_seat: Option<u32>,
+    /// `focused_window`, once it came.
+    pub focused_window: Option<Option<LimenWindowV1>>,
 }
 
 #[derive(Debug)]
@@ -524,6 +533,8 @@ impl Dispatch<LimenWindowManagerV1, ()> for WmState {
                     app_id: None,
                     title: None,
                     dimensions: None,
+                    current: None,
+                    current_clip: None,
                     closed: false,
                     node: None,
                 });
@@ -533,6 +544,8 @@ impl Dispatch<LimenWindowManagerV1, ()> for WmState {
                 state.outputs.push(WmOutput {
                     object: id,
                     wl_output: None,
+                    name: None,
+                    identity: None,
                     geometry: None,
                     usable_area: None,
                     scale: None,
@@ -543,6 +556,7 @@ impl Dispatch<LimenWindowManagerV1, ()> for WmState {
                 state.seats.push(WmSeat {
                     object: id,
                     wl_seat: None,
+                    focused_window: None,
                 });
             }
             Event::Layer { id } => {
@@ -601,6 +615,38 @@ impl Dispatch<LimenWindowV1, ()> for WmState {
             Event::AppId { app_id } => window.app_id = app_id,
             Event::Title { title } => window.title = title,
             Event::Dimensions { width, height } => window.dimensions = Some((width, height)),
+            Event::CurrentNode {
+                x,
+                y,
+                width,
+                height,
+                scale,
+                opacity,
+                shown,
+            } => window.current = Some((x, y, width, height, scale, opacity, shown)),
+            Event::CurrentClip {
+                x,
+                y,
+                width,
+                height,
+                radius_top_left,
+                radius_top_right,
+                radius_bottom_right,
+                radius_bottom_left,
+            } => {
+                window.current_clip = Some((
+                    x,
+                    y,
+                    width,
+                    height,
+                    [
+                        radius_top_left,
+                        radius_top_right,
+                        radius_bottom_right,
+                        radius_bottom_left,
+                    ],
+                ))
+            }
             Event::Closed => window.closed = true,
             _ => {}
         }
@@ -623,6 +669,12 @@ impl Dispatch<LimenOutputV1, ()> for WmState {
         };
         match event {
             Event::WlOutput { name } => output.wl_output = Some(name),
+            Event::Name { name } => output.name = Some(name),
+            Event::Identity {
+                make,
+                model,
+                serial_number,
+            } => output.identity = Some([make, model, serial_number]),
             Event::Geometry {
                 x,
                 y,
@@ -685,6 +737,11 @@ impl Dispatch<LimenSeatV1, ()> for WmState {
             Event::WlSeat { name } => {
                 if let Some(seat) = state.seats.iter_mut().find(|s| &s.object == object) {
                     seat.wl_seat = Some(name);
+                }
+            }
+            Event::FocusedWindow { window } => {
+                if let Some(seat) = state.seats.iter_mut().find(|s| &s.object == object) {
+                    seat.focused_window = Some(window);
                 }
             }
             Event::PointerOpMotion { dx, dy } => state.pointer_op_motion = Some((dx, dy)),

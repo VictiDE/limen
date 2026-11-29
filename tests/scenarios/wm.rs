@@ -100,7 +100,17 @@ fn windows_go_where_the_wm_puts_them() {
     assert_eq!(output.usable_area, Some((0, 0, 1280, 720)));
     assert_eq!(output.scale, Some(1.0));
     assert!(output.wl_output.is_some());
+    // The output's identity: the connector name, and make and model as the
+    // headless backend calls them (it has no serial number).
+    assert_eq!(output.name.as_deref(), Some("HEADLESS-1"));
+    assert_eq!(
+        output.identity,
+        Some([Some("VictiDE".into()), Some("limen headless".into()), None])
+    );
     assert!(state.seats[0].wl_seat.is_some());
+    // A first window manager: nothing was focused, no window was placed.
+    assert_eq!(state.seats[0].focused_window, Some(None));
+    assert!(state.windows.iter().all(|w| w.current.is_none()));
 }
 
 /// Without a window manager (and without the fallback placement) windows
@@ -991,4 +1001,183 @@ fn a_new_node_shows_a_window_the_previous_window_manager_hid() {
     let frame = c.frame();
     assert_pixel(&frame, 250, 200, RED, 1);
     assert_pixel(&frame, 750, 200, BLUE, 1);
+}
+
+/// A window manager that takes over learns what the previous one left: the
+/// stacking order (window events bottom to top), each placed window's node
+/// (`current_node`, `current_clip`) and the focused window. Taking the
+/// nodes without any request changes nothing on screen but the hidden
+/// window, which comes back shown.
+#[test]
+fn a_new_window_manager_learns_stacking_nodes_and_focus() {
+    let mut c = Compositor::start("wm-takeover");
+    let first = c.connect_wm();
+    c.wm(first).state.policy = Some(Box::new(|wm, qh| {
+        wm.place("red", qh, (100, 100, 300, 200));
+        wm.place("blue", qh, (600, 100, 300, 200));
+        wm.place("green", qh, (350, 400, 300, 200));
+    }));
+    c.spawn_client(&[
+        "--window",
+        "red=ff0000",
+        "--window",
+        "blue=0000ff",
+        "--window",
+        "green=00ff00",
+    ]);
+    c.wait_for_windows(&["red", "blue", "green"]);
+
+    // Restack, hide, fade, clip and focus, in one update.
+    c.wm(first).state.policy = Some(Box::new(|wm, qh| {
+        let red = wm.window_index("red").unwrap();
+        let blue = wm.window_index("blue").unwrap();
+        let green = wm.window_index("green").unwrap();
+        let red_node = wm.node(red, qh);
+        red_node.place_top();
+        red_node.set_clip(0, 0, 300, 200, 12.0, 12.0, 0.0, 0.0);
+        wm.node(blue, qh).set_opacity(0.5);
+        wm.node(green, qh).hide();
+        let window = wm.windows[blue].object.clone();
+        wm.seats[0].object.focus_window(&window);
+    }));
+    c.wm(first).request_update();
+    c.run_until("the first window manager's changes", |c| {
+        let green = c.window_id("green");
+        c.state.scene.props(green).is_some_and(|p| p.hidden) && !c.wm(first).state.in_update
+    });
+    c.settle();
+    let stacking: Vec<NodeId> = ["blue", "green", "red"].map(|a| c.window_id(a)).to_vec();
+    assert_eq!(c.state.scene.stacking(), &stacking[..]);
+
+    c.disconnect_wm(first);
+    c.run_until("limen to notice", |c| !c.state.wm.is_bound());
+    c.settle();
+
+    let second = c.connect_wm();
+    c.run_until("the first update", |c| c.wm(second).state.updates >= 1);
+    {
+        let state = &c.wm(second).state;
+        // Window events in stacking order, bottom to top.
+        let order: Vec<_> = state
+            .windows
+            .iter()
+            .map(|w| w.app_id.clone().unwrap())
+            .collect();
+        assert_eq!(order, ["blue", "green", "red"]);
+        // What is kept of each node: targets, box following the content.
+        assert_eq!(
+            state.window("red").current,
+            Some((100, 100, 0, 0, 1.0, 1.0, 1))
+        );
+        assert_eq!(
+            state.window("red").current_clip,
+            Some((0, 0, 300, 200, [12.0, 12.0, 0.0, 0.0]))
+        );
+        assert_eq!(
+            state.window("blue").current,
+            Some((600, 100, 0, 0, 1.0, 0.5, 1))
+        );
+        assert_eq!(state.window("blue").current_clip, None);
+        assert_eq!(
+            state.window("green").current,
+            Some((350, 400, 0, 0, 1.0, 1.0, 0))
+        );
+        // The focused window.
+        let focused = state.seats[0]
+            .focused_window
+            .clone()
+            .expect("focused_window was sent");
+        assert_eq!(focused.as_ref(), Some(&state.window("blue").object));
+    }
+
+    // Taking every node in announcement order changes neither the places
+    // nor the stacking; the hidden window is shown again.
+    c.wm(second).state.policy = Some(Box::new(|wm, qh| {
+        for index in 0..wm.windows.len() {
+            wm.node(index, qh);
+        }
+    }));
+    c.wm(second).request_update();
+    c.run_until("the nodes", |c| {
+        c.wm(second).state.windows.iter().all(|w| w.node.is_some()) && !c.wm(second).state.in_update
+    });
+    c.settle();
+    assert_eq!(c.state.scene.stacking(), &stacking[..]);
+    assert_eq!(c.window_geometry("red").loc, (100, 100).into());
+    assert_eq!(c.window_geometry("green").loc, (350, 400).into());
+    let green = c.window_id("green");
+    assert!(!c.state.scene.props(green).unwrap().hidden);
+    let frame = c.frame();
+    assert_pixel(&frame, 500, 500, GREEN, 1);
+}
+
+/// A window object the window manager destroys before `closed` is not
+/// announced again to it; the window stays where it is.
+#[test]
+fn a_window_destroyed_early_is_not_announced_again() {
+    let mut c = Compositor::start("wm-destroy-early");
+    let wm = c.connect_wm();
+    c.wm(wm).state.policy = Some(Box::new(|wm, qh| {
+        wm.place("red", qh, (100, 100, 300, 200));
+    }));
+    c.spawn_client(&["--window", "red=ff0000"]);
+    c.wait_for_windows(&["red"]);
+    let windows_before = c.wm(wm).state.windows.len();
+    c.wm(wm).state.policy = None;
+    let object = c.wm(wm).state.window("red").object.clone();
+    object.destroy();
+    c.wm(wm).request_update();
+    let updates = c.wm(wm).state.updates;
+    c.run_until("an update after the destroy", |c| {
+        c.wm(wm).state.updates > updates
+    });
+    c.run_for(Duration::from_millis(50));
+    assert_eq!(
+        c.wm(wm).state.windows.len(),
+        windows_before,
+        "the window was announced again"
+    );
+    assert_eq!(c.window_geometry("red").loc, (100, 100).into());
+    assert!(c.wm(wm).conn.protocol_error().is_none());
+}
+
+/// Destroying a node object in direct mode ends the direct mode, as
+/// `end_direct` would: the node moves to the position target that was
+/// stored meanwhile.
+#[test]
+fn destroying_a_node_in_direct_mode_ends_it() {
+    let mut c = Compositor::start("wm-node-destroy-direct");
+    let wm = c.connect_wm();
+    c.wm(wm).state.policy = Some(Box::new(|wm, qh| {
+        wm.place("red", qh, (100, 100, 300, 200));
+    }));
+    c.spawn_client(&["--window", "red=ff0000"]);
+    c.wait_for_windows(&["red"]);
+    c.wm(wm).state.policy = Some(Box::new(|wm, qh| {
+        let red = wm.window_index("red").unwrap();
+        let node = wm.node(red, qh);
+        node.begin_direct();
+        // Stored, not moved to, while the position is direct.
+        node.set_position(400, 100);
+    }));
+    c.wm(wm).request_update();
+    let id = c.window_id("red");
+    c.run_until("direct mode", |c| {
+        c.state.scene.props(id).is_some_and(|p| p.direct) && !c.wm(wm).state.in_update
+    });
+    c.wm(wm).state.policy = None;
+    c.settle();
+    assert_eq!(c.window_geometry("red").loc, (100, 100).into());
+
+    let index = c.wm(wm).state.window_index("red").unwrap();
+    let node = c.wm(wm).state.windows[index].node.take().unwrap();
+    node.destroy();
+    let _ = c.wm(wm).queue.flush();
+    c.run_until("direct mode to end", |c| {
+        c.state.scene.props(id).is_some_and(|p| !p.direct)
+    });
+    c.run_until("red to reach its target", |c| {
+        c.window_geometry("red").loc == (400, 100).into()
+    });
+    assert!(c.wm(wm).conn.protocol_error().is_none());
 }
