@@ -505,6 +505,25 @@ fn sync_file_from_a_wgpu_submission_signals() {
             status.name, status.fences, status.status, after.status
         );
     }
+    // An export that fails leaves the semaphore's signal
+    // pending; it is replaced, and the next frames' sync files signal as
+    // before.
+    exporter.fail_next_export();
+    let encoder = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    let (_, failed) = exporter.submit(&gpu, [encoder.finish()]);
+    assert!(failed.is_err());
+    assert_eq!(exporter.renewals, 1);
+    for _ in 0..3 {
+        let encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let (_, fd) = exporter.submit(&gpu, [encoder.finish()]);
+        if let Some(fd) = fd.expect("exporting after the renewal") {
+            assert!(wait_sync_file(fd.as_fd(), Duration::from_secs(10)).unwrap());
+        }
+    }
     // An empty submission signals too (or the driver says it already
     // has), and the semaphore stays usable.
     let (_, fd) = exporter.submit(&gpu, std::iter::empty::<wgpu::CommandBuffer>());
