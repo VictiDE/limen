@@ -74,8 +74,9 @@ impl Limen {
             self.clients.note_press(serial);
         }
         let time = self.input.time_ms();
-        // A client that inhibits shortcuts gets every key.
-        let bindings = if self.shortcuts_inhibited() {
+        // No binding triggers while the session is locked; a client that
+        // inhibits shortcuts gets every key.
+        let bindings = if self.scene.lock.is_locked() || self.shortcuts_inhibited() {
             Vec::new()
         } else {
             self.wm_enabled_key_bindings()

@@ -15,7 +15,12 @@
 //!   surfaces under the pointer; the drag icon is drawn at the pointer, moved
 //!   by its `wl_surface.offset`, above everything but the cursor, until the
 //!   drop;
-//! - data control is hidden from sandboxed clients (`security::is_restricted`).
+//! - data control is hidden from sandboxed clients (`security::is_restricted`);
+//! - while the session is locked no client is offered the selections (the
+//!   lock client has keyboard focus but gets no clipboard), no drag icon is
+//!   drawn, and a selection set during the lock (by the lock client, the
+//!   only one with focus) is cleared right away, so nothing typed into the
+//!   lock reaches the session or clipboard managers.
 
 use std::os::fd::OwnedFd;
 
@@ -57,6 +62,8 @@ pub struct SelectionGlobals {
     pub ext_data_control: ExtDataControlState,
     /// The drag icon of the drag and drop under way, if it has one.
     pub dnd_icon: Option<WlSurface>,
+    /// A selection was set while locked: clear it after this dispatch.
+    clear_pending: bool,
 }
 
 impl SelectionGlobals {
@@ -73,6 +80,7 @@ impl SelectionGlobals {
             wlr_data_control,
             ext_data_control,
             dnd_icon: None,
+            clear_pending: false,
         }
     }
 }
@@ -99,7 +107,9 @@ impl Limen {
     pub(crate) fn refresh_selections(&mut self) {
         let seat = self.seat.clone();
         let focus = self.input.keyboard_focus.clone();
-        let client = focus.and_then(|s| self.display_handle.get_client(s.id()).ok());
+        let client = focus
+            .filter(|_| !self.scene.lock.is_locked())
+            .and_then(|s| self.display_handle.get_client(s.id()).ok());
         set_data_device_focus(&self.display_handle, &seat, None);
         set_primary_focus(&self.display_handle, &seat, None);
         set_data_device_focus(&self.display_handle, &seat, client.clone());
@@ -108,13 +118,35 @@ impl Limen {
 
     /// Keyboard focus moved: the newly focused client gets the selections.
     pub(crate) fn selection_focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
-        let client = focused.and_then(|s| self.display_handle.get_client(s.id()).ok());
+        let client = focused
+            .filter(|_| !self.scene.lock.is_locked())
+            .and_then(|s| self.display_handle.get_client(s.id()).ok());
         set_data_device_focus(&self.display_handle, seat, client.clone());
         set_primary_focus(&self.display_handle, seat, client);
     }
 
+    /// Clears the selections if one was set while locked.
+    pub(crate) fn clear_selections_set_while_locked(&mut self) {
+        if !std::mem::take(&mut self.clients.selection.clear_pending) {
+            return;
+        }
+        tracing::debug!("a selection was set while locked: cleared");
+        let seat = self.seat.clone();
+        smithay::wayland::selection::data_device::clear_data_device_selection(
+            &self.display_handle,
+            &seat,
+        );
+        smithay::wayland::selection::primary_selection::clear_primary_selection(
+            &self.display_handle,
+            &seat,
+        );
+    }
+
     /// The drag icon and where its origin goes, while a drag is under way.
     pub(crate) fn dnd_icon(&self) -> Option<(WlSurface, Point<i32, Logical>)> {
+        if self.scene.lock.is_locked() {
+            return None;
+        }
         let icon = self.clients.selection.dnd_icon.as_ref()?;
         if !icon.is_alive() {
             return None;
@@ -137,7 +169,10 @@ impl SelectionHandler for Limen {
         source: Option<SelectionSource>,
         _seat: Seat<Self>,
     ) {
-        tracing::debug!(?target, mime_types = ?source.map(|s| s.mime_types()), "new selection");
+        tracing::debug!(?target, mime_types = ?source.as_ref().map(|s| s.mime_types()), "new selection");
+        if self.scene.lock.is_locked() && source.is_some() {
+            self.clients.selection.clear_pending = true;
+        }
     }
 }
 

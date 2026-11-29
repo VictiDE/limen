@@ -8,9 +8,10 @@
 //! today: data control (`zwlr_data_control_manager_v1`,
 //! `ext_data_control_manager_v1`: reading every clipboard), the input method
 //! and virtual keyboard (reading and typing into every window), and the
-//! security-context manager itself (no nesting). The window manager's global
-//! is restricted to its own socket anyway. Capture protocols should use the
-//! same predicate.
+//! security-context manager itself (no nesting), and screen capture
+//! (`ext_image_copy_capture_manager_v1`, both capture source managers,
+//! `zwlr_screencopy_manager_v1`, `ext_foreign_toplevel_list_v1`). The window
+//! manager's global is restricted to its own socket anyway.
 
 use std::sync::Arc;
 

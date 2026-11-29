@@ -65,6 +65,8 @@ pub struct ClientProtocols {
     /// Settings the command line gave, which the file does not change.
     pub config_pinned: crate::config::Pinned,
     pub config_watch: Option<crate::config::ConfigWatch>,
+    /// The client hooks last heard of a keyboard focus.
+    pub focus_seen: bool,
     /// The serials of the latest presses (buttons and keys), which popup
     /// grabs and other requests "in response to user input" must name.
     pub press_serials: std::collections::VecDeque<smithay::utils::Serial>,
@@ -96,6 +98,7 @@ impl ClientProtocols {
                 draw_cursor || options.draw_cursor,
             ),
             press_serials: Default::default(),
+            focus_seen: false,
             selection: SelectionGlobals::new(dh),
             pointer: PointerGlobals::new(dh),
             keyboard: KeyboardGlobals::new(dh),
@@ -154,16 +157,28 @@ impl Limen {
         if let Some((icon, origin)) = self.dnd_icon() {
             surfaces.extend(plain_surface_tree(&icon, origin, Owner::Cursor));
         }
-        let cursor = &mut self.clients.cursor;
-        if !cursor.draw {
+        if !self.clients.cursor.draw {
             return None;
         }
         let pointer = self.input.pointer;
-        if let Some((surface, origin)) = cursor.surface(pointer) {
+        // While locked a cursor surface is drawn only if it is the lock
+        // client's (the one with pointer focus), never a session client's:
+        // the default arrow instead.
+        let surface = self.clients.cursor.surface(pointer);
+        let allowed = surface.as_ref().is_some_and(|(surface, _)| {
+            use smithay::reexports::wayland_server::Resource;
+            !self.scene.lock.is_locked()
+                || self
+                    .input
+                    .pointer_focus
+                    .as_ref()
+                    .is_some_and(|f| f.id().same_client_as(&surface.id()))
+        });
+        if let Some((surface, origin)) = surface.filter(|_| allowed) {
             surfaces.extend(plain_surface_tree(&surface, origin, Owner::Cursor));
             return None;
         }
-        cursor.draw_named(&self.renderer, pointer, scale)
+        self.clients.cursor.draw_named(&self.renderer, pointer, scale)
     }
 
     /// After a frame: tells every surface which output it is on and at what
@@ -218,5 +233,15 @@ impl Limen {
         if super::selection::take_disconnects() {
             self.refresh_selections();
         }
+        self.clear_selections_set_while_locked();
+        // smithay calls `SeatHandler::focus_changed` only for a new focus,
+        // not when the keyboard focus is unset (a window closing, the lock
+        // before its surface is drawn): the hooks hear of that here.
+        if self.input.keyboard_focus.is_none() && self.clients.focus_seen {
+            let seat = self.seat.clone();
+            self.selection_focus_changed(&seat, None);
+            self.keyboard_focus_changed_ext(&seat, None);
+        }
+        self.clients.focus_seen = self.input.keyboard_focus.is_some();
     }
 }

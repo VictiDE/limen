@@ -48,6 +48,8 @@ use crate::{
     motion::{Motion, property},
     protocol::{
         dmabuf::DmabufGlobals,
+        idle::Idle,
+        lock::SessionLock,
         materials::MaterialsState,
         wm::{HoldTimeouts, WmState},
     },
@@ -55,7 +57,7 @@ use crate::{
         GpuDevice, Renderer,
         capture::RgbaImage,
         color::Srgb8,
-        frame::{FrameOutcome, render_frame_scaled},
+        frame::{FrameOutcome, render_frame_with_cursor},
     },
     scene::{NodeBox, NodeId, Placement, Scene, placement},
 };
@@ -211,6 +213,11 @@ pub struct Limen {
     pub layer_shell_state: WlrLayerShellState,
     pub activation_state: XdgActivationState,
     pub wm: WmState,
+    /// `ext-session-lock-v1` (`protocol::lock`); the scene's side is
+    /// `scene.lock`.
+    pub session_lock: SessionLock,
+    /// `ext-idle-notify-v1` and idle inhibitors (`protocol::idle`).
+    pub idle: Idle,
     pub input: InputState,
     pub fallback_placement: bool,
     pub materials: MaterialsState,
@@ -218,6 +225,8 @@ pub struct Limen {
     /// The dmabuf and explicit-sync globals; empty when the GPU cannot
     /// import dmabufs.
     pub dmabuf: DmabufGlobals,
+    /// Screen capture: its globals, sessions and copies (`crate::capture`).
+    pub capture: crate::capture::CaptureState,
     /// Polls the GPU while client buffers wait for it (see
     /// `render::import::Retirement`).
     retire_timer: Option<RegistrationToken>,
@@ -363,6 +372,9 @@ impl Limen {
         seat.add_pointer();
         seat.add_touch();
         let materials = MaterialsState::new(&dh, options.high_contrast);
+        let session_lock = SessionLock::new(&dh);
+        let idle = Idle::new(&dh, loop_handle.clone());
+        let capture = crate::capture::CaptureState::new(&dh, &renderer);
         let clients = crate::protocol::clients::ClientProtocols::new(
             &dh,
             &options.clients,
@@ -392,11 +404,14 @@ impl Limen {
             materials,
             dmabuf_state: DmabufState::new(),
             dmabuf: DmabufGlobals::default(),
+            capture,
             retire_timer: None,
             clients,
             layer_shell_state,
             activation_state,
             wm,
+            session_lock,
+            idle,
             input: InputState::default(),
             fallback_placement: options.fallback_placement,
             scene,
@@ -437,9 +452,11 @@ impl Limen {
     /// Call after every dispatch of the event loop.
     pub fn after_dispatch(&mut self) {
         self.popups.cleanup();
+        self.lock_after_dispatch();
         self.after_dispatch_clients();
         self.wm_maybe_start_update();
         self.release_retired_buffers();
+        self.capture_after_dispatch();
         if let Err(err) = self.display_handle.flush_clients() {
             tracing::warn!("flushing clients: {err}");
         }
@@ -559,7 +576,12 @@ impl Limen {
         let scale = output.current_scale().fractional_scale();
         let mut surfaces = self.scene.visible_surfaces();
         let cursor = self.frame_overlays(&mut surfaces, scale);
-        let background = self.background.to_linear();
+        let locked = self.scene.lock.is_locked();
+        let background = if locked {
+            crate::scene::lock::LOCKED_BACKGROUND.to_linear()
+        } else {
+            self.background.to_linear()
+        };
 
         let mut feedback = OutputPresentationFeedback::new(&output);
         for node in self.scene.toplevels().filter(|n| n.is_visible()) {
@@ -570,8 +592,9 @@ impl Limen {
             );
         }
 
+        let capture_policy = self.capture_policy();
         let (target, render_state) = self.backend.frame_parts();
-        let outcome = render_frame_scaled(
+        let outcome = render_frame_with_cursor(
             &mut self.renderer,
             render_state,
             target,
@@ -579,6 +602,22 @@ impl Limen {
             background,
             &surfaces,
             cursor.as_ref(),
+        );
+        // Captures that are due, while this frame's working image is current.
+        crate::capture::frame_rendered(
+            &mut self.capture,
+            &mut self.renderer,
+            render_state,
+            &self.scene,
+            crate::capture::FrameInfo {
+                output: &output,
+                outcome,
+                time: frame_time.into(),
+                pointer: self.input.pointer,
+                scale,
+                background,
+                policy: capture_policy,
+            },
         );
         let refresh = output
             .current_mode()
@@ -599,6 +638,7 @@ impl Limen {
                 }
                 tracing::trace!(surfaces = surfaces.len(), "frame rendered");
                 self.backend.frame_submitted(feedback, frame_time, refresh);
+                self.lock_record_frame(locked);
             }
             FrameOutcome::Unchanged => {
                 self.stats.unchanged += 1;
@@ -613,9 +653,11 @@ impl Limen {
         }
 
         // Frame callbacks: visible windows every frame, hidden ones (not
-        // mapped or not placed yet) at most about once a second.
+        // mapped or not placed yet, or behind the lock) at most about once
+        // a second, unless a capture shows them (not while locked: a
+        // window's capture is black then).
         for node in self.scene.toplevels() {
-            let visible = node.is_visible();
+            let visible = (node.is_visible() || self.capture.is_captured(node.id)) && !locked;
             node.window.send_frame(
                 &output,
                 frame_time,
@@ -633,10 +675,20 @@ impl Limen {
                 .toplevels()
                 .flat_map(|n| n.decorations.iter().map(|d| d.surface.clone())),
         );
+        others.extend(
+            self.scene
+                .lock
+                .entries()
+                .iter()
+                .filter(|e| e.surface.alive())
+                .map(|e| e.surface.wl_surface().clone()),
+        );
         for surface in others {
             send_frames_for_tree(&surface, &output, frame_time, throttle);
         }
         self.frame_done_clients(&output, frame_time);
+
+        self.idle_refresh_inhibit();
 
         // Keep frames coming while anything moves. With the manual clock,
         // time stands still between steps, so the next step asks instead.

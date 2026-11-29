@@ -18,12 +18,29 @@
 //!
 //! The input method and virtual keyboard can read and type into every
 //! window: sandboxed clients do not see them (`security::is_restricted`).
+//!
+//! While the session is locked (conservatively, also against an on-screen
+//! keyboard the lock might want): the lock surface's text inputs have no
+//! focus, so no input method is activated for it and nothing is committed
+//! into it; keys and modifiers of virtual keyboards are dropped; shortcut
+//! inhibitors are inactive (no binding triggers while locked anyway).
+//! Shortcut inhibitors are active only while their surface has keyboard
+//! focus.
 
 use smithay::{
     delegate_input_method_manager, delegate_keyboard_shortcuts_inhibit,
-    delegate_text_input_manager, delegate_virtual_keyboard_manager,
+    delegate_text_input_manager,
     desktop::{PopupKind, PopupManager},
-    reexports::wayland_server::{DisplayHandle, protocol::wl_surface::WlSurface},
+    input::Seat,
+    reexports::{
+        wayland_protocols_misc::zwp_virtual_keyboard_v1::server::{
+            zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1,
+            zwp_virtual_keyboard_v1::{self, ZwpVirtualKeyboardV1},
+        },
+        wayland_server::{
+            Client, DataInit, Dispatch, DisplayHandle, protocol::wl_surface::WlSurface,
+        },
+    },
     utils::{Logical, Rectangle},
     wayland::{
         input_method::{InputMethodHandler, InputMethodManagerState, PopupSurface},
@@ -31,8 +48,11 @@ use smithay::{
             KeyboardShortcutsInhibitHandler, KeyboardShortcutsInhibitState,
             KeyboardShortcutsInhibitor, KeyboardShortcutsInhibitorSeat,
         },
-        text_input::TextInputManagerState,
-        virtual_keyboard::VirtualKeyboardManagerState,
+        text_input::{TextInputManagerState, TextInputSeat},
+        virtual_keyboard::{
+            VirtualKeyboardManagerGlobalData, VirtualKeyboardManagerState,
+            VirtualKeyboardUserData,
+        },
     },
 };
 
@@ -46,6 +66,8 @@ pub struct KeyboardGlobals {
     pub input_method: InputMethodManagerState,
     pub virtual_keyboard: VirtualKeyboardManagerState,
     pub shortcuts_inhibit: KeyboardShortcutsInhibitState,
+    /// The surface whose shortcut inhibitor is active.
+    inhibiting: Option<WlSurface>,
 }
 
 impl KeyboardGlobals {
@@ -59,11 +81,40 @@ impl KeyboardGlobals {
                 !is_restricted(client)
             }),
             shortcuts_inhibit: KeyboardShortcutsInhibitState::new::<Limen>(dh),
+            inhibiting: None,
         }
     }
 }
 
 impl Limen {
+    /// Keyboard focus moved (and the lock may have changed): inhibitors
+    /// follow focus; while locked the input method gets no text input.
+    pub(crate) fn keyboard_focus_changed_ext(
+        &mut self,
+        seat: &Seat<Self>,
+        focused: Option<&WlSurface>,
+    ) {
+        let locked = self.scene.lock.is_locked();
+        if locked {
+            let text_input = seat.text_input();
+            text_input.leave();
+            text_input.set_focus(None);
+        }
+        let wanted = focused.filter(|_| !locked).cloned();
+        let previous = self.clients.keyboard.inhibiting.take();
+        if previous != wanted
+            && let Some(old) = previous.as_ref().and_then(|s| seat.keyboard_shortcuts_inhibitor_for_surface(s))
+        {
+            old.inactivate();
+        }
+        if let Some(surface) = &wanted
+            && let Some(inhibitor) = seat.keyboard_shortcuts_inhibitor_for_surface(surface)
+        {
+            inhibitor.activate();
+            self.clients.keyboard.inhibiting = Some(surface.clone());
+        }
+    }
+
     /// Whether the surface with keyboard focus inhibits the window
     /// manager's key bindings.
     pub(crate) fn shortcuts_inhibited(&self) -> bool {
@@ -111,11 +162,66 @@ impl KeyboardShortcutsInhibitHandler for Limen {
     }
 
     fn new_inhibitor(&mut self, inhibitor: KeyboardShortcutsInhibitor) {
-        inhibitor.activate();
+        // Active while its surface has keyboard focus (and not locked).
+        if !self.scene.lock.is_locked()
+            && self.input.keyboard_focus.as_ref() == Some(inhibitor.wl_surface())
+        {
+            inhibitor.activate();
+            self.clients.keyboard.inhibiting = Some(inhibitor.wl_surface().clone());
+        }
     }
 }
 
 delegate_text_input_manager!(Limen);
 delegate_input_method_manager!(Limen);
-delegate_virtual_keyboard_manager!(Limen);
+// The virtual keyboard: smithay's, except that its keys are dropped while
+// the session is locked (smithay sends them straight to the focused
+// surface, which is then the lock's).
+smithay::reexports::wayland_server::delegate_global_dispatch!(Limen: [
+    ZwpVirtualKeyboardManagerV1: VirtualKeyboardManagerGlobalData
+] => VirtualKeyboardManagerState);
+smithay::reexports::wayland_server::delegate_dispatch!(Limen: [
+    ZwpVirtualKeyboardManagerV1: ()
+] => VirtualKeyboardManagerState);
+
+impl Dispatch<ZwpVirtualKeyboardV1, VirtualKeyboardUserData<Limen>> for Limen {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        resource: &ZwpVirtualKeyboardV1,
+        request: zwp_virtual_keyboard_v1::Request,
+        data: &VirtualKeyboardUserData<Limen>,
+        dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        if state.scene.lock.is_locked()
+            && matches!(
+                request,
+                zwp_virtual_keyboard_v1::Request::Key { .. }
+                    | zwp_virtual_keyboard_v1::Request::Modifiers { .. }
+            )
+        {
+            tracing::debug!("virtual keyboard input while locked: dropped");
+            return;
+        }
+        <VirtualKeyboardManagerState as Dispatch<
+            ZwpVirtualKeyboardV1,
+            VirtualKeyboardUserData<Limen>,
+            Limen,
+        >>::request(state, client, resource, request, data, dh, data_init);
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        client: smithay::reexports::wayland_server::backend::ClientId,
+        resource: &ZwpVirtualKeyboardV1,
+        data: &VirtualKeyboardUserData<Limen>,
+    ) {
+        <VirtualKeyboardManagerState as Dispatch<
+            ZwpVirtualKeyboardV1,
+            VirtualKeyboardUserData<Limen>,
+            Limen,
+        >>::destroyed(state, client, resource, data);
+    }
+}
 delegate_keyboard_shortcuts_inhibit!(Limen);

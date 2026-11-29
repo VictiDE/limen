@@ -58,6 +58,9 @@ rustix = { version = "1", features = ["process"] }
 wayland-protocols-misc = { version = "0.3", features = ["client"] }
 # The in-test window manager speaks the protocol from the client side.
 limen-protocols = { path = "../limen-protocols", features = ["client"] }
+# The in-test lock client: ext-session-lock and ext-idle-notify are staging,
+# idle-inhibit is unstable.
+wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
 
 # The DRM backend (src/backend/drm). Its own table so that the lines above
 # stay the same as on other branches; Cargo merges the smithay features.

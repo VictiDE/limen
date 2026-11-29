@@ -124,6 +124,7 @@ impl Limen {
     /// Feeds one input event into the seat, as a backend would. While input
     /// is held behind a triggered binding, the event is queued.
     pub fn inject(&mut self, event: InputEvent) {
+        self.idle_activity();
         if self.input.hold.is_some() {
             self.input.queue.push_back(event);
             return;
@@ -208,6 +209,20 @@ impl Limen {
     /// has not shown a buffer yet. [`Limen::refresh_keyboard_focus`] is
     /// called again when it maps.
     pub(crate) fn update_keyboard_focus(&mut self) -> Vec<NodeId> {
+        if self.scene.lock.is_locked() {
+            // While locked only a lock surface has the keyboard; what the
+            // window manager asks for is kept for the unlock.
+            let output = self.backend.output().clone();
+            let surface = self.scene.lock.keyboard_target(&output);
+            if surface != self.input.keyboard_focus {
+                self.input.keyboard_focus = surface.clone();
+                if let Some(keyboard) = self.seat.get_keyboard() {
+                    let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+                    keyboard.set_focus(self, surface, serial);
+                }
+            }
+            return Vec::new();
+        }
         let exclusive_layer = self.scene.layers().rev().find(|l| {
             use smithay::wayland::shell::wlr_layer::{KeyboardInteractivity, Layer};
             l.mapped
