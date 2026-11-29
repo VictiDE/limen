@@ -38,11 +38,11 @@ limen/
   · cursor.rs          the pointer's picture: client surfaces, shapes, xcursor themes
   · xwayland.rs        starts xwayland-satellite for X11 programs
     backend/
-  · mod.rs             the backend enum: output, frame scheduling, frame targets
+  · mod.rs             the backend enum: outputs, frame scheduling and frame targets per output
   ·   drm/             real session: libseat, KMS (atomic), scan-out images, page flips, libinput (docs/drm.md)
   ·   nested/          a window inside another Wayland compositor: host connection, WSI or shm presentation,
                        frame callbacks as the clock, size and scale, host input and the grab (docs/nested.md)
-  · headless.rs        paints into an offscreen texture (tests)
+  · headless.rs        outputs that paint into offscreen textures (tests; --outputs)
     render/
   · device.rs          wgpu instance, adapter, device (opened through wgpu-hal); device-loss recovery (later)
   · import.rs          client buffers into textures (shm, dmabuf); releasing them after the GPU
@@ -62,6 +62,7 @@ limen/
   · tree.rs            stacking order, what one frame draws where, hit testing
   · transaction.rs     window-manager changes that apply together with one frame
   · placement.rs       fallback column placement (--fallback-placement)
+  · outputs.rs         the outputs of the layout: primary, areas, which output shows what, the pointer's bounds
   · lock.rs            the session lock in the scene: only lock surfaces while locked
   · capture.rs         a window's surfaces drawn alone, for window capture
     motion/
@@ -73,6 +74,7 @@ limen/
   · dmabuf.rs          zwp_linux_dmabuf_v1, wp_linux_drm_syncobj_manager_v1, commit blockers
   · xdg.rs             xdg-shell, xdg-decoration (mode chosen by the WM)
   · output.rs          wl_output, xdg-output, wp_presentation
+  · output_management.rs  wlr-output-management (wlr-randr, kanshi, wdisplays)
   · layer.rs           wlr-layer-shell
   · activation.rs      xdg-activation-v1, reported to the WM
   · clients.rs         the client protocols below, held in one field; their per-frame work
@@ -96,7 +98,12 @@ limen/
   · pointer.rs         pointer focus, pointer bindings, pointer operations
       gesture.rs  tablet.rs  ime.rs
     output/
-      mode.rs  scale.rs  color.rs
+  · mod.rs             an output's area (mode / scale, rotated by its transform), transforms
+  · layout.rs          where outputs go: configured positions, the rest left to right (pure)
+  · spec.rs            headless output specs (--outputs, --output, the debug socket)
+  · management.rs      what each output is set to (wlr-output-management, command line, limen.toml)
+                       and applying it: outputs joining and leaving the layout
+      color.rs
   tests/
   · scenarios/         scripted runs against the headless backend (one test target)
   · clients/           the client protocols, driven by clients inside the test
@@ -115,15 +122,15 @@ limen/
 ## How one frame is made
 
 1. Clients commit buffers; the WM sends the requests of an update. Commits apply to the scene when smithay applies them (unless held, below); the WM's requests collect in a `Transaction` and apply all at once at `update_finish`, between two frames.
-2. Frames are on demand: a change asks the backend for a frame, and the backend says when the output is due one (headless: a timer at the next refresh slot; DRM: after the previous page flip; nested: at once, or at the host's frame callback for the frame it still shows).
-3. `motion` advances every animated property to the frame time. While anything moves, the next frame is asked for; once everything has settled, frames stop.
-4. `damage` works out what changed. If nothing did, no frame is painted.
+2. Frames are on demand and per output: a change asks the backend for a frame on every output, and the backend says when each output is due one (headless: its timer at its next refresh slot; DRM: after its CRTC's previous page flip; nested: at once, or at its window's frame callback for the frame it still shows).
+3. `motion` advances every animated property to now, and the output's frame samples it at that output's presentation time (see Outputs). While anything moves, the next frame is asked for; once everything has settled, frames stop.
+4. `damage` works out what changed on that output (the surfaces that meet its area). If nothing did, no frame is painted there.
 5. Passes run: compose, with the backdrop capture and the material pass between the surfaces that have glass (see Materials), then present.
 6. The frame is handed to the backend. Frame callbacks and presentation feedback go out when it is shown.
 
 The WM is never waited for inside this loop.
 
-Damage is all or nothing. The output scale is a real (fractional) value: global logical coordinates are multiplied by it and each quad edge is rounded to a whole output pixel, so a client drawing at the preferred fractional scale (with a viewport) maps one buffer pixel to one output pixel. Client pixels (shm or dmabuf, see Client buffers) are taken as sRGB-encoded with premultiplied alpha, decoded to linear light in the compose shader and blended in `Rgba16Float`. Each surface is one quad: its rectangle on screen (node position, box fitting, scale), its opacity (the node's, multiplied into each surface rather than into the node as a group, times the surface's `wp_alpha_modifier_v1`), its texture coordinates (an affine map: the viewport's source rectangle through the buffer transform, flipped for `Y_INVERT`) and an optional rounded clip with per-corner radii, evaluated per pixel. A node's translation is rounded to whole pixels, so settled nodes are sharp.
+Damage is all or nothing per output. The output scale is a real (fractional) value: global logical coordinates, from the output's origin, are multiplied by it and each quad edge is rounded to a whole output pixel, so a client drawing at the preferred fractional scale (with a viewport) maps one buffer pixel to one output pixel. Client pixels (shm or dmabuf, see Client buffers) are taken as sRGB-encoded with premultiplied alpha, decoded to linear light in the compose shader and blended in `Rgba16Float`. Each surface is one quad: its rectangle on screen (node position, box fitting, scale), its opacity (the node's, multiplied into each surface rather than into the node as a group, times the surface's `wp_alpha_modifier_v1`), its texture coordinates (an affine map: the viewport's source rectangle through the buffer transform, flipped for `Y_INVERT`) and an optional rounded clip with per-corner radii, evaluated per pixel. A node's translation is rounded to whole pixels, so settled nodes are sharp.
 
 ## Window management
 
@@ -144,7 +151,29 @@ Damage is all or nothing. The output scale is a real (fractional) value: global 
 - **Views.** `window.get_view` makes a `limen_view_v1`, a node of its own in the stacking order (`scene::node::ViewNode`) that draws the window's surface tree again, from the same buffers, scaled into the node's box (`Owner::View`): not its decorations or popups, never hit by input, drawn while the window has a buffer whether its own node is shown or not (the window then gets frame callbacks), not while locked (only lock surfaces are drawn then), in output captures like any node, not in window captures.
 - **What windows say beyond xdg-shell.** `modal`, `icon` (with each image copied into a memfd for `icon_image`) and `limen_window_manager_v1.bell` report what `protocol::shell_ext` keeps. `set_tag` stores a string on the window (`ToplevelNode::tag`), sent with `tag` to a window manager that binds later.
 
-The session lock (see below) is told as `session_locked` / `session_unlocked`, in the next update (and in a new window manager's first update while locked); while locked no binding triggers, focus requests only change what focus returns to, the pointer position and the window under the pointer are not reported and no pointer operation starts. Not acted on yet: outputs and seats are never removed (there is one of each).
+The session lock (see below) is told as `session_locked` / `session_unlocked`, in the next update (and in a new window manager's first update while locked); while locked no binding triggers, focus requests only change what focus returns to, the pointer position and the window under the pointer are not reported and no pointer operation starts. Every output of the layout has its own `limen_output_v1` (see Outputs); seats are never removed (there is one).
+
+## Outputs
+
+limen shows one global logical space on any number of outputs. The scene keeps the outputs of the layout (`scene/outputs.rs`), in the backend's order; the first is the *primary* output: where things go that belong to no output yet (a window before the window manager places it, the fallback placement, a layer surface that names no output). An output's area is its mode divided by its scale (rounded), rotated by its transform, at its position (`output::logical_area`, the same computation smithay's layer code uses).
+
+**Settings and layout** (`output/management.rs`). Every output the backend has gets mode, scale, transform, position, enabled and VRR from, first to last: `wlr-output-management` (a tool changed it while limen runs; it stands until `limen.toml`'s `[[output]]` entries change), the command line (a headless spec's scale, transform and position; `--scale`; `--drm-mode` for every DRM output), `limen.toml` (the first `[[output]]` whose name, make, model and serial match), defaults (preferred mode, scale 1, upright, placed automatically, enabled, no VRR). `Limen::outputs_changed` applies them and lays the outputs out (`output/layout.rs`): a configured position is kept unless it overlaps an output placed before it; the others go left to right after everything placed, top-aligned. A backend calls it on hotplug and new modes, the settings code on every change of `limen.toml`, the output-management protocol when a configuration is applied. An output that joins the layout gets its `wl_output` global; one that leaves loses it, its layer surfaces get `closed` (the shell makes new ones for the outputs there are), its surfaces get `leave`, its captures stop, the pointer is moved into the layout, the window manager hears `removed` and moves the windows that were on it (without one, the fallback placement lays them out again). VRR is the DRM property `VRR_ENABLED` where the connector is `vrr_capable`; on the headless and nested backends it is a no-op.
+
+**Frames** (`Limen::output_due`, `render/frame.rs`). Each output renders on its own clock, with its own working image, damage tracker and glass backdrop images (`OutputRenderState`). A frame draws the surfaces that meet the output's area, from the output's origin at its scale, composed upright (the logical orientation) and turned into the mode's orientation by the present pass with the output's transform (all eight; the same rule as `wl_surface.set_buffer_transform`, so for 90 the upright frame's top-left corner is the mode's top-right). Where another output is within 128 logical pixels of an edge, the working image extends that far beyond the edge (`SEAM_MARGIN`) and composes what is there, so glass near a seam blurs and refracts what is on the other side exactly as one output spanning both would (a test compares two outputs with one twice as wide); without glass on the output, surfaces only in that margin are left out, so a change on the neighbour does not repaint this output. Past an edge with no neighbour the backdrop is mirrored, as before. A surface across a seam is drawn on both outputs, each part at its output's scale.
+
+**Motion and clocks.** Motion is advanced to the shared "now" by every output's frame and sampled at that output's presentation time (`Backend::presentation_time`: the CRTC's predicted vblank on DRM, the frame's own time on the headless and nested backends). Springs and timed curves are closed-form, so sampling ahead equals advancing. Each output thus shows motion at its own refresh rate and its frames lie on one curve with every other output's; no output's frames are timed by another's clock (a test drives a 60 Hz and a 144 Hz output).
+
+**What surfaces are told** (`protocol/surface.rs`). A drawn surface gets `wl_surface.enter` for every output that shows part of it and `leave` for the others. Its preferred scale (fractional and integer) is the highest scale among those outputs, so it is sharp everywhere and an output of lower scale shrinks it; its preferred transform is the transform of the output showing most of it. A surface not drawn (before its first buffer, hidden) is told the scale and transform of the output it would be on (its node's target, its layer's output, else the primary output), gets `enter` for that output once before its first buffer, and keeps its outputs while hidden. Frame callbacks and presentation feedback come from the output that shows most of a surface; layer and lock surfaces from their own output; the cursor surface and drag icon from the output under the pointer.
+
+**Input and cursor.** The pointer is always in the layout: absolute positions and relative motion that would leave every output land on the nearest point of the nearest output, so the pointer crosses seams where outputs touch and slides along an edge where one is taller than the other instead of sticking in a corner no output covers. The cursor is drawn on every output its image meets, at that output's scale. Keyboard and pointer bindings do not depend on outputs.
+
+**Per-output state elsewhere.** Layer surfaces are on the output their client asked for (else the primary one) and each output arranges its own layer surfaces and has its own usable area. Popups are constrained to the output that shows most of their window (the usable area) or of the decoration, shell or layer surface they belong to (the whole output). The window manager gets one `limen_output_v1` per output with its `wl_output` global, connector name, identity (make, model, serial), geometry, scale and usable area, and `removed` when it leaves; layer objects say their output; `fullscreen_requested` carries the output the client asked for. `xdg-output` gives each output's logical place and size. Each output is a capture source of its own (see [capture.md](capture.md)). The lock is per output (see The session lock).
+
+**wlr-output-management** (`protocol/output_management.rs`). Every output the backend has is a head, enabled or not, with its modes (a headless output also takes any size as a custom mode), position, transform, scale, adaptive sync, make, model and serial. Changes from anywhere reach every bound tool after the next dispatch, then `done` with a new serial. A configuration must name every head; one with an old serial is `cancelled`; a mode of another head, a custom mode the backend cannot set, a scale outside 0.25–8 or every head off `failed`s. `wlr-randr` reads and changes outputs (tested where installed).
+
+**Backends.** Headless: one output per spec (`--outputs 1280x720,1920x1080@1.5+1280+0`, `--output SPEC` repeated; spec keys `hz`, `transform`, `name`, `make`, `model`, `serial`); tests and the debug socket add, remove and change outputs while limen runs (`headless_add_output`, `headless_remove_output`, `headless_reconfigure`; `output-add`, `output-remove`, `output-set`). Nested: `--nested-outputs N` host windows, one output each ([nested.md](nested.md)). DRM: every connected connector with a CRTC ([drm.md](drm.md)).
+
+**The debug socket**: `state` has `outputs` (name, area, scale, transform, mode, usable area, identity, frames, which is primary) and `layout` (the bounds); `output` is the primary one, as before. `screenshot PATH OUTPUT` writes one output's frame, `screenshot-layout PATH [SCALE]` the whole layout upright in one picture.
 
 ## Materials
 
@@ -308,7 +337,7 @@ A frame submitted before the lock may still be shown before `locked`; none after
 
 **Input.** On lock: pointer and keyboard grabs end, a pointer operation ends, keyboard focus goes to the output's lock surface once it shows a buffer (nowhere before; keys typed since the lock began are kept for it until then, at most 64 events, and given to it in order when it has its buffer; a key held from before the lock is never among them), pointer focus to whatever lock surface is under the pointer. Key and pointer bindings do not match while locked; the window manager hears neither the pointer position nor the window under the pointer (pointer tracking pauses) and cannot start a pointer operation. The DRM backend's VT switch keys (Ctrl+Alt+Fn) still work; Ctrl+Alt+Backspace does not stop limen while locked (from a console login it would hand the VT to the user's shell). Focus set by the window manager while locked is kept and comes back on unlock.
 
-**Outputs.** Lock surfaces are configured to their output's logical size, and again whenever it changes (a new mode, another monitor on the connector). A lock surface for an output whose global is gone is not shown. limen drives one output today; the rules are per output so more outputs need no new ones.
+**Outputs.** Each output shows its own lock surface. Lock surfaces are configured to their output's logical size, and again whenever it changes (a new mode or scale, another monitor on the connector). A lock surface for an output that left the layout is not shown. `locked` waits for the first locked frame of every output of the layout (an output that joins before `locked` is waited for too). An output plugged in while locked is black until the lock client gives it a lock surface with a buffer. The keyboard goes to a lock surface with a buffer: the one it is on while it can keep it, else the one of the output under the pointer, else the first.
 
 **Idle.** `ext-idle-notify-v1` (smithay's): every input event from a backend is activity. `zwp_idle_inhibit_manager_v1`: an inhibitor counts only while its surface is drawn, so one on a window hidden behind the lock does not keep the session awake; this is looked at after each frame and when inhibitors come and go.
 
@@ -342,7 +371,8 @@ Everything a program talks to besides the window manager. smithay implements mos
 | `wl_compositor`, `wl_subcompositor` | 6, 1 | preferred buffer scale (rounded up) and transform; `wl_surface.enter`; desynchronized subsurfaces take their position with the parent's commit |
 | `wl_shm` | 2 | `ARGB8888`, `XRGB8888` |
 | `zwp_linux_dmabuf_v1`, `wp_linux_drm_syncobj_manager_v1` | 5, 1 | on a GPU with a DRM node (see Client buffers) |
-| `wl_output`, `zxdg_output_manager_v1`, `wp_presentation` | 4, 3, 2 | one output |
+| `wl_output`, `zxdg_output_manager_v1`, `wp_presentation` | 4, 3, 2 | one global per output of the layout, coming and going with it |
+| `zwlr_output_manager_v1` | 4 | every output the backend has, enabled or not; configurations applied live (see Outputs); not for sandboxed clients |
 | `wl_seat` (keyboard, pointer, touch) | 9 | keymap and repeat from the settings |
 | `xdg_wm_base` | 6 | popups: constraints against the usable area, grabs, nested popups, reposition |
 | `zxdg_decoration_manager_v1` | 1 | the window manager decides |
@@ -369,7 +399,7 @@ Everything a program talks to besides the window manager. smithay implements mos
 | `wp_security_context_manager_v1` | 1 | privileged (no nesting) |
 | `limen_window_manager_v1`, `limen_material_manager_v1`, `ext_background_effect_manager_v1` | 1, 1, 1 | see Window management and Materials |
 
-- **Scale.** Clients get the output scale through `wp_fractional_scale_v1` (in 120ths) and, as an integer rounded up, through `preferred_buffer_scale` and `wl_output.scale`; they get it when the surface is made, before their first buffer, and again when it changes (`--scale`, or `[[output]] scale` live).
+- **Scale.** Clients get the scale through `wp_fractional_scale_v1` (in 120ths) and, as an integer rounded up, through `preferred_buffer_scale` and `wl_output.scale`; they get it when the surface is made, before their first buffer, and again when it changes (`--scale`, `[[output]] scale` live, the surface moving to an output of another scale). A surface on several outputs is asked for the highest of their scales (see Outputs).
 - **Hit testing.** Input regions decide which surface gets the pointer and touch; the topmost surface whose region contains the point wins, so subsurfaces without input and transparent shadows let input through.
 - **Cursor** (`src/cursor.rs`). The cursor is the frame's last quad, over everything: the client's cursor surface (hotspot at the pointer), or a named shape from the xcursor theme (`XCURSOR_THEME`/`XCURSOR_SIZE`, else `[cursor]`), the image nearest to size × output scale, drawn at size × scale pixels; a built-in arrow if the theme has nothing. Over no surface the shape is the default arrow. The DRM backend always draws it, the headless one with `--draw-cursor` (so pictures of other tests stay as they were). Animated cursors show their first frame.
 - **Popups** (`protocol/popup.rs`). smithay's positioner logic places a popup against a constraint rectangle relative to its parent: the usable area for popups of windows, the whole output for popups of layer surfaces and of the window manager's surfaces. `xdg_popup.grab` takes smithay's popup grab (keyboard to the topmost popup, pointer kept within the client, a press elsewhere dismisses the chain); a grab whose serial is not one of the latest presses is refused with `popup_done`. When a client closes its grabbing popup itself, the motion the ended grab swallows is sent again, so the next click reaches the window.
@@ -399,6 +429,7 @@ Everything a program talks to besides the window manager. smithay implements mos
 - The `scanout` scenarios prove the DRM backend's GPU side without a display: the headless scene drawn again into exported scan-out images (8 and 10 bits, red/blue swapped too) and into GBM images, read back by importing the dmabuf into a second Vulkan device, equals the headless frame; frames round a swapchain with ownership transfers; a sync file from a wgpu submission signals, and covers its own frame while other threads submit to the device; the dmabuf imports into the DRM driver, and becomes a framebuffer where the card node may be opened. `--backend drm` itself is never started by a test (from a console login it would take the screen).
 - The `lock` test target drives `ext-session-lock-v1` from a lock client inside the test (`tests/lock/client.rs`) over a session of stub-client surfaces: a red window with a yellow popup, a green glass bar on the top layer, a magenta panel on the overlay layer, all colours with red or green in them, while the lock's are black and blue. Every frame rendered during a test is read back (`Limen::record_lock_frames`) and every frame made while locked is checked for session pixels. Scenarios: black before the lock surface has a buffer, `locked` only after a locked frame, the lock surface (translucent, with glass) over black, hit testing and unlock; input to the lock only (keys, a window manager's binding, the pointer, the pointer position and the window under the pointer the window manager hears) and `session_locked`/`session_unlocked`; the lock client dying (black, keys go nowhere, a new client takes over and unlocks); a second lock refused, its unlock and an unlock before `locked` refused; the output unplugged and a bigger one plugged in while locked (headless `headless_unplug`/`headless_plug`); a lock with no output confirmed at once; idle notification and inhibitors. `victi-shell/lock/tests/e2e.rs` runs the real lock program under the `limen` binary.
 - The `capture` target: outputs and windows captured into shm (and into dmabufs on a GPU) against the screenshot, damage, cursor modes, clients going away, many sessions, constraints, the locked policy, and grim (see [capture.md](capture.md)).
+- Several outputs (`tests/scenarios/outputs.rs`, with reference pictures per output in `tests/references/outputs-*.png`): the layout and what the window manager and the debug state say of it; a window across the seam between outputs of scale 1 and 1.5; glass across a seam equal to one output twice as wide; a rotated output's pixel orientation under all eight transforms; outputs plugged in and out with clients alive (a layer surface on a removed output closed, windows and clients kept, the pointer moved into the layout); the pointer and the cursor crossing outputs of different sizes and scales; frames only on the output that changed; motion paced by each output's own refresh; `[[output]]` settings applied live. `tests/clients/outputs.rs`: `enter`/`leave` and the preferred scale as a window moves, `xdg-output`, globals coming and going, fullscreen on a chosen output, popups kept on their output; `tests/clients/output_management.rs`: the protocol from a client and `wlr-randr` (`LIMEN_WLR_RANDR`, else the PATH); `tests/clients/layer.rs`: layer surfaces arranged per output. The `lock` and `capture` targets have two-output tests too.
 - Hardware-only checks (direct scanout, VRR, sleep, hot-plug) are run by hand on a test machine.
 
 ## First milestone
