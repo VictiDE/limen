@@ -38,6 +38,7 @@ pub mod idle;
 pub mod keyboard_ext;
 pub mod launcher;
 mod layer;
+pub mod limits;
 pub mod lock;
 pub mod materials;
 mod output;

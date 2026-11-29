@@ -80,6 +80,8 @@ impl Satellite {
             unsafe {
                 command.pre_exec(|| {
                     libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                    // The descriptor limit limen raised for itself.
+                    crate::protocol::limits::restore_fd_limit_in_child();
                     Ok(())
                 });
             }

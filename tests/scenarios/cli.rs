@@ -266,3 +266,60 @@ fn debug_socket_reports_the_scene_and_takes_input() {
         "the debug socket was not removed"
     );
 }
+
+/// Running out of descriptors does not end limen. Its
+/// descriptor limit is lowered (from outside, with `prlimit`, so that it
+/// cannot raise it again) to a few more than it has open; connections
+/// beyond that fail to be accepted (`EMFILE`). limen goes on, and once
+/// they are gone it serves a new client.
+#[test]
+fn running_out_of_descriptors_does_not_stop_limen() {
+    let runtime_dir = RuntimeDir::new("cli-emfile");
+    let mut command = limen_command(&runtime_dir);
+    command.args([
+        "--backend",
+        "headless",
+        "--socket",
+        "limen-emfile",
+        "--size",
+        "320x240",
+        "--fallback-placement",
+    ]);
+    let mut limen = ChildProcess::spawn(command);
+    wait_for(&limen, "WAYLAND_DISPLAY=limen-emfile");
+    let pid = limen.pid().as_raw_nonzero().get();
+    let open = std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .unwrap()
+        .count() as u64;
+    let limit = libc::rlimit {
+        rlim_cur: open + 6,
+        rlim_max: open + 6,
+    };
+    // SAFETY: prlimit on our own child with a valid struct.
+    let set = unsafe { libc::prlimit(pid, libc::RLIMIT_NOFILE, &limit, std::ptr::null_mut()) };
+    assert_eq!(set, 0, "prlimit: {}", std::io::Error::last_os_error());
+    let socket = runtime_dir.path().join("limen-emfile");
+    let held: Vec<std::os::unix::net::UnixStream> = (0..20)
+        .map(|_| std::os::unix::net::UnixStream::connect(&socket).expect("connecting"))
+        .collect();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        limen.try_wait().is_none(),
+        "limen exited when it ran out of descriptors: {:?}",
+        limen.lines()
+    );
+    drop(held);
+    std::thread::sleep(Duration::from_millis(500));
+    let mut client = Command::new(env!("CARGO_BIN_EXE_stub-client"));
+    client
+        .args(["--window", "after=00ff00"])
+        .env("XDG_RUNTIME_DIR", runtime_dir.path())
+        .env("WAYLAND_DISPLAY", "limen-emfile")
+        .stderr(std::process::Stdio::null());
+    let client = ChildProcess::spawn(client);
+    wait_for(&client, "frame after");
+    assert!(limen.try_wait().is_none(), "limen exited");
+    limen.terminate();
+    let status = limen.wait(TIMEOUT);
+    assert!(status.success(), "limen exited with {status}");
+}
