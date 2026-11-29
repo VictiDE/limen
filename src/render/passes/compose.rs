@@ -17,12 +17,34 @@ pub struct Quad<'a> {
     pub bind_group: &'a wgpu::BindGroup,
     /// x, y, width, height in output pixels.
     pub dst: [f32; 4],
-    /// u, v, width, height in texture coordinates.
-    pub src: [f32; 4],
+    /// Which texture coordinates the quad's corners show.
+    pub src: UvMap,
     pub opacity: f32,
     /// The texture has no alpha channel.
     pub opaque: bool,
     pub clip: Option<QuadClip>,
+}
+
+/// The texture coordinates across a quad, an affine map: the top-left
+/// corner shows `origin`, moving across the quad's width adds `x`, down its
+/// height adds `y`. A plain crop has `x = (w, 0)`, `y = (0, h)`; buffer
+/// transforms (rotations, flips) and `Y_INVERT` swap and negate them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UvMap {
+    pub origin: [f32; 2],
+    pub x: [f32; 2],
+    pub y: [f32; 2],
+}
+
+impl UvMap {
+    /// The axis-aligned rectangle u, v, width, height.
+    pub fn rect(r: [f32; 4]) -> Self {
+        Self {
+            origin: [r[0], r[1]],
+            x: [r[2], 0.0],
+            y: [0.0, r[3]],
+        }
+    }
 }
 
 /// A rounded rectangle that clips a quad, in output pixels.
@@ -38,10 +60,13 @@ pub struct QuadClip {
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct QuadInstance {
     dst: [f32; 4],
+    /// origin u, v; then u, v along the width.
     src: [f32; 4],
     params: [f32; 4],
     clip_rect: [f32; 4],
     clip_radii: [f32; 4],
+    /// u, v along the height; unused. Last, as location 5.
+    src_y: [f32; 4],
 }
 
 #[repr(C)]
@@ -120,6 +145,7 @@ impl ComposePass {
                         2 => Float32x4,
                         3 => Float32x4,
                         4 => Float32x4,
+                        5 => Float32x4,
                     ],
                 })],
             },
@@ -203,7 +229,8 @@ impl ComposePass {
             .iter()
             .map(|q| QuadInstance {
                 dst: q.dst,
-                src: q.src,
+                src: [q.src.origin[0], q.src.origin[1], q.src.x[0], q.src.x[1]],
+                src_y: [q.src.y[0], q.src.y[1], 0.0, 0.0],
                 params: [
                     q.opacity,
                     if q.opaque { 1.0 } else { 0.0 },

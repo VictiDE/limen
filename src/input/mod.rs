@@ -42,6 +42,18 @@ pub enum InputEvent {
         v120: (Option<i32>, Option<i32>),
         stop: bool,
     },
+    /// The pointer moved by a delta in logical pixels (mice, touchpads),
+    /// accelerated and raw; constraints apply (`protocol::pointer_ext`).
+    PointerRelative {
+        dx: f64,
+        dy: f64,
+        dx_unaccel: f64,
+        dy_unaccel: f64,
+    },
+    /// A touchpad gesture.
+    Gesture(crate::protocol::pointer_ext::Gesture),
+    /// A touch screen event.
+    Touch(crate::protocol::pointer_ext::Touch),
 }
 
 /// What the window manager gave keyboard focus to.
@@ -134,6 +146,14 @@ impl Limen {
                 v120,
                 stop,
             } => self.handle_pointer_axis(source, [horizontal, vertical], v120, stop),
+            InputEvent::PointerRelative {
+                dx,
+                dy,
+                dx_unaccel,
+                dy_unaccel,
+            } => self.handle_pointer_relative([dx, dy], [dx_unaccel, dy_unaccel]),
+            InputEvent::Gesture(gesture) => self.handle_gesture(gesture),
+            InputEvent::Touch(touch) => self.handle_touch(touch),
         }
     }
 

@@ -270,7 +270,9 @@ impl CaptureState {
         source::create_globals(dh);
         Self {
             gpu: CaptureGpu::new(renderer),
-            toplevel_list: ForeignToplevelListState::new::<Limen>(dh),
+            toplevel_list: ForeignToplevelListState::new_with_filter::<Limen>(dh, |client| {
+                !crate::protocol::security::is_restricted(client)
+            }),
             toplevels: HashMap::new(),
             sessions: HashMap::new(),
             frames: HashMap::new(),

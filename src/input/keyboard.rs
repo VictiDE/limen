@@ -70,9 +70,13 @@ impl Limen {
             KeyState::Released
         };
         let serial = SERIAL_COUNTER.next_serial();
+        if pressed {
+            self.clients.note_press(serial);
+        }
         let time = self.input.time_ms();
-        // No binding triggers while the session is locked.
-        let bindings = if self.scene.lock.is_locked() {
+        // No binding triggers while the session is locked; a client that
+        // inhibits shortcuts gets every key.
+        let bindings = if self.scene.lock.is_locked() || self.shortcuts_inhibited() {
             Vec::new()
         } else {
             self.wm_enabled_key_bindings()

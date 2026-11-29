@@ -1,0 +1,37 @@
+//! The client-facing protocols, driven by Wayland clients inside the test
+//! (`client.rs`) against a headless compositor: surface extras (viewports,
+//! fractional scale, buffer transforms, input regions, single-pixel buffers,
+//! alpha, content type, tearing, subsurfaces), the cursor, popups, the seat
+//! (selections, drag and drop, pointer constraints, input methods), shell
+//! extras, security contexts and Xwayland.
+//!
+//! Pictures land in `target/scenarios/`.
+
+// The harness is shared with the scenario tests; not every helper is used
+// here.
+#![allow(dead_code)]
+
+#[path = "../scenarios/harness.rs"]
+mod harness;
+#[path = "../support/mod.rs"]
+mod support;
+
+mod client;
+mod config;
+mod lock;
+mod cursor;
+mod popup;
+mod seat;
+mod shell;
+mod surface;
+mod xwayland;
+
+/// B, G, R, A of an opaque `rrggbb`.
+pub fn bgra(rgb: u32) -> [u8; 4] {
+    [rgb as u8, (rgb >> 8) as u8, (rgb >> 16) as u8, 255]
+}
+
+/// R, G, B of `rrggbb`, as the frame has it.
+pub fn rgb(rgb: u32) -> [u8; 3] {
+    [(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8]
+}

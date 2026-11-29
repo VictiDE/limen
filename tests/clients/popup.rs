@@ -1,0 +1,364 @@
+//! Popups: placement against the constraint rectangle (flip, slide),
+//! grabs with keyboard focus, nested popups, dismissal by a press outside,
+//! reposition, popups of layer surfaces.
+
+use limen::backend::TestInput;
+use wayland_client::{
+    Connection, Dispatch, Proxy, QueueHandle, protocol::wl_surface::WlSurface,
+};
+use wayland_protocols::xdg::shell::client::{
+    xdg_popup::XdgPopup,
+    xdg_positioner::{Anchor, ConstraintAdjustment, Gravity, XdgPositioner},
+    xdg_surface::XdgSurface,
+    xdg_wm_base::XdgWmBase,
+};
+use wayland_protocols_wlr::layer_shell::v1::client::{
+    zwlr_layer_shell_v1::{Layer, ZwlrLayerShellV1},
+    zwlr_layer_surface_v1::{self, Anchor as LayerAnchor, ZwlrLayerSurfaceV1},
+};
+
+use crate::{
+    client::{ClientState, TestClient, pid},
+    harness::{Compositor, assert_pixel},
+    rgb,
+};
+
+const BTN_LEFT: u32 = 0x110;
+const KEY_A: u32 = 30;
+
+/// A popup of `parent` (or of nothing yet, for a layer surface to adopt),
+/// configured, acked and drawn in `rgb_colour`.
+pub struct Popup {
+    pub surface: WlSurface,
+    pub xdg: XdgSurface,
+    pub popup: XdgPopup,
+}
+
+impl TestClient {
+    /// Creates a popup; `before_commit` runs before the initial commit (a
+    /// grab, `get_popup` of a layer surface).
+    pub fn popup(
+        &mut self,
+        c: &mut Compositor,
+        parent: Option<&XdgSurface>,
+        positioner: &XdgPositioner,
+        colour: u32,
+        before_commit: impl FnOnce(&XdgPopup),
+    ) -> Popup {
+        let wm_base: XdgWmBase = self.bind(6);
+        let surface = self.surface();
+        let xdg = wm_base.get_xdg_surface(&surface, &self.qh, ());
+        let popup = xdg.get_popup(parent, positioner, &self.qh, ());
+        before_commit(&popup);
+        surface.commit();
+        let id = popup.id();
+        self.pump_until(c, "the popup's configure", |s, _| s.configure.contains_key(&id));
+        self.ack(&xdg);
+        let (w, h) = {
+            let c = &self.state.configure[&id];
+            (c[2], c[3])
+        };
+        let buffer = self.solid(w, h, colour);
+        surface.attach(Some(&buffer), 0, 0);
+        surface.commit();
+        self.roundtrip(c).unwrap();
+        c.settle();
+        Popup {
+            surface,
+            xdg,
+            popup,
+        }
+    }
+
+    /// x, y, width, height of a popup's last configure.
+    pub fn popup_configure(&self, popup: &XdgPopup) -> [i32; 4] {
+        let c = &self.state.configure[&popup.id()];
+        [c[0], c[1], c[2], c[3]]
+    }
+}
+
+/// Near the bottom of the usable area a popup that may flip opens upwards,
+/// so it does not cover the bar's exclusive zone; at the right edge one that
+/// may slide moves left to stay on the screen.
+#[test]
+fn popups_stay_in_the_usable_area() {
+    let mut c = Compositor::start_fallback("popup-constraints");
+    c.spawn_client(&[
+        "--layer",
+        "bar=00ff00",
+        "--layer-anchor",
+        "bottom,left,right",
+        "--layer-size",
+        "0x100",
+        "--layer-exclusive",
+        "100",
+    ]);
+    c.run_until("the bar's exclusive zone", |c| {
+        c.state.scene.usable_area().size.h == 620
+    });
+    let mut client = TestClient::connect(&mut c);
+    let window = client.window(&mut c, "menus", 0x303030);
+    let g = c.window_geometry("menus");
+    let usable = c.state.scene.usable_area();
+    assert!(g.loc.y + g.size.h <= usable.loc.y + usable.size.h, "{g:?} {usable:?}");
+
+    // Anchored 20 px above the window's bottom edge, 300 tall, may flip.
+    let positioner = client.positioner((200, 300), (10, g.size.h - 20, 1, 1));
+    positioner.set_anchor(Anchor::BottomLeft);
+    positioner.set_gravity(Gravity::BottomRight);
+    positioner.set_constraint_adjustment(ConstraintAdjustment::FlipY);
+    let flipped = client.popup(&mut c, Some(&window.xdg), &positioner, 0xff0000, |_| {});
+    let [x, y, w, h] = client.popup_configure(&flipped.popup);
+    assert_eq!((x, w, h), (10, 200, 300));
+    assert_eq!(y, g.size.h - 20 - 300, "the popup did not flip upwards");
+
+    // Anchored 10 px left of the right edge, may slide.
+    let positioner = client.positioner((200, 100), (g.size.w - 10, 10, 1, 1));
+    positioner.set_anchor(Anchor::TopRight);
+    positioner.set_gravity(Gravity::BottomRight);
+    positioner.set_constraint_adjustment(ConstraintAdjustment::SlideX);
+    let slid = client.popup(&mut c, Some(&window.xdg), &positioner, 0x0000ff, |_| {});
+    let [x, y, _, _] = client.popup_configure(&slid.popup);
+    let right = usable.loc.x + usable.size.w;
+    assert_eq!(g.loc.x + x + 200, right, "the popup did not slide to the edge");
+    assert_eq!(y, 10);
+
+    // Both are drawn where they were put.
+    let frame = c.frame();
+    c.save(&frame, "frame");
+    let (fx, fy) = (g.loc.x + 10 + 100, g.loc.y + g.size.h - 20 - 150);
+    assert_pixel(&frame, fx as u32, fy as u32, rgb(0xff0000), 1);
+    let (sx, sy) = (right - 100, g.loc.y + 60);
+    assert_pixel(&frame, sx as u32, sy as u32, rgb(0x0000ff), 1);
+}
+
+/// A grabbing popup gets the keyboard; a nested popup grabs on top of it;
+/// a press outside the client dismisses both, innermost first, and the
+/// keyboard goes back to the window.
+#[test]
+fn grabs_nested_popups_and_dismissal() {
+    let mut c = Compositor::start_fallback("popup-grab");
+    let mut client = TestClient::connect(&mut c);
+    let (seat, _pointer, _keyboard) = client.seat();
+    let window = client.window(&mut c, "grabby", 0x303030);
+    let g = c.window_geometry("grabby");
+    // The fallback placement focuses the newest window.
+    client.roundtrip(&mut c).unwrap();
+    assert!(client.state.has(&format!("keyboard-enter {}", pid(&window.surface))));
+
+    // A press on the window opens a menu with a grab.
+    c.state.pointer_to(f64::from(g.loc.x + 50), f64::from(g.loc.y + 50));
+    c.state.button(BTN_LEFT, true);
+    client.roundtrip(&mut c).unwrap();
+    let serial = client.state.input_serial;
+    let positioner = client.positioner((150, 200), (50, 50, 1, 1));
+    positioner.set_anchor(Anchor::BottomRight);
+    positioner.set_gravity(Gravity::BottomRight);
+    let menu = client.popup(&mut c, Some(&window.xdg), &positioner, 0xff0000, |p| {
+        p.grab(&seat, serial)
+    });
+    c.state.button(BTN_LEFT, false);
+    client.roundtrip(&mut c).unwrap();
+    assert!(
+        client.state.has(&format!("keyboard-enter {}", pid(&menu.surface))),
+        "{:?}",
+        client.state.log
+    );
+    c.state.tap(KEY_A);
+    client.roundtrip(&mut c).unwrap();
+
+    // A press in the menu opens a submenu with a grab.
+    let (mx, my) = (g.loc.x + 50 + 75, g.loc.y + 50 + 20);
+    c.state.pointer_to(f64::from(mx), f64::from(my));
+    c.state.button(BTN_LEFT, true);
+    client.roundtrip(&mut c).unwrap();
+    let serial = client.state.input_serial;
+    let positioner = client.positioner((120, 80), (150, 20, 1, 1));
+    positioner.set_anchor(Anchor::TopRight);
+    positioner.set_gravity(Gravity::BottomRight);
+    let submenu = client.popup(&mut c, Some(&menu.xdg), &positioner, 0x00ff00, |p| {
+        p.grab(&seat, serial)
+    });
+    c.state.button(BTN_LEFT, false);
+    client.roundtrip(&mut c).unwrap();
+    assert!(
+        client.state.has(&format!("keyboard-enter {}", pid(&submenu.surface))),
+        "{:?}",
+        client.state.log
+    );
+    // The submenu is drawn next to the menu, relative to it.
+    let frame = c.frame();
+    c.save(&frame, "nested");
+    let (sx, sy) = (g.loc.x + 50 + 150 + 60, g.loc.y + 50 + 20 + 40);
+    assert_pixel(&frame, sx as u32, sy as u32, rgb(0x00ff00), 1);
+
+    // A press where no surface is: both popups are done.
+    c.state.pointer_to(2.0, 2.0);
+    c.state.button(BTN_LEFT, true);
+    c.state.button(BTN_LEFT, false);
+    client.roundtrip(&mut c).unwrap();
+    let done: Vec<String> = client.state.with_prefix("popup-done");
+    assert_eq!(
+        done,
+        [
+            format!("popup-done {}", pid(&submenu.popup)),
+            format!("popup-done {}", pid(&menu.popup))
+        ],
+        "{:?}",
+        client.state.log
+    );
+    // The keyboard is back with the window.
+    let enters = client.state.with_prefix("keyboard-enter");
+    assert_eq!(
+        enters.last().unwrap(),
+        &format!("keyboard-enter {}", pid(&window.surface)),
+        "{:?}",
+        client.state.log
+    );
+}
+
+/// A grab with a serial that matches no press is refused: the popup is
+/// dismissed at once.
+#[test]
+fn a_grab_without_a_press_is_dismissed() {
+    let mut c = Compositor::start_fallback("popup-bad-grab");
+    let mut client = TestClient::connect(&mut c);
+    let (seat, _pointer, _keyboard) = client.seat();
+    let window = client.window(&mut c, "stale", 0x303030);
+    let positioner = client.positioner((100, 100), (10, 10, 1, 1));
+    let menu = client.popup(&mut c, Some(&window.xdg), &positioner, 0xff0000, |p| {
+        p.grab(&seat, 12345)
+    });
+    client.roundtrip(&mut c).unwrap();
+    assert!(
+        client.state.has(&format!("popup-done {}", pid(&menu.popup))),
+        "{:?}",
+        client.state.log
+    );
+}
+
+/// `reposition` places the popup again and says so with its token.
+#[test]
+fn reposition_moves_the_popup() {
+    let mut c = Compositor::start_fallback("popup-reposition");
+    let mut client = TestClient::connect(&mut c);
+    let window = client.window(&mut c, "moving", 0x303030);
+    let positioner = client.positioner((100, 100), (10, 10, 1, 1));
+    positioner.set_anchor(Anchor::BottomRight);
+    positioner.set_gravity(Gravity::BottomRight);
+    let menu = client.popup(&mut c, Some(&window.xdg), &positioner, 0xff0000, |_| {});
+    assert_eq!(client.popup_configure(&menu.popup), [11, 11, 100, 100]);
+    let positioner = client.positioner((120, 60), (200, 100, 1, 1));
+    positioner.set_anchor(Anchor::BottomRight);
+    positioner.set_gravity(Gravity::BottomRight);
+    menu.popup.reposition(&positioner, 7);
+    client.roundtrip(&mut c).unwrap();
+    assert!(
+        client.state.has(&format!("popup-repositioned {} 7", pid(&menu.popup))),
+        "{:?}",
+        client.state.log
+    );
+    assert_eq!(client.popup_configure(&menu.popup), [201, 101, 120, 60]);
+}
+
+/// A layer surface's popup (`get_popup`) is placed relative to the layer
+/// surface, kept on the output, and drawn above it.
+#[test]
+fn layer_surfaces_have_popups() {
+    let mut c = Compositor::start_fallback("popup-layer");
+    let mut client = TestClient::connect(&mut c);
+    let shell: ZwlrLayerShellV1 = client.bind(4);
+    let bar_surface = client.surface();
+    let bar = shell.get_layer_surface(&bar_surface, None, Layer::Top, "bar".into(), &client.qh, ());
+    bar.set_anchor(LayerAnchor::Top | LayerAnchor::Left | LayerAnchor::Right);
+    bar.set_size(0, 40);
+    bar.set_exclusive_zone(40);
+    bar_surface.commit();
+    let id = bar.id();
+    client.pump_until(&mut c, "the bar's configure", |s, _| {
+        s.values.contains_key(&format!("layer-configure {}", id.protocol_id()))
+    });
+    let serial: u32 = client.state.values[&format!("layer-configure {}", id.protocol_id())]
+        .parse()
+        .unwrap();
+    bar.ack_configure(serial);
+    let buffer = client.solid(1280, 40, 0x202020);
+    bar_surface.attach(Some(&buffer), 0, 0);
+    bar_surface.commit();
+    client.roundtrip(&mut c).unwrap();
+    c.settle();
+
+    // A menu under the right end of the bar: it slides back onto the output.
+    let positioner = client.positioner((300, 200), (1250, 30, 20, 10));
+    positioner.set_anchor(Anchor::BottomLeft);
+    positioner.set_gravity(Gravity::BottomRight);
+    positioner.set_constraint_adjustment(ConstraintAdjustment::SlideX);
+    let menu = client.popup(&mut c, None, &positioner, 0xffff00, |p| bar.get_popup(p));
+    assert_eq!(client.popup_configure(&menu.popup), [980, 40, 300, 200]);
+    let frame = c.frame();
+    c.save(&frame, "frame");
+    assert_pixel(&frame, 1100, 140, rgb(0xffff00), 1);
+    assert_pixel(&frame, 900, 140, limen::state::DEFAULT_BACKGROUND.to_array(), 1);
+}
+
+impl Dispatch<ZwlrLayerSurfaceV1, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        surface: &ZwlrLayerSurfaceV1,
+        event: zwlr_layer_surface_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwlr_layer_surface_v1::Event::Configure { serial, .. } = event {
+            state
+                .values
+                .insert(format!("layer-configure {}", pid(surface)), serial.to_string());
+        }
+    }
+}
+
+wayland_client::delegate_noop!(ClientState: ignore ZwlrLayerShellV1);
+
+/// When the client closes its grabbing popup itself (Escape in a menu), the
+/// next motion and press go to the window again.
+#[test]
+fn input_returns_after_the_client_closes_a_grabbing_popup() {
+    let mut c = Compositor::start_fallback("popup-closed");
+    let mut client = TestClient::connect(&mut c);
+    let (seat, _pointer, _keyboard) = client.seat();
+    let window = client.window(&mut c, "menus", 0x303030);
+    let g = c.window_geometry("menus");
+    c.state.pointer_to(f64::from(g.loc.x + 50), f64::from(g.loc.y + 50));
+    c.state.button(0x111, true);
+    client.roundtrip(&mut c).unwrap();
+    let serial = client.state.input_serial;
+    c.state.button(0x111, false);
+    let positioner = client.positioner((150, 200), (50, 50, 1, 1));
+    positioner.set_anchor(Anchor::BottomRight);
+    positioner.set_gravity(Gravity::BottomRight);
+    let menu = client.popup(&mut c, Some(&window.xdg), &positioner, 0xff0000, |p| {
+        p.grab(&seat, serial)
+    });
+    // The client closes the menu.
+    menu.popup.destroy();
+    menu.xdg.destroy();
+    menu.surface.destroy();
+    client.roundtrip(&mut c).unwrap();
+    client.state.log.clear();
+    c.state.pointer_to(f64::from(g.loc.x + 400), f64::from(g.loc.y + 300));
+    c.state.button(BTN_LEFT, true);
+    c.state.button(BTN_LEFT, false);
+    client.roundtrip(&mut c).unwrap();
+    assert!(
+        client
+            .state
+            .log
+            .iter()
+            .any(|l| l == &format!("pointer-enter {} 400 300", pid(&window.surface))
+                || l == "pointer-motion 400 300"),
+        "{:?}",
+        client.state.log
+    );
+    assert!(client.state.has("button 272 pressed"), "{:?}", client.state.log);
+}

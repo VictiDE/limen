@@ -38,6 +38,8 @@ pub enum Owner {
     Decoration(NodeId),
     Shell(NodeId),
     Layer(NodeId),
+    /// The pointer's own surface (never hit).
+    Cursor,
     /// A lock surface (see `scene::lock`).
     Lock,
 }
@@ -707,8 +709,10 @@ impl Scene {
     }
 
     /// The topmost surface at `point` (global coordinates) and the point in
-    /// that surface's local coordinates. Input regions are not looked at yet:
-    /// a surface takes input wherever it is drawn (inside its clip).
+    /// that surface's local coordinates. A surface takes input where it is
+    /// drawn (inside its clip) and its input region (`wl_surface.set_input_region`,
+    /// all of it by default) contains the point; elsewhere the point goes
+    /// to what is below.
     pub fn surface_under(
         &self,
         point: Point<f64, Logical>,
@@ -728,9 +732,39 @@ impl Scene {
                 (point.x - x) * s.logical_size[0] / w,
                 (point.y - y) * s.logical_size[1] / h,
             ));
-            Some((s, local))
+            accepts_input(&s.surface, local).then_some((s, local))
         })
     }
+}
+
+/// Whether the input region of `surface` contains `local` (surface-local
+/// logical coordinates). Without an input region a surface takes input
+/// everywhere.
+pub fn accepts_input(surface: &WlSurface, local: Point<f64, Logical>) -> bool {
+    with_states(surface, |states| {
+        let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+        match &attributes.current().input_region {
+            None => true,
+            Some(region) => region.contains(Point::from((
+                local.x.floor() as i32,
+                local.y.floor() as i32,
+            ))),
+        }
+    })
+}
+
+/// The opaque parts of a surface (`wl_surface.set_opaque_region`, or all of
+/// it for a buffer without alpha), in surface-local logical coordinates, as
+/// smithay keeps them with the current buffer. Empty when nothing is known
+/// to be opaque. Kept for culling what is hidden behind them.
+pub fn opaque_regions(surface: &WlSurface) -> Vec<Rectangle<i32, Logical>> {
+    with_states(surface, |states| {
+        states
+            .data_map
+            .get::<RendererSurfaceStateUserData>()
+            .and_then(|s| s.lock().unwrap().opaque_regions().map(<[_]>::to_vec))
+            .unwrap_or_default()
+    })
 }
 
 /// The logical size of a surface's current buffer (zero without one).
@@ -742,6 +776,26 @@ pub fn surface_size(surface: &WlSurface) -> Size<i32, Logical> {
             .and_then(|s| s.lock().unwrap().view().map(|v| v.dst))
             .unwrap_or_default()
     })
+}
+
+/// The surfaces of the tree of `root`, unscaled, with the root's origin at
+/// `origin` (global logical coordinates): for surfaces outside any node,
+/// such as the cursor and a drag icon.
+pub fn plain_surface_tree(
+    root: &WlSurface,
+    origin: Point<i32, Logical>,
+    owner: Owner,
+) -> Vec<SceneSurface> {
+    let mut out = Vec::new();
+    push_surface_tree(
+        &mut out,
+        root,
+        Point::default(),
+        &NodeTransform::identity(origin),
+        None,
+        owner,
+    );
+    out
 }
 
 /// Appends `root` and its subsurfaces in drawing order. Surfaces without a

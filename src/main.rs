@@ -8,6 +8,8 @@ const USAGE: &str = "\
 usage: limen [--backend headless|drm|nested] [--socket NAME] [--wm-socket NAME]
              [--size WxH] [--fallback-placement] [--screenshot-on-exit FILE.png]
              [--debug-socket NAME] [--high-contrast] [--no-dmabuf] [--no-explicit-sync]
+             [--scale S] [--draw-cursor] [--xwayland [--xwayland-command PATH]]
+             [--config-dir DIR | --no-config]
              [DRM options] [--nested-present auto|wsi|shm]
        limen debug NAME REQUEST...
        limen --drm-probe [--drm-device PATH] [--drm-connector NAME] [--drm-mode MODE]
@@ -21,6 +23,13 @@ usage: limen [--backend headless|drm|nested] [--socket NAME] [--wm-socket NAME]
                         limen_window_manager_v1 (default: the socket's name with -wm appended)
   --size                headless output size in pixels, and the nested window's size when the
                         host leaves it to limen (default: 1280x720)
+  --scale               headless output scale, fractions allowed (default: 1)
+  --draw-cursor         draw the cursor into headless frames (the DRM backend always does)
+  --xwayland            start xwayland-satellite on the first free display and print DISPLAY=:N
+  --xwayland-command    the program serving X11 clients (default: xwayland-satellite)
+  --config-dir          where limen.toml is (default: $XDG_CONFIG_HOME/victi); it is
+                        watched and applied live where possible; flags win over it
+  --no-config           read no settings file
   --fallback-placement  show windows no window manager has placed, in equal columns
   --screenshot-on-exit  save the last frame as PNG when stopped by SIGINT/SIGTERM
   --high-contrast       draw materials (glass) as opaque fills
@@ -68,6 +77,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
     };
     let mut extras = RunExtras::default();
     let mut probe = false;
+    let mut config_dir = limen::config::default_dir();
     let mut backend = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -79,6 +89,29 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
             "--fallback-placement" => options.fallback_placement = true,
             "--debug-socket" => extras.debug_socket = Some(value("--debug-socket")?),
             "--size" => options.size = parse_size(&value("--size")?)?,
+            "--scale" => {
+                let scale: f64 = value("--scale")?
+                    .parse()
+                    .map_err(|_| "--scale needs a number".to_string())?;
+                if !(0.25..=8.0).contains(&scale) {
+                    return Err(format!("--scale {scale} is out of range (0.25 to 8)"));
+                }
+                options.clients.scale = scale;
+                options.clients.config.pinned.scale = true;
+            }
+            "--draw-cursor" => options.clients.draw_cursor = true,
+            "--config-dir" => config_dir = Some(PathBuf::from(value("--config-dir")?)),
+            "--no-config" => config_dir = None,
+            "--xwayland" => {
+                options.clients.xwayland.get_or_insert_with(Default::default);
+            }
+            "--xwayland-command" => {
+                options
+                    .clients
+                    .xwayland
+                    .get_or_insert_with(Default::default)
+                    .command = value("--xwayland-command")?;
+            }
             "--screenshot-on-exit" => {
                 extras.screenshot_on_exit = Some(PathBuf::from(value("--screenshot-on-exit")?))
             }
@@ -86,13 +119,22 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
             "--drm-probe" => probe = true,
             "--drm-device" => options.drm.device = Some(PathBuf::from(value("--drm-device")?)),
             "--drm-connector" => options.drm.connector = Some(value("--drm-connector")?),
-            "--drm-mode" => options.drm.mode = Some(value("--drm-mode")?.parse()?),
+            "--drm-mode" => {
+                options.drm.mode = Some(value("--drm-mode")?.parse()?);
+                options.clients.config.pinned.drm_mode = true;
+            }
             "--drm-format" => options.drm.format = value("--drm-format")?.parse()?,
             "--drm-allocator" => options.drm.allocator = Some(value("--drm-allocator")?.parse()?),
             "--drm-no-fence" => options.drm.no_fence = true,
             "--drm-vrr" => options.drm.vrr = true,
-            "--no-tap" => options.drm.input.tap = false,
-            "--natural-scroll" => options.drm.input.natural_scroll = true,
+            "--no-tap" => {
+                options.drm.input.tap = false;
+                options.drm.input.pin_tap = true;
+            }
+            "--natural-scroll" => {
+                options.drm.input.natural_scroll = true;
+                options.drm.input.pin_natural_scroll = true;
+            }
             "--nested-present" => options.nested.present = value("--nested-present")?.parse()?,
             "--no-dmabuf" => options.dmabuf = false,
             "--no-explicit-sync" => options.explicit_sync = false,
@@ -103,6 +145,11 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
     options.backend = backend.unwrap_or_else(|| {
         BackendKind::automatic(std::env::var("WAYLAND_DISPLAY").ok().as_deref())
     });
+    if let Some(dir) = &config_dir {
+        let config = limen::config::load(dir);
+        limen::config::apply_to_options(&mut options, &config);
+    }
+    options.clients.config.dir = config_dir;
     Ok(Parsed {
         options,
         extras,
@@ -201,6 +248,10 @@ mod tests {
         assert!(options.dmabuf && options.explicit_sync);
         assert!(!parse(&["--no-dmabuf"]).unwrap().0.dmabuf);
         assert!(!parse(&["--no-explicit-sync"]).unwrap().0.explicit_sync);
+        let (options, _) = parse(&["--scale", "1.5", "--draw-cursor"]).unwrap();
+        assert_eq!(options.clients.scale, 1.5);
+        assert!(options.clients.draw_cursor);
+        assert!(parse(&["--scale", "0"]).is_err());
     }
 
     #[test]

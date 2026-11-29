@@ -11,9 +11,13 @@
 use std::collections::BTreeSet;
 
 use smithay::backend::input::{
-    AbsolutePositionEvent, Axis, AxisSource, ButtonState, InputBackend, InputEvent as Raw,
-    KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
+    AbsolutePositionEvent, Axis, AxisSource, ButtonState, GestureBeginEvent,
+    GestureEndEvent, GesturePinchUpdateEvent, GestureSwipeUpdateEvent, InputBackend,
+    InputEvent as Raw, KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
+    PointerMotionEvent, TouchEvent,
 };
+
+use crate::protocol::pointer_ext::{Gesture, Touch};
 use smithay::reexports::input as libinput;
 
 use crate::input::InputEvent;
@@ -104,13 +108,19 @@ fn toggle(set: &mut BTreeSet<u32>, code: u32, pressed: bool) {
     }
 }
 
-/// Settings of input devices; hooks for the settings code.
+/// What the command line says about input devices; it wins over the
+/// settings file (`[input.pointer]`, `[input.touchpad]`) where it says
+/// something.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InputConfig {
     /// Tap to click on touchpads.
     pub tap: bool,
     /// Content follows the fingers (and the wheel is reversed).
     pub natural_scroll: bool,
+    /// `tap` was given on the command line (`--no-tap`).
+    pub pin_tap: bool,
+    /// `natural_scroll` was given on the command line (`--natural-scroll`).
+    pub pin_natural_scroll: bool,
 }
 
 impl Default for InputConfig {
@@ -118,24 +128,86 @@ impl Default for InputConfig {
         Self {
             tap: true,
             natural_scroll: false,
+            pin_tap: false,
+            pin_natural_scroll: false,
         }
     }
 }
 
-/// Applies the settings to a new device.
-pub fn configure_device(device: &mut libinput::Device, config: InputConfig) {
-    if device.config_tap_finger_count() > 0 {
-        let _ = device.config_tap_set_enabled(config.tap);
+/// Whether libinput treats `device` as a touchpad.
+pub fn is_touchpad(device: &libinput::Device) -> bool {
+    device.config_tap_finger_count() > 0
+}
+
+/// Applies the settings (touchpad or pointer, by the device) to a device;
+/// the command line's values win.
+pub fn configure_device(
+    device: &mut libinput::Device,
+    config: InputConfig,
+    settings: &victi_config::InputConfig,
+) {
+    use victi_config::{AccelProfile, ClickMethod, ScrollMethod};
+    let touchpad = is_touchpad(device);
+    let (speed, profile, natural, left) = if touchpad {
+        let t = &settings.touchpad;
+        (t.accel_speed, t.accel_profile, t.natural_scroll, t.left_handed)
+    } else {
+        let p = &settings.pointer;
+        (p.accel_speed, p.accel_profile, p.natural_scroll, p.left_handed)
+    };
+    let natural = if config.pin_natural_scroll {
+        config.natural_scroll
+    } else {
+        natural
+    };
+    if device.config_accel_is_available() {
+        let _ = device.config_accel_set_speed(speed);
+        let _ = device.config_accel_set_profile(match profile {
+            AccelProfile::Flat => libinput::AccelProfile::Flat,
+            AccelProfile::Adaptive => libinput::AccelProfile::Adaptive,
+        });
     }
     if device.config_scroll_has_natural_scroll() {
-        let _ = device.config_scroll_set_natural_scroll_enabled(config.natural_scroll);
+        let _ = device.config_scroll_set_natural_scroll_enabled(natural);
+    }
+    if device.config_left_handed_is_available() {
+        let _ = device.config_left_handed_set(left);
+    }
+    let mut tap = false;
+    if touchpad {
+        let t = &settings.touchpad;
+        tap = if config.pin_tap { config.tap } else { t.tap };
+        let _ = device.config_tap_set_enabled(tap);
+        let _ = device.config_tap_set_drag_enabled(t.tap_drag);
+        if device.config_dwt_is_available() {
+            let _ = device.config_dwt_set_enabled(t.disable_while_typing);
+        }
+        let _ = device.config_click_set_method(match t.click_method {
+            ClickMethod::ButtonAreas => libinput::ClickMethod::ButtonAreas,
+            ClickMethod::Clickfinger => libinput::ClickMethod::Clickfinger,
+        });
+        let _ = device.config_scroll_set_method(match t.scroll_method {
+            ScrollMethod::TwoFinger => libinput::ScrollMethod::TwoFinger,
+            ScrollMethod::Edge => libinput::ScrollMethod::Edge,
+        });
     }
     tracing::info!(
         name = device.name(),
-        tap = device.config_tap_finger_count() > 0 && config.tap,
-        natural_scroll = device.config_scroll_has_natural_scroll() && config.natural_scroll,
-        "input device added"
+        touchpad,
+        tap,
+        natural_scroll = device.config_scroll_has_natural_scroll() && natural,
+        speed,
+        "input device configured"
     );
+}
+
+/// How much scrolling on `device` is multiplied (`scroll_factor`).
+pub fn scroll_factor(device: &libinput::Device, settings: &victi_config::InputConfig) -> f64 {
+    if is_touchpad(device) {
+        settings.touchpad.scroll_factor
+    } else {
+        settings.pointer.scroll_factor
+    }
 }
 
 /// One backend event, translated.
@@ -146,10 +218,19 @@ pub enum Translated {
         pressed: bool,
     },
     /// Relative pointer motion in logical pixels (libinput's normalized
-    /// units, accelerated).
+    /// units), accelerated and raw.
     PointerDelta {
         dx: f64,
         dy: f64,
+        dx_unaccel: f64,
+        dy_unaccel: f64,
+    },
+    /// A touch point at a fraction of the output (0..1).
+    TouchAt {
+        down: bool,
+        slot: u32,
+        x: f64,
+        y: f64,
     },
     /// Absolute pointer position as a fraction of the output (0..1).
     PointerAbsolute {
@@ -171,7 +252,54 @@ pub fn translate<B: InputBackend>(event: &Raw<B>) -> Translated {
         Raw::PointerMotion { event } => Translated::PointerDelta {
             dx: event.delta_x(),
             dy: event.delta_y(),
+            dx_unaccel: event.delta_x_unaccel(),
+            dy_unaccel: event.delta_y_unaccel(),
         },
+        Raw::GestureSwipeBegin { event } => gesture(Gesture::SwipeBegin {
+            fingers: event.fingers(),
+        }),
+        Raw::GestureSwipeUpdate { event } => gesture(Gesture::SwipeUpdate {
+            dx: event.delta_x(),
+            dy: event.delta_y(),
+        }),
+        Raw::GestureSwipeEnd { event } => gesture(Gesture::SwipeEnd {
+            cancelled: event.cancelled(),
+        }),
+        Raw::GesturePinchBegin { event } => gesture(Gesture::PinchBegin {
+            fingers: event.fingers(),
+        }),
+        Raw::GesturePinchUpdate { event } => gesture(Gesture::PinchUpdate {
+            dx: event.delta_x(),
+            dy: event.delta_y(),
+            scale: event.scale(),
+            rotation: event.rotation(),
+        }),
+        Raw::GesturePinchEnd { event } => gesture(Gesture::PinchEnd {
+            cancelled: event.cancelled(),
+        }),
+        Raw::GestureHoldBegin { event } => gesture(Gesture::HoldBegin {
+            fingers: event.fingers(),
+        }),
+        Raw::GestureHoldEnd { event } => gesture(Gesture::HoldEnd {
+            cancelled: event.cancelled(),
+        }),
+        Raw::TouchDown { event } => Translated::TouchAt {
+            down: true,
+            slot: touch_slot(event.slot()),
+            x: event.x_transformed(1_000_000) / 1_000_000.0,
+            y: event.y_transformed(1_000_000) / 1_000_000.0,
+        },
+        Raw::TouchMotion { event } => Translated::TouchAt {
+            down: false,
+            slot: touch_slot(event.slot()),
+            x: event.x_transformed(1_000_000) / 1_000_000.0,
+            y: event.y_transformed(1_000_000) / 1_000_000.0,
+        },
+        Raw::TouchUp { event } => Translated::Event(InputEvent::Touch(Touch::Up {
+            slot: touch_slot(event.slot()),
+        })),
+        Raw::TouchFrame { .. } => Translated::Event(InputEvent::Touch(Touch::Frame)),
+        Raw::TouchCancel { .. } => Translated::Event(InputEvent::Touch(Touch::Cancel)),
         Raw::PointerMotionAbsolute { event } => Translated::PointerAbsolute {
             x: event.x_transformed(1_000_000) / 1_000_000.0,
             y: event.y_transformed(1_000_000) / 1_000_000.0,
@@ -205,6 +333,14 @@ pub fn translate<B: InputBackend>(event: &Raw<B>) -> Translated {
         Raw::DeviceAdded { .. } => Translated::DeviceAdded,
         _ => Translated::Other,
     }
+}
+
+fn gesture(g: Gesture) -> Translated {
+    Translated::Event(InputEvent::Gesture(g))
+}
+
+fn touch_slot(slot: smithay::backend::input::TouchSlot) -> u32 {
+    i32::from(slot).max(0) as u32
 }
 
 /// Moves the pointer by a delta, clamped to the output.

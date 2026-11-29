@@ -18,11 +18,20 @@ impl SeatHandler for Limen {
         &mut self.seat_state
     }
 
-    fn cursor_image(&mut self, _seat: &Seat<Self>, _image: CursorImageStatus) {
-        // No cursor is drawn yet.
+    fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
+        // See `crate::cursor`.
+        if self.clients.cursor.status != image {
+            self.clients.cursor.status = image;
+            self.cursor_moved();
+        }
     }
 
-    fn focus_changed(&mut self, _seat: &Seat<Self>, _focused: Option<&WlSurface>) {}
+    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
+        // The selections follow keyboard focus (`protocol::selection`);
+        // inhibitors and the input method too (`protocol::keyboard_ext`).
+        self.selection_focus_changed(seat, focused);
+        self.keyboard_focus_changed_ext(seat, focused);
+    }
 }
 
 delegate_seat!(Limen);

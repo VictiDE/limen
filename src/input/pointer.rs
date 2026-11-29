@@ -2,7 +2,7 @@
 //! pointer operations (interactive move or resize run by the window manager).
 //!
 //! Hit testing uses where surfaces are drawn (node position, box fitting and
-//! scale, the clip); input regions are not looked at yet.
+//! scale, the clip) and their input regions.
 
 use smithay::{
     backend::input::{Axis, AxisSource, ButtonState},
@@ -45,7 +45,7 @@ impl Limen {
         let point: Point<f64, Logical> = (self.input.pointer[0], self.input.pointer[1]).into();
         match self.scene.surface_under(point)?.0.owner {
             Owner::Window(id) | Owner::Decoration(id) => Some(id),
-            Owner::Shell(_) | Owner::Layer(_) | Owner::Lock => None,
+            Owner::Shell(_) | Owner::Layer(_) | Owner::Cursor | Owner::Lock => None,
         }
     }
 
@@ -61,6 +61,7 @@ impl Limen {
         {
             self.input.pointer_trail.pop_front();
         }
+        self.cursor_moved();
         if let Some(op) = &mut self.input.pointer_op {
             op.delta = [x - op.start[0], y - op.start[1]];
             op.moved = true;
@@ -85,14 +86,28 @@ impl Limen {
                 .surface_under(point)
                 .map(|(surface, local)| (surface.surface, point - local))
         };
-        self.input.pointer_focus = focus.as_ref().map(|(s, _)| s.clone());
+        let focus_surface = focus.as_ref().map(|(s, _)| s.clone());
+        if focus_surface.is_none() && self.input.pointer_focus.is_some() {
+            // Over nothing a client drew: the compositor's own arrow.
+            self.clients.cursor.status =
+                smithay::input::pointer::CursorImageStatus::default_named();
+        }
+        self.input.pointer_focus = focus_surface;
         let event = MotionEvent {
             location: point,
             serial: SERIAL_COUNTER.next_serial(),
             time: self.input.time_ms(),
         };
-        pointer.motion(self, focus, &event);
+        let grabbed = pointer.is_grabbed();
+        pointer.motion(self, focus.clone(), &event);
+        if grabbed && !pointer.is_grabbed() {
+            // A grab that had ended (a dismissed popup) took this motion to
+            // remove itself; the surface under the pointer still has to
+            // hear of it.
+            pointer.motion(self, focus, &event);
+        }
         pointer.frame(self);
+        self.update_pointer_constraint();
     }
 
     fn pointer_velocity(&self) -> [f64; 2] {
@@ -157,9 +172,12 @@ impl Limen {
             let point: Point<f64, Logical> = (self.input.pointer[0], self.input.pointer[1]).into();
             if let Some((surface, _)) = self.scene.surface_under(point) {
                 match surface.owner {
-                    Owner::Window(id) | Owner::Decoration(id) => self.wm_window_interaction(id),
+                    Owner::Window(id) | Owner::Decoration(id) => {
+                        self.wm_window_interaction(id);
+                        self.fallback_focus(Some(id));
+                    }
                     Owner::Shell(id) => self.wm_shell_interaction(id),
-                    Owner::Layer(_) | Owner::Lock => {}
+                    Owner::Layer(_) | Owner::Cursor | Owner::Lock => {}
                 }
             }
         }
@@ -167,8 +185,12 @@ impl Limen {
         let Some(pointer) = self.seat.get_pointer() else {
             return;
         };
+        let serial = SERIAL_COUNTER.next_serial();
+        if pressed {
+            self.clients.note_press(serial);
+        }
         let event = ButtonEvent {
-            serial: SERIAL_COUNTER.next_serial(),
+            serial,
             time: self.input.time_ms(),
             button,
             state: if pressed {

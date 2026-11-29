@@ -482,8 +482,9 @@ fn host_input_reaches_a_nested_client() {
     let state = n.state(&mut c);
     assert_eq!(state["pointer"], serde_json::json!([250.5, 200.0]));
 
-    // Ctrl+Alt+G: the grab. limen as host offers neither shortcut
-    // inhibition nor pointer constraints, so the title says so.
+    // Ctrl+Alt+G: the grab. limen as host offers shortcut inhibition and
+    // pointer constraints; once the inhibitor is active the title says the
+    // grab is complete.
     let title = |c: &Compositor| {
         c.state
             .scene
@@ -497,8 +498,9 @@ fn host_input_reaches_a_nested_client() {
     c.state.tap(KEY_G);
     c.state.key(KEY_LEFTALT, false);
     c.state.key(KEY_LEFTCTRL, false);
-    c.run_until("the grab in the title", |c| title(c) != "limen");
-    assert_eq!(title(&c), "limen [no input grab on this host]");
+    c.run_until("the grab in the title", |c| {
+        title(c) == "limen [input grabbed: Ctrl+Alt+G releases]"
+    });
     assert_eq!(n.state(&mut c)["backend"]["grab"]["on"], true);
     c.state.key(KEY_LEFTCTRL, true);
     c.state.key(KEY_LEFTALT, true);

@@ -72,6 +72,9 @@ pub struct Renderer {
     pub dmabuf: Option<DmabufImporter>,
     /// Client buffers waiting for the GPU before they are released.
     pub retirement: Retirement,
+    /// The largest blur σ a material may have, in logical pixels
+    /// (`[render] max_blur_radius`).
+    pub max_blur_sigma: Option<f32>,
 }
 
 impl Renderer {
@@ -113,6 +116,7 @@ impl Renderer {
             material,
             dmabuf,
             retirement: Retirement::default(),
+            max_blur_sigma: None,
         }
     }
 

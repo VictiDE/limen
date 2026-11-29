@@ -8,10 +8,47 @@
 //!
 //! It is called from one place, `Limen::windows_changed`, and its result goes
 //! through `Limen::set_window_geometry`.
+//!
+//! Keyboard focus follows the same rule while no window manager is bound:
+//! the newest window has it, and a press on a window gives it to that one
+//! ([`Limen::fallback_focus`]), so that programs can be typed into.
 
 use smithay::utils::{Logical, Rectangle};
 
 use super::{NodeId, Placement, Scene};
+use crate::{Limen, input::FocusTarget};
+
+impl Limen {
+    /// Under `--fallback-placement` without a window manager: gives keyboard
+    /// focus to `clicked`, or to the newest window if it is newer than the
+    /// focused one (a new window takes focus) or no live window has it.
+    pub(crate) fn fallback_focus(&mut self, clicked: Option<NodeId>) {
+        if !self.fallback_placement || self.wm.is_bound() {
+            return;
+        }
+        let target = match clicked {
+            Some(id) => id,
+            None => {
+                let Some(newest) = self.scene.toplevels().map(|n| n.id).max() else {
+                    return;
+                };
+                match self.input.wm_focus {
+                    FocusTarget::Window(id) if self.scene.node(id).is_some() && id >= newest => {
+                        return;
+                    }
+                    _ => newest,
+                }
+            }
+        };
+        if self.input.wm_focus == FocusTarget::Window(target) {
+            return;
+        }
+        self.input.wm_focus = FocusTarget::Window(target);
+        self.scene.place_top(target);
+        self.refresh_keyboard_focus();
+        self.mark_changed();
+    }
+}
 
 /// Space around and between windows, in logical pixels.
 pub const MARGIN: i32 = 32;

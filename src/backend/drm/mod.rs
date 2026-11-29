@@ -25,6 +25,8 @@
 pub mod alloc;
 pub mod atomic;
 pub mod clock;
+/// The arrow, painted into captures by `crate::capture` (the frame's own
+/// cursor is `crate::cursor`).
 pub mod cursor;
 pub mod edid;
 pub mod formats;
@@ -78,7 +80,6 @@ use self::{
         ModesetOptions, Pipe, PlaneFrame, build_disable, build_flip, build_modeset, build_power_off,
     },
     clock::FrameClock,
-    cursor::CursorPass,
     formats::{FormatChoice, FormatPreference, ScanoutFormat, choose_format, modifier_name},
     gpu::{AdapterChoice, VulkanCtx, create_gpu},
     hotplug::{ConnectorState, OutputPlan},
@@ -183,8 +184,12 @@ pub struct DrmBackend {
     /// through it (`GpuDevice::submit`).
     gpu: Arc<GpuDevice>,
     device: wgpu::Device,
-    queue: wgpu::Queue,
     libinput: libinput::Libinput,
+    /// The settings' `[input]`, applied to every device
+    /// (`apply_input_settings`).
+    input_settings: victi_config::InputConfig,
+    /// The input devices, to configure again when the settings change.
+    input_devices: Vec<libinput::Device>,
     output: Output,
     output_global: GlobalId,
     /// The monitor's make, model and serial number, from its EDID.
@@ -199,7 +204,6 @@ pub struct DrmBackend {
     fallback: Option<(wgpu::Texture, wgpu::TextureView)>,
     keys: BackendKeys,
     pointer: [f64; 2],
-    cursor: CursorPass,
     sync: Option<SyncFdExporter>,
     idle_scheduled: bool,
     feedback: Option<OutputPresentationFeedback>,
@@ -364,11 +368,11 @@ impl DrmBackend {
             card_path,
             gbm,
             device: gpu.device.clone(),
-            queue: gpu.queue.clone(),
             gpu: Arc::clone(&gpu),
-            cursor: CursorPass::new(&gpu.device),
             ctx,
             libinput: libinput.clone(),
+            input_settings: victi_config::InputConfig::default(),
+            input_devices: Vec::new(),
             output,
             output_global,
             identity,
@@ -580,28 +584,9 @@ impl DrmBackend {
             return;
         };
 
-        // The cursor, then the fence over everything submitted so far.
+        // The fence over everything submitted so far. The cursor is the
+        // frame's last quad (`crate::cursor`).
         let surface = self.surface.as_ref().unwrap();
-        let image = &surface.swapchain.buffer(slot).image;
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("cursor"),
-            });
-        let scale = self.output.current_scale().fractional_scale() as f32;
-        self.cursor.encode(
-            &self.device,
-            &self.queue,
-            &mut encoder,
-            &image.view,
-            image.format.wgpu,
-            image.dmabuf.size,
-            [
-                self.pointer[0] * f64::from(scale),
-                self.pointer[1] * f64::from(scale),
-            ],
-            scale,
-        );
         let use_fence = surface.in_fence;
         // The image goes back to KMS in the same submission.
         let slot_state = &surface.swapchain.buffer(slot);
@@ -612,7 +597,7 @@ impl DrmBackend {
             alloc::Ownership::Release,
         );
         slot_state.released.set(true);
-        let buffers = [encoder.finish(), release];
+        let buffers = [release];
         let (index, fence) = match (&mut self.sync, use_fence) {
             (Some(sync), true) => match sync.submit(&self.gpu, buffers) {
                 (index, Ok(fence)) => (index, fence),
@@ -1371,12 +1356,51 @@ impl DrmBackend {
     }
 }
 
+impl DrmBackend {
+    /// New `[input]` settings: every device is configured again.
+    pub fn apply_input_settings(&mut self, settings: &victi_config::InputConfig) {
+        self.input_settings = settings.clone();
+        let config = self.options.input;
+        self.input_devices.retain(|d| d.is_initialized_and_available());
+        for device in &mut self.input_devices {
+            input::configure_device(device, config, settings);
+        }
+    }
+}
+
+trait DeviceAlive {
+    fn is_initialized_and_available(&self) -> bool;
+}
+
+impl DeviceAlive for libinput::Device {
+    fn is_initialized_and_available(&self) -> bool {
+        // A removed device has no udev device any more.
+        unsafe { self.udev_device() }.is_some()
+    }
+}
+
 fn input_event(state: &mut Limen, event: RawInput<LibinputInputBackend>) {
     if let RawInput::DeviceAdded { device } = &event {
-        let config = with_drm(state, |b| b.options.input).unwrap_or_default();
-        input::configure_device(&mut device.clone(), config);
+        with_drm(state, |b| {
+            let mut device = device.clone();
+            input::configure_device(&mut device, b.options.input, &b.input_settings);
+            b.input_devices.push(device);
+        });
         return;
     }
+    if let RawInput::DeviceRemoved { device } = &event {
+        with_drm(state, |b| b.input_devices.retain(|d| d != device));
+        return;
+    }
+    // Scrolling is multiplied by the device's scroll factor.
+    let scroll_factor = match &event {
+        RawInput::PointerAxis { event } => {
+            use smithay::backend::input::Event as _;
+            let device = event.device();
+            with_drm(state, |b| input::scroll_factor(&device, &b.input_settings)).unwrap_or(1.0)
+        }
+        _ => 1.0,
+    };
     let area = state.scene.output_area;
     let area = (
         f64::from(area.loc.x),
@@ -1410,16 +1434,33 @@ fn input_event(state: &mut Limen, event: RawInput<LibinputInputBackend>) {
                 }
             }
         }
-        Translated::PointerDelta { dx, dy } => {
-            let pos = with_drm(state, |b| {
-                b.pointer = input::move_pointer(b.pointer, (dx, dy), area);
-                b.cursor_moved();
-                b.pointer
+        Translated::PointerDelta {
+            dx,
+            dy,
+            dx_unaccel,
+            dy_unaccel,
+        } => {
+            // The seat moves the pointer (relative motion for clients,
+            // pointer constraints: `protocol::pointer_ext`).
+            state.inject(InputEvent::PointerRelative {
+                dx,
+                dy,
+                dx_unaccel,
+                dy_unaccel,
             });
-            if let Some([x, y]) = pos {
-                state.inject(InputEvent::PointerMotion { x, y });
-                state.mark_changed();
-            }
+            let pointer = state.input.pointer;
+            with_drm(state, |b| {
+                b.pointer = pointer;
+                b.cursor_moved();
+            });
+        }
+        Translated::TouchAt { down, slot, x, y } => {
+            let (x, y) = (area.0 + x * area.2, area.1 + y * area.3);
+            state.inject(InputEvent::Touch(if down {
+                crate::protocol::pointer_ext::Touch::Down { slot, x, y }
+            } else {
+                crate::protocol::pointer_ext::Touch::Motion { slot, x, y }
+            }));
         }
         Translated::PointerAbsolute { x, y } => {
             let pos = with_drm(state, |b| {
@@ -1436,6 +1477,19 @@ fn input_event(state: &mut Limen, event: RawInput<LibinputInputBackend>) {
                 state.mark_changed();
             }
         }
+        Translated::Event(InputEvent::PointerAxis {
+            source,
+            horizontal,
+            vertical,
+            v120,
+            stop,
+        }) => state.inject(InputEvent::PointerAxis {
+            source,
+            horizontal: horizontal * scroll_factor,
+            vertical: vertical * scroll_factor,
+            v120,
+            stop,
+        }),
         Translated::Event(e) => state.inject(e),
         Translated::DeviceAdded | Translated::Other => {}
     }

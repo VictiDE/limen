@@ -12,10 +12,30 @@
 //! - [`idle`]: `ext-idle-notify-v1` and `zwp_idle_inhibit_manager_v1`
 //! - [`activation`]: `xdg-activation-v1`, reported to the window manager
 //!
+//! - [`clients`]: the client protocols beyond the core, held together:
+//!   [`surface`] (viewporter, fractional scale, single-pixel buffers, alpha
+//!   modifier, content type, tearing control), [`cursor`] (cursor shapes)
+//! - `popup`: popup placement, grabs, popups of layer surfaces
+//! - [`selection`]: clipboard, drag and drop, primary selection, data control
+//! - [`pointer_ext`]: pointer constraints, relative pointer, gestures, touch
+//! - [`keyboard_ext`]: text input, input method, virtual keyboard, shortcut
+//!   inhibitors
+//! - [`security`]: security contexts and the predicate for privileged globals
+//! - [`shell_ext`]: dialogs, toplevel icons, xdg-foreign, the system bell
+//!
 //! The seat lives in `input::seat`.
 
 pub mod activation;
+pub mod clients;
 mod compositor;
+pub mod cursor;
+pub mod keyboard_ext;
+pub mod pointer_ext;
+mod popup;
+pub mod security;
+pub mod selection;
+pub mod shell_ext;
+pub mod surface;
 pub mod dmabuf;
 pub mod idle;
 mod layer;

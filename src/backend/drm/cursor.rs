@@ -1,9 +1,7 @@
-//! A software cursor drawn over each finished frame.
-//!
-//! The first version of the DRM backend uses no cursor plane: an arrow is
-//! drawn into the scan-out image after the present pass. Moving the
-//! pointer therefore repaints the frame. Client cursor surfaces are not
-//! drawn yet.
+//! An arrow drawn over a finished image. The DRM backend's frames get their
+//! cursor from `crate::cursor` (the frame's last quad: client surfaces,
+//! shapes, the theme); `crate::capture` still paints this arrow into
+//! captures that ask for a painted cursor.
 
 use std::collections::HashMap;
 
