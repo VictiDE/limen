@@ -74,6 +74,19 @@ fn a_blinking_cursor_under_a_glass_bar() {
     );
 }
 
+/// The clock on the glass bar changes the bar's own surface, not what is
+/// behind its glass: the capture the last frame left is drawn from again,
+/// none is taken.
+#[test]
+fn a_clock_on_the_glass_bar_reuses_the_capture() {
+    let mut scene = scenes::clock("damage-clock", SIZE);
+    let captures = scene.c.state.renderer.material_stats().captures;
+    let stats = checked(&mut scene, 8);
+    assert_eq!(scene.c.state.renderer.material_stats().captures, captures);
+    // The digits' box, its glass and the bar's surface over it.
+    assert!(stats.pixels / stats.frames.max(1) < 40_000, "{stats:?}");
+}
+
 #[test]
 fn a_window_moving_under_a_spring() {
     let mut scene = scenes::spring("damage-spring", SIZE);

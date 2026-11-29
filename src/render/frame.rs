@@ -402,9 +402,9 @@ fn render(
         &keys,
         size,
         repainting,
-        None,
+        state.glass.persisted().filter(|_| !reference),
     );
-    let _ = (reference, &covers);
+    let _ = &covers;
     material::encode_layers(
         renderer,
         &mut state.glass,
