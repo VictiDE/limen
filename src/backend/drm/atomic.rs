@@ -428,8 +428,24 @@ pub fn build_disable(
     Ok(request)
 }
 
+/// The flags of a modeset commit: blocking no more than a flip does
+/// (a blocking modeset held every other output's frames back
+/// for its vblank); its completion comes as a page-flip event, as a flip's.
+pub fn modeset_flags() -> smithay::reexports::drm::control::AtomicCommitFlags {
+    use smithay::reexports::drm::control::AtomicCommitFlags as F;
+    F::ALLOW_MODESET | F::NONBLOCK | F::PAGE_FLIP_EVENT
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn modesets_do_not_block_the_loop() {
+        use smithay::reexports::drm::control::AtomicCommitFlags as F;
+        let flags = super::modeset_flags();
+        assert!(flags.contains(F::NONBLOCK | F::PAGE_FLIP_EVENT | F::ALLOW_MODESET));
+        assert!(!flags.contains(F::TEST_ONLY));
+    }
+
     use super::*;
 
     const CONN: ObjectId = 100;
