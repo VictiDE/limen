@@ -147,6 +147,65 @@ fn the_system_bell_rings() {
 /// A client connecting through a security context's socket does not see
 /// data control, the input method, the virtual keyboard, the security
 /// context manager or screen capture; an ordinary client does.
+/// The window manager hears what a window says beyond xdg-shell: that it
+/// is a modal dialog, its icon (the name, and the copied pixels in a file
+/// descriptor), the bell rung for it; and a tag it gave a window is told
+/// to the next window manager.
+#[test]
+fn the_window_manager_hears_modality_icons_and_the_bell() {
+    let mut c = Compositor::start("shell-wm");
+    let wm = c.connect_wm();
+    c.wm(wm).state.policy = Some(Box::new(|wm, qh| {
+        wm.place("app", qh, (0, 0, 300, 200));
+    }));
+    let mut client = TestClient::connect(&mut c);
+    let wm_dialog: XdgWmDialogV1 = client.bind(1);
+    let icons: XdgToplevelIconManagerV1 = client.bind(1);
+    let bell: XdgSystemBellV1 = client.bind(1);
+    let window = client.window(&mut c, "app", 0x808080);
+    let dialog = wm_dialog.get_xdg_dialog(&window.toplevel, &client.qh, ());
+    dialog.set_modal();
+    let icon = icons.create_icon(&client.qh, ());
+    icon.set_name("utilities-terminal".into());
+    let buffer = client.solid(16, 16, 0x00ff00);
+    icon.add_buffer(&buffer, 2);
+    icons.set_icon(&window.toplevel, Some(&icon));
+    window.surface.commit();
+    bell.ring(Some(&window.surface));
+    client.roundtrip(&mut c).unwrap();
+    c.run_until("the window manager to hear it all", |c| {
+        let log = &c.wm(wm).state.log;
+        log.iter().any(|l| l.contains("Modal { modal: 1 }"))
+            && log.iter().any(|l| l.contains("IconImage"))
+            && log.iter().any(|l| l.starts_with("Bell"))
+    });
+    let log = c.wm(wm).state.log.clone();
+    let line = |what: &str| log.iter().find(|l| l.contains(what)).cloned().unwrap();
+    assert!(line("window Icon {").contains("utilities-terminal"), "{log:?}");
+    let image = line("IconImage");
+    assert!(image.contains("size: 16") && image.contains("scale: 2"), "{image}");
+    assert!(line("Bell").contains("Some(LimenWindowV1"), "{log:?}");
+
+    // A tag, kept for the next window manager.
+    c.wm(wm).state.windows[0].object.set_tag("workspace=2".into());
+    let _ = c.wm(wm).queue.flush();
+    c.run_for(std::time::Duration::from_millis(50));
+    c.disconnect_wm(wm);
+    c.run_for(std::time::Duration::from_millis(50));
+    let next = c.connect_wm();
+    c.run_until("the tag", |c| {
+        c.wm(next)
+            .state
+            .log
+            .iter()
+            .any(|l| l.contains("Tag { tag: \"workspace=2\" }"))
+    });
+    // A modal dialog is told so at once; the icon too.
+    let log = c.wm(next).state.log.clone();
+    assert!(log.iter().any(|l| l.contains("Modal { modal: 1 }")), "{log:?}");
+    assert!(log.iter().any(|l| l.contains("window Icon {")), "{log:?}");
+}
+
 #[test]
 fn security_contexts_hide_privileged_globals() {
     const PRIVILEGED: [&str; 10] = [

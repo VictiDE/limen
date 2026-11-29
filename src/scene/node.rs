@@ -226,6 +226,9 @@ pub struct ToplevelNode {
     pub urgent: bool,
     /// Decorations, in creation order.
     pub decorations: Vec<Decoration>,
+    /// The window manager's tag (`limen_window_v1.set_tag`), told to the
+    /// next window manager.
+    pub tag: Option<String>,
 }
 
 impl ToplevelNode {
