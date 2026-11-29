@@ -319,3 +319,46 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for ClientState {
 }
 
 wayland_client::delegate_noop!(ClientState: ignore ZwlrLayerShellV1);
+
+/// When the client closes its grabbing popup itself (Escape in a menu), the
+/// next motion and press go to the window again.
+#[test]
+fn input_returns_after_the_client_closes_a_grabbing_popup() {
+    let mut c = Compositor::start_fallback("popup-closed");
+    let mut client = TestClient::connect(&mut c);
+    let (seat, _pointer, _keyboard) = client.seat();
+    let window = client.window(&mut c, "menus", 0x303030);
+    let g = c.window_geometry("menus");
+    c.state.pointer_to(f64::from(g.loc.x + 50), f64::from(g.loc.y + 50));
+    c.state.button(0x111, true);
+    client.roundtrip(&mut c).unwrap();
+    let serial = client.state.input_serial;
+    c.state.button(0x111, false);
+    let positioner = client.positioner((150, 200), (50, 50, 1, 1));
+    positioner.set_anchor(Anchor::BottomRight);
+    positioner.set_gravity(Gravity::BottomRight);
+    let menu = client.popup(&mut c, Some(&window.xdg), &positioner, 0xff0000, |p| {
+        p.grab(&seat, serial)
+    });
+    // The client closes the menu.
+    menu.popup.destroy();
+    menu.xdg.destroy();
+    menu.surface.destroy();
+    client.roundtrip(&mut c).unwrap();
+    client.state.log.clear();
+    c.state.pointer_to(f64::from(g.loc.x + 400), f64::from(g.loc.y + 300));
+    c.state.button(BTN_LEFT, true);
+    c.state.button(BTN_LEFT, false);
+    client.roundtrip(&mut c).unwrap();
+    assert!(
+        client
+            .state
+            .log
+            .iter()
+            .any(|l| l == &format!("pointer-enter {} 400 300", pid(&window.surface))
+                || l == "pointer-motion 400 300"),
+        "{:?}",
+        client.state.log
+    );
+    assert!(client.state.has("button 272 pressed"), "{:?}", client.state.log);
+}

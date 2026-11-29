@@ -84,7 +84,14 @@ impl Limen {
             serial: SERIAL_COUNTER.next_serial(),
             time: self.input.time_ms(),
         };
-        pointer.motion(self, focus, &event);
+        let grabbed = pointer.is_grabbed();
+        pointer.motion(self, focus.clone(), &event);
+        if grabbed && !pointer.is_grabbed() {
+            // A grab that had ended (a dismissed popup) took this motion to
+            // remove itself; the surface under the pointer still has to
+            // hear of it.
+            pointer.motion(self, focus, &event);
+        }
         pointer.frame(self);
         self.update_pointer_constraint();
     }
