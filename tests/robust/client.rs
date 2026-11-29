@@ -151,11 +151,22 @@ pub struct Fuzzer {
     pub slowest: Duration,
     pub label: String,
     pub runtime_dir: PathBuf,
-    /// The request whose arguments the generator is making.
+    /// The request whose arguments the generator is making, and the
+    /// object it goes to.
     pub building: &'static str,
+    pub target: Option<u32>,
     /// The generator found no object for an argument: the request is not
     /// sent.
     pub missing: bool,
+    /// A null string went where the protocol allows none.
+    pub sent_null_string: bool,
+    /// Interfaces whose name starts with this get ten times the turns.
+    pub focus: Option<&'static str>,
+    /// Requests never sent at random.
+    pub never: Vec<(&'static str, &'static str)>,
+    /// The name of the memfds it makes (`fuzz-pool`), to tell whose an fd
+    /// the compositor still holds is.
+    pub memfd_name: &'static str,
 }
 
 impl Fuzzer {
@@ -200,7 +211,12 @@ impl Fuzzer {
             label: label.to_string(),
             runtime_dir: runtime_dir.to_path_buf(),
             building: "",
+            target: None,
             missing: false,
+            sent_null_string: false,
+            focus: None,
+            never: Vec::new(),
+            memfd_name: "fuzz-pool",
         }
     }
 
@@ -582,6 +598,9 @@ impl Fuzzer {
                 info.size = Some((args[1].as_i32().unwrap_or(0), args[2].as_i32().unwrap_or(0)));
             }
             ("zwlr_screencopy_frame_v1", "buffer_done") => self.info_mut(id).ready = true,
+            // The window manager's update is open (`ready`) until it
+            // finishes it.
+            ("limen_window_manager_v1", "update_start") => self.info_mut(id).ready = true,
             _ => {}
         }
         // fds handed to the client: data to send (selections), keymaps,

@@ -97,15 +97,23 @@ impl Fuzzer {
             self.motif(mix);
             return;
         }
-        let weights: Vec<u32> = ifaces.iter().map(|i| weight(i)).collect();
+        let weights: Vec<u32> = ifaces
+            .iter()
+            .map(|i| match self.focus {
+                Some(prefix) if i.starts_with(prefix) => 10 * weight(i),
+                _ => weight(i),
+            })
+            .collect();
         let iface = ifaces[self.rng.weighted(&weights)];
         let id = self.any_live(iface).unwrap();
         let obj = self.objects[&id].clone();
+        let never = self.never.clone();
         let candidates: Vec<usize> = obj
             .iface
             .requests
             .iter()
             .enumerate()
+            .filter(|(_, m)| !never.contains(&(obj.iface.name, m.name)))
             .filter(|(_, m)| m.since <= obj.version || self.rng.chance(mix.fatal))
             .map(|(i, _)| i)
             .collect();
@@ -118,7 +126,9 @@ impl Fuzzer {
         if msg.destructor && self.rng.chance(0.7) {
             return;
         }
+        self.target = Some(id);
         let args = self.args_for(obj.iface, msg, mix);
+        self.target = None;
         self.send_opcode(id, opcode as u16, args);
     }
 
@@ -207,6 +217,14 @@ impl Fuzzer {
     }
 
     fn uint_for(&mut self, owner: &'static Iface, arg: &Arg, absurd: bool) -> u32 {
+        // The serial of the object's own configure, mostly.
+        if arg.name == "serial"
+            && self.building == "ack_configure"
+            && let Some(serial) = self.target.and_then(|t| self.info(t).configure)
+            && self.rng.chance(0.9)
+        {
+            return serial;
+        }
         if arg.name == "serial" && !self.serials.is_empty() && !absurd {
             let i = self.rng.below(self.serials.len());
             return self.serials[i];
@@ -272,6 +290,9 @@ impl Fuzzer {
             return Val::S(None);
         }
         if !arg.nullable && self.rng.chance(mix.fatal) {
+            // wayland-rs panics on this (see `crate::guard` in limen); the
+            // session checks that the guard caught it.
+            self.sent_null_string = true;
             return Val::S(None);
         }
         if let Some(pool) = self.strings.get(arg.name).filter(|p| !p.is_empty())
@@ -321,7 +342,7 @@ impl Fuzzer {
         // role already is an error that ends the client).
         if arg.iface == Some("wl_surface")
             && ROLE_REQUESTS.contains(&self.building)
-            && self.rng.chance(0.85)
+            && self.rng.chance(0.97)
             && let Some(s) = self.surface()
         {
             return s;
@@ -447,7 +468,7 @@ impl Fuzzer {
 
     /// A memfd of `size` bytes with a pattern, remembered for shrinking.
     pub fn memfd(&mut self, size: u64) -> OwnedFd {
-        let fd = rustix::fs::memfd_create("fuzz-pool", rustix::fs::MemfdFlags::CLOEXEC)
+        let fd = rustix::fs::memfd_create(self.memfd_name, rustix::fs::MemfdFlags::CLOEXEC)
             .expect("memfd_create");
         rustix::fs::ftruncate(&fd, size).expect("ftruncate");
         if size > 0 && size <= 1 << 22 {
@@ -1603,7 +1624,14 @@ impl Fuzzer {
                         }
                     }
                 }
-                let what = if r.is_multiple_of(2) { "test" } else { "apply" };
+                let apply = !self
+                    .never
+                    .contains(&("zwlr_output_configuration_v1", "apply"));
+                let what = if r.is_multiple_of(2) || !apply {
+                    "test"
+                } else {
+                    "apply"
+                };
                 rq!(self, cfg, what, vec![]);
             }
             27 => {

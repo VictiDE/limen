@@ -56,7 +56,7 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    pub fn take(c: &Compositor) -> Self {
+    pub fn take(c: &Compositor, memfds: &str) -> Self {
         let s = &c.state;
         let mut clients = 0;
         s.display_handle
@@ -86,7 +86,7 @@ impl Snapshot {
                 counters.texture_memory.read() as u64,
                 counters.buffer_memory.read() as u64,
             ],
-            fuzz_fds: fds_named("memfd:fuzz"),
+            fuzz_fds: fds_named(&format!("memfd:{memfds}")),
         }
     }
 
@@ -144,6 +144,15 @@ impl Snapshot {
     }
 }
 
+/// A memfd name of its own for one test's clients (`fuzz-<kind>-<n>`), so
+/// that what a compositor still holds is told apart from other tests'
+/// fds in the same process.
+pub fn memfd_name(kind: &str) -> &'static str {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Box::leak(format!("fuzz-{kind}-{n}-").into_boxed_str())
+}
+
 /// How many of this process's fds point at something whose name starts
 /// with `prefix` (`/proc/self/fd`).
 pub fn fds_named(prefix: &str) -> usize {
@@ -158,6 +167,21 @@ pub fn fds_named(prefix: &str) -> usize {
                 .starts_with(prefix)
         })
         .count()
+}
+
+/// The names of this process's fds whose name starts with `prefix`.
+pub fn fd_names(prefix: &str) -> Vec<String> {
+    let Ok(dir) = std::fs::read_dir("/proc/self/fd") else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = dir
+        .filter_map(|e| e.ok())
+        .filter_map(|e| std::fs::read_link(e.path()).ok())
+        .map(|t| t.to_string_lossy().trim_start_matches('/').to_string())
+        .filter(|t| t.starts_with(prefix))
+        .collect();
+    names.sort();
+    names
 }
 
 pub fn fd_count() -> usize {
@@ -372,6 +396,10 @@ pub struct Totals {
     pub events: u64,
     pub killed: u64,
     pub pixel_checks: u64,
+    /// Panics the compositor's guard caught (null strings).
+    pub guarded: u64,
+    /// Clients whose resources took more than a second to go.
+    pub slow_releases: u64,
     pub slowest: Duration,
     pub fuzz_time: Duration,
 }
@@ -417,11 +445,12 @@ impl Totals {
             e.1 += n;
         }
         let mut s = format!(
-            "{} episodes, {} requests, {} events, {} clients killed by a protocol error, {} pixel checks, slowest turn {:?}, fuzzing {:?}\n",
+            "{} episodes, {} requests, {} events, {} clients killed by a protocol error, {} by the guard, {} pixel checks, slowest turn {:?}, fuzzing {:?}\n",
             self.episodes,
             self.requests,
             self.events,
             self.killed,
+            self.guarded,
             self.pixel_checks,
             self.slowest,
             self.fuzz_time
@@ -448,11 +477,17 @@ impl Totals {
 /// A compositor with a window manager and the bystander, ready to fuzz.
 pub struct Session {
     pub c: Compositor,
+    /// The name of the fuzz clients' memfds.
+    pub memfds: &'static str,
     pub bystander: Bystander,
     pub baseline: Snapshot,
     pub totals: Totals,
     gpu_high: Option<[u64; 6]>,
     gpu_rises: u64,
+    guard_seen: u64,
+    /// A lock client that holds the session locked while clients fuzz,
+    /// and the picture of the lock every frame must equal.
+    pub locked: Option<(Fuzzer, RgbaImage)>,
     rise_traces: Vec<String>,
 }
 
@@ -483,11 +518,14 @@ impl Session {
         c.settle();
         let mut s = Self {
             c,
+            memfds: memfd_name("session"),
             bystander,
             baseline: Snapshot::take_placeholder(),
             totals: Totals::default(),
             gpu_high: None,
             gpu_rises: 0,
+            guard_seen: 0,
+            locked: None,
             rise_traces: Vec::new(),
         };
         let trace = String::new();
@@ -499,7 +537,7 @@ impl Session {
         // The lock's first frames allocate once.
         s.unlock();
         s.wait_quiet();
-        s.baseline = Snapshot::take(&s.c);
+        s.baseline = Snapshot::take(&s.c, s.memfds);
         s
     }
 
@@ -515,17 +553,43 @@ impl Session {
     /// After a client has gone: the compositor holds nothing more than
     /// before it came (allowing a few seconds for GPU work and timers).
     pub fn check_baseline(&mut self, what: &str, trace: &str) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        // The window manager's holds keep a commit (and its buffer) of a
+        // client that went until they time out: in these tests at most four
+        // times 2 s after the commit.
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(10);
+        let mut first_diff = None;
         loop {
             self.c.dispatch(Duration::from_millis(5));
-            let now = Snapshot::take(&self.c);
+            let now = Snapshot::take(&self.c, self.memfds);
             let diff = now.diff_held(&self.baseline);
             if diff.is_empty() {
+                if started.elapsed() > Duration::from_secs(1) {
+                    eprintln!(
+                        "after {what}: held {:?} for {:?}",
+                        first_diff.unwrap_or_default(),
+                        started.elapsed()
+                    );
+                    self.totals.slow_releases += 1;
+                }
                 self.check_gpu(&now, trace);
                 return;
             }
+            first_diff.get_or_insert(diff.clone());
             if Instant::now() > deadline {
-                panic!("after {what}, the compositor still holds: {diff:?}\n{trace}");
+                let st = &self.c.state;
+                let alive = |s: &Option<
+                    smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+                >| { s.as_ref().map(|s| s.is_alive()) };
+                panic!(
+                    "after {what}, the compositor still holds: {diff:?} (holds {}, keyboard focus alive {:?}, pointer focus alive {:?}, drag icon {:?}, idle {:?}, bell {:?})\n{trace}",
+                    st.wm.held(),
+                    alive(&st.input.keyboard_focus),
+                    alive(&st.input.pointer_focus),
+                    alive(&st.clients.selection.dnd_icon),
+                    st.idle,
+                    alive(&st.clients.shell.last_bell),
+                );
             }
         }
     }
@@ -536,6 +600,11 @@ impl Session {
     /// A rise after the first few clients counts; more than a few is a
     /// leak.
     pub fn check_gpu(&mut self, now: &Snapshot, trace: &str) {
+        // On the GPU every compositor of the process shares one device,
+        // and its counters count the other tests' objects too.
+        if !crate::harness::software_gpu() {
+            return;
+        }
         let high = self.gpu_high.get_or_insert(self.baseline.gpu);
         let rose = now.gpu.iter().zip(high.iter()).any(|(n, h)| n > h);
         for (h, n) in high.iter_mut().zip(now.gpu) {
@@ -571,7 +640,7 @@ impl Session {
             self.c.state.outputs.overrides.clear();
             self.c.state.outputs_changed();
         }
-        if self.c.state.scene.lock.is_locked() {
+        if self.c.state.scene.lock.is_locked() && self.locked.is_none() {
             self.unlock();
         }
         self.c.settle();
@@ -580,6 +649,82 @@ impl Session {
     /// Locks (or takes over an abandoned lock) and unlocks.
     pub fn unlock_cycle(&mut self) {
         self.unlock();
+    }
+
+    /// Locks the session with a lock client that draws one colour on its
+    /// lock surface and keeps the lock; every later frame must show only
+    /// that ([`Self::check_locked_frame`]).
+    pub fn lock_for_good(&mut self) {
+        let runtime = self.c.runtime_dir().to_path_buf();
+        let mut f = Fuzzer::connect(&self.c.state.socket_path, 8, "locker", &runtime);
+        f.get_registry();
+        assert!(f.roundtrip(&mut self.c, Duration::from_secs(20)));
+        let manager = f.bind("ext_session_lock_manager_v1").unwrap();
+        let output = f.bind("wl_output").unwrap();
+        let lock = f.req(manager, "lock", vec![Val::N(0)]).unwrap();
+        let surface = f.surface().unwrap();
+        let ls = f
+            .req(
+                lock,
+                "get_lock_surface",
+                vec![Val::N(0), Val::O(surface), Val::O(output)],
+            )
+            .unwrap();
+        assert!(f.roundtrip(&mut self.c, Duration::from_secs(20)));
+        let serial = f
+            .info(ls)
+            .configure
+            .expect("a configure of the lock surface");
+        let (w, h) = f.info(ls).size.unwrap();
+        f.req(ls, "ack_configure", vec![Val::U(serial)]);
+        let buffer = solid_buffer(&mut f, w, h, [0x80, 0x20, 0x10, 0xff]);
+        f.req(
+            surface,
+            "attach",
+            vec![Val::O(buffer), Val::I(0), Val::I(0)],
+        );
+        f.req(surface, "commit", vec![]);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !f.seen.contains_key(&("ext_session_lock_v1", "locked")) {
+            assert!(Instant::now() < deadline, "the lock was never confirmed");
+            f.pump(&mut self.c);
+        }
+        // The lock's own picture, once its buffer is on screen.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let picture = loop {
+            f.pump(&mut self.c);
+            self.c.settle();
+            let picture = self.c.layout_frame(1.0);
+            if picture.pixel(10, 10)[..3] == [0x10, 0x20, 0x80] {
+                break picture;
+            }
+            assert!(Instant::now() < deadline, "the lock surface is never shown");
+        };
+        self.locked = Some((f, picture));
+        self.wait_quiet();
+        self.baseline = Snapshot::take(&self.c, self.memfds);
+    }
+
+    /// While locked nothing on screen changes, whatever the clients do.
+    pub fn check_locked_frame(&mut self, trace: &str) {
+        let Some((lock, picture)) = &mut self.locked else {
+            return;
+        };
+        assert!(
+            lock.roundtrip(&mut self.c, Duration::from_secs(20)) && !lock.dead(),
+            "the lock client lost its connection: {:?}\n{trace}",
+            lock.error
+        );
+        self.c.settle();
+        let now = self.c.layout_frame(1.0);
+        if now != *picture {
+            let path = self.c.save(&now, "locked");
+            self.c.save(picture, "locked-reference");
+            panic!(
+                "the screen changed while locked (frame in {})\n{trace}",
+                path.display()
+            );
+        }
     }
 
     /// Takes over an abandoned lock and unlocks.
@@ -618,6 +763,11 @@ impl Session {
             &format!("s{seed}"),
             &runtime,
         );
+        f.memfd_name = self.memfds;
+        if self.locked.is_some() {
+            // Outputs changed while locked change the picture of the lock.
+            f.never.push(("zwlr_output_configuration_v1", "apply"));
+        }
         eprintln!("fuzz client seed {seed}");
         f.note(format!("seed {seed}"));
         f.get_registry();
@@ -630,7 +780,7 @@ impl Session {
                     break;
                 }
                 f.step(mix);
-                if f.rng.chance(0.04) {
+                if f.rng.chance(0.04) && std::env::var_os("LIMEN_FUZZ_NO_INPUT").is_none() {
                     self.user_input(&mut f);
                 }
                 if step % 4 == 0 || f.conn.pending() > 16 * 1024 {
@@ -662,6 +812,22 @@ impl Session {
         }
         self.totals.fuzz_time += started.elapsed();
         let trace = f.trace_text();
+        // A panic the guard caught: only wayland-rs's on a null string
+        // where none may be, and then that client was disconnected.
+        let caught = self.c.state.guard.caught - self.guard_seen;
+        if caught > 0 {
+            self.guard_seen = self.c.state.guard.caught;
+            assert!(
+                f.sent_null_string
+                    && f.error
+                        .as_ref()
+                        .is_some_and(|e| e.interface.is_empty() || e.code == 3),
+                "the compositor panicked while handling a client ({:?}); error {:?}\n{trace}",
+                self.c.state.guard.last,
+                f.error
+            );
+            self.totals.guarded += caught;
+        }
         if let Some(e) = &f.error
             && !e.is_defined()
         {
@@ -678,6 +844,7 @@ impl Session {
         drop(f);
         self.check_scene(&trace);
         self.bystander.check_alive(&mut self.c, &trace);
+        self.check_locked_frame(&trace);
         self.reset();
         self.check_baseline(&format!("client {seed} went"), &trace);
         if self.bystander.check_pixels(&mut self.c, &trace) {

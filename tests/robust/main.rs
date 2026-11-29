@@ -24,8 +24,11 @@ mod support;
 mod watchdog;
 
 mod client;
+mod fuzz;
 mod generator;
 mod limits;
+mod malformed;
+mod privileged;
 mod proto;
 mod regress;
 mod rng;
