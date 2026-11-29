@@ -146,7 +146,19 @@ pub struct ChildProcess {
 }
 
 impl ChildProcess {
-    pub fn spawn(mut command: Command) -> Self {
+    pub fn spawn(command: Command) -> Self {
+        Self::spawn_with(command, false)
+    }
+
+    /// [`Self::spawn`], with stderr kept for [`Self::stderr`] and also
+    /// passed on to the test's stderr as it comes.
+    #[allow(dead_code)] // tests/nested
+    pub fn spawn_echoing_stderr(mut command: Command) -> Self {
+        command.stderr(Stdio::piped());
+        Self::spawn_with(command, true)
+    }
+
+    fn spawn_with(mut command: Command, echo_stderr: bool) -> Self {
         command.stdout(Stdio::piped()).stdin(Stdio::null());
         let mut child = command.spawn().expect("spawning a child process");
         let stdout = child.stdout.take().unwrap();
@@ -157,10 +169,20 @@ impl ChildProcess {
                 sink.lock().unwrap().push(line);
             }
         });
-        let stderr = child.stderr.take().map(|mut stderr| {
+        let stderr = child.stderr.take().map(|stderr| {
             std::thread::spawn(move || {
                 let mut text = String::new();
-                let _ = std::io::Read::read_to_string(&mut stderr, &mut text);
+                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    if echo_stderr {
+                        // Straight to the fd, as an inherited stderr would.
+                        let _ = std::io::Write::write_all(
+                            &mut std::io::stderr(),
+                            format!("{line}\n").as_bytes(),
+                        );
+                    }
+                    text.push_str(&line);
+                    text.push('\n');
+                }
                 text
             })
         });
@@ -310,6 +332,15 @@ impl Compositor {
     #[allow(dead_code)] // tests/nested
     pub fn spawn_process(&mut self, command: Command) -> usize {
         self.clients.push(ChildProcess::spawn(command));
+        self.clients.len() - 1
+    }
+
+    /// [`Self::spawn_process`], keeping what the process writes to stderr
+    /// (and passing it on).
+    #[allow(dead_code)] // tests/nested
+    pub fn spawn_process_echoing_stderr(&mut self, command: Command) -> usize {
+        self.clients
+            .push(ChildProcess::spawn_echoing_stderr(command));
         self.clients.len() - 1
     }
 
