@@ -175,6 +175,9 @@ pub fn read_texture_rows(gpu: &GpuDevice, texture: &wgpu::Texture) -> anyhow::Re
     let copy = gpu.submit([encoder.finish()]);
 
     let (sender, receiver) = std::sync::mpsc::channel();
+    // `map_async` submits only to flush pending writes to this buffer
+    // (`Queue::write_buffer`), which a readback buffer never has, so it
+    // needs no submission lock.
     buffer.map_async(wgpu::MapMode::Read, .., move |result| {
         let _ = sender.send(result);
     });

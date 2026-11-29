@@ -84,4 +84,6 @@ LIMEN_UPDATE_REFERENCES=1 cargo test  # rewrite tests/references/
 LIMEN_TEST_GPU=hardware cargo test --release --test materials -- --ignored --nocapture bench
 ```
 
+On the GPU every test process shares its devices among its tests (opening and destroying devices while other tests use theirs deadlocks the NVIDIA driver, see [the notes]); a device that cannot be opened because other processes fill the video memory is waited for up to 60 s, then the test fails with `OUT OF VIDEO MEMORY`. A test process that makes no progress for 90 s (`LIMEN_TEST_WATCHDOG` seconds) prints every thread's backtrace and is killed.
+
 Pictures from the scenario, materials and dmabuf tests are written to `target/scenarios/`; glass showcase pictures (1920x1080) to `target/showcase/`: `glass.png` (every material), `desktop.png` (a glass bar over two windows placed by a window manager, one with a glass frame).
