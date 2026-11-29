@@ -17,6 +17,7 @@ mod harness;
 mod support;
 
 mod client;
+mod config;
 mod cursor;
 mod popup;
 mod seat;

@@ -74,3 +74,4 @@ drm-fourcc = "2.2"
 # the lines above stay the same as on other branches.
 [target.'cfg(not(windows))'.dependencies]
 xcursor = "0.3"
+victi-config = { path = "../victi-config" }

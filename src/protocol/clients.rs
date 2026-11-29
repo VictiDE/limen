@@ -32,6 +32,8 @@ pub struct ClientOptions {
     pub cursor_size: Option<u32>,
     /// Start `xwayland-satellite` (`crate::xwayland`).
     pub xwayland: Option<crate::xwayland::XwaylandOptions>,
+    /// Where the settings come from (`crate::config`).
+    pub config: crate::config::ConfigOptions,
 }
 
 impl Default for ClientOptions {
@@ -42,6 +44,7 @@ impl Default for ClientOptions {
             cursor_theme: None,
             cursor_size: None,
             xwayland: None,
+            config: Default::default(),
         }
     }
 }
@@ -59,6 +62,9 @@ pub struct ClientProtocols {
     pub shell: ShellGlobals,
     /// The running `xwayland-satellite`, if limen started one.
     pub xwayland: Option<crate::xwayland::Satellite>,
+    /// Settings the command line gave, which the file does not change.
+    pub config_pinned: crate::config::Pinned,
+    pub config_watch: Option<crate::config::ConfigWatch>,
     /// The serials of the latest presses (buttons and keys), which popup
     /// grabs and other requests "in response to user input" must name.
     pub press_serials: std::collections::VecDeque<smithay::utils::Serial>,
@@ -96,6 +102,8 @@ impl ClientProtocols {
             security: super::security::new_global(dh),
             shell: ShellGlobals::new(dh),
             xwayland: None,
+            config_pinned: options.config.pinned,
+            config_watch: None,
         }
     }
 }
