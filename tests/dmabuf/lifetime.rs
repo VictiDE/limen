@@ -76,9 +76,12 @@ fn failed_imports_are_reported() {
         return;
     };
     let buffer = solid(&client, &allocator, (64, 64), RED);
+    client.roundtrip(&mut compositor).expect("still connected");
+    let fds = crate::open_fds();
 
     // A modifier nobody offered (vendor 0xff is not a vendor).
     let params = dmabuf.create_params(&client.qh, ());
+    let first = params.clone();
     let bogus = 0xff00_0000_0000_0001u64;
     params.add(
         buffer.fd.as_fd(),
@@ -123,6 +126,15 @@ fn failed_imports_are_reported() {
     assert_eq!(
         client.state.created.last(),
         Some(&(params.id(), Created::Failed))
+    );
+    // No fd of the failed imports stays open (but the test's memfd).
+    first.destroy();
+    params.destroy();
+    client.roundtrip(&mut compositor).expect("still connected");
+    assert_eq!(
+        crate::open_fds(),
+        fds + 1,
+        "failed imports left fds open in the compositor"
     );
 
     // The real buffer still imports, and shows.
