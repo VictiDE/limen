@@ -404,11 +404,19 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for ClientState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let zwlr_layer_surface_v1::Event::Configure { serial, .. } = event {
+        if let zwlr_layer_surface_v1::Event::Configure {
+            serial,
+            width,
+            height,
+        } = event
+        {
             state.values.insert(
                 format!("layer-configure {}", pid(surface)),
                 serial.to_string(),
             );
+            state
+                .log
+                .push(format!("layer-configure {} {width} {height}", pid(surface)));
         }
     }
 }
