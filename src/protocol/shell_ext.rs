@@ -1,5 +1,5 @@
 //! Shell extras: `xdg_wm_dialog_v1` (modal dialogs), `xdg_toplevel_icon_v1`,
-//! `zxdg_exporter_v2`/`zxdg_importer_v2` (xdg-foreign: a portal or another
+//! `zxdg_exporter_v2`/`zxdg_importer_v2` (xdg-foreign, served in `protocol::foreign`: a portal or another
 //! process makes its dialog a child of a window it does not own) and
 //! `xdg_system_bell_v1`.
 //!
@@ -29,12 +29,6 @@ use smithay::{
                 xdg_dialog_v1::{self, XdgDialogV1},
                 xdg_wm_dialog_v1::{self, XdgWmDialogV1},
             },
-            foreign::zv2::server::{
-                zxdg_exported_v2::ZxdgExportedV2,
-                zxdg_exporter_v2::{self, ZxdgExporterV2},
-                zxdg_imported_v2::ZxdgImportedV2,
-                zxdg_importer_v2::ZxdgImporterV2,
-            },
             shell::server::xdg_toplevel::XdgToplevel,
             toplevel_icon::v1::server::{
                 xdg_toplevel_icon_manager_v1::{self, XdgToplevelIconManagerV1},
@@ -49,9 +43,6 @@ use smithay::{
     wayland::{
         compositor::{Cacheable, with_states},
         shm::with_buffer_contents,
-        xdg_foreign::{
-            XdgExportedUserData, XdgForeignHandler, XdgForeignState, XdgImportedUserData,
-        },
         xdg_system_bell::{XdgSystemBellHandler, XdgSystemBellState},
     },
 };
@@ -63,7 +54,7 @@ use crate::Limen;
 pub struct ShellGlobals {
     pub dialog: GlobalId,
     pub icon: GlobalId,
-    pub foreign: XdgForeignState,
+    pub foreign: super::foreign::ForeignState,
     pub bell: XdgSystemBellState,
     /// How often the bell rang, and for which surface last.
     pub bells: u64,
@@ -75,7 +66,7 @@ impl ShellGlobals {
         Self {
             dialog: dh.create_global::<Limen, XdgWmDialogV1, ()>(1, ()),
             icon: dh.create_global::<Limen, XdgToplevelIconManagerV1, ()>(1, ()),
-            foreign: XdgForeignState::new::<Limen>(dh),
+            foreign: super::foreign::ForeignState::new(dh),
             bell: XdgSystemBellState::new::<Limen>(dh),
             bells: 0,
             last_bell: None,
@@ -452,12 +443,6 @@ impl Dispatch<XdgToplevelIconV1, IconBuilder> for Limen {
     }
 }
 
-impl XdgForeignHandler for Limen {
-    fn xdg_foreign_state(&mut self) -> &mut XdgForeignState {
-        &mut self.clients.shell.foreign
-    }
-}
-
 impl XdgSystemBellHandler for Limen {
     fn ring(&mut self, surface: Option<WlSurface>) {
         tracing::debug!(surface = ?surface.as_ref().map(|s| s.id()), "system bell");
@@ -470,42 +455,6 @@ impl XdgSystemBellHandler for Limen {
     }
 }
 
-/// `export_toplevel` of a surface that is no toplevel is the exporter's
-/// `invalid_surface`. smithay exports any surface, and the client that
-/// imports it and calls `set_parent_of` then gets `invalid_surface`
-/// itself: one client could get another (a portal) disconnected.
-impl Dispatch<ZxdgExporterV2, ()> for Limen {
-    fn request(
-        state: &mut Self,
-        client: &Client,
-        resource: &ZxdgExporterV2,
-        request: zxdg_exporter_v2::Request,
-        data: &(),
-        dh: &DisplayHandle,
-        data_init: &mut DataInit<'_, Self>,
-    ) {
-        if let zxdg_exporter_v2::Request::ExportToplevel { surface, .. } = &request
-            && smithay::wayland::compositor::get_role(surface)
-                != Some(smithay::wayland::shell::xdg::XDG_TOPLEVEL_ROLE)
-        {
-            resource.post_error(
-                zxdg_exporter_v2::Error::InvalidSurface,
-                "only an xdg_toplevel can be exported",
-            );
-            return;
-        }
-        <XdgForeignState as Dispatch<ZxdgExporterV2, (), Self>>::request(
-            state, client, resource, request, data, dh, data_init,
-        );
-    }
-}
-
-// smithay's `delegate_xdg_foreign!`, with the exporter above.
-smithay::reexports::wayland_server::delegate_global_dispatch!(Limen: [ZxdgExporterV2: ()] => XdgForeignState);
-smithay::reexports::wayland_server::delegate_global_dispatch!(Limen: [ZxdgImporterV2: ()] => XdgForeignState);
-smithay::reexports::wayland_server::delegate_dispatch!(Limen: [ZxdgImporterV2: ()] => XdgForeignState);
-smithay::reexports::wayland_server::delegate_dispatch!(Limen: [ZxdgExportedV2: XdgExportedUserData] => XdgForeignState);
-smithay::reexports::wayland_server::delegate_dispatch!(Limen: [ZxdgImportedV2: XdgImportedUserData] => XdgForeignState);
 delegate_xdg_system_bell!(Limen);
 
 #[cfg(test)]

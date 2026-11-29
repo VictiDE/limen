@@ -1134,3 +1134,65 @@ fn subsurface_placed_above_itself() {
         );
     }
 }
+
+/// xdg-foreign: `set_parent_of` with the exported surface itself as the
+/// child. smithay checked the relationship while holding the child's state
+/// lock, and the check takes the parent's lock: the same one, so the
+/// compositor deadlocked for good on one request (release builds too).
+/// Found by the soak (both on software Vulkan and on the GPU).
+#[test]
+fn foreign_parent_of_itself() {
+    let (mut c, mut f) = start("regress-foreign-itself");
+    let (surface, _, _) = mapped_toplevel(&mut c, &mut f, 60, 60);
+    let exporter = f.global("zxdg_exporter_v2").unwrap();
+    let importer = f.global("zxdg_importer_v2").unwrap();
+    f.req(exporter, "export_toplevel", vec![new(), O(surface)]);
+    sync(&mut c, &mut f);
+    let handle = f
+        .strings
+        .get("handle")
+        .and_then(|h| h.last().cloned())
+        .unwrap();
+    let imported = f
+        .req(importer, "import_toplevel", vec![new(), S(Some(handle))])
+        .unwrap();
+    f.req(imported, "set_parent_of", vec![O(surface)]);
+    sync(&mut c, &mut f);
+    let error = f.error.clone().expect("an error");
+    assert_eq!(
+        (error.interface.as_str(), error.name),
+        ("zxdg_imported_v2", Some("invalid_surface"))
+    );
+    // A real parent works, and goes with its export.
+    let (mut c, mut f) = start("regress-foreign-parent");
+    let (parent, _, _) = mapped_toplevel(&mut c, &mut f, 60, 60);
+    let (child, _, _) = mapped_toplevel(&mut c, &mut f, 40, 40);
+    let exporter = f.global("zxdg_exporter_v2").unwrap();
+    let importer = f.global("zxdg_importer_v2").unwrap();
+    let exported = f
+        .req(exporter, "export_toplevel", vec![new(), O(parent)])
+        .unwrap();
+    sync(&mut c, &mut f);
+    let handle = f
+        .strings
+        .get("handle")
+        .and_then(|h| h.last().cloned())
+        .unwrap();
+    let imported = f
+        .req(importer, "import_toplevel", vec![new(), S(Some(handle))])
+        .unwrap();
+    f.req(imported, "set_parent_of", vec![O(child)]);
+    sync(&mut c, &mut f);
+    assert!(f.error.is_none(), "{:?}", f.error);
+    let has_parent = |c: &Compositor| {
+        c.state
+            .scene
+            .toplevels()
+            .any(|n| n.toplevel().parent().is_some())
+    };
+    assert!(has_parent(&c));
+    f.req(exported, "destroy", vec![]);
+    sync(&mut c, &mut f);
+    assert!(!has_parent(&c), "the parent stayed after its export went");
+    assert!(f.seen.contains_key(&("zxdg_imported_v2", "destroyed")));
+}
