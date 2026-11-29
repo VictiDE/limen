@@ -3,9 +3,38 @@
 //! Matching follows `limen_seat_v1.get_key_binding`: a press matches when
 //! either the keysym the key produces equals the binding's and the active
 //! modifiers without the ones xkb consumed to produce it equal the
-//! binding's, or the key's level-1 keysym in the current layout equals the
-//! binding's and the active modifiers equal the binding's exactly. Locked
-//! modifiers (caps lock, num lock) never count.
+//! binding's, or the key's level-1 keysym equals the binding's and the
+//! active modifiers equal the binding's exactly. Locked modifiers (caps
+//! lock, num lock) never count.
+//!
+//! Bindings do not depend on the keyboard layout. Both rules are applied in
+//! the layout that decides for the binding's keysym, with the keyboard's
+//! modifiers:
+//!
+//! 1. the current layout, if any of its keys produces the keysym (at any
+//!    level);
+//! 2. otherwise the first layout of the keymap, in order, that has it;
+//! 3. otherwise a built-in `us` keymap.
+//!
+//! | keymap, current layout | binding | fires on |
+//! |---|---|---|
+//! | `us,ru`, us or ru | Super+Shift+`s` | the S key (ru has no `s`: us decides) |
+//! | `us,ru`, us | Super+`Cyrillic_es` | the C key (only ru has it) |
+//! | `us,dvorak`, dvorak | Super+`s` | the key dvorak puts `s` on (`;` on a US keyboard), not the S key |
+//! | `ru` alone | Super+Shift+`s` | the S key (the built-in us decides) |
+//! | `us,ru`, ru | Super+`exclam`, Super+Shift+`1` | Super+Shift+1 (ru has both on that key) |
+//! | `us,ru`, ru | Super+`numbersign` | Super+Shift+3 (only us has it: its shifted level) |
+//! | any | keypad, function, `Print`, XF86 keys | the same key in every layout |
+//!
+//! The current layout wins wherever it has the keysym, so a layout that
+//! moves Latin letters (Dvorak, AZERTY) or punctuation (`ru` puts `period`
+//! on the `/` key) moves the binding with it. A key that matches through
+//! another layout is withheld from the client like any bound key; one that
+//! matches nothing goes to the client in the current layout. The layout
+//! switch (Alt+Shift with `grp:alt_shift_toggle`) produces `ISO_Next_Group`
+//! on the Shift or Alt key and matches no binding on a letter.
+
+use std::collections::HashSet;
 
 use smithay::{
     backend::input::KeyState,
@@ -43,22 +72,188 @@ fn match_key(
     state: &xkb::State,
     keycode: xkb::Keycode,
 ) -> Option<u64> {
-    let active = state.serialize_mods(xkb::STATE_MODS_EFFECTIVE) & BINDING_MODIFIERS;
-    let consumed = state.key_get_consumed_mods(keycode) & BINDING_MODIFIERS;
-    let produced = state.key_get_one_sym(keycode).raw();
-    let layout = state.key_get_layout(keycode);
-    let level1 = keymap
-        .key_get_syms_by_level(keycode, layout, 0)
-        .first()
-        .map(|s| s.raw());
+    let current = state.serialize_layout(xkb::STATE_LAYOUT_EFFECTIVE);
+    let mut layouts = Layouts {
+        keymap,
+        state,
+        keycode,
+        current,
+        views: (0..keymap.num_layouts().max(current + 1))
+            .map(|_| None)
+            .collect(),
+        us: None,
+    };
     bindings
         .iter()
         .rev()
-        .find(|b| {
-            (produced == b.keysym && active & !consumed == b.modifiers)
-                || (level1 == Some(b.keysym) && active == b.modifiers)
-        })
+        .find(|b| layouts.matches(b))
         .map(|b| b.id)
+}
+
+/// A press of one key in one layout: what the protocol's two rules compare.
+struct Press {
+    /// The keysym the key produces.
+    produced: u32,
+    /// The key's keysym at its first shift level.
+    level1: Option<u32>,
+    /// Effective modifiers without lock and mod2.
+    active: u32,
+    /// The modifiers xkb consumed to produce `produced` (`XKB_CONSUMED_MODE_XKB`).
+    consumed: u32,
+}
+
+impl Press {
+    fn new(keymap: &xkb::Keymap, state: &xkb::State, keycode: xkb::Keycode) -> Self {
+        let layout = state.key_get_layout(keycode);
+        Self {
+            produced: state.key_get_one_sym(keycode).raw(),
+            level1: keymap
+                .key_get_syms_by_level(keycode, layout, 0)
+                .first()
+                .map(|s| s.raw()),
+            active: state.serialize_mods(xkb::STATE_MODS_EFFECTIVE) & BINDING_MODIFIERS,
+            consumed: state.key_get_consumed_mods(keycode) & BINDING_MODIFIERS,
+        }
+    }
+
+    /// The protocol's rules: the produced keysym with the consumed modifiers
+    /// left out, or the level-1 keysym with the modifiers exactly.
+    fn matches(&self, b: &KeyBindingSpec) -> bool {
+        (self.produced == b.keysym && self.active & !self.consumed == b.modifiers)
+            || (self.level1 == Some(b.keysym) && self.active == b.modifiers)
+    }
+}
+
+/// One layout of the keymap, for one press.
+struct LayoutView {
+    press: Press,
+    /// Every keysym some key of the layout produces, at any level.
+    keysyms: HashSet<u32>,
+}
+
+impl LayoutView {
+    fn new(keymap: &xkb::Keymap, state: &xkb::State, keycode: xkb::Keycode) -> Self {
+        let mut keysyms = HashSet::new();
+        keymap.key_for_each(|keymap, key| {
+            // The key's own layout index for this group (a key with fewer
+            // layouts, such as Escape, wraps to one it has).
+            let layout = state.key_get_layout(key);
+            for level in 0..keymap.num_levels_for_key(key, layout) {
+                let syms = keymap.key_get_syms_by_level(key, layout, level);
+                keysyms.extend(syms.iter().map(|s| s.raw()));
+            }
+        });
+        Self {
+            press: Press::new(keymap, state, keycode),
+            keysyms,
+        }
+    }
+}
+
+/// The layouts one press is looked at in, each worked out on first use (most
+/// presses need only the current one).
+struct Layouts<'a> {
+    keymap: &'a xkb::Keymap,
+    /// The keyboard's state: the current layout and modifiers.
+    state: &'a xkb::State,
+    keycode: xkb::Keycode,
+    current: u32,
+    views: Vec<Option<LayoutView>>,
+    /// The press in the built-in `us` keymap (`None` until needed).
+    us: Option<Option<Press>>,
+}
+
+impl Layouts<'_> {
+    /// Whether the press matches `b`, in the layout that decides for its
+    /// keysym: the current layout if any of its keys produces it, else the
+    /// first layout of the keymap that has it, else the built-in `us` keymap.
+    fn matches(&mut self, b: &KeyBindingSpec) -> bool {
+        let current = self.current;
+        let view = self.view(current);
+        if view.press.matches(b) {
+            return true;
+        }
+        if view.keysyms.contains(&b.keysym) {
+            // The current layout has the keysym on another key: that key's.
+            return false;
+        }
+        for layout in 0..self.keymap.num_layouts() {
+            if layout == current {
+                continue;
+            }
+            let view = self.view(layout);
+            if view.keysyms.contains(&b.keysym) {
+                return view.press.matches(b);
+            }
+        }
+        self.us().is_some_and(|press| press.matches(b))
+    }
+
+    /// The press in `layout`, with the keyboard's modifiers.
+    fn view(&mut self, layout: u32) -> &LayoutView {
+        let (keymap, state, keycode) = (self.keymap, self.state, self.keycode);
+        let current = layout == self.current;
+        self.views[layout as usize].get_or_insert_with(|| {
+            if current {
+                LayoutView::new(keymap, state, keycode)
+            } else {
+                let other = with_modifiers_of(keymap, state, layout, !0);
+                LayoutView::new(keymap, &other, keycode)
+            }
+        })
+    }
+
+    /// The press in the built-in `us` keymap, with the keyboard's modifiers.
+    fn us(&mut self) -> Option<&Press> {
+        let (state, keycode) = (self.state, self.keycode);
+        self.us
+            .get_or_insert_with(|| {
+                US_KEYMAP.with(|us| {
+                    let us = us.as_ref()?;
+                    // Only the eight real modifiers: they are the same
+                    // bits in every keymap.
+                    let other = with_modifiers_of(us, state, 0, 0xff);
+                    Some(Press::new(us, &other, keycode))
+                })
+            })
+            .as_ref()
+    }
+}
+
+/// A state of `keymap` in `layout` with the modifiers of `state` that are in
+/// `mask`.
+fn with_modifiers_of(
+    keymap: &xkb::Keymap,
+    state: &xkb::State,
+    layout: u32,
+    mask: u32,
+) -> xkb::State {
+    let mods = |component| state.serialize_mods(component) & mask;
+    let mut other = xkb::State::new(keymap);
+    other.update_mask(
+        mods(xkb::STATE_MODS_DEPRESSED),
+        mods(xkb::STATE_MODS_LATCHED),
+        mods(xkb::STATE_MODS_LOCKED),
+        0,
+        0,
+        layout,
+    );
+    other
+}
+
+thread_local! {
+    /// The keymap that decides for keysyms no layout of the keyboard's
+    /// keymap has: plain `us` on evdev key codes, compiled on first use
+    /// (`None` if it cannot be).
+    static US_KEYMAP: Option<xkb::Keymap> = xkb::Keymap::new_from_names(
+        &xkb::Context::new(xkb::CONTEXT_NO_FLAGS),
+        "evdev",
+        "pc105",
+        "us",
+        "",
+        Some(String::new()),
+        xkb::COMPILE_NO_FLAGS,
+    );
 }
 
 enum KeyAction {
@@ -147,6 +342,7 @@ mod tests {
     const KP_ENTER: u32 = 0xff8d;
     const PRINT: u32 = 0xff61;
     const SHIFT_L: u32 = 0xffe1;
+    const PERIOD: u32 = 0x2e;
 
     // Linux key codes.
     const KEY_1: u32 = 2;
@@ -155,6 +351,8 @@ mod tests {
     const KEY_SEMICOLON: u32 = 39;
     const KEY_LEFTSHIFT: u32 = 42;
     const KEY_C: u32 = 46;
+    const KEY_DOT: u32 = 52;
+    const KEY_SLASH: u32 = 53;
     const KEY_KPENTER: u32 = 96;
     const KEY_SYSRQ: u32 = 99;
 
@@ -239,6 +437,12 @@ mod tests {
         assert!(!fires(&km, 0, MOD4, KEY_SEMICOLON, S, MOD4));
         assert!(fires(&km, 1, MOD4, KEY_SEMICOLON, S, MOD4));
         assert!(!fires(&km, 1, MOD4, KEY_S, S, MOD4));
+
+        // Punctuation too: ru has period, on the key that is slash in us.
+        let km = keymap("us,ru", "", "");
+        assert!(fires(&km, 1, MOD4, KEY_SLASH, PERIOD, MOD4));
+        assert!(!fires(&km, 1, MOD4, KEY_DOT, PERIOD, MOD4));
+        assert!(fires(&km, 0, MOD4, KEY_DOT, PERIOD, MOD4));
     }
 
     /// No Latin layout at all: the key that is S on a US keyboard.
