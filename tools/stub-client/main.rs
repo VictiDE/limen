@@ -49,12 +49,19 @@
 //! background layer with a pattern, a glass bar a transparent layer with a
 //! region).
 //!
+//! `--activate APP` asks (xdg-activation-v1) for the window APP of this
+//! client to be activated when the client first gets keyboard focus, with a
+//! token made with the serial of that keyboard enter (one the compositor
+//! accepts); `--activate-without-serial APP` does the same with a token
+//! made without a serial (one it does not).
+//!
 //! The client prints one line per event on stdout (`configure APP W H`,
 //! `frame APP`, `popup-configure X Y W H`, `closed APP`,
 //! `layer-configure NAMESPACE W H`, `keyboard-enter NAME`,
 //! `keyboard-leave NAME`, `key NAME CODE pressed|released` with the Linux
 //! key code, where NAME is the app id or layer namespace, `materials NAME N`
-//! once N regions are committed, `contrast normal|high`) and exits on
+//! once N regions are committed, `contrast normal|high fill RRGGBB`,
+//! `activation-requested APP`) and exits on
 //! SIGTERM or SIGINT, after `--duration`, when every window was closed, or
 //! when the compositor goes away.
 
@@ -97,6 +104,10 @@ use wayland_protocols::ext::background_effect::v1::client::{
     ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1,
 };
 use wayland_protocols::xdg::{
+    activation::v1::client::{
+        xdg_activation_token_v1::{self, XdgActivationTokenV1},
+        xdg_activation_v1::XdgActivationV1,
+    },
     decoration::zv1::client::{
         zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
         zxdg_toplevel_decoration_v1::{self, ZxdgToplevelDecorationV1},
@@ -324,6 +335,8 @@ struct Args {
     popup: Option<Argb>,
     duration: Option<Duration>,
     layers: Vec<LayerArgs>,
+    /// Windows to ask activation for, and whether with a serial.
+    activate: Vec<(String, bool)>,
 }
 
 fn parse_pair<T: std::str::FromStr>(v: &str, separator: char) -> Option<(T, T)> {
@@ -397,6 +410,10 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                 out.subsurface_offset = Some(parsed.ok_or(format!("bad offset {v:?}"))?);
             }
             "--popup" => out.popup = Some(Argb::parse(&value("--popup")?)?),
+            "--activate" => out.activate.push((value("--activate")?, true)),
+            "--activate-without-serial" => out
+                .activate
+                .push((value("--activate-without-serial")?, false)),
             "--duration" => {
                 let v = value("--duration")?;
                 let secs: f64 = v.parse().map_err(|_| format!("bad duration {v:?}"))?;
@@ -536,6 +553,10 @@ struct App {
     effect_manager: Option<ExtBackgroundEffectManagerV1>,
     layers: Vec<Layer>,
     _keyboard: Option<WlKeyboard>,
+    seat: Option<WlSeat>,
+    activation: Option<XdgActivationV1>,
+    /// Activations still to ask for, on the first keyboard enter.
+    activate: Vec<(String, bool)>,
     /// Name (app id or namespace) of the surface with keyboard focus.
     keyboard_focus: Option<String>,
     failed: Option<String>,
@@ -680,6 +701,15 @@ fn run(args: Args) -> Result<(), String> {
         .collect();
 
     let keyboard = seat.as_ref().map(|seat| seat.get_keyboard(&qh, ()));
+    let activation: Option<XdgActivationV1> = if args.activate.is_empty() {
+        None
+    } else {
+        Some(
+            globals
+                .bind(&qh, 1..=1, ())
+                .map_err(bind_err("xdg_activation_v1"))?,
+        )
+    };
 
     let mut app = App {
         compositor,
@@ -696,6 +726,9 @@ fn run(args: Args) -> Result<(), String> {
         effect_manager,
         layers,
         _keyboard: keyboard,
+        seat,
+        activation,
+        activate: args.activate.clone(),
         keyboard_focus: None,
         failed: None,
     };
@@ -1476,13 +1509,25 @@ impl Dispatch<WlKeyboard, ()> for App {
         event: wl_keyboard::Event,
         _: &(),
         _: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
         match event {
-            wl_keyboard::Event::Enter { surface, .. } => {
+            wl_keyboard::Event::Enter {
+                serial, surface, ..
+            } => {
                 let name = app.surface_name(&surface);
                 say(format_args!("keyboard-enter {name}"));
                 app.keyboard_focus = Some(name);
+                if let Some(activation) = &app.activation {
+                    for (target, with_serial) in std::mem::take(&mut app.activate) {
+                        let token = activation.get_activation_token(qh, target);
+                        if with_serial && let Some(seat) = &app.seat {
+                            token.set_serial(serial, seat);
+                        }
+                        token.set_surface(&surface);
+                        token.commit();
+                    }
+                }
             }
             wl_keyboard::Event::Leave { surface, .. } => {
                 let name = app.surface_name(&surface);
@@ -1516,6 +1561,33 @@ impl Dispatch<WlSeat, ()> for App {
 }
 
 delegate_noop!(App: ignore ZwlrLayerShellV1);
+delegate_noop!(App: ignore XdgActivationV1);
+
+/// A token for activating the window named by the user data: once it is
+/// made, the window is asked to be activated with it.
+impl Dispatch<XdgActivationTokenV1, String> for App {
+    fn event(
+        app: &mut Self,
+        token: &XdgActivationTokenV1,
+        event: xdg_activation_token_v1::Event,
+        target: &String,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_activation_token_v1::Event::Done { token: value } = event {
+            let surface = app
+                .windows
+                .iter()
+                .find(|w| &w.app_id == target)
+                .map(|w| w.surface.clone());
+            if let (Some(activation), Some(surface)) = (&app.activation, surface) {
+                activation.activate(value, &surface);
+                say(format_args!("activation-requested {target}"));
+            }
+            token.destroy();
+        }
+    }
+}
 delegate_noop!(App: ignore WlCompositor);
 delegate_noop!(App: ignore WlRegion);
 delegate_noop!(App: ignore ExtBackgroundEffectManagerV1);

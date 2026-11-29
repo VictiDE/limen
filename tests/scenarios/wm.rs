@@ -746,6 +746,7 @@ fn pointer_binding_drags_a_window_in_direct_mode() {
                 object,
                 pressed: 0,
                 released: 0,
+                pressed_on: None,
             });
         }
         let node = wm.node(index, qh);
@@ -784,6 +785,13 @@ fn pointer_binding_drags_a_window_in_direct_mode() {
     c.state.button(BTN_LEFT, true);
     c.run_until("direct mode", |_| drag.borrow().start.is_some());
     assert_eq!(drag.borrow().start, Some((100.0, 100.0)));
+    // The press said what was under the pointer, and where it was.
+    {
+        let state = &c.wm(wm).state;
+        let (window, x, y) = state.pointer_bindings[0].pressed_on.clone().unwrap();
+        assert_eq!(window.as_ref(), Some(&state.window("red").object));
+        assert_eq!((x, y), (150.0, 150.0));
+    }
 
     c.state.pointer_to(200.0, 180.0);
     c.run_until("the window to follow", |c| {
@@ -1180,4 +1188,160 @@ fn destroying_a_node_in_direct_mode_ends_it() {
         c.window_geometry("red").loc == (400, 100).into()
     });
     assert!(c.wm(wm).conn.protocol_error().is_none());
+}
+
+/// Pointer tracking: with `windows`, a change of the window under the
+/// pointer starts an update and is reported with `pointer_window`; the
+/// background is null; moving within one window reports nothing. Without
+/// it nothing is reported.
+#[test]
+fn pointer_tracking_reports_the_window_under_the_pointer() {
+    let mut c = Compositor::start("wm-pointer-tracking");
+    let wm = c.connect_wm();
+    let track = Rc::new(Cell::new(false));
+    let policy_track = track.clone();
+    c.wm(wm).state.policy = Some(Box::new(move |wm, qh| {
+        wm.place("red", qh, (0, 100, 400, 300));
+        wm.place("blue", qh, (600, 100, 400, 300));
+        if policy_track.replace(false) {
+            wm.seats[0]
+                .object
+                .set_pointer_tracking(limen_seat_v1::PointerTracking::Windows);
+        }
+    }));
+    c.spawn_client(&["--window", "red=ff0000", "--window", "blue=0000ff"]);
+    c.wait_for_windows(&["red", "blue"]);
+    c.state.pointer_to(100.0, 200.0);
+    c.run_for(Duration::from_millis(50));
+    assert!(c.wm(wm).state.seats[0].pointer_windows.is_empty());
+
+    // Switching it on reports the window under the pointer at once.
+    track.set(true);
+    c.wm(wm).request_update();
+    c.run_until("red under the pointer", |c| {
+        c.wm(wm).state.seats[0].pointer_windows.len() == 1
+    });
+    let red = c.wm(wm).state.window("red").object.clone();
+    let blue = c.wm(wm).state.window("blue").object.clone();
+    assert_eq!(
+        c.wm(wm).state.seats[0].pointer_windows[0].as_ref(),
+        Some(&red)
+    );
+
+    // A move within red: nothing, and no update.
+    let updates = c.wm(wm).state.updates;
+    c.state.pointer_to(150.0, 250.0);
+    c.run_for(Duration::from_millis(50));
+    assert_eq!(c.wm(wm).state.updates, updates);
+    // Onto the background: null, in an update of its own.
+    c.state.pointer_to(500.0, 200.0);
+    c.run_until("nothing under the pointer", |c| {
+        c.wm(wm).state.seats[0].pointer_windows.len() == 2
+    });
+    assert!(c.wm(wm).state.updates > updates);
+    assert_eq!(c.wm(wm).state.seats[0].pointer_windows[1], None);
+    // Onto blue.
+    c.state.pointer_to(700.0, 200.0);
+    c.run_until("blue under the pointer", |c| {
+        c.wm(wm).state.seats[0].pointer_windows.len() == 3
+    });
+    assert_eq!(
+        c.wm(wm).state.seats[0].pointer_windows[2].as_ref(),
+        Some(&blue)
+    );
+    assert!(c.wm(wm).conn.protocol_error().is_none());
+}
+
+/// A pointer operation started with no button held is released at once:
+/// `pointer_op_release` with no velocity, before the next update.
+#[test]
+fn a_pointer_op_without_a_button_held_is_released_at_once() {
+    let mut c = Compositor::start("wm-pointer-op-released");
+    let wm = c.connect_wm();
+    let start = Rc::new(Cell::new(false));
+    let policy_start = start.clone();
+    c.wm(wm).state.policy = Some(Box::new(move |wm, qh| {
+        wm.place("red", qh, (100, 100, 300, 200));
+        if policy_start.replace(false) {
+            wm.seats[0].object.start_pointer_op();
+        }
+    }));
+    c.spawn_client(&["--window", "red=ff0000"]);
+    c.wait_for_windows(&["red"]);
+    start.set(true);
+    c.wm(wm).request_update();
+    c.run_until("the release", |c| {
+        c.wm(wm).state.pointer_op_release.is_some()
+    });
+    assert_eq!(c.wm(wm).state.pointer_op_release, Some((0.0, 0.0)));
+}
+
+/// xdg-activation: a token made with the serial of the client's keyboard
+/// enter is accepted and reported as `activation_requested`, with the seat;
+/// one without a serial makes the window urgent until it gets the keyboard.
+#[test]
+fn activation_requests_and_urgency_reach_the_window_manager() {
+    let mut c = Compositor::start("wm-activation");
+    let wm = c.connect_wm();
+    let focus = Rc::new(RefCell::new(String::from("red")));
+    let policy_focus = focus.clone();
+    c.wm(wm).state.policy = Some(Box::new(move |wm, qh| {
+        wm.place("red", qh, (0, 100, 400, 300));
+        wm.place("blue", qh, (600, 100, 400, 300));
+        wm.place("green", qh, (0, 450, 200, 200));
+        wm.place("yellow", qh, (600, 450, 200, 200));
+        if let Some(index) = wm.window_index(&policy_focus.borrow()) {
+            let window = wm.windows[index].object.clone();
+            wm.seats[0].object.focus_window(&window);
+        }
+    }));
+    // Red gets the keyboard; the client then asks for blue with a token of
+    // that keyboard enter.
+    let accepted = c.spawn_client(&[
+        "--window",
+        "red=ff0000",
+        "--window",
+        "blue=0000ff",
+        "--activate",
+        "blue",
+    ]);
+    c.wait_for_windows(&["red", "blue"]);
+    wait_for_line(&mut c, accepted, "activation-requested blue");
+    c.run_until("the activation request", |c| {
+        !c.wm(wm).state.window("blue").activation_requests.is_empty()
+    });
+    assert_eq!(c.wm(wm).state.window("blue").activation_requests, [true]);
+    assert_eq!(c.wm(wm).state.window("blue").urgent, None);
+
+    // A second client asks for its window without a serial: not accepted,
+    // the window asks for attention instead.
+    *focus.borrow_mut() = "yellow".into();
+    let refused = c.spawn_client(&[
+        "--window",
+        "yellow=ffff00",
+        "--window",
+        "green=00ff00",
+        "--activate-without-serial",
+        "green",
+    ]);
+    wait_for_line(&mut c, refused, "activation-requested green");
+    c.run_until("green to be urgent", |c| {
+        c.wm(wm)
+            .state
+            .window_index("green")
+            .is_some_and(|i| c.wm(wm).state.windows[i].urgent == Some(1))
+    });
+    assert!(
+        c.wm(wm)
+            .state
+            .window("green")
+            .activation_requests
+            .is_empty()
+    );
+    // Focused, it no longer is.
+    *focus.borrow_mut() = "green".into();
+    c.wm(wm).request_update();
+    c.run_until("green no longer urgent", |c| {
+        c.wm(wm).state.window("green").urgent == Some(0)
+    });
 }

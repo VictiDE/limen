@@ -158,6 +158,7 @@ pub(crate) struct WindowReport {
     size_hints: [i32; 4],
     dimensions: Option<(i32, i32)>,
     decoration_hint: u32,
+    urgent: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -230,7 +231,8 @@ pub(crate) struct PointerBinding {
 pub(crate) enum OneShot {
     KeyPressed(u64),
     KeyReleased(u64),
-    PointerPressed(u64),
+    /// A pointer binding, the window under the pointer and where it was.
+    PointerPressed(u64, Option<NodeId>, [f64; 2]),
     PointerReleased(u64),
     DirectStarted(NodeId, [f64; 2]),
     WindowRequest(NodeId, WindowRequest),
@@ -249,6 +251,8 @@ pub enum WindowRequest {
     Fullscreen,
     ExitFullscreen,
     Minimize,
+    /// With a token limen accepted (xdg-activation).
+    Activate,
 }
 
 /// A surface whose next commit is applied with the current update.
@@ -291,6 +295,11 @@ pub struct WmSession {
     syncs: Vec<SyncRequest>,
     unresponsive_timer: Option<RegistrationToken>,
     next_binding: u64,
+    /// `set_pointer_tracking(windows)` is in effect.
+    pointer_tracking: bool,
+    /// The window last reported with `pointer_window` (`None`: nothing
+    /// reported since tracking was switched on).
+    reported_pointer_window: Option<Option<NodeId>>,
 }
 
 impl WmSession {
@@ -440,6 +449,8 @@ impl GlobalDispatch<LimenWindowManagerV1, ()> for Limen {
             syncs: Vec::new(),
             unresponsive_timer: None,
             next_binding: 1,
+            pointer_tracking: false,
+            reported_pointer_window: None,
         });
     }
 
@@ -838,8 +849,13 @@ impl Limen {
         self.wm_queue(OneShot::KeyReleased(id));
     }
 
-    pub(crate) fn wm_pointer_binding_pressed(&mut self, id: u64) {
-        self.wm_queue(OneShot::PointerPressed(id));
+    pub(crate) fn wm_pointer_binding_pressed(
+        &mut self,
+        id: u64,
+        window: Option<NodeId>,
+        at: [f64; 2],
+    ) {
+        self.wm_queue(OneShot::PointerPressed(id, window, at));
     }
 
     pub(crate) fn wm_pointer_binding_released(&mut self, id: u64) {
@@ -1023,6 +1039,28 @@ impl Limen {
         if let Some(active) = applied.pointer_op {
             self.set_pointer_op(active);
         }
+        if let Some(on) = applied.pointer_tracking
+            && let Some(session) = &mut self.wm.session
+            && session.pointer_tracking != on
+        {
+            session.pointer_tracking = on;
+            // Switched on: the window under the pointer is reported anew.
+            session.reported_pointer_window = None;
+        }
+    }
+
+    /// The window under the pointer as the window manager may be told it:
+    /// one it has a live object for. `None` while tracking is off or a
+    /// pointer operation runs (nothing to report then).
+    fn trackable_pointer_window(&self) -> Option<Option<NodeId>> {
+        let session = self.wm.session.as_ref()?;
+        if !session.pointer_tracking || self.input.pointer_op.is_some() {
+            return None;
+        }
+        let window = self
+            .window_under_pointer()
+            .filter(|id| session.window(*id).is_some_and(|w| !w.closed));
+        Some(window)
     }
 
     // Reporting.
@@ -1045,6 +1083,7 @@ impl Limen {
             size_hints: [min.w, min.h, max.w, max.h],
             dimensions: node.latest_size.map(|s| (s.w, s.h)),
             decoration_hint: node.decoration_hint,
+            urgent: node.urgent,
         })
     }
 
@@ -1135,6 +1174,11 @@ impl Limen {
         let Some(session) = &self.wm.session else {
             return false;
         };
+        if let Some(window) = self.trackable_pointer_window()
+            && session.reported_pointer_window != Some(window)
+        {
+            return true;
+        }
         let output_changed = !session.output_destroyed
             && session
                 .output
@@ -1195,6 +1239,8 @@ impl Limen {
             FocusTarget::Window(id) => Some(id),
             _ => None,
         };
+        let under_pointer = self.window_under_pointer();
+        let tracking_paused = self.input.pointer_op.is_some();
         let layers = self.announceable_layers();
         let layer_reports: Vec<(NodeId, Option<LayerReport>, String)> = layers
             .iter()
@@ -1389,6 +1435,9 @@ impl Limen {
                     _ => DecorationHint::OnlyClient,
                 });
             }
+            if old.urgent != report.urgent {
+                object.urgent(u32::from(report.urgent));
+            }
             entry.reported = Some(report.clone());
         }
 
@@ -1399,6 +1448,22 @@ impl Limen {
                 .filter(|w| !w.closed)
                 .map(|w| w.object.clone());
             seat.focused_window(window.as_ref());
+        }
+
+        // The window under the pointer, while it is tracked: after the
+        // windows, so a new one has its object.
+        if session.pointer_tracking && !tracking_paused {
+            let window = under_pointer
+                .and_then(|id| session.window(id))
+                .filter(|w| !w.closed)
+                .map(|w| (w.id, w.object.clone()));
+            let id = window.as_ref().map(|(id, _)| *id);
+            if session.reported_pointer_window != Some(id) {
+                if let Some(seat) = session.seat.as_ref().filter(|_| !seat_destroyed) {
+                    seat.pointer_window(window.as_ref().map(|(_, o)| o));
+                }
+                session.reported_pointer_window = Some(id);
+            }
         }
 
         // Layers.
@@ -1482,9 +1547,13 @@ impl Limen {
                         b.object.released();
                     }
                 }
-                OneShot::PointerPressed(id) => {
+                OneShot::PointerPressed(id, window, [x, y]) => {
+                    let window = window
+                        .and_then(|w| session.window(w))
+                        .filter(|w| !w.closed)
+                        .map(|w| w.object.clone());
                     if let Some(b) = session.pointer_bindings.iter().find(|b| b.id == id) {
-                        b.object.pressed();
+                        b.object.pressed(window.as_ref(), x, y);
                     }
                 }
                 OneShot::PointerReleased(id) => {
@@ -1530,6 +1599,9 @@ impl Limen {
                         }
                         WindowRequest::ExitFullscreen => object.exit_fullscreen_requested(),
                         WindowRequest::Minimize => object.minimize_requested(),
+                        WindowRequest::Activate => object.activation_requested(
+                            session.seat.as_ref().filter(|_| !session.seat_destroyed),
+                        ),
                     }
                 }
                 OneShot::WindowInteraction(id) => {

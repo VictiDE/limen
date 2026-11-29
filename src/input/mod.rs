@@ -207,6 +207,12 @@ impl Limen {
                 keyboard.set_focus(self, surface, serial);
             }
         }
+        // A window that gets the keyboard has the user's attention.
+        if self.input.keyboard_focus.is_some()
+            && let Some(node) = activated.and_then(|id| self.scene.node_mut(id))
+        {
+            node.urgent = false;
+        }
         // The activated state follows the focused window.
         if activated == self.input.activated {
             return Vec::new();

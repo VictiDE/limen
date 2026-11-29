@@ -215,6 +215,7 @@ impl Scene {
             latest_size: None,
             proposed_size: None,
             decoration_hint: 0,
+            urgent: false,
             decoration_mode: None,
             decorations: Vec::new(),
         });

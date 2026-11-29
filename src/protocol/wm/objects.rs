@@ -826,6 +826,10 @@ impl Dispatch<LimenSeatV1, ObjectData> for Limen {
                     },
                     Request::ClearFocus => Op::Focus(FocusTarget::None),
                     Request::StartPointerOp => Op::StartPointerOp,
+                    Request::SetPointerTracking { mode } => Op::PointerTracking(matches!(
+                        mode,
+                        WEnum::Value(limen_seat_v1::PointerTracking::Windows)
+                    )),
                     Request::EndPointerOp => Op::EndPointerOp,
                     _ => return,
                 };

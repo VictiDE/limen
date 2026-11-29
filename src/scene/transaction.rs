@@ -52,6 +52,9 @@ pub enum Op {
     PointerBindingEnabled(u64, bool),
     StartPointerOp,
     EndPointerOp,
+    /// `limen_seat_v1.set_pointer_tracking`: whether the window under the
+    /// pointer is reported.
+    PointerTracking(bool),
 }
 
 /// The requests of one update, in order.
@@ -78,6 +81,7 @@ pub struct Applied {
     pub key_bindings: Vec<(u64, bool)>,
     pub pointer_bindings: Vec<(u64, bool)>,
     pub pointer_op: Option<bool>,
+    pub pointer_tracking: Option<bool>,
 }
 
 /// xdg_toplevel states from `limen_window_v1.states`.
@@ -280,6 +284,7 @@ impl Limen {
                 }
                 Op::StartPointerOp => applied.pointer_op = Some(true),
                 Op::EndPointerOp => applied.pointer_op = Some(false),
+                Op::PointerTracking(on) => applied.pointer_tracking = Some(on),
             }
         }
 

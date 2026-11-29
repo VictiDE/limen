@@ -70,6 +70,10 @@ pub struct WmWindow {
     pub current: Option<(i32, i32, i32, i32, f64, f64, u32)>,
     /// `current_clip`: x, y, width, height and the four radii.
     pub current_clip: Option<(i32, i32, i32, i32, [f64; 4])>,
+    /// `activation_requested` events, with whether a seat came with them.
+    pub activation_requests: Vec<bool>,
+    /// The last `urgent`.
+    pub urgent: Option<u32>,
     pub closed: bool,
     pub node: Option<LimenNodeV1>,
 }
@@ -101,6 +105,8 @@ pub struct WmSeat {
     pub wl_seat: Option<u32>,
     /// `focused_window`, once it came.
     pub focused_window: Option<Option<LimenWindowV1>>,
+    /// Every `pointer_window`, in order.
+    pub pointer_windows: Vec<Option<LimenWindowV1>>,
 }
 
 #[derive(Debug)]
@@ -115,6 +121,8 @@ pub struct WmPointerBinding {
     pub object: LimenPointerBindingV1,
     pub pressed: u32,
     pub released: u32,
+    /// What the last `pressed` said: the window under the pointer, x, y.
+    pub pressed_on: Option<(Option<LimenWindowV1>, f64, f64)>,
 }
 
 /// The window manager's view of the world.
@@ -541,6 +549,8 @@ impl Dispatch<LimenWindowManagerV1, ()> for WmState {
                     dimensions: None,
                     current: None,
                     current_clip: None,
+                    activation_requests: Vec::new(),
+                    urgent: None,
                     closed: false,
                     node: None,
                 });
@@ -563,6 +573,7 @@ impl Dispatch<LimenWindowManagerV1, ()> for WmState {
                     object: id,
                     wl_seat: None,
                     focused_window: None,
+                    pointer_windows: Vec::new(),
                 });
             }
             Event::Layer { id } => {
@@ -653,6 +664,8 @@ impl Dispatch<LimenWindowV1, ()> for WmState {
                     ],
                 ))
             }
+            Event::ActivationRequested { seat } => window.activation_requests.push(seat.is_some()),
+            Event::Urgent { urgent } => window.urgent = Some(urgent),
             Event::Closed => window.closed = true,
             _ => {}
         }
@@ -750,6 +763,11 @@ impl Dispatch<LimenSeatV1, ()> for WmState {
                     seat.focused_window = Some(window);
                 }
             }
+            Event::PointerWindow { window } => {
+                if let Some(seat) = state.seats.iter_mut().find(|s| &s.object == object) {
+                    seat.pointer_windows.push(window);
+                }
+            }
             Event::PointerOpMotion { dx, dy } => state.pointer_op_motion = Some((dx, dy)),
             Event::PointerOpRelease {
                 velocity_x,
@@ -800,7 +818,10 @@ impl Dispatch<LimenPointerBindingV1, Tag> for WmState {
             return;
         };
         match event {
-            limen_pointer_binding_v1::Event::Pressed => binding.pressed += 1,
+            limen_pointer_binding_v1::Event::Pressed { window, x, y } => {
+                binding.pressed += 1;
+                binding.pressed_on = Some((window, x, y));
+            }
             limen_pointer_binding_v1::Event::Released => binding.released += 1,
             _ => {}
         }
