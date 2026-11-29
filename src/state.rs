@@ -372,7 +372,17 @@ impl Limen {
                 .insert_source(
                     Generic::new(socket, Interest::READ, PollMode::Level),
                     move |_, socket, state| {
-                        while let Some(stream) = socket.accept()? {
+                        loop {
+                            // An error here (out of fds: `EMFILE`) must not
+                            // end the event loop; the connection waits.
+                            let stream = match socket.accept() {
+                                Ok(Some(stream)) => stream,
+                                Ok(None) => break,
+                                Err(err) => {
+                                    tracing::warn!("cannot accept a client: {err}");
+                                    break;
+                                }
+                            };
                             if privileged {
                                 // One process at a time on the window
                                 // manager's socket (`protocol::wm`).

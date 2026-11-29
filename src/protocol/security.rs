@@ -15,12 +15,21 @@
 
 use std::sync::Arc;
 
+use calloop::{EventSource, Poll, PostAction, Readiness, Token, TokenFactory};
 use smithay::{
-    delegate_security_context,
-    reexports::wayland_server::{Client, DisplayHandle},
+    reexports::{
+        wayland_protocols::wp::security_context::v1::server::{
+            wp_security_context_manager_v1::{self, WpSecurityContextManagerV1},
+            wp_security_context_v1::WpSecurityContextV1,
+        },
+        wayland_server::{
+            Client, DataInit, Dispatch, DisplayHandle, Resource, delegate_dispatch,
+            delegate_global_dispatch,
+        },
+    },
     wayland::security_context::{
-        SecurityContext, SecurityContextHandler, SecurityContextListenerSource,
-        SecurityContextState,
+        SecurityContext, SecurityContextGlobalData, SecurityContextHandler,
+        SecurityContextListenerSource, SecurityContextState, SecurityContextUserData,
     },
 };
 
@@ -54,7 +63,7 @@ impl SecurityContextHandler for Limen {
         );
         let inserted = self
             .loop_handle
-            .insert_source(source, move |stream, _, state| {
+            .insert_source(Tolerant(source), move |stream, _, state| {
                 let data = ClientState {
                     security_context: Some(context.clone()),
                     gone: Some(Arc::clone(&state.clients.selection.client_gone)),
@@ -70,4 +79,102 @@ impl SecurityContextHandler for Limen {
     }
 }
 
-delegate_security_context!(Limen);
+/// Whether `fd` is what `create_listener` must be given: a listening Unix
+/// stream socket. smithay takes any fd and accepts on it when it is
+/// readable; an eventfd, a pipe or a socket that does not listen fails the
+/// `accept`, and smithay returns that error from its event source, which
+/// ends limen's event loop.
+fn is_listening_unix_socket(fd: &std::os::fd::OwnedFd) -> bool {
+    use rustix::net::{AddressFamily, SocketType, sockopt};
+    let is_socket = rustix::fs::fstat(fd).is_ok_and(|st| {
+        rustix::fs::FileType::from_raw_mode(st.st_mode) == rustix::fs::FileType::Socket
+    });
+    is_socket
+        && sockopt::socket_domain(fd).is_ok_and(|d| d == AddressFamily::UNIX)
+        && sockopt::socket_type(fd).is_ok_and(|t| t == SocketType::STREAM)
+        && sockopt::socket_acceptconn(fd).unwrap_or(false)
+}
+
+impl Dispatch<WpSecurityContextManagerV1, ()> for Limen {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        resource: &WpSecurityContextManagerV1,
+        request: wp_security_context_manager_v1::Request,
+        data: &(),
+        dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let wp_security_context_manager_v1::Request::CreateListener { listen_fd, .. } = &request
+            && !is_listening_unix_socket(listen_fd)
+        {
+            resource.post_error(
+                wp_security_context_manager_v1::Error::InvalidListenFd,
+                "listen_fd is not a listening Unix stream socket",
+            );
+            return;
+        }
+        <SecurityContextState as Dispatch<WpSecurityContextManagerV1, (), Self>>::request(
+            state, client, resource, request, data, dh, data_init,
+        );
+    }
+}
+
+/// An event source whose error is logged and removes it, instead of ending
+/// the event loop (calloop returns a source's error from `dispatch`). For
+/// sources a client controls: a security context's listener can still fail
+/// to accept (`EMFILE`) after its fd was checked.
+struct Tolerant<S>(S);
+
+impl<S> EventSource for Tolerant<S>
+where
+    S: EventSource,
+    S::Error: std::fmt::Display,
+{
+    type Event = S::Event;
+    type Metadata = S::Metadata;
+    type Ret = S::Ret;
+    type Error = std::convert::Infallible;
+
+    fn process_events<F>(
+        &mut self,
+        readiness: Readiness,
+        token: Token,
+        callback: F,
+    ) -> Result<PostAction, Self::Error>
+    where
+        F: FnMut(Self::Event, &mut Self::Metadata) -> Self::Ret,
+    {
+        Ok(self
+            .0
+            .process_events(readiness, token, callback)
+            .unwrap_or_else(|err| {
+                tracing::warn!("a security context's listener failed: {err}; it is closed");
+                PostAction::Remove
+            }))
+    }
+
+    fn register(
+        &mut self,
+        poll: &mut Poll,
+        token_factory: &mut TokenFactory,
+    ) -> calloop::Result<()> {
+        self.0.register(poll, token_factory)
+    }
+
+    fn reregister(
+        &mut self,
+        poll: &mut Poll,
+        token_factory: &mut TokenFactory,
+    ) -> calloop::Result<()> {
+        self.0.reregister(poll, token_factory)
+    }
+
+    fn unregister(&mut self, poll: &mut Poll) -> calloop::Result<()> {
+        self.0.unregister(poll)
+    }
+}
+
+// smithay's `delegate_security_context!`, with the manager above.
+delegate_global_dispatch!(Limen: [WpSecurityContextManagerV1: SecurityContextGlobalData] => SecurityContextState);
+delegate_dispatch!(Limen: [WpSecurityContextV1: SecurityContextUserData] => SecurityContextState);
