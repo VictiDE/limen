@@ -208,7 +208,7 @@ impl Limen {
             })
             .unwrap_or_default();
         self.scene.output_area = smithay::utils::Rectangle::new(output.current_location(), size);
-        smithay::desktop::layer_map_for_output(&output).arrange();
+        self.arrange_layers();
         for root in self.scene_roots() {
             smithay::wayland::compositor::with_surface_tree_downward(
                 &root,
