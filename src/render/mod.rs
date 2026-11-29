@@ -90,6 +90,8 @@ pub struct Renderer {
     /// Bytes of shm pixels uploaded (imports happen outside a frame's
     /// borrow of the renderer); added into `frame_stats` by every frame.
     pub(crate) uploaded: std::sync::atomic::AtomicU64,
+    /// Memory shm pixels are copied through on their way to the GPU.
+    pub(crate) upload_scratch: std::sync::Mutex<Vec<u8>>,
     /// GPU time per frame, when a benchmark asked for it.
     pub gpu_timer: Option<GpuTimer>,
     /// Render every frame a second time in full and compare
@@ -144,6 +146,7 @@ impl Renderer {
             max_blur_sigma: None,
             frame_stats: FrameStats::default(),
             uploaded: std::sync::atomic::AtomicU64::new(0),
+            upload_scratch: std::sync::Mutex::new(Vec::new()),
             gpu_timer: None,
             verify_damage: verify::enabled_from_env(),
             reference: false,

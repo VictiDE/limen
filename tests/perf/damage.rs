@@ -57,6 +57,8 @@ fn a_blinking_cursor_repaints_its_cell() {
         "{per_frame} pixels a frame, {} in full",
         full.pixels
     );
+    // Only the damaged cell of the terminal is uploaded.
+    assert_eq!(stats.upload_bytes, 8 * 9 * 18 * 4, "{stats:?} {full:?}");
 }
 
 #[test]
