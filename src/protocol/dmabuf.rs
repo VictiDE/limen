@@ -375,7 +375,7 @@ pub(crate) fn add_dmabuf_pre_commit_hook(surface: &WlSurface) {
                 .unwrap_or_default()
         });
         for (_, token) in waits {
-            state.loop_handle.remove(token);
+            crate::state::remove_source_later(&state.loop_handle, token);
         }
         let held = held_queue(surface, HeldQueue::clear);
         release_held_commits(&state.display_handle, client_id.clone(), held);

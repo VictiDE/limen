@@ -271,9 +271,7 @@ impl<const N: usize> Animated<N> {
             }
         }
         if self.active.is_some() && now.saturating_sub(self.since) >= MAX_MOTION {
-            tracing::debug!(
-                "a motion did not arrive within {MAX_MOTION:?}; it ends on its target"
-            );
+            tracing::debug!("a motion did not arrive within {MAX_MOTION:?}; it ends on its target");
             self.finish();
         }
         self.is_moving()
