@@ -907,3 +907,23 @@ fn activation_token_of_a_client_that_goes_holds_nothing() {
     });
     assert_eq!(s.c.state.activation_state.tokens().count(), 0);
 }
+
+/// `wl_shm_pool.resize(0)`: smithay posts its error, then goes on and
+/// unwraps the size as a `NonZeroUsize`: a panic (release builds too; the
+/// guard caught it). Found by the fuzzer (seed 1426).
+#[test]
+fn shm_pool_resized_to_nothing() {
+    for size in [0, -1, i32::MIN] {
+        let (mut c, mut f) = start("regress-pool-resize");
+        let shm = f.global("wl_shm").unwrap();
+        let fd = f.memfd(4096);
+        let pool = f
+            .req(shm, "create_pool", vec![new(), H(fd), I(4096)])
+            .unwrap();
+        f.req(pool, "resize", vec![I(size)]);
+        sync(&mut c, &mut f);
+        assert_eq!(c.state.guard.caught, 0, "{:?}", c.state.guard.last);
+        let error = f.error.clone().expect("an error");
+        assert_eq!((error.interface.as_str(), error.code), ("wl_shm_pool", 2));
+    }
+}
