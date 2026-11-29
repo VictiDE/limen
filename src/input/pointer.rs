@@ -143,7 +143,10 @@ impl Limen {
             let point: Point<f64, Logical> = (self.input.pointer[0], self.input.pointer[1]).into();
             if let Some((surface, _)) = self.scene.surface_under(point) {
                 match surface.owner {
-                    Owner::Window(id) | Owner::Decoration(id) => self.wm_window_interaction(id),
+                    Owner::Window(id) | Owner::Decoration(id) => {
+                        self.wm_window_interaction(id);
+                        self.fallback_focus(Some(id));
+                    }
                     Owner::Shell(id) => self.wm_shell_interaction(id),
                     Owner::Layer(_) | Owner::Cursor => {}
                 }
@@ -153,8 +156,12 @@ impl Limen {
         let Some(pointer) = self.seat.get_pointer() else {
             return;
         };
+        let serial = SERIAL_COUNTER.next_serial();
+        if pressed {
+            self.clients.note_press(serial);
+        }
         let event = ButtonEvent {
-            serial: SERIAL_COUNTER.next_serial(),
+            serial,
             time: self.input.time_ms(),
             button,
             state: if pressed {

@@ -485,6 +485,7 @@ impl Limen {
         for (id, geometry) in placement::arrange(&self.scene) {
             self.set_window_geometry(id, geometry);
         }
+        self.fallback_focus(None);
     }
 
     /// Puts a window at `geometry` (output coordinates of its window

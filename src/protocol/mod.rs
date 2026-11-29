@@ -12,12 +12,14 @@
 //! - [`clients`]: the client protocols beyond the core, held together:
 //!   [`surface`] (viewporter, fractional scale, single-pixel buffers, alpha
 //!   modifier, content type, tearing control), [`cursor`] (cursor shapes)
+//! - `popup`: popup placement, grabs, popups of layer surfaces
 //!
 //! The seat lives in `input::seat`.
 
 pub mod clients;
 mod compositor;
 pub mod cursor;
+mod popup;
 pub mod surface;
 pub mod dmabuf;
 mod layer;
