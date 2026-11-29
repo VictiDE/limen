@@ -2512,12 +2512,15 @@ impl DrmBackend {
         let fence = o.frame_fence.take();
         let reported = o.gpu_done.lock().unwrap().take();
         if let Some(mut drawing) = o.drawing.take() {
+            let started = drawing.started;
             drawing.gpu_done = drawing
                 .gpu_done
                 .or_else(|| {
                     fence
                         .as_ref()
                         .and_then(|f| sync::signal_time(std::os::fd::AsFd::as_fd(f)))
+                        // An already signalled stub fence's stamp is older.
+                        .filter(|t| *t >= started)
                 })
                 .or(reported);
             pump::account_flip(&mut o.budget, o.clock.interval(), drawing, time);
