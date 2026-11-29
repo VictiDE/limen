@@ -130,6 +130,7 @@ pub fn render_frame(
         &working.present_input,
         target.view,
         target.format,
+        target.encoding,
     );
     renderer.gpu.queue.submit([encoder.finish()]);
     FrameOutcome::Rendered

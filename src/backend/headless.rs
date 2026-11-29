@@ -27,7 +27,7 @@ use crate::{
     backend::Backend,
     input::InputEvent,
     render::{
-        GpuDevice, RenderTarget,
+        GpuDevice, OutputEncoding, RenderTarget,
         capture::{RgbaImage, read_rgba_texture},
         frame::OutputRenderState,
     },
@@ -238,6 +238,7 @@ impl HeadlessBackend {
                 view: &self.target_view,
                 format: HEADLESS_FORMAT,
                 size: self.size,
+                encoding: OutputEncoding::default(),
             },
             &mut self.render_state,
         )

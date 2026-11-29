@@ -27,6 +27,30 @@ pub struct RenderTarget<'a> {
     pub view: &'a wgpu::TextureView,
     pub format: wgpu::TextureFormat,
     pub size: (u32, u32),
+    pub encoding: OutputEncoding,
+}
+
+/// How the present pass encodes the linear working image for an output,
+/// beyond what the target format says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct OutputEncoding {
+    pub transfer: Transfer,
+    /// Write red into the blue channel and blue into red: for a scan-out
+    /// format whose channel order wgpu has no format for (DRM
+    /// `XRGB2101010` is rendered as `Rgb10a2Unorm`).
+    pub swap_rb: bool,
+}
+
+/// The output's transfer function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Transfer {
+    /// SDR: values clamped to [0, 1], sRGB-encoded (by the format or the
+    /// shader).
+    #[default]
+    Srgb,
+    // HDR outputs will add PQ (and the output's luminance range) here; the
+    // present pass then encodes with it and the DRM backend sets
+    // `HDR_OUTPUT_METADATA` and `Colorspace` to match.
 }
 
 /// Everything that lives as long as the GPU device: pipelines, layouts, samplers.
