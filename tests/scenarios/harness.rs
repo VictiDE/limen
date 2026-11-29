@@ -318,7 +318,6 @@ impl Compositor {
     /// Starts a compositor with a launcher channel (`--launcher-fd`), as the
     /// session launcher runs it: the window manager and the lock program
     /// are handed in over it ([`Self::launch`]); no window-manager socket.
-    #[allow(dead_code)] // tests/lock, tests/clients
     pub fn start_launched(name: &str, configure: impl FnOnce(&mut Options)) -> Self {
         use std::os::fd::IntoRawFd;
         let (ours, theirs) = std::os::unix::net::UnixStream::pair().expect("a socket pair");

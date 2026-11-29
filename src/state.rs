@@ -284,6 +284,9 @@ pub struct Limen {
     pub backend: Backend,
     pub background: Srgb8,
     pub stats: FrameStats,
+    /// The window manager ended the session (`exit_session`); the loop
+    /// stops.
+    pub exit_requested: bool,
     /// Every rendered frame, when `Options::record_frames` is set.
     pub frame_log: Option<Vec<FrameRecord>>,
 
@@ -374,20 +377,31 @@ impl Limen {
 
         let (socket, socket_path) = bind_socket(&options)?;
         let socket_name = socket_display_name(&options.socket, &socket_path);
-        let wm_socket_option = Some(match &options.wm_socket {
-            Some(name) => name.clone(),
-            None if options.socket.as_deref().is_some_and(|s| s.contains('/')) => {
-                format!("{}-wm", socket_path.display())
-            }
-            None => format!("{socket_name}-wm"),
-        });
-        let (wm_socket, wm_socket_path) = bind_socket(&Options {
-            socket: wm_socket_option.clone(),
-            ..options.clone()
-        })?;
-        let wm_socket_name = socket_display_name(&wm_socket_option, &wm_socket_path);
+        // With a launcher channel the window manager is handed in over it
+        // and no window-manager socket exists (a
+        // process that connected to it early became the next window
+        // manager). Without one, the socket is for development.
+        let mut sockets = vec![(socket, false)];
+        let (wm_socket_path, wm_socket_name) = if options.launcher_fd.is_some() {
+            (PathBuf::new(), String::new())
+        } else {
+            let wm_socket_option = Some(match &options.wm_socket {
+                Some(name) => name.clone(),
+                None if options.socket.as_deref().is_some_and(|s| s.contains('/')) => {
+                    format!("{}-wm", socket_path.display())
+                }
+                None => format!("{socket_name}-wm"),
+            });
+            let (wm_socket, wm_socket_path) = bind_socket(&Options {
+                socket: wm_socket_option.clone(),
+                ..options.clone()
+            })?;
+            sockets.push((wm_socket, true));
+            let name = socket_display_name(&wm_socket_option, &wm_socket_path);
+            (wm_socket_path, name)
+        };
 
-        for (socket, privileged) in [(socket, false), (wm_socket, true)] {
+        for (socket, privileged) in sockets {
             loop_handle
                 .insert_source(
                     Generic::new(socket, Interest::READ, PollMode::Level),
@@ -509,6 +523,7 @@ impl Limen {
             backend,
             background: options.background,
             stats: FrameStats::default(),
+            exit_requested: false,
             frame_log: options.record_frames.then(Vec::new),
             generation: 1,
             keep_until_display_gone,
