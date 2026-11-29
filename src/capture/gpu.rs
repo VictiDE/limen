@@ -1130,14 +1130,26 @@ impl<T> CaptureGpu<T> {
         self.jobs.drain(..).map(|job| job.tag).collect()
     }
 
+    /// Gives up every job in flight (the device is lost): each fails, and
+    /// nothing of them is touched on the GPU again.
+    pub fn abandon(&mut self) -> Vec<(T, JobResult)> {
+        self.readbacks.clear();
+        self.jobs
+            .drain(..)
+            .map(|job| (job.tag, JobResult::Failed("the GPU device was lost".into())))
+            .collect()
+    }
+
     /// Takes the jobs the GPU has finished (writing shm buffers on the way)
     /// and those past their deadline. Never waits.
-    pub fn poll(&mut self, device: &wgpu::Device) -> Vec<(T, JobResult)> {
+    pub fn poll(&mut self, gpu: &crate::render::GpuDevice) -> Vec<(T, JobResult)> {
         if self.jobs.is_empty() {
             return Vec::new();
         }
-        if let Err(err) = device.poll(wgpu::PollType::Poll) {
-            tracing::warn!("polling the GPU: {err}");
+        if !gpu.poll() {
+            // Lost (this poll used to panic): nothing in
+            // flight will finish.
+            return self.abandon();
         }
         let now = Instant::now();
         let mut finished = Vec::new();

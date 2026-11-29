@@ -9,7 +9,12 @@
 //! of the device come from `VK_EXT_physical_device_drm`; a device without
 //! them (lavapipe) cannot take part in dmabuf sharing.
 //!
-//! Device-loss recovery is not handled yet: a lost device is logged.
+//! A lost device (a GPU reset, a driver crash, a hung shader) is noted
+//! ([`GpuDevice::is_lost`]: the device-lost callback, a poll that failed, a
+//! test hook) and never a panic: wgpu 30 panics in `Device::poll` on a lost
+//! device, so every poll goes through [`GpuDevice::poll`] or
+//! [`wait_for_gpu`], which catch it. The compositor then renders nothing
+//! with it and makes a new device (`crate::gpu_loss`, `docs/gpu-errors.md`).
 //!
 //! No wait for the GPU is unbounded, so that a stuck GPU or driver cannot
 //! freeze the compositor forever: device creation
@@ -39,7 +44,7 @@ use std::{
     ffi::CStr,
     sync::{
         Mutex, MutexGuard,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -72,7 +77,17 @@ pub struct GpuDevice {
     submission: Mutex<()>,
     /// GPU errors that no error scope caught (see `render::errors`).
     uncaptured: std::sync::Arc<AtomicU64>,
+    /// Unique among the devices of this process: what a texture was made
+    /// on (a device made after a loss has another).
+    pub id: u64,
+    /// The device is lost: nothing it does takes effect any more.
+    lost: std::sync::Arc<AtomicBool>,
+    /// Test hook: the next submission finds the device lost.
+    lose_on_submit: AtomicBool,
 }
+
+/// Ids of devices ([`GpuDevice::id`]).
+static NEXT_DEVICE: AtomicU64 = AtomicU64::new(1);
 
 /// `major:minor` numbers of a GPU's DRM nodes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,8 +191,13 @@ impl GpuDevice {
                 tracing::error!(total = n, "uncaptured GPU error: {error}");
             }
         }));
-        device.set_device_lost_callback(|reason, message| {
-            tracing::error!(?reason, "GPU device lost: {message}");
+        let lost = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&lost);
+        device.set_device_lost_callback(move |reason, message| {
+            // Also when the device is dropped at exit, which is no news.
+            if !flag.swap(true, Ordering::AcqRel) && reason != wgpu::DeviceLostReason::Destroyed {
+                tracing::error!(?reason, "GPU device lost: {message}");
+            }
         });
         tracing::info!(drm = ?extras.drm, foreign_queue_family = extras.foreign, "GPU device opened");
 
@@ -191,6 +211,9 @@ impl GpuDevice {
             foreign_queue_family: extras.foreign,
             submission: Mutex::new(()),
             uncaptured,
+            id: NEXT_DEVICE.fetch_add(1, Ordering::Relaxed),
+            lost,
+            lose_on_submit: AtomicBool::new(false),
         })
     }
 
@@ -217,7 +240,59 @@ impl GpuDevice {
         buffers: I,
     ) -> wgpu::SubmissionIndex {
         let _submitting = self.submission_lock();
+        if self.lose_on_submit.swap(false, Ordering::Relaxed) {
+            self.lose("test hook: the device is lost at this submission");
+        }
+        // On a lost device wgpu drops the submission (its error goes to
+        // the device-lost callback, not to an error scope).
         self.queue.submit(buffers)
+    }
+
+    /// Whether the device is lost (see the module documentation).
+    pub fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::Acquire)
+    }
+
+    /// Polls for finished work without waiting. False when the device is
+    /// lost (also if it was found lost now): nothing it was given will
+    /// ever finish.
+    pub fn poll(&self) -> bool {
+        if self.is_lost() {
+            return false;
+        }
+        match guarded(|| self.device.poll(wgpu::PollType::Poll)) {
+            Ok(Ok(_)) => true,
+            Ok(Err(err)) => {
+                tracing::warn!("polling the GPU: {err}");
+                true
+            }
+            Err(panic) => {
+                self.mark_lost(&format!("polling the GPU failed: {panic}"));
+                false
+            }
+        }
+    }
+
+    /// Test hook: the device is lost now (`Device::destroy`, which wgpu
+    /// treats as a loss).
+    pub fn lose_for_test(&self) {
+        self.lose("test hook: the device is lost now");
+    }
+
+    /// Test hook: the next [`Self::submit`] finds the device lost.
+    pub fn lose_on_next_submit(&self) {
+        self.lose_on_submit.store(true, Ordering::Relaxed);
+    }
+
+    fn lose(&self, why: &str) {
+        self.device.destroy();
+        self.mark_lost(why);
+    }
+
+    fn mark_lost(&self, why: &str) {
+        if !self.lost.swap(true, Ordering::AcqRel) {
+            tracing::error!("GPU device lost: {why}");
+        }
     }
 
     /// How many GPU errors no error scope caught so far (tests require none).
@@ -362,13 +437,13 @@ pub fn wait_for_gpu(
     timeout: Duration,
 ) -> anyhow::Result<()> {
     // wgpu panics on a device error in `poll` (a lost device); make it an
-    // error.
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    // error. (The device-lost callback has marked the device lost then.)
+    let result = guarded(|| {
         device.poll(wgpu::PollType::Wait {
             submission_index: submission,
             timeout: Some(timeout),
         })
-    }));
+    });
     match result {
         Ok(Ok(_)) => Ok(()),
         Ok(Err(wgpu::PollError::Timeout)) => anyhow::bail!(
@@ -376,8 +451,21 @@ pub fn wait_for_gpu(
             timeout.as_secs_f32()
         ),
         Ok(Err(err)) => Err(err).context("waiting for the GPU"),
-        Err(_) => anyhow::bail!("waiting for the GPU failed (the device is lost)"),
+        Err(panic) => anyhow::bail!("waiting for the GPU failed (the device is lost: {panic})"),
     }
+}
+
+/// Runs `f`, turning a panic into an error with its message: wgpu 30
+/// panics (`handle_error_fatal`) where a device error leaves it no result,
+/// as in `Device::poll` on a lost device.
+pub fn guarded<R>(f: impl FnOnce() -> R) -> Result<R, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|payload| {
+        payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
+            .unwrap_or_else(|| "a panic without a message".to_string())
+    })
 }
 
 impl GpuDevice {
@@ -408,10 +496,30 @@ impl Drop for GpuDevice {
     /// finish (or the device is lost), keep the queue and the device alive
     /// instead: leaking them is better than freezing at shutdown.
     fn drop(&mut self) {
+        if self.is_lost() {
+            // Its queue's teardown may wait on a device that will never
+            // answer; leaked once per loss (bounded, see `crate::gpu_loss`).
+            tracing::debug!("leaking a lost GPU device");
+            std::mem::forget(self.queue.clone());
+            std::mem::forget(self.device.clone());
+            return;
+        }
         if let Err(err) = self.wait_idle(GPU_WAIT) {
             tracing::error!("{err:#}; leaking the GPU device instead of waiting for it");
             std::mem::forget(self.queue.clone());
             std::mem::forget(self.device.clone());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_panic_in_a_guarded_call_is_an_error_with_its_message() {
+        assert_eq!(super::guarded(|| 7), Ok(7));
+        let err =
+            super::guarded(|| -> u32 { panic!("Error in Device::poll: Parent device is lost") })
+                .unwrap_err();
+        assert!(err.contains("device is lost"), "{err}");
     }
 }
