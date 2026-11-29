@@ -793,6 +793,29 @@ impl Limen {
         self.fallback_focus(None);
     }
 
+    /// Before window `id`'s initial configure: if the fallback placement is
+    /// to be done again, `id` gets its place and size now (for that
+    /// configure); the others at the end of the dispatch
+    /// ([`Self::arrange_fallback`]). Arranging (and configuring) every
+    /// window for each new one made a client mapping a thousand windows in
+    /// one go take seconds.
+    pub(crate) fn arrange_fallback_for(&mut self, id: NodeId) {
+        if !self.fallback_dirty || !self.fallback_placement || self.wm.is_bound() {
+            return;
+        }
+        if self.kiosk {
+            self.arrange_fallback();
+            return;
+        }
+        let Some(geometry) = placement::arrange(&self.scene)
+            .into_iter()
+            .find_map(|(window, geometry)| (window == id).then_some(geometry))
+        else {
+            return;
+        };
+        self.set_window_geometry(id, geometry);
+    }
+
     /// Puts a window at `geometry` (output coordinates of its window
     /// geometry) at once and asks the client for that size. The fallback
     /// placement's entry point.
