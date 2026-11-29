@@ -1,0 +1,220 @@
+//! `zwp_linux_dmabuf_v1` and `wp_linux_drm_syncobj_manager_v1`.
+//!
+//! The dmabuf global (version 5, with default feedback) is created only
+//! when the renderer can import dmabufs ([`crate::render::dmabuf`]): the
+//! feedback's main device and its one tranche are the render node of the
+//! Vulkan device, and its format table is what that device can import. On
+//! a device without a DRM node (lavapipe) there is no global, and clients
+//! use wl_shm.
+//!
+//! A buffer is imported when the client creates it: a failure answers
+//! `failed` to `create`, and `create_immed` gets the protocol error
+//! `invalid_wl_buffer`; a plane count that does not fit the modifier is
+//! `incomplete`.
+//!
+//! # Synchronisation
+//!
+//! A commit with a dmabuf waits (a smithay commit blocker; the surface keeps
+//! showing its previous buffer) until the buffer is ready:
+//!
+//! - with `linux-drm-syncobj-v1`, until the acquire point is signalled
+//!   (an eventfd on the timeline, `DRM_IOCTL_SYNCOBJ_EVENTFD`);
+//! - otherwise until the dmabuf's implicit fences are signalled: `poll` on
+//!   the dmabuf fd for reading waits for its writers, which is what
+//!   `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` with `DMA_BUF_SYNC_READ` would hand out.
+//!   A driver that attaches no fences to its dmabufs makes this return at
+//!   once.
+//!
+//! The release side is the same for both: the client gets the buffer back
+//! (`wl_buffer.release`, and the release point signalled) only when the GPU
+//! has finished every frame that may have read it (`render::import::Retirement`).
+//!
+//! The syncobj global exists when dmabufs do and the render node supports
+//! `DRM_IOCTL_SYNCOBJ_EVENTFD`; see `docs/architecture.md` for what is
+//! left of explicit sync (GPU-side waits instead of CPU-side ones).
+
+use smithay::{
+    backend::{
+        allocator::{Buffer as _, dmabuf::Dmabuf},
+        drm::DrmDeviceFd,
+    },
+    delegate_dmabuf, delegate_drm_syncobj,
+    reexports::{
+        calloop::Interest,
+        wayland_server::{Resource, protocol::wl_surface::WlSurface},
+    },
+    utils::DeviceFd,
+    wayland::{
+        compositor::{
+            BufferAssignment, SurfaceAttributes, add_blocker, add_pre_commit_hook, with_states,
+        },
+        dmabuf::{
+            DmabufFeedbackBuilder, DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier,
+            get_dmabuf,
+        },
+        drm_syncobj::{
+            DrmSyncobjCachedState, DrmSyncobjHandler, DrmSyncobjState, supports_syncobj_eventfd,
+        },
+    },
+};
+
+use crate::{Limen, render::import::ImportError, state::ClientState};
+
+/// The dmabuf and syncobj globals, if they exist.
+#[derive(Debug, Default)]
+pub struct DmabufGlobals {
+    pub dmabuf: Option<DmabufGlobal>,
+    pub syncobj: Option<DrmSyncobjState>,
+}
+
+impl Limen {
+    /// Creates the globals the renderer can serve. `explicit_sync: false`
+    /// leaves `wp_linux_drm_syncobj_manager_v1` out.
+    pub(crate) fn create_dmabuf_globals(&mut self, explicit_sync: bool) {
+        let Some(importer) = &self.renderer.dmabuf else {
+            return;
+        };
+        let support = &importer.support;
+        let feedback =
+            match DmabufFeedbackBuilder::new(support.main_device, support.feedback_formats())
+                .build()
+            {
+                Ok(feedback) => feedback,
+                Err(err) => {
+                    tracing::warn!("cannot build the dmabuf feedback: {err}");
+                    return;
+                }
+            };
+        let global = self
+            .dmabuf_state
+            .create_global_with_default_feedback::<Self>(&self.display_handle, &feedback);
+        self.dmabuf.dmabuf = Some(global);
+
+        if !explicit_sync {
+            return;
+        }
+        let device = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&support.render_node)
+            .map(|file| DrmDeviceFd::new(DeviceFd::from(std::os::fd::OwnedFd::from(file))));
+        match device {
+            Ok(device) if supports_syncobj_eventfd(&device) => {
+                self.dmabuf.syncobj =
+                    Some(DrmSyncobjState::new::<Self>(&self.display_handle, device));
+                tracing::info!("explicit sync (linux-drm-syncobj-v1) available");
+            }
+            Ok(_) => tracing::info!("no explicit sync: the render node has no syncobj eventfd"),
+            Err(err) => tracing::warn!(
+                "no explicit sync: cannot open {}: {err}",
+                support.render_node.display()
+            ),
+        }
+    }
+}
+
+impl DmabufHandler for Limen {
+    fn dmabuf_state(&mut self) -> &mut DmabufState {
+        &mut self.dmabuf_state
+    }
+
+    fn dmabuf_imported(
+        &mut self,
+        _global: &DmabufGlobal,
+        dmabuf: Dmabuf,
+        notifier: ImportNotifier,
+    ) {
+        match self.renderer.import_dmabuf(&dmabuf) {
+            Ok(()) => {
+                if notifier.successful::<Self>().is_err() {
+                    tracing::debug!("the client of a dmabuf went away");
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    format = ?dmabuf.format().code,
+                    modifier = format_args!("{:#x}", u64::from(dmabuf.format().modifier)),
+                    "cannot import a dmabuf: {err}"
+                );
+                match err {
+                    ImportError::Dmabuf(e) if e.is_incomplete() => notifier.incomplete(),
+                    _ => notifier.failed(),
+                }
+            }
+        }
+    }
+}
+
+impl DrmSyncobjHandler for Limen {
+    fn drm_syncobj_state(&mut self) -> Option<&mut DrmSyncobjState> {
+        self.dmabuf.syncobj.as_mut()
+    }
+}
+
+/// Holds a commit that attaches a dmabuf until the buffer is ready to be
+/// read: its acquire point, or its implicit fences (see the module docs).
+pub(crate) fn add_dmabuf_pre_commit_hook(surface: &WlSurface) {
+    add_pre_commit_hook::<Limen, _>(surface, |state, _dh, surface| {
+        let (dmabuf, acquire) = with_states(surface, |states| {
+            let acquire = states
+                .cached_state
+                .get::<DrmSyncobjCachedState>()
+                .pending()
+                .acquire_point
+                .clone();
+            let dmabuf = match states
+                .cached_state
+                .get::<SurfaceAttributes>()
+                .pending()
+                .buffer
+                .as_ref()
+            {
+                Some(BufferAssignment::NewBuffer(buffer)) => get_dmabuf(buffer).ok().cloned(),
+                _ => None,
+            };
+            (dmabuf, acquire)
+        });
+        let Some(dmabuf) = dmabuf else {
+            return;
+        };
+        let Some(client) = surface.client() else {
+            return;
+        };
+        let cleared = move |state: &mut Limen| {
+            let dh = state.display_handle.clone();
+            if let Some(data) = client.get_data::<ClientState>() {
+                data.compositor_state.blocker_cleared(state, &dh);
+            }
+        };
+        if let Some(acquire) = acquire {
+            match acquire.generate_blocker() {
+                Ok((blocker, source)) => {
+                    let inserted = state.loop_handle.insert_source(source, move |_, _, state| {
+                        cleared(state);
+                        Ok(())
+                    });
+                    match inserted {
+                        Ok(_) => add_blocker(surface, blocker),
+                        Err(err) => tracing::warn!("cannot wait for an acquire point: {err}"),
+                    }
+                }
+                Err(err) => tracing::warn!("cannot wait for an acquire point: {err}"),
+            }
+            return;
+        }
+        // Already signalled (or no fences at all): nothing to wait for.
+        if let Ok((blocker, source)) = dmabuf.generate_blocker(Interest::READ) {
+            let inserted = state.loop_handle.insert_source(source, move |_, _, state| {
+                cleared(state);
+                Ok(())
+            });
+            match inserted {
+                Ok(_) => add_blocker(surface, blocker),
+                Err(err) => tracing::warn!("cannot wait for a dmabuf's fences: {err}"),
+            }
+        }
+    });
+}
+
+delegate_dmabuf!(Limen);
+delegate_drm_syncobj!(Limen);

@@ -120,6 +120,13 @@ impl Limen {
             match op {
                 Op::Motion(..) => {}
                 Op::NodeCreated(id) => {
+                    // A new node starts shown; of an existing window it
+                    // keeps only position, size, scale, opacity, clip and
+                    // stacking (`limen_window_v1.get_node`), so a window
+                    // the previous window manager hid comes back.
+                    if let Some(props) = self.scene.props_mut(id) {
+                        props.hidden = false;
+                    }
                     if let Some(node) = self.scene.node_mut(id) {
                         let was = node.placement;
                         node.placement = Placement::Wm;

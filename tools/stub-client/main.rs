@@ -8,6 +8,7 @@
 //!             [--layer NAMESPACE=COLOR [--layer-anchor EDGES] [--layer-size WxH]
 //!              [--layer-exclusive N] [--layer-layer LAYER] [--layer-keyboard MODE]
 //!              [--pattern NAME] [--material SPEC]...] ...
+//!             [--dmabuf [--dmabuf-format FOURCC]]
 //! ```
 //!
 //! COLOR is `rrggbb` or `aarrggbb` (straight alpha; the client premultiplies).
@@ -48,16 +49,34 @@
 //! background layer with a pattern, a glass bar a transparent layer with a
 //! region).
 //!
+//! `--dmabuf` puts every buffer in GPU memory instead of wl_shm: a dmabuf
+//! allocated and filled with Vulkan on the high-performance GPU (see
+//! `gpu.rs`), with a modifier from the compositor's default
+//! `zwp_linux_dmabuf_feedback_v1`, attached through `create_immed`. The
+//! pixels are the same as with shm. The format is `ARGB8888` (`XRGB8888`
+//! for opaque colours and patterns) unless `--dmabuf-format` names one of
+//! `AR24`, `XR24`, `AB24`, `XB24`, `AB30`, `XB30`. The client exits with an
+//! error if the compositor offers no dmabuf or the GPU cannot make one.
+//!
 //! The client prints one line per event on stdout (`configure APP W H`,
 //! `frame APP`, `popup-configure X Y W H`, `closed APP`,
 //! `layer-configure NAMESPACE W H`, `keyboard-enter NAME`,
 //! `keyboard-leave NAME`, `key NAME CODE pressed|released` with the Linux
 //! key code, where NAME is the app id or layer namespace, `materials NAME N`
-//! once N regions are committed, `contrast normal|high`) and exits on
+//! once N regions are committed, `contrast normal|high`, and with
+//! `--dmabuf`, `dmabuf FOURCC MODIFIER` the first time a buffer with that
+//! format and modifier is attached, e.g. `dmabuf XR24 0x300000000606015`)
+//! and exits on
 //! SIGTERM or SIGINT, after `--duration`, when every window was closed, or
 //! when the compositor goes away.
 
+// Shared with the dmabuf tests, which use more of it.
+#[allow(dead_code)]
+mod gpu;
+
 use std::{
+    cell::RefCell,
+    collections::HashMap,
     io::Write,
     os::fd::{AsFd, OwnedFd},
     process::ExitCode,
@@ -73,9 +92,10 @@ use limen_protocols::materials::client::{
     limen_material_region_v1::LimenMaterialRegionV1,
     limen_surface_materials_v1::LimenSurfaceMaterialsV1,
 };
+use smithay::backend::allocator::Fourcc;
 use wayland_client::protocol::wl_region::WlRegion;
 use wayland_client::{
-    Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop,
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop,
     globals::{GlobalList, GlobalListContents, registry_queue_init},
     protocol::{
         wl_buffer::{self, WlBuffer},
@@ -94,6 +114,11 @@ use wayland_client::{
 use wayland_protocols::ext::background_effect::v1::client::{
     ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1,
     ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1,
+};
+use wayland_protocols::wp::linux_dmabuf::zv1::client::{
+    zwp_linux_buffer_params_v1::{self, ZwpLinuxBufferParamsV1},
+    zwp_linux_dmabuf_feedback_v1::{self, ZwpLinuxDmabufFeedbackV1},
+    zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
 };
 use wayland_protocols::xdg::{
     decoration::zv1::client::{
@@ -319,6 +344,8 @@ struct Args {
     popup: Option<Argb>,
     duration: Option<Duration>,
     layers: Vec<LayerArgs>,
+    /// `--dmabuf`, with the `--dmabuf-format` if given.
+    dmabuf: Option<Option<Fourcc>>,
 }
 
 fn parse_pair<T: std::str::FromStr>(v: &str, separator: char) -> Option<(T, T)> {
@@ -335,6 +362,20 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     while let Some(arg) = args.next() {
         let mut value = |name: &str| args.next().ok_or(format!("{name} needs a value"));
         match arg.as_str() {
+            "--dmabuf" => out.dmabuf = Some(out.dmabuf.flatten()),
+            "--dmabuf-format" => {
+                let v = value("--dmabuf-format")?;
+                let code = v
+                    .as_bytes()
+                    .try_into()
+                    .map(u32::from_le_bytes)
+                    .map_err(|_| format!("{v:?} is not a fourcc"))?;
+                let fourcc = Fourcc::try_from(code).map_err(|_| format!("unknown fourcc {v:?}"))?;
+                if gpu::convert_bgra(&[0; 4], fourcc).is_err() {
+                    return Err(format!("--dmabuf-format {v} is not supported"));
+                }
+                out.dmabuf = Some(Some(fourcc));
+            }
             "--window" => {
                 let v = value("--window")?;
                 let (app_id, colour) = v
@@ -534,6 +575,30 @@ struct App {
     /// Name (app id or namespace) of the surface with keyboard focus.
     keyboard_focus: Option<String>,
     failed: Option<String>,
+    /// With `--dmabuf`: where buffers come from.
+    gpu: Option<GpuBuffers>,
+}
+
+/// `--dmabuf`: the GPU, the compositor's formats and the live buffers.
+struct GpuBuffers {
+    allocator: gpu::GpuAllocator,
+    dmabuf: ZwpLinuxDmabufV1,
+    /// The format to use, or `None` for ARGB8888/XRGB8888 by opacity.
+    format: Option<Fourcc>,
+    /// Format and modifier pairs of the default feedback's tranches.
+    offered: Vec<(u32, u64)>,
+    /// Buffers until the compositor releases them.
+    live: RefCell<HashMap<wayland_client::backend::ObjectId, gpu::GpuBuffer>>,
+    /// Surfaces whose first dmabuf was announced.
+    announced: RefCell<Vec<String>>,
+}
+
+/// Collects the default dmabuf feedback.
+#[derive(Default)]
+struct Feedback {
+    table: Vec<(u32, u64)>,
+    offered: Vec<(u32, u64)>,
+    done: bool,
 }
 
 /// User data of layer surface objects: the index in `App::layers`.
@@ -675,6 +740,10 @@ fn run(args: Args) -> Result<(), String> {
         .collect();
 
     let keyboard = seat.as_ref().map(|seat| seat.get_keyboard(&qh, ()));
+    let gpu = match args.dmabuf {
+        Some(format) => Some(open_gpu(&conn, &globals, &qh, format)?),
+        None => None,
+    };
 
     let mut app = App {
         compositor,
@@ -693,6 +762,7 @@ fn run(args: Args) -> Result<(), String> {
         _keyboard: keyboard,
         keyboard_focus: None,
         failed: None,
+        gpu,
     };
 
     let deadline = args.duration.map(|d| Instant::now() + d);
@@ -908,7 +978,120 @@ fn hash01(n: i32) -> f32 {
     (v % 10_000) as f32 / 10_000.0
 }
 
-/// Creates a wl_shm buffer from B, G, R, A rows without padding.
+/// Opens the GPU and reads the compositor's default dmabuf feedback.
+fn open_gpu(
+    conn: &Connection,
+    globals: &GlobalList,
+    qh: &QueueHandle<App>,
+    format: Option<Fourcc>,
+) -> Result<GpuBuffers, String> {
+    let dmabuf: ZwpLinuxDmabufV1 = globals
+        .bind(qh, 4..=5, ())
+        .map_err(|e| format!("zwp_linux_dmabuf_v1 (version 4 or later): {e}"))?;
+    let mut queue = conn.new_event_queue::<Feedback>();
+    let feedback = dmabuf.get_default_feedback(&queue.handle(), ());
+    let mut state = Feedback::default();
+    while !state.done {
+        queue
+            .blocking_dispatch(&mut state)
+            .map_err(|e| format!("reading the dmabuf feedback: {e}"))?;
+    }
+    feedback.destroy();
+    let allocator = gpu::GpuAllocator::new()?;
+    Ok(GpuBuffers {
+        allocator,
+        dmabuf,
+        format,
+        offered: state.offered,
+        live: RefCell::new(HashMap::new()),
+        announced: RefCell::new(Vec::new()),
+    })
+}
+
+impl Dispatch<ZwpLinuxDmabufFeedbackV1, ()> for Feedback {
+    fn event(
+        state: &mut Self,
+        _: &ZwpLinuxDmabufFeedbackV1,
+        event: zwp_linux_dmabuf_feedback_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use zwp_linux_dmabuf_feedback_v1::Event;
+        match event {
+            Event::FormatTable { fd, size } => match gpu::read_format_table(&fd, size) {
+                Ok(table) => state.table = table,
+                Err(message) => eprintln!("stub-client: {message}"),
+            },
+            Event::TrancheFormats { indices } => {
+                for index in indices.as_chunks::<2>().0 {
+                    let index = u16::from_ne_bytes([index[0], index[1]]) as usize;
+                    if let Some(entry) = state.table.get(index) {
+                        state.offered.push(*entry);
+                    }
+                }
+            }
+            Event::Done => state.done = true,
+            _ => {}
+        }
+    }
+}
+
+delegate_noop!(Feedback: ignore ZwpLinuxDmabufV1);
+delegate_noop!(App: ignore ZwpLinuxDmabufV1);
+delegate_noop!(App: ignore ZwpLinuxBufferParamsV1);
+
+/// Creates a dmabuf buffer from B, G, R, A rows without padding.
+fn dmabuf_buffer(
+    gpu: &GpuBuffers,
+    qh: &QueueHandle<App>,
+    size: (i32, i32),
+    data: &[u8],
+    opaque: bool,
+) -> Result<(WlBuffer, Fourcc, u64), String> {
+    let fourcc = gpu.format.unwrap_or(if opaque {
+        Fourcc::Xrgb8888
+    } else {
+        Fourcc::Argb8888
+    });
+    let modifiers: Vec<u64> = gpu
+        .offered
+        .iter()
+        .filter(|(f, _)| *f == fourcc as u32)
+        .map(|(_, m)| *m)
+        .collect();
+    let mut buffer = gpu
+        .allocator
+        .allocate(fourcc, &modifiers, (size.0 as u32, size.1 as u32))?;
+    gpu.allocator
+        .write(&mut buffer, &gpu::convert_bgra(data, fourcc)?)?;
+    let params = gpu.dmabuf.create_params(qh, ());
+    for (index, plane) in buffer.planes.iter().enumerate() {
+        params.add(
+            buffer.fd.as_fd(),
+            index as u32,
+            plane.offset,
+            plane.stride,
+            (buffer.modifier >> 32) as u32,
+            buffer.modifier as u32,
+        );
+    }
+    let wl_buffer = params.create_immed(
+        size.0,
+        size.1,
+        fourcc as u32,
+        zwp_linux_buffer_params_v1::Flags::empty(),
+        qh,
+        (),
+    );
+    params.destroy();
+    let modifier = buffer.modifier;
+    gpu.live.borrow_mut().insert(wl_buffer.id(), buffer);
+    Ok((wl_buffer, fourcc, modifier))
+}
+
+/// Creates a buffer from B, G, R, A rows without padding: wl_shm, or a
+/// dmabuf with `--dmabuf`.
 fn shm_buffer(
     app: &App,
     qh: &QueueHandle<App>,
@@ -916,6 +1099,16 @@ fn shm_buffer(
     data: &[u8],
     opaque: bool,
 ) -> Result<WlBuffer, String> {
+    if let Some(gpu) = &app.gpu {
+        let (buffer, fourcc, modifier) = dmabuf_buffer(gpu, qh, size, data, opaque)?;
+        let line = format!("{fourcc} {modifier:#x}");
+        let mut announced = gpu.announced.borrow_mut();
+        if !announced.contains(&line) {
+            say(format_args!("dmabuf {line}"));
+            announced.push(line);
+        }
+        return Ok(buffer);
+    }
     let (w, h) = size;
     let stride = w * 4;
     let len = (stride * h) as usize;
@@ -1353,7 +1546,7 @@ impl Dispatch<WlCallback, usize> for App {
 
 impl Dispatch<WlBuffer, ()> for App {
     fn event(
-        _: &mut Self,
+        app: &mut Self,
         buffer: &WlBuffer,
         event: wl_buffer::Event,
         _: &(),
@@ -1362,6 +1555,9 @@ impl Dispatch<WlBuffer, ()> for App {
     ) {
         if let wl_buffer::Event::Release = event {
             buffer.destroy();
+            if let Some(gpu) = &app.gpu {
+                gpu.live.borrow_mut().remove(&buffer.id());
+            }
         }
     }
 }
@@ -1589,6 +1785,45 @@ mod tests {
         assert_eq!(stripes_pixel(16, 149, 400, 300), [0, 0, 0]);
         assert_eq!(stripes_pixel(0, 150, 400, 300), [255, 0, 0]);
         assert_eq!(stripes_pixel(399, 299, 400, 300), [255, 255, 0]);
+    }
+
+    #[test]
+    fn parses_dmabuf_options() {
+        let parse = |args: &[&str]| parse_args(args.iter().map(|s| s.to_string()));
+        assert_eq!(parse(&["--window", "a=ff0000"]).unwrap().dmabuf, None);
+        assert_eq!(
+            parse(&["--window", "a=ff0000", "--dmabuf"]).unwrap().dmabuf,
+            Some(None)
+        );
+        assert_eq!(
+            parse(&[
+                "--dmabuf",
+                "--dmabuf-format",
+                "AB24",
+                "--window",
+                "a=ff0000"
+            ])
+            .unwrap()
+            .dmabuf,
+            Some(Some(Fourcc::Abgr8888))
+        );
+        assert!(parse(&["--window", "a=ff0000", "--dmabuf-format", "NV12"]).is_err());
+        assert!(parse(&["--window", "a=ff0000", "--dmabuf-format", "XR2"]).is_err());
+    }
+
+    #[test]
+    fn converts_pixels_for_dmabufs() {
+        let bgra = [0x10, 0x20, 0x30, 0xff];
+        assert_eq!(gpu::convert_bgra(&bgra, Fourcc::Xrgb8888).unwrap(), bgra);
+        assert_eq!(
+            gpu::convert_bgra(&bgra, Fourcc::Abgr8888).unwrap(),
+            [0x30, 0x20, 0x10, 0xff]
+        );
+        // 10 bits: R in the low bits, then G, B, and 2 bits of alpha.
+        let white = gpu::convert_bgra(&[0xff; 4], Fourcc::Xbgr2101010).unwrap();
+        assert_eq!(u32::from_le_bytes(white.try_into().unwrap()), u32::MAX);
+        let red = gpu::convert_bgra(&[0, 0, 0xff, 0xff], Fourcc::Abgr2101010).unwrap();
+        assert_eq!(u32::from_le_bytes(red.try_into().unwrap()), 0xc000_03ff);
     }
 
     #[test]

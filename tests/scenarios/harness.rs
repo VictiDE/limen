@@ -420,6 +420,34 @@ impl Compositor {
     }
 }
 
+impl Drop for Compositor {
+    /// Stops the clients and lets the compositor see them go before it is
+    /// dropped. Without that, the surfaces of clients still connected are
+    /// never destroyed (smithay's object data reference each other and only
+    /// the destructors that run on a disconnect break the cycle), and with
+    /// them the GPU textures they hold, which keep the whole wgpu device
+    /// alive: on NVIDIA about 200 MB of video memory per test, until the
+    /// test process runs out.
+    fn drop(&mut self) {
+        self.wms.clear();
+        for client in &mut self.clients {
+            client.terminate();
+        }
+        for client in &mut self.clients {
+            client.wait(Duration::from_secs(2));
+        }
+        if !std::thread::panicking() {
+            let deadline = Instant::now() + Duration::from_millis(100);
+            while Instant::now() < deadline {
+                let _ = self
+                    .event_loop
+                    .dispatch(Some(Duration::from_millis(5)), &mut self.state);
+                self.state.after_dispatch();
+            }
+        }
+    }
+}
+
 /// `target/scenarios/`, where tests leave pictures for inspection.
 pub fn artifacts_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/scenarios")

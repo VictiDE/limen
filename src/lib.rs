@@ -5,6 +5,7 @@
 //! process and look at its state and its frames directly.
 
 pub mod backend;
+pub mod debug;
 pub mod input;
 pub mod motion;
 pub mod protocol;
@@ -28,6 +29,8 @@ use calloop::{
 pub struct RunExtras {
     /// Save the last rendered frame as PNG here when the compositor stops.
     pub screenshot_on_exit: Option<PathBuf>,
+    /// Serve the debug socket (see [`debug`]) under this name.
+    pub debug_socket: Option<String>,
 }
 
 /// Runs the compositor until SIGINT or SIGTERM.
@@ -38,6 +41,11 @@ pub fn run(options: Options, extras: RunExtras) -> anyhow::Result<()> {
     // some), so that they all inherit the mask and the signals reach the loop.
     let signals = Signals::new(&[Signal::SIGINT, Signal::SIGTERM]).context("blocking signals")?;
     let mut state = Limen::new(&event_loop, options)?;
+    let _debug = extras
+        .debug_socket
+        .as_deref()
+        .map(|name| debug::listen(&event_loop.handle(), name))
+        .transpose()?;
 
     event_loop
         .handle()

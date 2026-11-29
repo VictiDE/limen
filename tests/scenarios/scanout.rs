@@ -1,0 +1,624 @@
+//! The DRM backend's scan-out path, proven without a display.
+//!
+//! - A headless compositor's scene is drawn a second time, through the
+//!   normal render pipeline, into a scan-out image: a Vulkan image with a
+//!   DRM format modifier, exported as a dmabuf and wrapped as a wgpu
+//!   texture. The dmabuf is read back through paths that do not touch that
+//!   texture (imported into a second Vulkan device; mapped through GBM; or
+//!   mmapped when linear) and compared with the headless frame.
+//! - A sync file exported from a wgpu submission is a real sync file and
+//!   signals.
+//! - The dmabuf imports into the DRM driver (PRIME, on the render node), and
+//!   becomes a KMS framebuffer where the card node can be opened.
+//!
+//! Where the Vulkan driver cannot export dmabufs (some lavapipe builds) the
+//! tests say so on stderr and pass. They never become DRM master and never
+//! commit anything.
+
+use std::{
+    os::fd::AsFd,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use drm_fourcc::DrmFourcc;
+use limen::{
+    backend::drm::{
+        alloc::{self, ScanoutImage},
+        formats::{MOD_LINEAR, modifier_name, scanout_format},
+        gpu::{AdapterChoice, VulkanCtx, create_gpu},
+        kms::{self, Card},
+        readback::{decode_rows, read_texture},
+        sync::{SyncFdExporter, can_export_sync_fd, sync_file_status, wait_sync_file},
+    },
+    render::{
+        GpuDevice, OutputEncoding, RenderTarget, Transfer,
+        capture::RgbaImage,
+        frame::{FrameOutcome, OutputRenderState, render_frame},
+    },
+};
+use smithay::reexports::{drm::control::Device as _, gbm};
+
+use crate::harness::{Compositor, software_gpu};
+
+fn adapter() -> AdapterChoice {
+    if software_gpu() {
+        AdapterChoice::Software
+    } else {
+        AdapterChoice::Hardware
+    }
+}
+
+/// The first render node, for GBM and PRIME.
+fn render_node() -> Option<PathBuf> {
+    let mut nodes: Vec<PathBuf> = std::fs::read_dir("/dev/dri")
+        .ok()?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("renderD"))
+        })
+        .collect();
+    nodes.sort();
+    nodes.into_iter().next()
+}
+
+/// A scene with every kind of pixel: a test pattern, glass with blur,
+/// refraction, tint and rim over it.
+fn showcase(name: &str) -> Compositor {
+    let mut c = Compositor::start_fallback(name);
+    c.spawn_client(&[
+        "--window",
+        "back=000000",
+        "--pattern",
+        "showcase",
+        "--window",
+        "glass=00000000",
+        "--material",
+        "rect=40,40,400,240;radius=24;blur=20;refraction=12,24;tint=ffffff,0.1;rim=0.5,1.5",
+    ]);
+    c.wait_for_windows(&["back", "glass"]);
+    c
+}
+
+/// Draws the compositor's scene into `image` through `render_frame`.
+fn draw_into(c: &mut Compositor, image: &ScanoutImage) {
+    let surfaces = c.state.scene.visible_surfaces();
+    let background = c.state.background.to_linear();
+    let target = RenderTarget {
+        view: &image.view,
+        format: image.format.wgpu,
+        size: image.dmabuf.size,
+        encoding: OutputEncoding {
+            transfer: Transfer::Srgb,
+            swap_rb: image.format.swap_rb,
+        },
+    };
+    let mut state = OutputRenderState::default();
+    let outcome = render_frame(
+        &mut c.state.renderer,
+        &mut state,
+        target,
+        1,
+        background,
+        &surfaces,
+    );
+    assert_eq!(outcome, FrameOutcome::Rendered);
+    c.state
+        .renderer
+        .gpu
+        .device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("waiting for the GPU");
+}
+
+/// The largest per-channel difference (RGB) and where.
+fn max_difference(a: &RgbaImage, b: &RgbaImage) -> (u8, (u32, u32)) {
+    assert_eq!((a.width, a.height), (b.width, b.height));
+    let mut worst = (0, (0, 0));
+    for (i, (pa, pb)) in a
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.pixels.as_chunks::<4>().0)
+        .enumerate()
+    {
+        let d = (0..3).map(|c| pa[c].abs_diff(pb[c])).max().unwrap();
+        if d > worst.0 {
+            let i = i as u32;
+            worst = (d, (i % a.width, i / a.width));
+        }
+    }
+    worst
+}
+
+/// Reads a dmabuf through GBM: import, map (the driver makes a linear
+/// copy), decode.
+fn read_with_gbm(node: &Path, image: &ScanoutImage) -> anyhow::Result<RgbaImage> {
+    let card = Card::open(node)?;
+    let device = gbm::Device::new(card)?;
+    let d = &image.dmabuf;
+    anyhow::ensure!(d.planes.len() == 1, "multi-plane dmabuf");
+    let bo = device.import_buffer_object_from_dma_buf_with_modifiers::<()>(
+        1,
+        [Some(d.fd.as_fd()), None, None, None],
+        d.size.0,
+        d.size.1,
+        d.fourcc,
+        gbm::BufferObjectFlags::RENDERING,
+        [d.planes[0].stride as i32, 0, 0, 0],
+        [d.planes[0].offset as i32, 0, 0, 0],
+        gbm::Modifier::from(d.modifier),
+    )?;
+    let format = image.format;
+    bo.map(0, 0, d.size.0, d.size.1, |m| {
+        decode_rows(
+            format.wgpu,
+            format.swap_rb,
+            m.buffer(),
+            m.stride() as usize,
+            d.size,
+        )
+    })?
+}
+
+/// Reads a linear dmabuf with mmap.
+fn read_with_mmap(image: &ScanoutImage) -> anyhow::Result<RgbaImage> {
+    use std::os::fd::AsRawFd;
+    let d = &image.dmabuf;
+    anyhow::ensure!(d.modifier == MOD_LINEAR, "not linear");
+    let len = d.planes[0].offset as usize + d.planes[0].stride as usize * d.size.1 as usize;
+    // SAFETY: a read-only shared mapping of the dmabuf, unmapped below.
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            d.fd.as_raw_fd(),
+            0,
+        )
+    };
+    anyhow::ensure!(
+        ptr != libc::MAP_FAILED,
+        "mmap of the dmabuf: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: `len` bytes are mapped.
+    let data = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
+    let result = decode_rows(
+        image.format.wgpu,
+        image.format.swap_rb,
+        &data[d.planes[0].offset as usize..],
+        d.planes[0].stride as usize,
+        d.size,
+    );
+    // SAFETY: mapped above.
+    unsafe { libc::munmap(ptr, len) };
+    result
+}
+
+fn vulkan_ctx(gpu: &GpuDevice, what: &str) -> Option<VulkanCtx> {
+    match VulkanCtx::new(gpu) {
+        Ok(ctx) => Some(ctx),
+        Err(e) => {
+            eprintln!("SKIPPED {what} on {}: {e:#}", gpu.info.name);
+            None
+        }
+    }
+}
+
+/// The headless scene, drawn into exported scan-out images in three
+/// formats, read back three independent ways, equals the headless frame.
+#[test]
+fn scanout_image_matches_the_headless_frame() {
+    let mut c = showcase("scanout");
+    let headless = c.frame();
+    c.save(&headless, "headless");
+    let size = (headless.width, headless.height);
+    let Some(ctx) = vulkan_ctx(&c.state.renderer.gpu, "the scan-out test") else {
+        return;
+    };
+    // An independent device that only reads the dmabuf.
+    let reader = create_gpu(adapter()).expect("a second Vulkan device");
+    let reader_ctx = VulkanCtx::new(&reader).ok();
+    let node = render_node();
+    eprintln!(
+        "GPU: {} ({})",
+        c.state.renderer.gpu.info.name, c.state.renderer.gpu.info.driver_info
+    );
+
+    let mut checked = 0;
+    for fourcc in [
+        DrmFourcc::Xrgb8888,
+        DrmFourcc::Xbgr2101010,
+        DrmFourcc::Xrgb2101010,
+    ] {
+        let format = scanout_format(fourcc).unwrap();
+        let modifiers = ctx.exportable_modifiers(&format, size);
+        if modifiers.is_empty() {
+            eprintln!("{fourcc}: no modifier this driver can render and export; skipped");
+            continue;
+        }
+        let image = alloc::allocate_vulkan(&ctx, size, &format, &modifiers)
+            .unwrap_or_else(|e| panic!("allocating a {fourcc} scan-out image: {e:#}"));
+        eprintln!(
+            "{fourcc}: modifier {}, planes {:?}",
+            modifier_name(image.dmabuf.modifier),
+            image.dmabuf.planes
+        );
+        draw_into(&mut c, &image);
+        let tolerance = if format.depth == 10 { 3 } else { 2 };
+        let label = format!("{fourcc}").to_lowercase();
+
+        let gpu = &c.state.renderer.gpu;
+        let same = read_texture(&gpu.device, &gpu.queue, &image.texture, format.swap_rb)
+            .expect("reading the texture back");
+        let (d, at) = max_difference(&headless, &same);
+        eprintln!("  the same texture through wgpu: max difference {d} at {at:?}");
+        assert!(
+            d <= tolerance,
+            "{fourcc}: the scan-out texture differs by {d} at {at:?}"
+        );
+
+        let mut independent = 0;
+        // 1. The dmabuf imported into another Vulkan device.
+        if reader_ctx.as_ref().is_some_and(|c| c.dmabuf_import) {
+            let texture = alloc::import_dmabuf(
+                &reader.device,
+                &image.dmabuf,
+                format.wgpu,
+                wgpu::TextureUsages::COPY_SRC,
+                wgpu::TextureUses::COPY_SRC,
+            )
+            .unwrap_or_else(|e| panic!("{fourcc}: importing the dmabuf: {e:#}"));
+            let read = read_texture(&reader.device, &reader.queue, &texture, format.swap_rb)
+                .expect("reading the imported dmabuf");
+            let (d, at) = max_difference(&headless, &read);
+            c.save(&read, &format!("{label}-reimported"));
+            eprintln!("  re-imported into a second Vulkan device: max difference {d} at {at:?}");
+            assert!(
+                d <= tolerance,
+                "{fourcc}: the re-imported dmabuf differs by {d} at {at:?}"
+            );
+            independent += 1;
+        }
+        // 2. GBM (the DRM driver's own allocator) maps it.
+        if let Some(node) = &node {
+            match read_with_gbm(node, &image) {
+                Ok(read) => {
+                    let (d, at) = max_difference(&headless, &read);
+                    c.save(&read, &format!("{label}-gbm"));
+                    eprintln!("  mapped through GBM: max difference {d} at {at:?}");
+                    assert!(
+                        d <= tolerance,
+                        "{fourcc}: the GBM mapping differs by {d} at {at:?}"
+                    );
+                    independent += 1;
+                }
+                Err(e) => eprintln!("  GBM cannot map it: {e:#}"),
+            }
+        }
+        // 3. mmap, when linear.
+        if image.dmabuf.modifier == MOD_LINEAR {
+            match read_with_mmap(&image) {
+                Ok(read) => {
+                    let (d, at) = max_difference(&headless, &read);
+                    eprintln!("  mmap of the dmabuf: max difference {d} at {at:?}");
+                    assert!(
+                        d <= tolerance,
+                        "{fourcc}: the mmapped dmabuf differs by {d} at {at:?}"
+                    );
+                    independent += 1;
+                }
+                Err(e) => eprintln!("  mmap: {e:#}"),
+            }
+        }
+        assert!(
+            independent > 0,
+            "{fourcc}: no way to read the dmabuf other than the texture that drew it"
+        );
+        checked += 1;
+    }
+    if checked == 0 {
+        eprintln!(
+            "SKIPPED: {} cannot export any scan-out format as a dmabuf",
+            c.state.renderer.gpu.info.name
+        );
+    }
+}
+
+/// Scan-out images from GBM, imported into Vulkan, take the same picture.
+#[test]
+fn gbm_scanout_image_matches_the_headless_frame() {
+    if software_gpu() {
+        eprintln!("SKIPPED: GBM buffers belong to the GPU's driver, not to lavapipe");
+        return;
+    }
+    let Some(node) = render_node() else {
+        eprintln!("SKIPPED: no render node");
+        return;
+    };
+    let mut c = showcase("scanout-gbm");
+    let headless = c.frame();
+    let size = (headless.width, headless.height);
+    let Some(ctx) = vulkan_ctx(&c.state.renderer.gpu, "the GBM test") else {
+        return;
+    };
+    let gbm_device = gbm::Device::new(Card::open(&node).expect("opening the render node"))
+        .expect("a GBM device");
+    let format = scanout_format(DrmFourcc::Xrgb8888).unwrap();
+    let modifiers = ctx.exportable_modifiers(&format, size);
+    let image = alloc::allocate_gbm(
+        &gbm_device,
+        &c.state.renderer.gpu.device,
+        size,
+        &format,
+        &modifiers,
+    )
+    .expect("a GBM scan-out image imported into Vulkan");
+    eprintln!(
+        "GBM ({}): modifier {}, planes {:?}",
+        gbm_device.backend_name(),
+        modifier_name(image.dmabuf.modifier),
+        image.dmabuf.planes
+    );
+    draw_into(&mut c, &image);
+    let gpu = &c.state.renderer.gpu;
+    let same = read_texture(&gpu.device, &gpu.queue, &image.texture, false).expect("reading back");
+    let (d, at) = max_difference(&headless, &same);
+    eprintln!("the imported texture through wgpu: max difference {d} at {at:?}");
+    assert!(d <= 2, "the GBM image differs by {d} at {at:?}");
+    // The dmabuf in a second Vulkan device.
+    let reader = create_gpu(adapter()).expect("a second Vulkan device");
+    let texture = alloc::import_dmabuf(
+        &reader.device,
+        &image.dmabuf,
+        format.wgpu,
+        wgpu::TextureUsages::COPY_SRC,
+        wgpu::TextureUses::COPY_SRC,
+    )
+    .expect("importing the GBM dmabuf into a second device");
+    let read = read_texture(&reader.device, &reader.queue, &texture, false).expect("reading back");
+    let (d, at) = max_difference(&headless, &read);
+    eprintln!("re-imported into a second Vulkan device: max difference {d} at {at:?}");
+    assert!(d <= 2, "the re-imported GBM image differs by {d} at {at:?}");
+    // Independent of Vulkan: GBM maps its own buffer, if the driver can.
+    let bo = image.gbm.as_ref().unwrap();
+    match bo.map(0, 0, size.0, size.1, |m| {
+        decode_rows(format.wgpu, false, m.buffer(), m.stride() as usize, size)
+    }) {
+        Ok(read) => {
+            let read = read.expect("decoding the mapping");
+            let (d, at) = max_difference(&headless, &read);
+            c.save(&read, "gbm-mapped");
+            eprintln!("the GBM buffer mapped: max difference {d} at {at:?}");
+            assert!(d <= 2, "the mapped GBM buffer differs by {d} at {at:?}");
+        }
+        Err(e) => eprintln!("GBM cannot map its own buffer: {e}"),
+    }
+}
+
+/// A sync file comes out of a wgpu submission, is a sync file to the
+/// kernel, and signals; the semaphore serves frame after frame.
+#[test]
+fn sync_file_from_a_wgpu_submission_signals() {
+    let gpu = create_gpu(adapter()).expect("a Vulkan device");
+    let Some(ctx) = vulkan_ctx(&gpu, "the sync file test") else {
+        return;
+    };
+    if !can_export_sync_fd(&ctx) {
+        eprintln!("SKIPPED: {} cannot export sync files", gpu.info.name);
+        return;
+    }
+    let mut exporter = SyncFdExporter::new(&ctx).expect("an exportable semaphore");
+    // Enough work that the fence is likely still pending at export.
+    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("work"),
+        size: wgpu::Extent3d {
+            width: 4096,
+            height: 4096,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    for frame in 0..5 {
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        for i in 0..16 {
+            let _ = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: f64::from(i) / 16.0,
+                            ..wgpu::Color::BLACK
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+        }
+        exporter.stage(&gpu.queue);
+        gpu.queue.submit([encoder.finish()]);
+        let fd = exporter
+            .export(&gpu.queue)
+            .expect("exporting the sync file")
+            .expect("the submission took the semaphore");
+        let status = sync_file_status(fd.as_fd()).expect("SYNC_IOC_FILE_INFO on the exported fd");
+        assert!(status.status >= 0, "fence error {}", status.status);
+        assert!(status.fences >= 1);
+        let signalled = wait_sync_file(fd.as_fd(), Duration::from_secs(10)).expect("poll");
+        assert!(signalled, "the sync file did not signal within 10 s");
+        let after = sync_file_status(fd.as_fd()).unwrap();
+        assert_eq!(after.status, 1, "signalled");
+        eprintln!(
+            "frame {frame}: sync file on timeline {:?}, {} fence(s), status {} at export, {} after poll",
+            status.name, status.fences, status.status, after.status
+        );
+    }
+    // A stage without a submit yields nothing and leaves the semaphore
+    // usable.
+    exporter.stage(&gpu.queue);
+    assert!(exporter.export(&gpu.queue).unwrap().is_none());
+    exporter.stage(&gpu.queue);
+    gpu.queue.submit(std::iter::empty::<wgpu::CommandBuffer>());
+    let fd = exporter.export(&gpu.queue).unwrap();
+    if let Some(fd) = fd {
+        assert!(wait_sync_file(fd.as_fd(), Duration::from_secs(10)).unwrap());
+    }
+}
+
+/// The exported dmabuf imports into the DRM driver (PRIME on the render
+/// node) and, if this user may open the card node, becomes a framebuffer
+/// (`ADDFB2` with its modifier) that is removed again. Never takes master.
+#[test]
+fn exported_image_becomes_a_framebuffer() {
+    let gpu = create_gpu(adapter()).expect("a Vulkan device");
+    let Some(ctx) = vulkan_ctx(&gpu, "the framebuffer test") else {
+        return;
+    };
+    let format = scanout_format(DrmFourcc::Xrgb8888).unwrap();
+    let size = (1920, 1080);
+    let modifiers = ctx.exportable_modifiers(&format, size);
+    if modifiers.is_empty() {
+        eprintln!("SKIPPED: {} cannot export XRGB8888", gpu.info.name);
+        return;
+    }
+    let image = alloc::allocate_vulkan(&ctx, size, &format, &modifiers).expect("allocating");
+
+    if software_gpu() {
+        eprintln!("lavapipe dmabufs belong to no DRM driver; PRIME and ADDFB2 not tried");
+        return;
+    }
+    let render = render_node().expect("a render node");
+    let render = Card::open(&render).expect("opening the render node");
+    let handle = render
+        .prime_fd_to_buffer(image.dmabuf.fd.as_fd())
+        .expect("PRIME import of the exported dmabuf");
+    eprintln!("PRIME import on the render node: GEM handle {handle:?}");
+    let _ = render.close_buffer(handle);
+
+    let Some(card_path) = limen::backend::drm::probe::default_card() else {
+        eprintln!("no card node; ADDFB2 not tried");
+        return;
+    };
+    let card = match Card::open(&card_path) {
+        Ok(card) => card,
+        Err(e) => {
+            eprintln!(
+                "SKIPPED ADDFB2: cannot open {} as this user: {e} (errno {})",
+                card_path.display(),
+                e.raw_os_error().unwrap_or(0)
+            );
+            return;
+        }
+    };
+    if card.is_master() {
+        // Nobody else was master; give it back at once.
+        let _ = smithay::reexports::drm::Device::release_master_lock(&card);
+        eprintln!("the card had no master; dropped the master the open gave us");
+    }
+    let fb = kms::add_framebuffer(&card, &image);
+    match fb {
+        Ok(fb) => {
+            eprintln!("ADDFB2 on {}: framebuffer {:?}", card_path.display(), fb.fb);
+            kms::remove_framebuffer(&card, fb);
+        }
+        Err(e) => panic!(
+            "ADDFB2 of the exported image failed: {e} (errno {})",
+            e.raw_os_error().unwrap_or(0)
+        ),
+    }
+}
+
+/// Frames go round a swapchain of three images as in the DRM backend:
+/// acquired from the foreign queue family before a frame, released after
+/// it (with the sync file of the release's submission). Every image read
+/// from a second device after its release holds the frame.
+#[test]
+fn swapchain_frames_with_ownership_transfers() {
+    let mut c = showcase("scanout-ownership");
+    let headless = c.frame();
+    let size = (headless.width, headless.height);
+    let Some(ctx) = vulkan_ctx(&c.state.renderer.gpu, "the ownership test") else {
+        return;
+    };
+    let format = scanout_format(DrmFourcc::Xrgb8888).unwrap();
+    let modifiers = ctx.exportable_modifiers(&format, size);
+    if modifiers.is_empty() {
+        eprintln!("SKIPPED: no exportable XRGB8888 modifier");
+        return;
+    }
+    let images: Vec<ScanoutImage> = (0..3)
+        .map(|_| alloc::allocate_vulkan(&ctx, size, &format, &modifiers).unwrap())
+        .collect();
+    let mut released = [false; 3];
+    let mut exporter = can_export_sync_fd(&ctx).then(|| SyncFdExporter::new(&ctx).unwrap());
+    for frame in 0..7 {
+        let slot = frame % 3;
+        let gpu = &c.state.renderer.gpu;
+        if released[slot] {
+            let acquire = alloc::ownership_barriers(
+                &ctx,
+                &gpu.device,
+                &[images[slot].raw],
+                alloc::Ownership::Acquire,
+            );
+            gpu.queue.submit([acquire]);
+        }
+        draw_into(&mut c, &images[slot]);
+        let gpu = &c.state.renderer.gpu;
+        let release = alloc::ownership_barriers(
+            &ctx,
+            &gpu.device,
+            &[images[slot].raw],
+            alloc::Ownership::Release,
+        );
+        if let Some(e) = &mut exporter {
+            e.stage(&gpu.queue);
+        }
+        gpu.queue.submit([release]);
+        released[slot] = true;
+        if let Some(e) = &mut exporter {
+            let fd = e.export(&gpu.queue).unwrap().expect("a sync file");
+            assert!(wait_sync_file(fd.as_fd(), Duration::from_secs(10)).unwrap());
+        }
+    }
+    let gpu = &c.state.renderer.gpu;
+    gpu.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .unwrap();
+    let reader = create_gpu(adapter()).expect("a second Vulkan device");
+    if !VulkanCtx::new(&reader).is_ok_and(|r| r.dmabuf_import) {
+        eprintln!("SKIPPED the read back: the second device cannot import dmabufs");
+        return;
+    }
+    for (i, image) in images.iter().enumerate() {
+        let texture = alloc::import_dmabuf(
+            &reader.device,
+            &image.dmabuf,
+            format.wgpu,
+            wgpu::TextureUsages::COPY_SRC,
+            wgpu::TextureUses::COPY_SRC,
+        )
+        .unwrap();
+        let read = read_texture(&reader.device, &reader.queue, &texture, false).unwrap();
+        let (d, at) = max_difference(&headless, &read);
+        eprintln!("image {i}: max difference {d} at {at:?}");
+        assert!(d <= 2, "image {i} differs by {d} at {at:?}");
+    }
+}
