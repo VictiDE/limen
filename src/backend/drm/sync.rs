@@ -1,0 +1,201 @@
+//! Sync files: a fence that KMS waits on (`IN_FENCE_FD`) before it scans
+//! out a buffer the GPU may still be drawing.
+//!
+//! The fence comes from a binary `VkSemaphore` created exportable as a
+//! sync file (`VK_KHR_external_semaphore_fd`, `SYNC_FD`). wgpu-hal can add a
+//! semaphore to the signal list of its next submission
+//! (`hal::vulkan::Queue::add_signal_semaphore`); after the frame's last
+//! `queue.submit` limen exports it with `vkGetSemaphoreFdKHR`. A semaphore
+//! signal covers all work submitted to the queue before it, so the fence
+//! signals when the whole frame is drawn. Exporting a sync file resets the
+//! semaphore (copy transference), so one semaphore serves every frame.
+//!
+//! When the driver cannot export sync files, limen waits on the CPU for
+//! the submission before committing.
+
+use std::{
+    os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
+    time::Duration,
+};
+
+use anyhow::Context;
+use ash::vk;
+use wgpu::hal::api::Vulkan;
+
+use super::gpu::VulkanCtx;
+
+/// Whether the device can export a binary semaphore as a sync file.
+pub fn can_export_sync_fd(ctx: &VulkanCtx) -> bool {
+    if ctx.semaphore_fd.is_none() {
+        return false;
+    }
+    let info = vk::PhysicalDeviceExternalSemaphoreInfo::default()
+        .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
+    let mut props = vk::ExternalSemaphoreProperties::default();
+    // SAFETY: plain query (core in Vulkan 1.1).
+    unsafe {
+        ctx.instance
+            .get_physical_device_external_semaphore_properties(ctx.physical, &info, &mut props)
+    };
+    props
+        .external_semaphore_features
+        .contains(vk::ExternalSemaphoreFeatureFlags::EXPORTABLE)
+}
+
+/// One exportable semaphore.
+pub struct SyncFdExporter {
+    ctx: VulkanCtx,
+    semaphore: vk::Semaphore,
+    staged: bool,
+}
+
+impl std::fmt::Debug for SyncFdExporter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncFdExporter")
+            .field("semaphore", &self.semaphore)
+            .field("staged", &self.staged)
+            .finish()
+    }
+}
+
+impl SyncFdExporter {
+    pub fn new(ctx: &VulkanCtx) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            can_export_sync_fd(ctx),
+            "the Vulkan device cannot export semaphores as sync files"
+        );
+        let mut export = vk::ExportSemaphoreCreateInfo::default()
+            .handle_types(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
+        let info = vk::SemaphoreCreateInfo::default().push_next(&mut export);
+        // SAFETY: valid create info; destroyed in Drop.
+        let semaphore =
+            unsafe { ctx.device.create_semaphore(&info, None) }.context("vkCreateSemaphore")?;
+        Ok(Self {
+            ctx: ctx.clone(),
+            semaphore,
+            staged: false,
+        })
+    }
+
+    /// Makes the next `queue.submit` signal the semaphore.
+    pub fn stage(&mut self, queue: &wgpu::Queue) {
+        if self.staged {
+            return;
+        }
+        // SAFETY: the guard is used only here; the semaphore lives as long
+        // as `self` and is unsignaled (it was exported after its last use).
+        if let Some(hal) = unsafe { queue.as_hal::<Vulkan>() } {
+            hal.add_signal_semaphore(self.semaphore, None);
+            self.staged = true;
+        }
+    }
+
+    /// After the submit: the sync file of the semaphore's signal. `Ok(None)`
+    /// if no submit took the semaphore (it is taken off the list again).
+    pub fn export(&mut self, queue: &wgpu::Queue) -> anyhow::Result<Option<OwnedFd>> {
+        if !std::mem::replace(&mut self.staged, false) {
+            return Ok(None);
+        }
+        // SAFETY: the guard is used only here.
+        let still_pending = unsafe { queue.as_hal::<Vulkan>() }
+            .map(|hal| hal.remove_signal_semaphore(self.semaphore))
+            .unwrap_or(true);
+        if still_pending {
+            return Ok(None);
+        }
+        let fns = self.ctx.semaphore_fd.as_ref().expect("checked in new");
+        let info = vk::SemaphoreGetFdInfoKHR::default()
+            .semaphore(self.semaphore)
+            .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
+        // SAFETY: the semaphore has a pending signal operation (the submit
+        // that consumed it), as SYNC_FD export requires.
+        let fd = unsafe { fns.get_semaphore_fd(&info) }.context("vkGetSemaphoreFdKHR")?;
+        if fd < 0 {
+            // -1 means "already signalled" for sync files.
+            return Ok(None);
+        }
+        // SAFETY: a new fd we own.
+        Ok(Some(unsafe { OwnedFd::from_raw_fd(fd) }))
+    }
+}
+
+impl Drop for SyncFdExporter {
+    fn drop(&mut self) {
+        // SAFETY: wait until no submission uses the semaphore.
+        unsafe {
+            let _ = self.ctx.device.device_wait_idle();
+            self.ctx.device.destroy_semaphore(self.semaphore, None);
+        }
+    }
+}
+
+/// `struct sync_file_info` from `<linux/sync_file.h>`.
+#[repr(C)]
+struct SyncFileInfo {
+    name: [u8; 32],
+    status: i32,
+    flags: u32,
+    num_fences: u32,
+    pad: u32,
+    sync_fence_info: u64,
+}
+
+/// `SYNC_IOC_FILE_INFO = _IOWR('>', 4, struct sync_file_info)`.
+const SYNC_IOC_FILE_INFO: libc::c_ulong = (3 << 30) | (56 << 16) | (0x3e << 8) | 4;
+
+/// What the kernel says about a sync file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncFileStatus {
+    /// The timeline's driver name.
+    pub name: String,
+    /// 1 signalled, 0 active, negative an error.
+    pub status: i32,
+    pub fences: u32,
+}
+
+/// Asks the kernel about a sync file (fails with ENOTTY if `fd` is not one).
+pub fn sync_file_status(fd: BorrowedFd<'_>) -> std::io::Result<SyncFileStatus> {
+    const _: () = assert!(std::mem::size_of::<SyncFileInfo>() == 56);
+    let mut info = SyncFileInfo {
+        name: [0; 32],
+        status: 0,
+        flags: 0,
+        num_fences: 0,
+        pad: 0,
+        sync_fence_info: 0,
+    };
+    // SAFETY: the ioctl fills `info`, whose layout matches the kernel's.
+    let r = unsafe { libc::ioctl(fd.as_raw_fd(), SYNC_IOC_FILE_INFO as _, &mut info) };
+    if r < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let end = info.name.iter().position(|&b| b == 0).unwrap_or(32);
+    Ok(SyncFileStatus {
+        name: String::from_utf8_lossy(&info.name[..end]).into_owned(),
+        status: info.status,
+        fences: info.num_fences,
+    })
+}
+
+/// Waits until a sync file signals (it becomes readable). Returns false on
+/// timeout.
+pub fn wait_sync_file(fd: BorrowedFd<'_>, timeout: Duration) -> std::io::Result<bool> {
+    let mut pfd = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+    loop {
+        // SAFETY: one valid pollfd.
+        let r = unsafe { libc::poll(&mut pfd, 1, ms) };
+        if r < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        return Ok(r > 0 && pfd.revents & libc::POLLIN != 0);
+    }
+}

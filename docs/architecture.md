@@ -12,9 +12,10 @@
 
 | Need | Source |
 |---|---|
-| Wayland protocol plumbing, seats, data devices | smithay (`wayland_frontend`, `desktop`) |
+| Wayland protocol plumbing, seats, data devices, dmabuf and syncobj protocols | smithay (`wayland_frontend`, `desktop`, `backend_drm` for the DRM device types and `linux-drm-syncobj-v1`) |
 | DRM/KMS, GBM, udev, libseat, libinput | smithay backends |
 | Rendering | own code on wgpu (Vulkan); smithay's renderers are not used |
+| Vulkan calls wgpu does not make (dmabuf import, ownership barriers) | ash, the version wgpu-hal uses, through wgpu-hal's escape hatches |
 | Event loop | calloop |
 | `limen_*` protocol bindings | `limen-protocols` (server side) |
 | Settings | `victi-config` |
@@ -27,19 +28,21 @@ Files marked `·` exist; the others are planned.
 limen/
   Cargo.toml           one package: the limen library and binary, and the stub-client binary
   src/
-  · main.rs            arguments, backend choice
+  · main.rs            arguments, backend choice (without --backend: nested inside a Wayland session, else drm)
   · lib.rs             start-up order and the run loop; a library so tests run limen in-process
   · debug.rs           the debug socket (--debug-socket): scene as JSON, screenshots, input
   · state.rs           the one state struct the event loop owns; the window-policy hook
     config.rs          reads its part of the settings, applies changes live
     backend/
   · mod.rs             the backend enum: output, frame scheduling, frame targets
-      drm.rs           real session: connectors, modes, page flips, VRR
-      nested.rs        a window inside another compositor (development)
+  ·   drm/             real session: libseat, KMS (atomic), scan-out images, page flips, libinput (docs/drm.md)
+  ·   nested/          a window inside another Wayland compositor: host connection, WSI or shm presentation,
+                       frame callbacks as the clock, size and scale, host input and the grab (docs/nested.md)
   · headless.rs        paints into an offscreen texture (tests)
     render/
-  · device.rs          wgpu instance, adapter, device; device-loss recovery (later)
-  · import.rs          client buffers: shm now, dmabuf (planes, modifiers) later
+  · device.rs          wgpu instance, adapter, device (opened through wgpu-hal); device-loss recovery (later)
+  · import.rs          client buffers into textures (shm, dmabuf); releasing them after the GPU
+  · dmabuf.rs          what the device can import; dmabuf import; ownership barriers
   · damage.rs          what changed since the last frame (all or nothing for now)
   · frame.rs           builds and submits one frame for one output
   · color.rs           transfer functions; linear blending
@@ -60,7 +63,8 @@ limen/
   · timed.rs           duration along a CSS cubic Bézier
   · target.rs          a value, its target and the motion under way; direct mode
     protocol/
-  · compositor.rs      wl_compositor, wl_subcompositor, wl_shm
+  · compositor.rs      wl_compositor, wl_subcompositor, wl_shm, wl_buffer
+  · dmabuf.rs          zwp_linux_dmabuf_v1, wp_linux_drm_syncobj_manager_v1, commit blockers
   · xdg.rs             xdg-shell, xdg-decoration (mode chosen by the WM)
   · output.rs          wl_output, xdg-output, wp_presentation
   · layer.rs           wlr-layer-shell
@@ -79,17 +83,20 @@ limen/
       mode.rs  scale.rs  color.rs
   tests/
   · scenarios/         scripted runs against the headless backend (one test target)
-  · materials/         the materials protocol and the glass: protocol, pictures, glass with a window manager, showcase, bench
+  · nested/            limen inside limen: the nested backend against a headless host in the test process
+  · materials/         the materials protocol and the glass: protocol, pictures, glass with a window manager, glass on dmabufs, showcase, bench
+  · dmabuf/            dmabuf import: the global, formats, failures, lifetimes, explicit sync, scaena
   · support/           an in-test window manager on limen-protocols (client side)
   · references/        reference pictures
   tools/
-  · stub-client/       a minimal client that shows coloured windows (a binary of this package)
+  · stub-client/       a minimal client that shows coloured windows (a binary of this package);
+                       gpu.rs makes dmabufs with Vulkan (also used by the dmabuf tests)
 ```
 
 ## How one frame is made
 
 1. Clients commit buffers; the WM sends the requests of an update. Commits apply to the scene when smithay applies them (unless held, below); the WM's requests collect in a `Transaction` and apply all at once at `update_finish`, between two frames.
-2. Frames are on demand: a change asks the backend for a frame, and the backend says when the output is due one (headless: a timer at the next refresh slot; DRM: after the previous page flip).
+2. Frames are on demand: a change asks the backend for a frame, and the backend says when the output is due one (headless: a timer at the next refresh slot; DRM: after the previous page flip; nested: at once, or at the host's frame callback for the frame it still shows).
 3. `motion` advances every animated property to the frame time. While anything moves, the next frame is asked for; once everything has settled, frames stop.
 4. `damage` works out what changed. If nothing did, no frame is painted.
 5. Passes run: compose, with the backdrop capture and the material pass between the surfaces that have glass (see Materials), then present.
@@ -97,7 +104,7 @@ limen/
 
 The WM is never waited for inside this loop.
 
-Damage is all or nothing. Client pixels are taken as sRGB-encoded with premultiplied alpha, decoded to linear light in the compose shader and blended in `Rgba16Float`. Each surface is one quad: its rectangle on screen (node position, box fitting, scale), its opacity (the node's, multiplied into each surface rather than into the node as a group) and an optional rounded clip with per-corner radii, evaluated per pixel. A node's translation is rounded to whole pixels, so settled nodes are sharp.
+Damage is all or nothing. Client pixels (shm or dmabuf, see Client buffers) are taken as sRGB-encoded with premultiplied alpha, decoded to linear light in the compose shader and blended in `Rgba16Float`. Each surface is one quad: its rectangle on screen (node position, box fitting, scale), its opacity (the node's, multiplied into each surface rather than into the node as a group) and an optional rounded clip with per-corner radii, evaluated per pixel. A node's translation is rounded to whole pixels, so settled nodes are sharp.
 
 ## Window management
 
@@ -197,30 +204,93 @@ Measured on the RTX 4060 (driver 620.73.04) at 1920x1080, release build, wall ti
 
 The ladder textures take about 4.7 times the size of the working image per output (78 MB at 1920x1080); they are made on the first capture.
 
+## Client buffers
+
+`render/import.rs` turns a surface's current buffer into a `SurfaceTexture` (a bind group for the compose pass, its size, whether alpha is ignored, whether rows are upside down). Nothing after it knows where the pixels came from.
+
+- **wl_shm** (`Argb8888`, `Xrgb8888`): copied into a `Bgra8Unorm` texture, reused while the size stays.
+- **dmabuf** (`zwp_linux_dmabuf_v1`): sampled where it is, in the client's memory (`render/dmabuf.rs`, `protocol/dmabuf.rs`).
+
+### What is offered
+
+At start the renderer asks the Vulkan device what it can import. For every DRM format limen understands, the modifiers come from `VkDrmFormatModifierPropertiesListEXT` (those that can be sampled with linear filtering); a modifier is kept if `vkGetPhysicalDeviceImageFormatProperties2` (with `VkPhysicalDeviceImageDrmFormatModifierInfoEXT` and `VkPhysicalDeviceExternalImageFormatInfo` for `DMA_BUF`) says an image with it can be imported, which also gives the largest size. Nothing is written down by hand. The global (version 5) has a default feedback: the main device and the one tranche's target device are the render node named by `VK_EXT_physical_device_drm`, the format table is that list. On the RTX 4060 (driver 620.73.04) every format gets 7 modifiers (NVIDIA block-linear layouts such as `0x300000000606014`).
+
+A device without a DRM node (lavapipe) gets no global, so clients there use wl_shm; `--no-dmabuf` does the same on purpose. lavapipe does have the dmabuf import extensions, but a feedback needs a main device, and nothing would allocate for it.
+
+Formats: `ARGB8888`, `XRGB8888`, `ABGR8888`, `XBGR8888` (as `B8G8R8A8_UNORM` and `R8G8B8A8_UNORM`) and `ABGR2101010`, `XBGR2101010` (`A2B10G10R10_UNORM_PACK32`). Like shm, the pixels are sRGB-encoded with premultiplied alpha: the image is created with a UNORM format and the compose shader decodes, so a dmabuf and an shm buffer with the same bytes give the same picture (a test checks it, byte for byte, for every format). Not yet:
+
+- `ARGB2101010`/`XRGB2101010`: `A2R10G10B10_UNORM_PACK32` has no wgpu format. It needs the image created as `A2R10G10B10` with `MUTABLE_FORMAT`, viewed as `A2B10G10R10` (same size class) and red and blue swapped in the shader (a flag per quad, like `opaque`).
+- fp16 (`ABGR16161616F`, `Rgba16Float`): the import is the same, but what the values mean (sRGB-encoded in 0..1, or linear scRGB beyond it) is for the colour-management protocol to say; today the shader would clamp to 0..1. HDR clients come with that protocol.
+- YUV (multi-planar formats, `VkSamplerYcbcrConversion`), and buffers whose planes are in different dmabufs (`VK_IMAGE_CREATE_DISJOINT_BIT`, memory bound per plane). Planes that share one dmabuf (compression metadata planes) are imported.
+
+### Import
+
+When a client creates a buffer (`create` or `create_immed`), it is imported at once, so a failure answers the request: `failed` for `create`, the protocol error `invalid_wl_buffer` for `create_immed` (smithay's), `incomplete` when the plane count does not fit the modifier. A format or modifier that was not offered, a size beyond the device's, a fd that is no dmabuf, or a Vulkan error are failures, never a crash.
+
+An import creates a `VkImage` with `VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT`, the client's modifier and plane layouts (`VkImageDrmFormatModifierExplicitCreateInfoEXT`: offset and stride per plane), sampled usage only, and binds the dmabuf as its dedicated memory (`vkGetMemoryFdPropertiesKHR`, `VkImportMemoryFdInfoKHR` with a duplicate of the fd). The image goes to wgpu with `hal::vulkan::Device::texture_from_raw` (wgpu-hal then owns image and memory) and `wgpu::Device::create_texture_from_hal`. wgpu-hal's own `texture_from_dmabuf_fd` is not used: it takes one plane only.
+
+Each `wl_buffer` is imported once: the textures live in a cache keyed by the dmabuf, until the client destroys the buffer (`BufferHandler::buffer_destroyed`). A client that cycles through a swapchain reuses its imports; it can draw into a buffer again and the next commit shows the new pixels, since nothing is copied.
+
+### Ownership
+
+The texture is handed to wgpu in the `RESOURCE` state (`create_texture_from_hal` takes an initial state in wgpu 30), so wgpu never records a barrier for it: it is only ever sampled. Around every frame that samples dmabufs, limen adds two command buffers of its own to the same `Queue::submit`: before the frame, an acquire from `VK_QUEUE_FAMILY_FOREIGN_EXT` to `SHADER_READ_ONLY_OPTIMAL` (from `UNDEFINED` the first time, from `GENERAL` after), after it a release back to the foreign queue family in `GENERAL`. Between frames the client's driver owns the image. The device is opened with `VK_EXT_queue_family_foreign` for this (`render/device.rs`; without it, `VK_QUEUE_FAMILY_EXTERNAL`). The barriers are recorded through `CommandEncoder::as_hal_mut` on encoders of their own: wgpu 30 panics when one encoder mixes its own API and raw recording.
+
+### Lifetime and release
+
+A dmabuf is the client's memory, so the client must not get it back while a submitted frame may still read it. The surface's texture holds smithay's `Buffer` for the attachment, whose last drop sends `wl_buffer.release` (and signals the release point of explicit sync). When a commit replaces or removes the surface's buffer, the old texture goes to the `Retirement`: it is dropped once the GPU has finished every frame submitted until then (`Queue::on_submitted_work_done`, polled after every dispatch and by a 1 ms timer while something waits). So a client gets its buffer back after the GPU is done reading it, not when the read was merely asked for, which matters on drivers without implicit fences. This also happens while a surface is not drawn (hidden, unmapped).
+
+A buffer destroyed while it is shown stays on screen: the import holds the dmabuf, the surface keeps its texture until it gets a new buffer, and only the cache forgets it.
+
+### Synchronisation
+
+A commit that attaches a dmabuf is held (a smithay commit blocker; the surface keeps showing its previous buffer and state) until the buffer is ready to be read:
+
+- with `linux-drm-syncobj-v1` (`wp_linux_drm_syncobj_manager_v1`, offered when dmabufs are and the render node supports `DRM_IOCTL_SYNCOBJ_EVENTFD`; `--no-explicit-sync` leaves it out): until the acquire point is signalled, waited for with an eventfd on the timeline in the event loop;
+- otherwise: until the dmabuf's implicit fences are signalled, by polling the dmabuf fd for reading (what `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` with `DMA_BUF_SYNC_READ` would hand out as a sync file).
+
+The release side is the same for both (above): after the GPU.
+
+On NVIDIA the second way waits for nothing: the proprietary driver attaches no fences to the dmabufs it renders into (checked by hand: a sync file exported with `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` right after submitting a 256 MB copy into a Vulkan-exported dmabuf was already signalled; kernel 7.3, driver 620.73.04). A client there must either wait for its own rendering before it commits (scaena and the stub client do: they wait for the GPU, then attach) or use explicit sync, which is what NVIDIA's own Wayland drivers use when the compositor offers it.
+
+### Explicit sync: what is done and what is next
+
+Done: the protocol (smithay's `DrmSyncobjState` on the render node), the acquire point as a CPU-side wait before the commit applies, the release point signalled when the GPU has finished the frames that read the buffer. A test drives it with real DRM timelines: a commit whose acquire point is not signalled does not show, signalling it shows the buffer, and the replaced buffer's release point is signalled after that, not before.
+
+Next, when it pays:
+
+1. GPU-side acquire. Instead of holding the commit until the acquire point is signalled, apply it at once and let the frame's submission wait: export the point as a sync file (`DrmSyncPoint::export_sync_file`, `DRM_IOCTL_SYNCOBJ_TRANSFER` and `HANDLE_TO_FD` with `EXPORT_SYNC_FILE`), import it as a temporary payload of a binary `VkSemaphore` (`VK_KHR_external_semaphore_fd`, `SYNC_FD`), and add it with `hal::vulkan::Queue::add_wait_semaphore` (stage `FRAGMENT_SHADER`) before the frame's `Queue::submit`. It saves up to a frame of latency for clients that commit before their GPU work is done, at the cost of a frame that may wait on a slow client; the CPU-side wait keeps a slow client from delaying everyone's frame, which is why it is kept as the default for now.
+2. GPU-side release. Instead of signalling the release point from the CPU when `on_submitted_work_done` fires, signal a binary semaphore from the frame (`Queue::add_signal_semaphore`), export it as a sync file (`vkGetSemaphoreFdKHR`) and import it into the release point (`DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE` with `IMPORT_SYNC_FILE`, then `TRANSFER` to the point). Same result, without the CPU poll.
+3. For implicit-sync clients on drivers with fences: import that same sync file into each sampled dmabuf as a read fence (`DMA_BUF_IOCTL_IMPORT_SYNC_FILE`), so a client that reuses a buffer early waits in its driver. Not needed while releases wait for the GPU.
+
+Both 1 and 2 need `VK_KHR_external_semaphore_fd` in `render/device.rs`'s optional extensions; the DRM backend needs it anyway for `IN_FENCE_FD`.
+
 ## The session lock
 
 While a lock is held, the scene for every output contains only lock surfaces. If the lock client disconnects without unlocking, the outputs stay blank and locked. This rule lives in `scene`, not in the protocol handler, so no other code path can show a window.
 
 ## Output to DRM with wgpu
 
-wgpu's swapchain targets a window system, not DRM. The planned path: allocate the output images ourselves, wrap them as wgpu textures through wgpu-hal, render into them, and give them to KMS as framebuffers. This is the main technical unknown and the first thing the first milestone tests on NVIDIA.
+wgpu's swapchain targets a window system, not DRM. limen allocates the output images itself, wraps them as wgpu textures through wgpu-hal, renders into them with the normal pipeline, and gives them to KMS as framebuffers. The details, what was proven on the RTX 4060 without a display, and the first-run procedure are in [drm.md](drm.md). In short:
 
-What wgpu 30 offers for it (read from the wgpu-hal source):
-
-- Device: create it with `hal::vulkan::Adapter::open_with_callback` (extra device extensions, e.g. `VK_KHR_external_semaphore_fd`) and `wgpu::Adapter::create_device_from_hal`; pick the physical device whose `VK_EXT_physical_device_drm` node matches the KMS device.
-- GBM-allocated images: `gbm_bo_create_with_modifiers2` with the plane's `IN_FORMATS` modifiers, then `hal::vulkan::Device::texture_from_dmabuf_fd` (needs `Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF`; single memory plane only) and `wgpu::Device::create_texture_from_hal`.
-- Vulkan-allocated images: create the `VkImage` ourselves (`DRM_FORMAT_MODIFIER_EXT` tiling with a modifier list, exportable dmabuf memory), export with `vkGetMemoryFdKHR`, read the modifier and plane layout back, wrap with `hal::vulkan::Device::texture_from_raw`. No GBM needed.
-- Sync: a CPU wait on the submission before the atomic commit works first; the proper path is a binary semaphore exported as a sync file (`hal::vulkan::Queue::add_signal_semaphore`, `vkGetSemaphoreFdKHR`) used as the plane's `IN_FENCE_FD`.
-- wgpu's own `drm` feature (`SurfaceTargetUnsafe::Drm`, `VK_EXT_acquire_drm_display`) presents through Vulkan's display swapchain. It hands the CRTC to the driver (no atomic commits of our own, no VRR control, no direct scanout), so it is only a quick experiment, not the path.
+- Device: `GpuDevice::from_adapter` on the adapter whose `VK_EXT_physical_device_drm` node is the card; `VK_KHR_external_semaphore_fd` is one of `OPTIONAL_EXTENSIONS`.
+- Images: a `VkImage` with `DRM_FORMAT_MODIFIER_EXT` tiling and the modifiers both the primary plane (`IN_FORMATS`) and Vulkan support, dedicated exportable memory, exported with `vkGetMemoryFdKHR`, modifier and plane layout read back, wrapped with `hal::vulkan::Device::texture_from_raw` and `create_texture_from_hal`. Fallback: GBM buffers imported with `texture_from_dmabuf_fd`. Three per output.
+- Ownership: after a frame the image is released to `VK_QUEUE_FAMILY_FOREIGN_EXT` in `GENERAL`, before the next frame it is acquired back, as for client dmabufs.
+- Sync: a binary `SYNC_FD` semaphore added to the frame's last submission (`hal::vulkan::Queue::add_signal_semaphore`), exported with `vkGetSemaphoreFdKHR`, is the plane's `IN_FENCE_FD`; without it limen waits for the GPU before the commit.
+- KMS: atomic only, one primary plane per CRTC, a `TEST_ONLY` ladder before the first modeset; page-flip events drive the frame clock and presentation feedback.
+- wgpu's own `drm` feature (`SurfaceTargetUnsafe::Drm`, `VK_EXT_acquire_drm_display`) hands the CRTC to the Vulkan driver (no atomic commits of our own, no VRR control, no direct scanout) and is not used.
 
 ## Tests
 
 - Scenario tests run `limen` headless inside the test process (each with its own runtime directory and sockets under `/tmp/victi-test-limen-*`, so they run in parallel) and start the stub client, and later `metator`, as child processes. A test window manager (`tests/support/wm.rs`) runs on the test thread and is pumped after every turn of the compositor's loop, so a test decides when it answers. Tests check geometry from the scene, what clients and the window manager were told, and pictures, against references with a tolerance. Pictures go to `target/scenarios/`.
 - The headless backend has a manual clock (`Options::manual_clock`): motion time moves only with `Limen::advance_clock`, so a test steps an animation frame by frame and gets the same positions every run. `Options::record_frames` keeps every rendered frame's node boxes. Input is injected with `backend::TestInput` (keys and buttons by Linux code, pointer positions).
 - Rendering uses a software Vulkan adapter (lavapipe) by default; `LIMEN_TEST_GPU=hardware` runs on the GPU. `LIMEN_UPDATE_REFERENCES=1` rewrites `tests/references/`.
+- The harness stops the stub clients and lets the compositor see them go before it drops a compositor. Without that, the surfaces of clients still connected were never destroyed (smithay's object data reference each other; the destructors that run on a disconnect break that) and their textures kept the wgpu device alive: on NVIDIA every Vulkan device holds about 200 MB of video memory, so a test process leaked that much per test until device creation failed with out-of-memory.
+- The `dmabuf` test target needs a GPU; on lavapipe it checks that no dmabuf global exists and every other test says why it is skipped. On a GPU: the global and its feedback against what the device reports; windows from dmabufs (stub client `--dmabuf`, allocated and filled with Vulkan) against the same windows from shm, byte for byte, for every format; failed imports (a modifier not offered, a memfd, a wrong plane count, `create_immed`); a buffer destroyed while shown; a swapchain of two buffers redrawn a hundred times (imported once each, every commit shown, every replaced buffer released, nothing piling up); `Y_INVERT`; explicit sync with real DRM timelines; and a real client: scaena drawing the bar of victi-shell, which allocates its own dmabufs (`LIMEN_SCAENA`, `LIMEN_SCENES`). Its tests take turns on the GPU (two or three devices each). The `materials` target draws the stripes and the panels scenes with every buffer a dmabuf and compares them with shm.
 - The `materials` test target drives `limen_materials_v1` and `ext-background-effect-v1` from a client inside the test (requests, then the compositor's loop, then a `wl_display.sync`), and checks the glass over a test backdrop of black and white stripes and colour blocks: blur in linear light and close to the requested Gaussian, untouched pixels outside, rounded corners, tint, refraction near the edge only, high contrast without a capture, glass following what moves behind it, and no frame for an unchanged scene. Its `wm` tests do the same with the test window manager, which gives its own surfaces glass: a glass bar over a window moving with a spring (stepped with the manual clock), a glass frame decoration following its window, node opacity, clip, box fitting, scale and hide/show applied to glass, glass on glass between a top layer and a decoration, and region changes held together with a held buffer. Showcase pictures for people go to `target/showcase/` (`glass.png`: panels of every material; `desktop.png`: a glass bar over two windows placed by a window manager, one with a glass frame); the ignored `bench` test measures frame cost.
 - Tests drive the `limen` binary itself (arguments, SIGTERM, the screenshot on exit, the debug socket).
+- The `nested` target runs `limen --backend nested` inside a headless limen in the test process (with test window managers on both): the host's frame shows the nested frame pixel for pixel (Vulkan WSI and the shm fallback), a resize is a new output mode, host input reaches a client inside, the grab key, stopping when the window is closed or the host dies, and frame pacing (nothing drawn while idle or hidden, never faster than the host). An ignored test runs the grab under niri. See [nested.md](nested.md).
 - The debug socket (`src/debug.rs`, `--debug-socket NAME`) is how scenarios outside the process look at limen: `state` returns the scene as JSON (node boxes as drawn, targets, focus, layers, usable area, whether everything has settled), `screenshot` and `dump` write the last frame as PNG, `key`, `pointer` and `button` inject input through the same path as a device. `victi-session/tests/scenarios` runs the whole session on it.
+- The `scanout` scenarios prove the DRM backend's GPU side without a display: the headless scene drawn again into exported scan-out images (8 and 10 bits, red/blue swapped too) and into GBM images, read back by importing the dmabuf into a second Vulkan device, equals the headless frame; frames round a swapchain with ownership transfers; a sync file from a wgpu submission signals; the dmabuf imports into the DRM driver, and becomes a framebuffer where the card node may be opened. `--backend drm` itself is never started by a test (from a console login it would take the screen).
 - Lock scenarios: the lock client dying, an output removed while locked.
 - Hardware-only checks (direct scanout, VRR, sleep, hot-plug) are run by hand on a test machine.
 
@@ -228,12 +298,13 @@ What wgpu 30 offers for it (read from the wgpu-hal source):
 
 DRM backend on NVIDIA, shm and dmabuf import, the compose and present passes, one output, keyboard and pointer, `xdg-shell`, `layer-shell`, a minimal `limen_window_management_v1`, one material (blur with rounding and tint), the headless backend and one scenario test.
 
-Done so far: the headless backend, shm import, compose and present, `xdg-shell`, `layer-shell`, `limen_window_management_v1` with motion, input from tests, materials (`limen_materials_v1`, `ext-background-effect-v1`, the backdrop and material passes). Left: DRM, dmabuf, libinput.
+Done so far: the headless backend, shm and dmabuf import (with explicit sync), compose and present, `xdg-shell`, `layer-shell`, `limen_window_management_v1` with motion, input from tests, materials (`limen_materials_v1`, `ext-background-effect-v1`, the backdrop and material passes), the DRM backend with libinput (its GPU side proven on NVIDIA without a display, see [drm.md](drm.md)), the nested backend (limen as a window in another Wayland compositor, see [nested.md](nested.md)). Left: the first run on the display.
 
 ## Open
 
 - One thread, or a render thread per output.
 - Whether to implement smithay's renderer traits on top of the wgpu renderer to reuse its helpers, or stay fully separate. For now separate: the protocol side already gets what it needs without them (`on_commit_buffer_handler` keeps buffers, damage and the surface view; `desktop::Window` and `PopupManager` give geometry, popups, frame callbacks and presentation feedback). The traits would buy smithay's damage tracker and element rendering, which assume one texture per surface drawn straight to the output, not a linear working image with passes and materials. Revisit if direct scanout or screencopy helpers turn out to need them.
-- The exact path for wgpu output to DRM (GBM-allocated or Vulkan-allocated images).
-- Direct scanout and explicit sync: in which milestone.
+- Vulkan- or GBM-allocated scan-out images by default on NVIDIA: Vulkan now, GBM as the fallback; the first run on the display decides (see [drm.md](drm.md)).
+- Direct scanout: in which milestone. Explicit sync is there (see Client buffers); its GPU-side waits are not.
+- Per-surface dmabuf feedback: a scan-out tranche for a fullscreen surface once direct scanout exists (`DmabufHandler::new_surface_feedback`, `SurfaceDmabufFeedbackState`).
 - Node opacity is multiplied into each surface of the node (and each region of its glass), so overlapping surfaces of one node (a decoration under a translucent window) fade unlike a flattened picture would: a fading window over its glass frame lets the frame show through where the flattened node would not. Drawing a node into its own image first would fix that at the cost of one image per fading node; its glass would then be drawn into that image from a capture of what is behind the node.

@@ -8,7 +8,9 @@ use std::{
 
 use anyhow::Context;
 use calloop::{
-    EventLoop, Interest, LoopHandle, LoopSignal, Mode as PollMode, PostAction, generic::Generic,
+    EventLoop, Interest, LoopHandle, LoopSignal, Mode as PollMode, PostAction, RegistrationToken,
+    generic::Generic,
+    timer::{TimeoutAction, Timer},
 };
 use smithay::{
     desktop::{PopupManager, utils::OutputPresentationFeedback},
@@ -26,6 +28,7 @@ use smithay::{
     utils::{Clock, Logical, Monotonic, Rectangle},
     wayland::{
         compositor::{CompositorClientState, CompositorState},
+        dmabuf::DmabufState,
         output::OutputManagerState,
         presentation::{PresentationState, Refresh},
         shell::{
@@ -38,10 +41,13 @@ use smithay::{
 };
 
 use crate::{
-    backend::{Backend, BackendKind, HeadlessBackend},
+    backend::{
+        Backend, BackendKind, DrmBackend, DrmOptions, HeadlessBackend, NestedBackend, NestedOptions,
+    },
     input::InputState,
     motion::{Motion, property},
     protocol::{
+        dmabuf::DmabufGlobals,
         materials::MaterialsState,
         wm::{HoldTimeouts, WmState},
     },
@@ -66,7 +72,8 @@ pub struct Options {
     pub socket: Option<String>,
     /// Where sockets go; `None` means `$XDG_RUNTIME_DIR`.
     pub runtime_dir: Option<PathBuf>,
-    /// Size of the headless output in pixels.
+    /// Size of the headless output in pixels; the nested window's size
+    /// when the host leaves it to limen.
     pub size: (u32, u32),
     /// Refresh rate of the headless output in millihertz.
     pub refresh_mhz: u32,
@@ -89,6 +96,14 @@ pub struct Options {
     pub record_frames: bool,
     /// High-contrast mode: materials are opaque fills.
     pub high_contrast: bool,
+    /// Settings of the DRM backend.
+    pub drm: DrmOptions,
+    /// Settings of the nested backend.
+    pub nested: NestedOptions,
+    /// Offer `zwp_linux_dmabuf_v1` where the GPU can import dmabufs.
+    pub dmabuf: bool,
+    /// Offer `wp_linux_drm_syncobj_manager_v1` (explicit sync) with dmabufs.
+    pub explicit_sync: bool,
 }
 
 impl Default for Options {
@@ -107,6 +122,10 @@ impl Default for Options {
             manual_clock: false,
             record_frames: false,
             high_contrast: false,
+            drm: DrmOptions::default(),
+            nested: NestedOptions::default(),
+            dmabuf: true,
+            explicit_sync: true,
         }
     }
 }
@@ -188,6 +207,13 @@ pub struct Limen {
     pub input: InputState,
     pub fallback_placement: bool,
     pub materials: MaterialsState,
+    pub dmabuf_state: DmabufState,
+    /// The dmabuf and explicit-sync globals; empty when the GPU cannot
+    /// import dmabufs.
+    pub dmabuf: DmabufGlobals,
+    /// Polls the GPU while client buffers wait for it (see
+    /// `render::import::Retirement`).
+    retire_timer: Option<RegistrationToken>,
 
     pub scene: Scene,
     pub renderer: Renderer,
@@ -234,11 +260,22 @@ impl Limen {
                 )?;
                 (gpu, Backend::Headless(backend))
             }
-            kind @ (BackendKind::Drm | BackendKind::Nested) => {
-                anyhow::bail!("the {kind} backend is not implemented yet")
+            BackendKind::Drm => {
+                let (gpu, backend) = DrmBackend::new(&dh, &loop_handle, options.drm.clone())?;
+                (gpu, Backend::Drm(backend))
+            }
+            BackendKind::Nested => {
+                let (gpu, backend) = NestedBackend::new(
+                    &dh,
+                    &loop_handle,
+                    options.nested.clone(),
+                    options.size,
+                    options.software_gpu,
+                )?;
+                (gpu, Backend::Nested(backend))
             }
         };
-        let mut renderer = Renderer::new(gpu);
+        let mut renderer = Renderer::new(gpu, options.dmabuf);
         renderer.material.high_contrast = options.high_contrast;
 
         let (socket, socket_path) = bind_socket(&options)?;
@@ -333,6 +370,9 @@ impl Limen {
             seat,
             popups: PopupManager::default(),
             materials,
+            dmabuf_state: DmabufState::new(),
+            dmabuf: DmabufGlobals::default(),
+            retire_timer: None,
             layer_shell_state,
             activation_state,
             wm,
@@ -347,17 +387,55 @@ impl Limen {
             generation: 1,
             evaluated_generation: 0,
         };
+        state.create_dmabuf_globals(options.explicit_sync);
         // The first frame shows the empty background.
         state.schedule_frame();
         Ok(state)
+    }
+
+    /// Whether clients are offered `zwp_linux_dmabuf_v1`.
+    pub fn dmabuf_available(&self) -> bool {
+        self.dmabuf.dmabuf.is_some()
+    }
+
+    /// Whether clients are offered `wp_linux_drm_syncobj_manager_v1`.
+    pub fn explicit_sync_available(&self) -> bool {
+        self.dmabuf.syncobj.is_some()
     }
 
     /// Call after every dispatch of the event loop.
     pub fn after_dispatch(&mut self) {
         self.popups.cleanup();
         self.wm_maybe_start_update();
+        self.release_retired_buffers();
         if let Err(err) = self.display_handle.flush_clients() {
             tracing::warn!("flushing clients: {err}");
+        }
+    }
+
+    /// Gives clients back the buffers the GPU is done with; while some are
+    /// still waiting, polls again shortly.
+    fn release_retired_buffers(&mut self) {
+        let waiting = self.renderer.retirement.collect(&self.renderer.gpu.device);
+        if !waiting || self.retire_timer.is_some() {
+            return;
+        }
+        let timer = Timer::from_duration(Duration::from_millis(1));
+        let token = self.loop_handle.insert_source(timer, |_, _, state| {
+            if state
+                .renderer
+                .retirement
+                .collect(&state.renderer.gpu.device)
+            {
+                TimeoutAction::ToDuration(Duration::from_millis(1))
+            } else {
+                state.retire_timer = None;
+                TimeoutAction::Drop
+            }
+        });
+        match token {
+            Ok(token) => self.retire_timer = Some(token),
+            Err(err) => tracing::error!("cannot insert the buffer release timer: {err}"),
         }
     }
 
@@ -445,7 +523,7 @@ impl Limen {
         let moving = self.scene.advance(motion_time);
         self.evaluated_generation = self.generation;
         let output = self.backend.output().clone();
-        let scale = output.current_scale().integer_scale();
+        let scale = output.current_scale().fractional_scale();
         let surfaces = self.scene.visible_surfaces();
         let background = self.background.to_linear();
 
@@ -484,14 +562,8 @@ impl Limen {
                         nodes: self.scene.node_boxes(),
                     });
                 }
-                let sequence = self.backend.frame_submitted();
-                tracing::trace!(sequence, surfaces = surfaces.len(), "frame rendered");
-                feedback.presented(
-                    frame_time,
-                    refresh,
-                    sequence,
-                    wp_presentation_feedback::Kind::empty(),
-                );
+                tracing::trace!(surfaces = surfaces.len(), "frame rendered");
+                self.backend.frame_submitted(feedback, frame_time, refresh);
             }
             FrameOutcome::Unchanged => {
                 self.stats.unchanged += 1;
@@ -539,9 +611,7 @@ impl Limen {
 
     /// Reads the last rendered frame back as RGBA pixels.
     pub fn read_last_frame(&self) -> anyhow::Result<RgbaImage> {
-        match &self.backend {
-            Backend::Headless(backend) => backend.read_last_frame(&self.renderer.gpu),
-        }
+        self.backend.read_last_frame(&self.renderer.gpu)
     }
 
     /// Asks a toplevel to close.
@@ -579,7 +649,12 @@ fn socket_display_name(option: &Option<String>, path: &Path) -> String {
 fn output_area(output: &smithay::output::Output) -> Rectangle<i32, Logical> {
     let size = output
         .current_mode()
-        .map(|m| m.size.to_logical(output.current_scale().integer_scale()))
+        .map(|m| {
+            m.size
+                .to_f64()
+                .to_logical(output.current_scale().fractional_scale())
+                .to_i32_round()
+        })
         .unwrap_or_default();
     Rectangle::new(output.current_location(), size)
 }

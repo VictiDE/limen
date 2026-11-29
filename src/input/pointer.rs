@@ -5,8 +5,8 @@
 //! scale, the clip); input regions are not looked at yet.
 
 use smithay::{
-    backend::input::ButtonState,
-    input::pointer::{ButtonEvent, MotionEvent},
+    backend::input::{Axis, AxisSource, ButtonState},
+    input::pointer::{AxisFrame, ButtonEvent, MotionEvent},
     utils::{Logical, Point, SERIAL_COUNTER},
 };
 
@@ -173,6 +173,36 @@ impl Limen {
             },
         };
         pointer.button(self, &event);
+        pointer.frame(self);
+    }
+
+    /// Scrolling goes to the surface with pointer focus.
+    pub(crate) fn handle_pointer_axis(
+        &mut self,
+        source: AxisSource,
+        amount: [f64; 2],
+        v120: (Option<i32>, Option<i32>),
+        stop: bool,
+    ) {
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        let mut frame = AxisFrame::new(self.input.time_ms()).source(source);
+        for (axis, amount, steps) in [
+            (Axis::Horizontal, amount[0], v120.0),
+            (Axis::Vertical, amount[1], v120.1),
+        ] {
+            if amount != 0.0 {
+                frame = frame.value(axis, amount);
+            }
+            if let Some(steps) = steps.filter(|s| *s != 0) {
+                frame = frame.v120(axis, steps);
+            }
+            if stop {
+                frame = frame.stop(axis);
+            }
+        }
+        pointer.axis(self, frame);
         pointer.frame(self);
     }
 

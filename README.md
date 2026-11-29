@@ -12,12 +12,15 @@ Milestone 1: the window-manager protocol, motion, layer-shell and materials, hea
 
 - Headless backend: one output (default 1280x720, scale 1) rendered into an offscreen texture, frames on demand, the last frame readable as RGBA and as PNG; a manual clock and injected keyboard and pointer events for tests.
 - wgpu (Vulkan) renderer: shm import (`Argb8888`, `Xrgb8888`), compose in linear light into `Rgba16Float` with per-node position, box fitting, scale, opacity and rounded clip, present to 8-bit sRGB, no frame when nothing changed.
+- dmabuf import without copies (`zwp_linux_dmabuf_v1` version 5 with default feedback): the formats and modifiers are what the Vulkan device can import (`ARGB8888`, `XRGB8888`, `ABGR8888`, `XBGR8888`, `ABGR2101010`, `XBGR2101010`); one import per `wl_buffer`; buffers released only after the GPU has read them; explicit sync (`linux-drm-syncobj-v1`). Not offered on a device without a DRM node (lavapipe). See [docs/architecture.md](docs/architecture.md#client-buffers).
 - Protocols through smithay 0.7: `wl_compositor`, `wl_subcompositor`, `wl_shm`, `xdg_wm_base` (toplevels, minimal popups), `xdg-decoration`, `wl_seat`, `wl_output`/`xdg-output`, `wp_presentation`, `zwlr_layer_shell_v1`, frame callbacks.
 - `limen_window_management_v1` for the one window manager, on its own socket: the update sequence, the holds, windows, nodes with springs, timed and direct motion, decorations, shell surfaces, the output (with its connector name and identity), layers, focus, key and pointer bindings, pointer operations, the take-over of a window manager that binds later (windows in stacking order, what is kept of each node, the focused window), the window under the pointer (focus follows mouse), activation (`xdg-activation-v1`) and urgency, and popups of the window manager's decorations and shell surfaces. See [docs/architecture.md](docs/architecture.md#window-management).
 - Without a window manager, new windows are handled by a fallback policy: not shown until a window manager places them, or, with `--fallback-placement`, put into columns.
 - A debug socket (`--debug-socket NAME`, off by default) for scenario tests and people: the scene as JSON, screenshots, injected keys and pointer. See [Debug socket](#debug-socket).
 - Materials: `limen_materials_v1` and `ext-background-effect-v1`, on any surface: windows and their subsurfaces and popups, decorations, shell surfaces, layer surfaces. Regions are fractional rounded rectangles with an opacity of their own. Glass is drawn under its surface in the same frame: blur at each region's own Gaussian σ (a half-octave ladder built once per capture), refraction through a rounded bevel, frost, tint, rim light, rounded corners; glass on glass. Glass follows its node: position, box fitting, scale, opacity, clip, show and hide, stacking; region changes are held with the buffer they were committed with. High contrast (`--high-contrast`, or `Limen::set_high_contrast` live) draws every region as an opaque fill of one colour (`#202020`), which clients are told. See [docs/architecture.md](docs/architecture.md#materials).
-- Not yet: DRM/KMS, the nested backend, libinput, dmabuf, the session lock.
+- DRM backend (`--backend drm`): a session on a VT through libseat, one monitor with atomic KMS, scan-out images allocated with Vulkan (GBM as fallback) and drawn by the normal pipeline, `IN_FENCE_FD` sync files, page-flip timing, VT switches (Ctrl+Alt+Fn), hotplug, libinput keyboard, pointer and touchpad, a software cursor. Its GPU side is proven on the RTX 4060 without a display; the first run on the display is still to be done. `--drm-probe` reports what it would do without taking the screen. See [docs/drm.md](docs/drm.md).
+- Nested backend (`--backend nested`, the default inside a Wayland session): limen as one window in another Wayland compositor. Frames through Vulkan's Wayland WSI (`wl_shm` as the fallback), paced by the host's frame callbacks; the window's size and fractional scale are the output's mode and scale; the host's keyboard (with its keymap) and pointer go into limen's input path; Ctrl+Alt+G grabs the host's input (shortcuts inhibited, pointer confined) so Super bindings reach limen. Tested inside limen, KWin and niri, on lavapipe and the RTX 4060. See [docs/nested.md](docs/nested.md).
+- Not yet: the session lock.
 
 ## Running
 
@@ -40,7 +43,31 @@ WAYLAND_DISPLAY=limen-0 stub-client --layer bar=00000000 --layer-anchor top,left
     --layer-size 0x40 --layer-exclusive 40 --material 'rect=0,0,1280,40;blur=24;tint=ffffff,0.08'
 ```
 
-`--backend drm` and `--backend nested` exit with "not implemented yet".
+Every buffer from the GPU instead of wl_shm (a dmabuf allocated and filled with Vulkan; on a GPU, not lavapipe):
+
+```
+WAYLAND_DISPLAY=limen-0 stub-client --window red=ff0000 --dmabuf [--dmabuf-format AB24]
+```
+
+`--no-dmabuf` and `--no-explicit-sync` leave the dmabuf and syncobj globals out.
+
+As a window on your desktop, inside any Wayland session (see [docs/nested.md](docs/nested.md#try-it-on-your-desktop); Ctrl+Alt+G grabs and releases the keyboard and pointer, closing the window stops limen):
+
+```
+limen --backend nested --socket limen-nested --fallback-placement
+WAYLAND_DISPLAY=limen-nested stub-client --window red=ff0000 --window blue=0000ff
+```
+
+Without `--backend`, limen runs nested when `WAYLAND_DISPLAY` is set and on DRM otherwise; tests and the session launcher always name the backend.
+
+On a real console (a VT login, not ssh, not inside another compositor), see [docs/drm.md](docs/drm.md) first:
+
+```
+limen --drm-probe                                   # safe anywhere: reads, never takes the screen
+limen --backend drm --socket limen-0 --fallback-placement
+```
+
+Ctrl+Alt+F1..F12 switch VTs, Ctrl+Alt+Backspace stops limen.
 
 ## Debug socket
 
@@ -60,9 +87,11 @@ WAYLAND_DISPLAY=limen-0 stub-client --layer bar=00000000 --layer-anchor top,left
 
 ```
 cargo test                            # software Vulkan (lavapipe)
-LIMEN_TEST_GPU=hardware cargo test    # on the GPU
+LIMEN_TEST_GPU=hardware cargo test    # on the GPU (the dmabuf tests need it)
+LIMEN_TEST_GPU=hardware LIMEN_SCAENA=.../scaena LIMEN_SCENES=.../victi-shell \
+    cargo test --test dmabuf scaena  # a real client: scaena's bar in its own dmabufs
 LIMEN_UPDATE_REFERENCES=1 cargo test  # rewrite tests/references/
 LIMEN_TEST_GPU=hardware cargo test --release --test materials -- --ignored --nocapture bench
 ```
 
-Pictures from the scenario and materials tests are written to `target/scenarios/`; glass showcase pictures (1920x1080) to `target/showcase/`: `glass.png` (every material), `desktop.png` (a glass bar over two windows placed by a window manager, one with a glass frame).
+Pictures from the scenario, materials and dmabuf tests are written to `target/scenarios/`; glass showcase pictures (1920x1080) to `target/showcase/`: `glass.png` (every material), `desktop.png` (a glass bar over two windows placed by a window manager, one with a glass frame).

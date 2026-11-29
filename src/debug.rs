@@ -357,6 +357,7 @@ impl Limen {
             "time_ms": self.backend.now().as_secs_f64() * 1000.0,
             "settled": self.is_settled(),
             "frames": self.stats.rendered,
+            "backend": self.backend.describe(),
             "high_contrast": self.high_contrast(),
             "output": {
                 "name": output.name(),

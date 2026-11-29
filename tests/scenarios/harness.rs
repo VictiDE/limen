@@ -105,6 +105,12 @@ impl ChildProcess {
         let _ = rustix::process::kill_process(self.pid(), rustix::process::Signal::TERM);
     }
 
+    /// The exit status, if the process has exited.
+    #[allow(dead_code)] // tests/nested
+    pub fn try_wait(&mut self) -> Option<std::process::ExitStatus> {
+        self.child.try_wait().expect("waiting for a child")
+    }
+
     /// Waits for the process to exit; kills it after `timeout`.
     pub fn wait(&mut self, timeout: Duration) -> std::process::ExitStatus {
         let deadline = Instant::now() + timeout;
@@ -196,6 +202,20 @@ impl Compositor {
 
     pub fn client(&mut self, index: usize) -> &mut ChildProcess {
         &mut self.clients[index]
+    }
+
+    /// Starts another child process (a nested compositor, its clients); it
+    /// is stopped with the clients. Returns its index for [`Self::client`].
+    #[allow(dead_code)] // tests/nested
+    pub fn spawn_process(&mut self, command: Command) -> usize {
+        self.clients.push(ChildProcess::spawn(command));
+        self.clients.len() - 1
+    }
+
+    /// The compositor's private runtime directory.
+    #[allow(dead_code)] // tests/nested
+    pub fn runtime_dir(&self) -> &Path {
+        self.runtime_dir.path()
     }
 
     /// Connects a test window manager to the window-manager socket; returns
@@ -350,6 +370,34 @@ impl Compositor {
         let path = artifacts_dir().join(format!("{}-{label}.png", self.name));
         image.save_png(&path).expect("saving the PNG");
         path
+    }
+}
+
+impl Drop for Compositor {
+    /// Stops the clients and lets the compositor see them go before it is
+    /// dropped. Without that, the surfaces of clients still connected are
+    /// never destroyed (smithay's object data reference each other and only
+    /// the destructors that run on a disconnect break the cycle), and with
+    /// them the GPU textures they hold, which keep the whole wgpu device
+    /// alive: on NVIDIA about 200 MB of video memory per test, until the
+    /// test process runs out.
+    fn drop(&mut self) {
+        self.wms.clear();
+        for client in &mut self.clients {
+            client.terminate();
+        }
+        for client in &mut self.clients {
+            client.wait(Duration::from_secs(2));
+        }
+        if !std::thread::panicking() {
+            let deadline = Instant::now() + Duration::from_millis(100);
+            while Instant::now() < deadline {
+                let _ = self
+                    .event_loop
+                    .dispatch(Some(Duration::from_millis(5)), &mut self.state);
+                self.state.after_dispatch();
+            }
+        }
     }
 }
 

@@ -1,27 +1,37 @@
 //! Backends: where frames go, and when an output is due a new one.
 //!
-//! Only the headless backend exists. The DRM backend will own the session
-//! (libseat), the KMS device and its connectors; it will create the GPU device
-//! on the render node that matches the KMS device (instead of
-//! `GpuDevice::new_headless`), allocate scan-out images that wgpu renders into,
-//! and call [`Limen::output_due`](crate::Limen::output_due) from page-flip
-//! events instead of a timer.
+//! - headless: an offscreen texture and a timer (tests);
+//! - drm: a real session; scan-out images that wgpu renders into, page
+//!   flips drive [`Limen::output_due`](crate::Limen::output_due). See
+//!   `drm/mod.rs` and `docs/drm.md`;
+//! - nested: a window inside another Wayland compositor; the host's frame
+//!   callbacks drive frames. See `nested/mod.rs` and `docs/nested.md`.
 
+pub mod drm;
 pub mod headless;
+pub mod nested;
 
 use std::{fmt, str::FromStr};
 
 use std::time::Duration;
 
 use calloop::LoopHandle;
-use smithay::{output::Output, reexports::wayland_server::backend::GlobalId};
+use smithay::{
+    desktop::utils::OutputPresentationFeedback,
+    output::Output,
+    reexports::wayland_server::backend::GlobalId,
+    utils::{Monotonic, Time},
+    wayland::presentation::Refresh,
+};
 
 use crate::{
     Limen,
-    render::{RenderTarget, frame::OutputRenderState},
+    render::{GpuDevice, RenderTarget, capture::RgbaImage, frame::OutputRenderState},
 };
 
+pub use drm::{DrmBackend, DrmOptions};
 pub use headless::{HeadlessBackend, HeadlessClock, TestInput};
+pub use nested::{NestedBackend, NestedOptions};
 
 /// The backend chosen on the command line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -29,10 +39,22 @@ pub enum BackendKind {
     /// Paints into memory; for tests.
     #[default]
     Headless,
-    /// A real session on DRM/KMS. Not implemented yet.
+    /// A real session on DRM/KMS.
     Drm,
-    /// A window inside another compositor. Not implemented yet.
+    /// A window inside another Wayland compositor.
     Nested,
+}
+
+impl BackendKind {
+    /// The backend when none is named: inside a Wayland session
+    /// (`WAYLAND_DISPLAY` set and not empty) a window there, else the
+    /// console. Tests and the session launcher always name one.
+    pub fn automatic(wayland_display: Option<&str>) -> Self {
+        match wayland_display {
+            Some(d) if !d.is_empty() => Self::Nested,
+            _ => Self::Drm,
+        }
+    }
 }
 
 impl FromStr for BackendKind {
@@ -62,8 +84,11 @@ impl fmt::Display for BackendKind {
 
 /// The running backend.
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)] // one per compositor, never moved around
 pub enum Backend {
     Headless(HeadlessBackend),
+    Drm(DrmBackend),
+    Nested(NestedBackend),
 }
 
 impl Backend {
@@ -71,6 +96,8 @@ impl Backend {
     pub fn output(&self) -> &Output {
         match self {
             Self::Headless(b) => b.output(),
+            Self::Drm(b) => b.output(),
+            Self::Nested(b) => b.output(),
         }
     }
 
@@ -78,26 +105,28 @@ impl Backend {
     pub fn output_global(&self) -> Option<&GlobalId> {
         match self {
             Self::Headless(b) => Some(b.output_global()),
+            Self::Drm(b) => Some(b.output_global()),
+            Self::Nested(b) => Some(b.output_global()),
         }
     }
 
     /// The monitor's make, model and serial number, as its EDID says them
     /// (`None` for what it does not say). The connector name is the
-    /// output's `name()`. The headless output reports what limen calls it
-    /// and has no serial number; the DRM backend will read the EDID.
+    /// output's `name()` (`DP-1`; `HEADLESS-1`, `NESTED-1`). The headless
+    /// and nested outputs report what limen calls them and have no serial
+    /// number; the DRM backend reads the monitor's EDID.
     pub fn output_identity(&self) -> [Option<String>; 3] {
         let properties = self.output().physical_properties();
         let known = |s: String| (!s.is_empty() && s != "Unknown").then_some(s);
-        let serial = match self {
-            Self::Headless(_) => None,
-        };
-        [known(properties.make), known(properties.model), serial]
+        [known(properties.make), known(properties.model), None]
     }
 
     /// Motion time: a duration since an arbitrary start.
     pub fn now(&self) -> Duration {
         match self {
             Self::Headless(b) => b.now(),
+            Self::Drm(b) => b.now(),
+            Self::Nested(b) => b.now(),
         }
     }
 
@@ -105,6 +134,7 @@ impl Backend {
     pub fn clock_is_manual(&self) -> bool {
         match self {
             Self::Headless(b) => b.clock_is_manual(),
+            Self::Drm(_) | Self::Nested(_) => false,
         }
     }
 
@@ -112,6 +142,7 @@ impl Backend {
     pub fn advance_clock(&mut self, by: Duration) {
         match self {
             Self::Headless(b) => b.advance_clock(by),
+            Self::Drm(_) | Self::Nested(_) => {}
         }
     }
 
@@ -119,6 +150,8 @@ impl Backend {
     pub fn schedule_frame(&mut self, handle: &LoopHandle<'static, Limen>) {
         match self {
             Self::Headless(b) => b.schedule_frame(handle),
+            Self::Drm(b) => b.schedule_frame(handle),
+            Self::Nested(b) => b.schedule_frame(handle),
         }
     }
 
@@ -126,6 +159,8 @@ impl Backend {
     pub fn frame_pending(&self) -> bool {
         match self {
             Self::Headless(b) => b.frame_pending(),
+            Self::Drm(b) => b.frame_pending(),
+            Self::Nested(b) => b.frame_pending(),
         }
     }
 
@@ -133,14 +168,52 @@ impl Backend {
     pub fn frame_parts(&mut self) -> (RenderTarget<'_>, &mut OutputRenderState) {
         match self {
             Self::Headless(b) => b.frame_parts(),
+            Self::Drm(b) => b.frame_parts(),
+            Self::Nested(b) => b.frame_parts(),
         }
     }
 
-    /// Tells the backend a frame was submitted. Returns the presentation
-    /// sequence number of that frame.
-    pub fn frame_submitted(&mut self) -> u64 {
+    /// Tells the backend a frame was submitted. The backend answers the
+    /// frame's presentation feedback when the frame is shown (headless: at
+    /// once, `time` and `refresh` are used; DRM: at the page flip, with the
+    /// vblank's time).
+    pub fn frame_submitted(
+        &mut self,
+        feedback: OutputPresentationFeedback,
+        time: Time<Monotonic>,
+        refresh: Refresh,
+    ) {
         match self {
-            Self::Headless(b) => b.frame_submitted(),
+            Self::Headless(b) => b.frame_submitted(feedback, time, refresh),
+            Self::Drm(b) => b.frame_submitted(feedback, time, refresh),
+            Self::Nested(b) => b.frame_submitted(feedback, time, refresh),
+        }
+    }
+
+    /// Reads the last rendered frame back as RGBA pixels.
+    pub fn read_last_frame(&self, gpu: &GpuDevice) -> anyhow::Result<RgbaImage> {
+        match self {
+            Self::Headless(b) => b.read_last_frame(gpu),
+            Self::Drm(b) => b.read_last_frame(),
+            Self::Nested(b) => b.read_last_frame(),
+        }
+    }
+
+    /// Why the compositor has to stop with an error, if the backend lost
+    /// what it runs on (nested: the host compositor).
+    pub fn exit_error(&self) -> Option<&str> {
+        match self {
+            Self::Nested(b) => b.exit_error(),
+            Self::Headless(_) | Self::Drm(_) => None,
+        }
+    }
+
+    /// The backend and how it presents, for the debug socket.
+    pub fn describe(&self) -> serde_json::Value {
+        match self {
+            Self::Headless(_) => serde_json::json!({ "kind": "headless" }),
+            Self::Drm(_) => serde_json::json!({ "kind": "drm" }),
+            Self::Nested(b) => b.describe(),
         }
     }
 
@@ -148,6 +221,7 @@ impl Backend {
     pub fn as_headless(&self) -> Option<&HeadlessBackend> {
         match self {
             Self::Headless(b) => Some(b),
+            Self::Drm(_) | Self::Nested(_) => None,
         }
     }
 }

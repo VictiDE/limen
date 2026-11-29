@@ -17,9 +17,14 @@ use calloop::{
     timer::{TimeoutAction, Timer},
 };
 use smithay::{
+    desktop::utils::OutputPresentationFeedback,
     output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
-    reexports::wayland_server::{DisplayHandle, backend::GlobalId},
-    utils::Transform,
+    reexports::{
+        wayland_protocols::wp::presentation_time::server::wp_presentation_feedback,
+        wayland_server::{DisplayHandle, backend::GlobalId},
+    },
+    utils::{Monotonic, Time, Transform},
+    wayland::presentation::Refresh,
 };
 
 use crate::{
@@ -27,7 +32,7 @@ use crate::{
     backend::Backend,
     input::InputEvent,
     render::{
-        GpuDevice, RenderTarget,
+        GpuDevice, OutputEncoding, RenderTarget,
         capture::{RgbaImage, read_rgba_texture},
         frame::OutputRenderState,
     },
@@ -220,7 +225,9 @@ impl HeadlessBackend {
             _ => now,
         };
         let token = handle.insert_source(Timer::from_deadline(deadline), |_, _, state| {
-            let Backend::Headless(backend) = &mut state.backend;
+            let Backend::Headless(backend) = &mut state.backend else {
+                return TimeoutAction::Drop;
+            };
             backend.timer = None;
             backend.last_frame_at = Some(Instant::now());
             state.output_due();
@@ -238,14 +245,26 @@ impl HeadlessBackend {
                 view: &self.target_view,
                 format: HEADLESS_FORMAT,
                 size: self.size,
+                encoding: OutputEncoding::default(),
             },
             &mut self.render_state,
         )
     }
 
-    pub fn frame_submitted(&mut self) -> u64 {
+    /// The frame is "shown" at once.
+    pub fn frame_submitted(
+        &mut self,
+        mut feedback: OutputPresentationFeedback,
+        time: Time<Monotonic>,
+        refresh: Refresh,
+    ) {
         self.sequence += 1;
-        self.sequence
+        feedback.presented(
+            time,
+            refresh,
+            self.sequence,
+            wp_presentation_feedback::Kind::empty(),
+        );
     }
 
     /// Reads the last rendered frame back from the GPU.

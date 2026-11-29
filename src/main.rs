@@ -2,41 +2,78 @@
 
 use std::{path::PathBuf, process::ExitCode};
 
-use limen::{Options, RunExtras, state::parse_size};
+use limen::{BackendKind, Options, RunExtras, state::parse_size};
 
 const USAGE: &str = "\
 usage: limen [--backend headless|drm|nested] [--socket NAME] [--wm-socket NAME]
              [--size WxH] [--fallback-placement] [--screenshot-on-exit FILE.png]
-             [--debug-socket NAME] [--high-contrast]
+             [--debug-socket NAME] [--high-contrast] [--no-dmabuf] [--no-explicit-sync]
+             [DRM options] [--nested-present auto|wsi|shm]
        limen debug NAME REQUEST...
+       limen --drm-probe [--drm-device PATH] [--drm-connector NAME] [--drm-mode MODE]
+             [--drm-format FORMAT]
 
-  --backend             output backend (default: headless; drm and nested are not implemented yet)
+  --backend             output backend (default: nested when WAYLAND_DISPLAY is set, that is
+                        inside a Wayland session, else drm; tests name headless)
   --socket              Wayland socket name in $XDG_RUNTIME_DIR, or an absolute path
                         (default: $LIMEN_SOCKET, else the first free wayland-N)
   --wm-socket           the window manager's socket; only clients connecting there see
                         limen_window_manager_v1 (default: the socket's name with -wm appended)
-  --size                headless output size in pixels (default: 1280x720)
+  --size                headless output size in pixels, and the nested window's size when the
+                        host leaves it to limen (default: 1280x720)
   --fallback-placement  show windows no window manager has placed, in equal columns
   --screenshot-on-exit  save the last frame as PNG when stopped by SIGINT/SIGTERM
   --high-contrast       draw materials (glass) as opaque fills
+  --no-dmabuf           do not offer zwp_linux_dmabuf_v1 (clients fall back to wl_shm)
+  --no-explicit-sync    do not offer wp_linux_drm_syncobj_manager_v1
   --debug-socket        serve the debug socket (state as JSON, screenshots, injected input)
                         under this name in $XDG_RUNTIME_DIR, or at this absolute path
 
   limen debug NAME REQUEST...  send one request to a debug socket and print the reply:
                         state | screenshot PATH | dump DIR | key CODE press|release |
-                        pointer X Y | button CODE press|release";
+                        pointer X Y | button CODE press|release
 
-fn parse_args(args: impl IntoIterator<Item = String>) -> Result<(Options, RunExtras), String> {
+DRM backend (see docs/drm.md):
+  --drm-probe           print what the DRM backend would do on this machine and exit;
+                        never becomes DRM master, never changes what is on screen
+  --drm-device PATH     the card node (default: the seat's primary GPU)
+  --drm-connector NAME  the connector to drive, e.g. HDMI-A-1 (default: the first connected)
+  --drm-mode MODE       WIDTHxHEIGHT or WIDTHxHEIGHT@HZ (default: the preferred mode)
+  --drm-format FORMAT   auto (10 bits if possible), 8bit, xrgb8888, xbgr8888, argb8888,
+                        abgr8888, xrgb2101010 or xbgr2101010 (default: auto)
+  --drm-allocator A     vulkan or gbm: only this allocator for scan-out buffers
+                        (default: vulkan, then gbm)
+  --drm-no-fence        wait for the GPU before each commit instead of IN_FENCE_FD
+  --drm-vrr             variable refresh rate where the monitor supports it
+  --no-tap              no tap to click on touchpads
+  --natural-scroll      natural scrolling
+
+Nested backend (see docs/nested.md): a window (app id limen) in the compositor WAYLAND_DISPLAY
+  names.
+  Ctrl+Alt+G grabs and releases the host's input (shortcuts inhibited, pointer confined).
+  --nested-present P    auto (Vulkan WSI where the GPU can present to the window, else wl_shm),
+                        wsi or shm (default: auto)";
+
+/// What the command line asks for.
+struct Parsed {
+    options: Options,
+    extras: RunExtras,
+    probe: bool,
+}
+
+fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
     let mut options = Options {
         socket: std::env::var("LIMEN_SOCKET").ok().filter(|s| !s.is_empty()),
         ..Options::default()
     };
     let mut extras = RunExtras::default();
+    let mut probe = false;
+    let mut backend = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let mut value = |name: &str| args.next().ok_or(format!("{name} needs a value"));
         match arg.as_str() {
-            "--backend" => options.backend = value("--backend")?.parse()?,
+            "--backend" => backend = Some(value("--backend")?.parse()?),
             "--socket" => options.socket = Some(value("--socket")?),
             "--wm-socket" => options.wm_socket = Some(value("--wm-socket")?),
             "--fallback-placement" => options.fallback_placement = true,
@@ -46,11 +83,31 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<(Options, RunExt
                 extras.screenshot_on_exit = Some(PathBuf::from(value("--screenshot-on-exit")?))
             }
             "--high-contrast" => options.high_contrast = true,
+            "--drm-probe" => probe = true,
+            "--drm-device" => options.drm.device = Some(PathBuf::from(value("--drm-device")?)),
+            "--drm-connector" => options.drm.connector = Some(value("--drm-connector")?),
+            "--drm-mode" => options.drm.mode = Some(value("--drm-mode")?.parse()?),
+            "--drm-format" => options.drm.format = value("--drm-format")?.parse()?,
+            "--drm-allocator" => options.drm.allocator = Some(value("--drm-allocator")?.parse()?),
+            "--drm-no-fence" => options.drm.no_fence = true,
+            "--drm-vrr" => options.drm.vrr = true,
+            "--no-tap" => options.drm.input.tap = false,
+            "--natural-scroll" => options.drm.input.natural_scroll = true,
+            "--nested-present" => options.nested.present = value("--nested-present")?.parse()?,
+            "--no-dmabuf" => options.dmabuf = false,
+            "--no-explicit-sync" => options.explicit_sync = false,
             "-h" | "--help" => return Err(USAGE.to_string()),
             other => return Err(format!("unknown argument {other:?}\n{USAGE}")),
         }
     }
-    Ok((options, extras))
+    options.backend = backend.unwrap_or_else(|| {
+        BackendKind::automatic(std::env::var("WAYLAND_DISPLAY").ok().as_deref())
+    });
+    Ok(Parsed {
+        options,
+        extras,
+        probe,
+    })
 }
 
 fn main() -> ExitCode {
@@ -76,14 +133,28 @@ fn main() -> ExitCode {
             }
         };
     }
-    let (options, extras) = match parse_args(args) {
+    let Parsed {
+        options,
+        extras,
+        probe,
+    } = match parse_args(args) {
         Ok(parsed) => parsed,
         Err(message) => {
             eprintln!("{message}");
             return ExitCode::from(2);
         }
     };
-    match limen::run(options, extras) {
+    let result = if probe {
+        limen::backend::drm::probe::run(limen::backend::drm::probe::ProbeOptions {
+            device: options.drm.device,
+            mode: options.drm.mode,
+            connector: options.drm.connector,
+            format: options.drm.format,
+        })
+    } else {
+        limen::run(options, extras)
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("limen: {err:#}");
@@ -95,10 +166,9 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use limen::BackendKind;
 
     fn parse(args: &[&str]) -> Result<(Options, RunExtras), String> {
-        parse_args(args.iter().map(|s| s.to_string()))
+        parse_args(args.iter().map(|s| s.to_string())).map(|p| (p.options, p.extras))
     }
 
     #[test]
@@ -128,10 +198,51 @@ mod tests {
         assert_eq!(extras.debug_socket.as_deref(), Some("limen-test-debug"));
         assert!(!options.high_contrast);
         assert!(parse(&["--high-contrast"]).unwrap().0.high_contrast);
+        assert!(options.dmabuf && options.explicit_sync);
+        assert!(!parse(&["--no-dmabuf"]).unwrap().0.dmabuf);
+        assert!(!parse(&["--no-explicit-sync"]).unwrap().0.explicit_sync);
     }
 
     #[test]
-    fn names_the_unimplemented_backends() {
+    fn parses_drm_options() {
+        use limen::backend::drm::{alloc::Allocator, formats::FormatPreference};
+        let parsed = parse_args(
+            [
+                "--drm-probe",
+                "--drm-device",
+                "/dev/dri/card1",
+                "--drm-connector",
+                "DP-2",
+                "--drm-mode",
+                "2560x1440@144",
+                "--drm-format",
+                "8bit",
+                "--drm-allocator",
+                "gbm",
+                "--drm-no-fence",
+                "--drm-vrr",
+                "--no-tap",
+                "--natural-scroll",
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        )
+        .unwrap();
+        assert!(parsed.probe);
+        let drm = parsed.options.drm;
+        assert_eq!(drm.device, Some(PathBuf::from("/dev/dri/card1")));
+        assert_eq!(drm.connector.as_deref(), Some("DP-2"));
+        assert_eq!(drm.mode.unwrap().size, (2560, 1440));
+        assert_eq!(drm.format, FormatPreference::Eight);
+        assert_eq!(drm.allocator, Some(Allocator::Gbm));
+        assert!(drm.no_fence && drm.vrr && !drm.input.tap && drm.input.natural_scroll);
+        assert!(parse(&["--drm-mode", "big"]).is_err());
+        assert!(parse(&["--drm-allocator", "dumb"]).is_err());
+        assert!(!parse_args(Vec::<String>::new()).unwrap().probe);
+    }
+
+    #[test]
+    fn names_the_backends() {
         assert_eq!(
             parse(&["--backend", "drm"]).unwrap().0.backend,
             BackendKind::Drm
@@ -141,6 +252,41 @@ mod tests {
             BackendKind::Nested
         );
         assert!(parse(&["--backend", "x11"]).is_err());
+    }
+
+    /// Without --backend: a window inside a Wayland session, else the
+    /// console.
+    #[test]
+    fn chooses_the_backend_from_the_session() {
+        assert_eq!(
+            BackendKind::automatic(Some("wayland-1")),
+            BackendKind::Nested
+        );
+        assert_eq!(BackendKind::automatic(Some("")), BackendKind::Drm);
+        assert_eq!(BackendKind::automatic(None), BackendKind::Drm);
+    }
+
+    #[test]
+    fn parses_nested_options() {
+        use limen::backend::nested::present::PresentChoice;
+        assert_eq!(parse(&[]).unwrap().0.nested.present, PresentChoice::Auto);
+        assert_eq!(
+            parse(&["--nested-present", "shm"])
+                .unwrap()
+                .0
+                .nested
+                .present,
+            PresentChoice::Shm
+        );
+        assert_eq!(
+            parse(&["--nested-present", "wsi"])
+                .unwrap()
+                .0
+                .nested
+                .present,
+            PresentChoice::Wsi
+        );
+        assert!(parse(&["--nested-present", "x11"]).is_err());
     }
 
     #[test]

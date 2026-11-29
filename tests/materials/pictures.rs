@@ -10,14 +10,14 @@ use std::time::Duration;
 use limen::render::{capture::RgbaImage, color::linear_to_srgb};
 
 use crate::{
-    SceneWindow, glass_scene, grey,
+    SceneWindow, glass_scene, glass_scene_with_client_args, grey,
     harness::Compositor,
     linear, mean, place, rect,
     reference::{Tolerance, check_reference},
     row_contrast,
 };
 
-const SIZE: (u32, u32) = (1000, 700);
+pub(crate) const SIZE: (u32, u32) = (1000, 700);
 /// The stripes cover y < 350.
 const STRIPES_END: u32 = 350;
 
@@ -35,7 +35,16 @@ const TINTED: &str = "rect=300,420,150,150;blur=8;tint=ff0000,0.5";
 const EDGE: &str = "rect=460,440,90,120;blur=12";
 
 fn stripes_scene(name: &str, high_contrast: bool) -> Compositor {
-    glass_scene(
+    stripes_scene_with_client_args(name, high_contrast, &[])
+}
+
+/// The stripes scene, with `client_args` for the stub client (`--dmabuf`).
+pub(crate) fn stripes_scene_with_client_args(
+    name: &str,
+    high_contrast: bool,
+    client_args: &[&str],
+) -> Compositor {
+    glass_scene_with_client_args(
         name,
         SIZE,
         |o| o.high_contrast = high_contrast,
@@ -47,6 +56,7 @@ fn stripes_scene(name: &str, high_contrast: bool) -> Compositor {
                 &[STRONG, LIGHT, ROUNDED, LENS, TINTED, EDGE],
             ),
         ],
+        client_args,
     )
 }
 
@@ -455,9 +465,17 @@ fn stripes_reference() {
 /// a reference picture.
 #[test]
 fn panels_reference() {
+    let compositor = panels_scene("glass-panels-reference", &[]);
+    assert!(compositor.state.renderer.material_stats().captures >= 2);
+    check_reference("glass_panels", &compositor.frame(), glass_tolerance());
+}
+
+/// The panels of [`panels_reference`], with `client_args` for the stub
+/// client (`--dmabuf`).
+pub(crate) fn panels_scene(name: &str, client_args: &[&str]) -> Compositor {
     let size = (800, 500);
-    let compositor = glass_scene(
-        "glass-panels-reference",
+    glass_scene_with_client_args(
+        name,
         size,
         |_| {},
         &[
@@ -482,14 +500,13 @@ fn panels_reference() {
                 ],
             ),
         ],
-    );
-    assert!(compositor.state.renderer.material_stats().captures >= 2);
-    check_reference("glass_panels", &compositor.frame(), glass_tolerance());
+        client_args,
+    )
 }
 
 /// Glass is filtered and refracted, so software and hardware rendering
 /// round a little differently; allow a little more than for flat surfaces.
-fn glass_tolerance() -> Tolerance {
+pub(crate) fn glass_tolerance() -> Tolerance {
     Tolerance {
         per_channel: 3,
         mismatched: 0.002,
