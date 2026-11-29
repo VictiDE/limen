@@ -15,6 +15,9 @@
 mod harness;
 #[path = "../support/mod.rs"]
 mod support;
+// The watchdog's own test, so that this target is shown to be watched too.
+#[path = "../scenarios/watchdog.rs"]
+mod watchdog;
 
 use std::{
     cell::Cell,
@@ -34,7 +37,10 @@ use limen::{
 };
 use serde_json::Value;
 use smithay::backend::input::AxisSource;
-use support::wm::{Property, TestWm};
+use support::{
+    vram,
+    wm::{Property, TestWm},
+};
 
 /// The host's background: not limen's default, so the nested window
 /// stands out.
@@ -102,26 +108,44 @@ struct Nested {
 
 impl Nested {
     /// Starts `limen --backend nested` inside the host `c` and waits until
-    /// it serves clients.
+    /// it serves clients. A nested limen that cannot open its GPU device
+    /// because other processes fill the video memory is started again,
+    /// for up to `vram::PATIENCE` (the compositor itself never retries).
     fn start(c: &mut Compositor, name: &str, args: &[&str]) -> Self {
         let socket = format!("nested-{name}");
         let runtime_dir = c.runtime_dir().to_path_buf();
         let debug = runtime_dir.join(format!("nested-{name}-debug"));
-        let mut command = limen_command(&runtime_dir, &c.state.socket_name);
-        command
-            .args(["--backend", "nested", "--socket", &socket, "--debug-socket"])
-            .arg(&debug)
-            .args(args);
-        let index = c.spawn_process(command);
         let ready = format!("WAYLAND_DISPLAY={socket}");
-        c.run_until("the nested limen to start", |c| {
+        let started = Instant::now();
+        let mut pause = Duration::from_millis(500);
+        let index = loop {
+            let mut command = limen_command(&runtime_dir, &c.state.socket_name);
+            command
+                .args(["--backend", "nested", "--socket", &socket, "--debug-socket"])
+                .arg(&debug)
+                .args(args);
+            let index = c.spawn_process_echoing_stderr(command);
+            c.run_until("the nested limen to start", |c| {
+                c.client(index).has_line(&ready) || c.client(index).try_wait().is_some()
+            });
+            if c.client(index).has_line(&ready) {
+                break index;
+            }
+            let stderr = c.client(index).stderr();
             assert!(
-                c.client(index).try_wait().is_none(),
-                "the nested limen exited: {:?}",
+                vram::is_out_of_memory(&stderr) && started.elapsed() + pause < vram::PATIENCE,
+                "the nested limen exited{}: {:?}\n{stderr}",
+                if vram::is_out_of_memory(&stderr) {
+                    " (OUT OF VIDEO MEMORY: other processes hold the GPU's memory)"
+                } else {
+                    ""
+                },
                 c.client(index).lines()
             );
-            c.client(index).has_line(&ready)
-        });
+            eprintln!("the nested limen is out of video memory; starting it again in {pause:?}");
+            c.run_for(pause);
+            pause = (pause * 2).min(Duration::from_secs(8));
+        };
         let wm_socket = runtime_dir.join(format!("{socket}-wm"));
         Self {
             index,
@@ -136,10 +160,15 @@ impl Nested {
         debug_request(c, &self.debug, "state")
     }
 
+    /// The nested limen's screenshot, written into the private runtime
+    /// directory (two runs of the same build must not share the file) and
+    /// copied to `target/scenarios/<label>.png` for people.
     fn screenshot(&self, c: &mut Compositor, label: &str) -> RgbaImage {
-        let path = artifacts_dir().join(format!("{label}.png"));
+        let path = self.runtime_dir.join(format!("{label}.png"));
         debug_request(c, &self.debug, &format!("screenshot {}", path.display()));
-        RgbaImage::load_png(&path).expect("loading the nested screenshot")
+        let image = RgbaImage::load_png(&path).expect("loading the nested screenshot");
+        let _ = image.save_png(&artifacts_dir().join(format!("{label}.png")));
+        image
     }
 
     /// Starts a stub client inside the nested session.
