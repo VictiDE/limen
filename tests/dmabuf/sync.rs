@@ -317,14 +317,14 @@ fn commits_queued_behind_an_unsignalled_acquire_point_are_limited() {
     client
         .roundtrip(&mut compositor)
         .expect("within the limit: still connected");
-    for point in 0..4 {
-        commit(max as u32 + 1 + point);
-    }
-    assert!(
-        client.roundtrip(&mut compositor).is_err(),
-        "still connected"
-    );
-    let protocol = client.protocol_error().expect("a protocol error");
+    // One more: disconnected.
+    commit(max as u32 + 1);
+    let error = client
+        .roundtrip(&mut compositor)
+        .expect_err("still connected");
+    let protocol = client
+        .protocol_error()
+        .unwrap_or_else(|| panic!("no protocol error: {error}"));
     assert_eq!(
         (protocol.object_interface.as_str(), protocol.code),
         ("wl_display", 2)
