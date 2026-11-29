@@ -12,14 +12,16 @@
 //! window manager. Only one may be bound at a time; a second bind, by the
 //! same or another privileged client, gets `already_bound`.
 //!
-//! The socket serves one client at a time: a connection made while another
-//! client of that socket is connected is not served (it waits, unread)
-//! until that client is gone. So a program that got hold of the socket's
-//! name cannot bind the global in the moment a window manager restarts
-//! while it runs, nor learn anything there while it runs: it is the next
-//! window manager only after the current one has gone, in the order of
-//! connection. The window manager itself must not pass the socket on to
-//! the programs it starts (metator gives them the client socket).
+//! The socket serves one process at a time: a connection from another
+//! process than the one whose clients are connected (the window manager,
+//! which may open several connections, as its scene runtime does) is not
+//! served (it waits, unread) until all of that process's clients are gone.
+//! So a program that got hold of the socket's name cannot bind the global
+//! in the moment a window manager restarts while it runs, nor learn
+//! anything there while it runs: it is the next window manager only after
+//! the current one has gone, in the order of connection. The window
+//! manager itself must not pass the socket on to the programs it starts
+//! (metator gives them the client socket).
 //!
 //! # The update sequence
 //!
@@ -394,7 +396,10 @@ pub struct WmState {
     pub global: GlobalId,
     /// The client of the window manager's socket being served, and the
     /// connections waiting for it to go.
-    socket_client: Option<Client>,
+    socket_clients: Vec<Client>,
+    /// The process those clients belong to (the window manager; it may
+    /// open more than one connection, as its scene runtime does).
+    socket_pid: Option<i32>,
     socket_waiting: std::collections::VecDeque<std::os::unix::net::UnixStream>,
     pub session: Option<WmSession>,
     pub timeouts: HoldTimeouts,
@@ -425,7 +430,8 @@ impl WmState {
         let global = display.create_global::<Limen, LimenWindowManagerV1, ()>(VERSION, ());
         Self {
             global,
-            socket_client: None,
+            socket_clients: Vec::new(),
+            socket_pid: None,
             socket_waiting: std::collections::VecDeque::new(),
             session: None,
             timeouts,
@@ -579,6 +585,13 @@ impl Dispatch<LimenWindowManagerV1, ManagerData> for Limen {
     }
 }
 
+/// The process at the other end of a connection.
+fn peer_pid(stream: &std::os::unix::net::UnixStream) -> Option<i32> {
+    rustix::net::sockopt::socket_peercred(stream)
+        .ok()
+        .map(|c| c.pid.as_raw_nonzero().get())
+}
+
 /// The content size a pending commit would give a toplevel: its window
 /// geometry, or its buffer's logical size. `None` if the commit attaches no
 /// new buffer.
@@ -604,48 +617,57 @@ fn pending_content_size(surface: &WlSurface) -> Option<Size<i32, Logical>> {
 
 impl Limen {
     /// A connection to the window manager's socket: served if no other
-    /// client of that socket is connected, else kept waiting.
+    /// process has clients there (the window manager may open several), else
+    /// kept waiting.
     pub(crate) fn wm_socket_accepted(&mut self, stream: std::os::unix::net::UnixStream) {
         self.wm.socket_waiting.push_back(stream);
-        if self.wm.socket_waiting.len() > 1 || self.wm_socket_client_alive() {
+        self.wm_socket_admit();
+        if !self.wm.socket_waiting.is_empty() {
             tracing::warn!(
                 waiting = self.wm.socket_waiting.len(),
-                "a connection to the window manager's socket waits until its client is gone"
+                "a connection to the window manager's socket from another process waits until the window manager is gone"
             );
         }
-        self.wm_socket_admit();
     }
 
-    fn wm_socket_client_alive(&self) -> bool {
-        self.wm.socket_client.as_ref().is_some_and(|client| {
-            self.display_handle
-                .backend_handle()
-                .get_client_data(client.id())
-                .is_ok()
-        })
-    }
-
-    /// Serves the next waiting connection once the client of the window
-    /// manager's socket is gone. Called when one connects and after every
-    /// dispatch.
+    /// Serves the waiting connections of the window manager's process, and
+    /// once none of its clients is left, the next process in line. Called
+    /// when one connects and after every dispatch.
     pub(crate) fn wm_socket_admit(&mut self) {
-        if self.wm_socket_client_alive() {
-            return;
+        let dh = self.display_handle.clone();
+        self.wm
+            .socket_clients
+            .retain(|c| dh.backend_handle().get_client_data(c.id()).is_ok());
+        if self.wm.socket_clients.is_empty() {
+            self.wm.socket_pid = None;
         }
-        self.wm.socket_client = None;
-        while let Some(stream) = self.wm.socket_waiting.pop_front() {
+        let mut waiting = std::mem::take(&mut self.wm.socket_waiting);
+        let mut kept = std::collections::VecDeque::new();
+        while let Some(stream) = waiting.pop_front() {
+            let pid = peer_pid(&stream);
+            let admit = match self.wm.socket_pid {
+                None => true,
+                Some(p) => pid == Some(p),
+            };
+            if !admit {
+                kept.push_back(stream);
+                continue;
+            }
             let data = ClientState {
                 privileged: true,
                 ..ClientState::default()
             };
             match self.display_handle.insert_client(stream, Arc::new(data)) {
                 Ok(client) => {
-                    self.wm.socket_client = Some(client);
-                    return;
+                    self.wm.socket_clients.push(client);
+                    if self.wm.socket_pid.is_none() {
+                        self.wm.socket_pid = pid.or(Some(-1));
+                    }
                 }
                 Err(err) => tracing::warn!("cannot add a client: {err}"),
             }
         }
+        self.wm.socket_waiting = kept;
     }
 
     /// Sequence check for an "update state" request: posts `sequence_order`
