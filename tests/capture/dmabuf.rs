@@ -11,7 +11,6 @@ use drm_fourcc::DrmFourcc;
 use limen::{
     backend::drm::{
         alloc::{self, DmabufPlane},
-        gpu::{AdapterChoice, create_gpu},
         readback::read_texture,
     },
     render::{capture::RgbaImage, dmabuf::format_mapping},
@@ -20,11 +19,19 @@ use smithay::backend::allocator::Fourcc;
 use wayland_client::{Proxy, protocol::wl_shm};
 
 use crate::{
-    SIZE, client::CaptureClient, gpu::GpuAllocator, gpu::GpuBuffer, harness::Compositor,
+    SIZE,
+    client::CaptureClient,
+    gpu::GpuAllocator,
+    gpu::GpuBuffer,
+    harness::{Compositor, second_gpu},
     max_difference, start, two_windows,
 };
 
-/// One GPU test at a time: each opens two or three Vulkan devices.
+/// One GPU test at a time. The compositor renders with the process's
+/// shared device; the test's client allocates its dmabufs on the second
+/// shared device (`harness::second_gpu`), which also reads the captures
+/// back: an import of the dmabuf, independent of the device that wrote
+/// it. Neither is opened or destroyed per test.
 fn gpu_turn() -> std::sync::MutexGuard<'static, ()> {
     static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
     TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -96,8 +103,8 @@ fn output_capture_into_dmabufs_equals_the_screenshot() {
     }
     two_windows(&mut c);
     let screenshot = c.frame();
-    let allocator = GpuAllocator::new(crate::vram::PATIENCE).expect("a Vulkan allocator");
-    let reader = create_gpu(AdapterChoice::Hardware).expect("a second Vulkan device");
+    let allocator = GpuAllocator::with_gpu(second_gpu()).expect("a Vulkan allocator");
+    let reader = second_gpu();
     let mut client = CaptureClient::connect(&mut c);
     let source = client.output_source(&mut c);
     let session = client.session(&mut c, &source, false);
@@ -192,8 +199,8 @@ fn window_capture_into_a_dmabuf() {
         return;
     }
     two_windows(&mut c);
-    let allocator = GpuAllocator::new(crate::vram::PATIENCE).expect("a Vulkan allocator");
-    let reader = create_gpu(AdapterChoice::Hardware).expect("a second Vulkan device");
+    let allocator = GpuAllocator::with_gpu(second_gpu()).expect("a Vulkan allocator");
+    let reader = second_gpu();
     let mut client = CaptureClient::connect(&mut c);
     let source = client.toplevel_source(&mut c, "green");
     let session = client.session(&mut c, &source, false);
@@ -228,8 +235,8 @@ fn wlr_screencopy_into_a_dmabuf() {
     }
     two_windows(&mut c);
     let screenshot = c.frame();
-    let allocator = GpuAllocator::new(crate::vram::PATIENCE).expect("a Vulkan allocator");
-    let reader = create_gpu(AdapterChoice::Hardware).expect("a second Vulkan device");
+    let allocator = GpuAllocator::with_gpu(second_gpu()).expect("a Vulkan allocator");
+    let reader = second_gpu();
     let mut client = CaptureClient::connect(&mut c);
     let frame = client.wlr_frame(&mut c, false, None);
     let events = client.wlr_events(&frame);
@@ -269,8 +276,8 @@ fn captures_into_dmabufs_while_locked_show_only_the_lock() {
         return;
     }
     two_windows(&mut c);
-    let allocator = GpuAllocator::new(crate::vram::PATIENCE).expect("a Vulkan allocator");
-    let reader = create_gpu(AdapterChoice::Hardware).expect("a second Vulkan device");
+    let allocator = GpuAllocator::with_gpu(second_gpu()).expect("a Vulkan allocator");
+    let reader = second_gpu();
     let mut client = CaptureClient::connect(&mut c);
     let source = client.output_source(&mut c);
     let window = client.toplevel_source(&mut c, "red");

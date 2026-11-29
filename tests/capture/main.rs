@@ -20,7 +20,10 @@ mod harness;
 mod lock_client;
 #[path = "../support/mod.rs"]
 mod support;
+// The watchdog's own test, so that this target is shown to be watched too.
 mod tools;
+#[path = "../scenarios/watchdog.rs"]
+mod watchdog;
 
 use std::time::Duration;
 

@@ -28,10 +28,13 @@ fn grim(c: &mut harness::Compositor, args: &[&str], label: &str) -> Option<RgbaI
         eprintln!("skipping: grim is not installed");
         return None;
     };
-    let path = harness::artifacts_dir().join(format!("capture-grim-{label}.png"));
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let _ = std::fs::remove_file(&path);
+    // In the compositor's private runtime directory: two runs of the same
+    // build must not share the file. A copy goes to target/scenarios.
     let socket = c.socket_path();
+    let path = socket
+        .parent()
+        .unwrap()
+        .join(format!("capture-grim-{label}.png"));
     let child = Command::new(grim)
         .args(args)
         .arg(&path)
@@ -64,7 +67,9 @@ fn grim(c: &mut harness::Compositor, args: &[&str], label: &str) -> Option<RgbaI
         "grim failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    Some(RgbaImage::load_png(&path).expect("reading grim's picture"))
+    let picture = RgbaImage::load_png(&path).expect("reading grim's picture");
+    let _ = picture.save_png(&harness::artifacts_dir().join(format!("capture-grim-{label}.png")));
+    Some(picture)
 }
 
 /// grim's picture of the output is the screenshot.
@@ -129,10 +134,9 @@ fn wf_recorder_records_the_output() {
     c.state.pointer_to(300.0, 220.0);
     c.settle();
     let first = c.frame();
-    let path = harness::artifacts_dir().join("capture-wf-recorder.raw");
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let _ = std::fs::remove_file(&path);
+    // In the private runtime directory, like grim's pictures.
     let socket = c.socket_path();
+    let path = socket.parent().unwrap().join("capture-wf-recorder.raw");
     let child = Command::new(recorder)
         .args(["-c", "rawvideo", "-x", "bgr0", "-m", "rawvideo", "-f"])
         .arg(&path)
