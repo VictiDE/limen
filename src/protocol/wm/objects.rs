@@ -16,6 +16,7 @@ use limen_protocols::window_management::server::{
     limen_pointer_binding_v1::{self, LimenPointerBindingV1},
     limen_seat_v1::{self, LimenSeatV1},
     limen_shell_surface_v1::{self, LimenShellSurfaceV1},
+    limen_view_v1::{self, LimenViewV1},
     limen_window_manager_v1::{self, LimenWindowManagerV1},
     limen_window_v1::{self, LimenWindowV1},
 };
@@ -32,7 +33,7 @@ use smithay::{
     },
 };
 
-use super::{KeyBinding, PointerBinding, ShellEntry, SyncObject, SyncRequest};
+use super::{KeyBinding, PointerBinding, ShellEntry, SyncObject, SyncRequest, ViewEntry};
 use crate::{
     Limen,
     input::FocusTarget,
@@ -155,7 +156,11 @@ impl Limen {
         let Some(s) = self.wm.current(session) else {
             return false;
         };
-        s.window(id).is_some_and(|w| !w.closed) || s.shells.iter().any(|e| e.id == id)
+        s.window(id).is_some_and(|w| !w.closed)
+            || s.shells.iter().any(|e| e.id == id)
+            || s.views
+                .iter()
+                .any(|v| v.id == id && s.window(v.window).is_some_and(|w| !w.closed))
     }
 
     pub(super) fn wm_get_shell_surface(
@@ -225,6 +230,9 @@ impl Dispatch<LimenWindowV1, ObjectData> for Limen {
                             surface,
                         },
                     );
+                }
+                Request::GetView { id } => {
+                    data_init.init(id, ObjectData::new(0, NodeId(0)));
                 }
                 _ => {}
             }
@@ -313,6 +321,17 @@ impl Dispatch<LimenWindowV1, ObjectData> for Limen {
                         surface,
                     },
                 );
+            }
+            Request::GetView { id: new } => {
+                let view = state.scene.add_view(id);
+                data_init.init(new, ObjectData::new(session, view));
+                if let Some(s) = state.wm.current_mut(session) {
+                    s.views.push(ViewEntry {
+                        id: view,
+                        window: id,
+                        node: None,
+                    });
+                }
             }
             Request::Destroy => {}
             _ => {}
@@ -547,7 +566,56 @@ impl Dispatch<LimenNodeV1, ObjectData> for Limen {
             {
                 entry.node = None;
             }
+            if let Some(entry) = s.views.iter_mut().find(|e| e.id == data.id)
+                && entry.node.as_ref() == Some(resource)
+            {
+                entry.node = None;
+            }
         }
+    }
+}
+
+impl Dispatch<LimenViewV1, ObjectData> for Limen {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        view: &LimenViewV1,
+        request: limen_view_v1::Request,
+        data: &ObjectData,
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        use limen_view_v1::Request;
+        let (session, id) = (data.session, data.id);
+        let live = state.wm_node_live(session, id);
+        if let Request::GetNode { id: new } = request {
+            let node = data_init.init(new, ObjectData::new(if live { session } else { 0 }, id));
+            if !live {
+                return;
+            }
+            let entry = state
+                .wm
+                .current_mut(session)
+                .and_then(|s| s.views.iter_mut().find(|e| e.id == id))
+                .unwrap();
+            if entry.node.is_some() {
+                view.post_error(limen_view_v1::Error::NodeExists, "the view has a node");
+                return;
+            }
+            entry.node = Some(node);
+            state.wm_push(session, Op::NodeCreated(id));
+        }
+    }
+
+    fn destroyed(state: &mut Self, _client: ClientId, _resource: &LimenViewV1, data: &ObjectData) {
+        if data.session == 0 {
+            return;
+        }
+        state.scene.remove_view(data.id);
+        if let Some(s) = state.wm.current_mut(data.session) {
+            s.views.retain(|e| e.id != data.id);
+        }
+        state.mark_changed();
     }
 }
 

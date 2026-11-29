@@ -23,7 +23,7 @@ use crate::{Limen, input::FocusTarget, motion::Motion};
 /// One change requested by the window manager.
 #[derive(Debug, Clone)]
 pub enum Op {
-    /// The window manager made a node for a window or shell surface.
+    /// The window manager made a node for a window, shell surface or view.
     NodeCreated(NodeId),
     Position(NodeId, [f64; 2]),
     Size(NodeId, [i32; 2]),
@@ -154,6 +154,11 @@ impl Limen {
                         && !shell.placed
                     {
                         shell.placed = true;
+                        self.scene.place_top(id);
+                    } else if let Some(view) = self.scene.view_mut(id)
+                        && !view.placed
+                    {
+                        view.placed = true;
                         self.scene.place_top(id);
                     }
                 }

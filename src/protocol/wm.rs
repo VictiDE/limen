@@ -216,6 +216,13 @@ pub(crate) struct ShellEntry {
     node: Option<LimenNodeV1>,
 }
 
+/// A view of a window (`limen_view_v1`).
+pub(crate) struct ViewEntry {
+    id: NodeId,
+    window: NodeId,
+    node: Option<LimenNodeV1>,
+}
+
 pub(crate) struct KeyBinding {
     id: u64,
     object: LimenKeyBindingV1,
@@ -292,6 +299,7 @@ pub struct WmSession {
     transaction: Transaction,
     windows: Vec<WindowEntry>,
     shells: Vec<ShellEntry>,
+    views: Vec<ViewEntry>,
     output: Option<(LimenOutputV1, Option<OutputReport>)>,
     seat: Option<LimenSeatV1>,
     /// The window manager destroyed these; they are not announced again.
@@ -465,6 +473,7 @@ impl GlobalDispatch<LimenWindowManagerV1, ()> for Limen {
             transaction: Transaction::default(),
             windows: Vec::new(),
             shells: Vec::new(),
+            views: Vec::new(),
             output: None,
             seat: None,
             output_destroyed: false,
@@ -1682,13 +1691,23 @@ impl Limen {
                     }
                 }
                 OneShot::DirectStarted(id, [x, y]) => {
-                    let node = session.window(id).and_then(|w| w.node.clone()).or_else(|| {
-                        session
-                            .shells
-                            .iter()
-                            .find(|s| s.id == id)
-                            .and_then(|s| s.node.clone())
-                    });
+                    let node = session
+                        .window(id)
+                        .and_then(|w| w.node.clone())
+                        .or_else(|| {
+                            session
+                                .shells
+                                .iter()
+                                .find(|s| s.id == id)
+                                .and_then(|s| s.node.clone())
+                        })
+                        .or_else(|| {
+                            session
+                                .views
+                                .iter()
+                                .find(|v| v.id == id)
+                                .and_then(|v| v.node.clone())
+                        });
                     if let Some(node) = node {
                         node.direct_started(x, y);
                     }

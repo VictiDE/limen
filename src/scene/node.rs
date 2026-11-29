@@ -1,5 +1,6 @@
 //! Nodes of the scene: windows (xdg toplevels with their decorations and
-//! popups), the window manager's shell surfaces, and layer surfaces.
+//! popups), the window manager's shell surfaces, views of windows, and
+//! layer surfaces.
 //!
 //! Windows and shell surfaces are placed through [`NodeProps`]: targets set
 //! by the window manager (or by the fallback placement) and the motion
@@ -292,6 +293,19 @@ impl ShellNode {
     pub fn is_visible(&self) -> bool {
         self.placed && self.mapped && !self.props.hidden
     }
+}
+
+/// A window's content shown a second time (`limen_view_v1`): a node of its
+/// own that draws the window's surface tree (not its decorations or
+/// popups) and never takes input.
+#[derive(Debug)]
+pub struct ViewNode {
+    pub id: NodeId,
+    /// The window it shows.
+    pub window: NodeId,
+    pub props: NodeProps,
+    /// The window manager has made its node.
+    pub placed: bool,
 }
 
 /// A layer-shell surface.

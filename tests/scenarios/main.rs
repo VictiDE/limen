@@ -8,6 +8,7 @@ mod reference;
 mod scanout;
 #[path = "../support/mod.rs"]
 mod support;
+mod views;
 mod windows;
 mod wm;
 
