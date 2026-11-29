@@ -32,6 +32,8 @@ struct Spec {
     zone: i32,
     /// Top, right, bottom, left.
     margin: (i32, i32, i32, i32),
+    /// The output asked for (none: the compositor chooses).
+    output: Option<wayland_client::protocol::wl_output::WlOutput>,
 }
 
 impl Spec {
@@ -43,6 +45,7 @@ impl Spec {
             size,
             zone,
             margin: (0, 0, 0, 0),
+            output: None,
         }
     }
 }
@@ -58,7 +61,7 @@ fn create(client: &mut TestClient, c: &mut Compositor, spec: &Spec) -> TestLayer
     let surface = client.surface();
     let layer = shell.get_layer_surface(
         &surface,
-        None,
+        spec.output.as_ref(),
         spec.layer,
         spec.namespace.into(),
         &client.qh,
@@ -319,4 +322,68 @@ fn exclusive_surfaces_on_one_edge_stack_in_a_stable_order() {
     assert_eq!(geometry(&c, "first"), rect(0, 20, 1280, 45));
     assert_eq!(geometry(&c, "second"), rect(0, 65, 1280, 10));
     assert_eq!(c.state.scene.usable_area(), rect(0, 75, 1280, 645));
+}
+
+/// Two outputs arrange their layer surfaces each on its own: a bar on
+/// each reserves its own output's top, a notification made before the bar
+/// of its output is still placed below it, and a bar going away or an
+/// output changing scale arranges only that output again.
+#[test]
+fn each_output_arranges_its_own_layer_surfaces() {
+    let mut c = Compositor::start_with("layer-two-outputs", |o| {
+        o.fallback_placement = true;
+        o.outputs = limen::output::spec::parse_list("1280x720,1920x1080@1.5").unwrap();
+    });
+    let mut client = TestClient::connect(&mut c);
+    let outputs = client.bind_outputs();
+    client.roundtrip(&mut c).unwrap();
+    let on = |client: &TestClient, name: &str| {
+        outputs
+            .iter()
+            .find(|(_, o)| client.output_name(o).as_deref() == Some(name))
+            .map(|(_, o)| o.clone())
+    };
+    let (one, two) = (on(&client, "HEADLESS-1"), on(&client, "HEADLESS-2"));
+    let mut popup = Spec::new("notification", Anchor::Top | Anchor::Right, (300, 80), 0);
+    popup.margin = (4, 4, 0, 0);
+    popup.output = two.clone();
+    let _popup = open(&mut client, &mut c, &popup, 0x2040ff);
+    let mut left_bar = Spec::new("left-bar", bar_edges(), (0, 30), 30);
+    left_bar.output = one;
+    let _left_bar = open(&mut client, &mut c, &left_bar, 0x00ff00);
+    let mut right_bar = Spec::new("right-bar", bar_edges(), (0, 40), 40);
+    right_bar.output = two;
+    let right_bar = open(&mut client, &mut c, &right_bar, 0x00ff00);
+    client.roundtrip(&mut c).unwrap();
+    assert_eq!(geometry(&c, "left-bar"), rect(0, 0, 1280, 30));
+    assert_eq!(geometry(&c, "right-bar"), rect(1280, 0, 1280, 40));
+    assert_eq!(geometry(&c, "notification"), rect(1280 + 976, 44, 300, 80));
+    let usable = |c: &Compositor, name: &str| {
+        let output = c.state.scene.output_named(name).unwrap().clone();
+        c.state.scene.usable_area_of(&output)
+    };
+    assert_eq!(usable(&c, "HEADLESS-1"), rect(0, 30, 1280, 690));
+    assert_eq!(usable(&c, "HEADLESS-2"), rect(1280, 40, 1280, 680));
+
+    // HEADLESS-2's bar goes: only HEADLESS-2 is arranged again.
+    right_bar.layer.destroy();
+    right_bar.surface.destroy();
+    client.roundtrip(&mut c).unwrap();
+    assert_eq!(geometry(&c, "notification"), rect(1280 + 976, 4, 300, 80));
+    assert_eq!(usable(&c, "HEADLESS-2"), rect(1280, 0, 1280, 720));
+    assert_eq!(usable(&c, "HEADLESS-1"), rect(0, 30, 1280, 690));
+
+    // HEADLESS-1 at scale 2: its bar is configured to the new width.
+    c.state
+        .headless_reconfigure("HEADLESS-1", "1280x720@2".parse().unwrap())
+        .unwrap();
+    client.roundtrip(&mut c).unwrap();
+    assert_eq!(geometry(&c, "left-bar").loc, (0, 0).into());
+    assert_eq!(usable(&c, "HEADLESS-1"), rect(0, 30, 640, 330));
+    assert_eq!(
+        client.state.with_prefix("layer-configure ").last().map(|l| l.ends_with(" 640 30")),
+        Some(true),
+        "{:?}",
+        client.state.with_prefix("layer-configure ")
+    );
 }
