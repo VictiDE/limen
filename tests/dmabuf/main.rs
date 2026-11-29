@@ -31,6 +31,9 @@ mod scaena;
 #[path = "../support/mod.rs"]
 mod support;
 mod sync;
+// The watchdog's own test, so that this target is shown to be watched too.
+#[path = "../scenarios/watchdog.rs"]
+mod watchdog;
 
 use harness::Compositor;
 use limen::render::capture::RgbaImage;
