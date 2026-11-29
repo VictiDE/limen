@@ -19,8 +19,11 @@
 //!   is drawn at once when something changes and no frame of it is with the
 //!   host; otherwise when the host's frame callback for its last one comes.
 //!   A hidden window gets no callbacks, so limen draws nothing for its
-//!   output. Presentation feedback is answered from the host's
-//!   (`wp_presentation`), else at the frame callback.
+//!   output. A frame that shows no change is not committed, so no callback
+//!   paces the next one: that waits a refresh of the host
+//!   ([`NestedBackend::frame_unchanged`]). Presentation feedback is
+//!   answered from the host's (`wp_presentation`), else at the frame
+//!   callback.
 //! - Size and scale: a toplevel's configured size is its output's logical
 //!   size, the host's preferred scale for it (fractional with a viewport,
 //!   else integer) the output's scale (`geometry.rs`). A new size or scale
@@ -188,6 +191,9 @@ struct NestedOutput {
     /// A frame is due as soon as the event loop turns (see `wake`).
     due: bool,
     retry: Option<RegistrationToken>,
+    /// After a frame that showed no change: the timer until the next may
+    /// be drawn, a refresh later.
+    paced: Option<RegistrationToken>,
     waiting_for_buffer: bool,
     next_frame_id: u64,
     feedback: Vec<(u64, OutputPresentationFeedback)>,
@@ -213,6 +219,7 @@ impl NestedOutput {
         self.frame_wanted
             && !self.callback_pending
             && self.retry.is_none()
+            && self.paced.is_none()
             && !self.waiting_for_buffer
     }
 
@@ -588,6 +595,7 @@ impl NestedBackend {
                 callback_pending: false,
                 due: false,
                 retry: None,
+                paced: None,
                 waiting_for_buffer: false,
                 next_frame_id: 0,
                 feedback: Vec::new(),
@@ -1022,10 +1030,46 @@ impl NestedBackend {
         for index in 0..self.outputs.len() {
             let o = &mut self.outputs[index];
             o.render_state.forget();
+            if let Some(token) = o.paced.take() {
+                self.handle.remove(token);
+            }
+            let o = &mut self.outputs[index];
             if o.presenter.as_ref().is_some_and(Presenter::never_waits) {
                 o.callback_pending = false;
                 self.wake(index);
             }
+        }
+    }
+
+    /// A frame of `output` showed no change, so nothing was committed and
+    /// no frame callback will pace the next one: that waits a refresh of
+    /// the host (`Backend::frame_unchanged`). Without it, while anything
+    /// moved, unchanged frames followed each other as fast as they could
+    /// be made (the motion moved less than a pixel between two of them),
+    /// thirty of them within a millisecond in a release build.
+    pub fn frame_unchanged(&mut self, output: &Output) {
+        let Some(index) = self.index_of(output) else {
+            return;
+        };
+        let o = &mut self.outputs[index];
+        if o.paced.is_some() {
+            return;
+        }
+        let refresh = Duration::from_secs_f64(1000.0 / f64::from(o.refresh_mhz.max(1_000)));
+        let token = self
+            .handle
+            .insert_source(Timer::from_duration(refresh), move |_, _, state| {
+                with_nested(state, |b| {
+                    if let Some(o) = b.outputs.get_mut(index) {
+                        o.paced = None;
+                    }
+                    b.wake(index);
+                });
+                TimeoutAction::Drop
+            });
+        match token {
+            Ok(token) => self.outputs[index].paced = Some(token),
+            Err(e) => tracing::warn!("nested: cannot insert the frame pacing timer: {e}"),
         }
     }
 

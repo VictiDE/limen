@@ -1812,13 +1812,31 @@ fn frames_follow_each_host_window() {
             == 1
     });
     c.run_for(Duration::from_millis(1100));
-    let before = frames(&n.state(&mut c));
+    let state = n.state(&mut c);
+    let before = frames(&state);
+    let motion_before = state["motion"].clone();
     targets.set([(0, 0), (640, 0)]);
     c.wm(nested_wm).request_update();
     c.run_for(Duration::from_millis(2000));
-    let after = frames(&n.state(&mut c));
+    let state = n.state(&mut c);
+    let after = frames(&state);
     let drawn = (after.0 - before.0, after.1 - before.1);
-    eprintln!("second hidden: {drawn:?} frames in 2 s");
+    let motion = &state["motion"];
+    eprintln!("second hidden: {drawn:?} frames in 2 s; motion {motion_before} -> {motion}");
+    // Frames that show no change are paced too (one refresh apart on each
+    // output), not drawn back to back: they made thirty "unseen" frames
+    // within a millisecond in a release build, and the motion on the shown
+    // output ended after its first frame.
+    let unchanged = motion["unchanged_frames"].as_u64().unwrap()
+        - motion_before["unchanged_frames"].as_u64().unwrap();
+    assert!(
+        unchanged as f64 <= 2.0 * (2.0 * 60.0 * 1.1) + 6.0,
+        "{unchanged} unchanged frames in 2 s: not paced"
+    );
+    assert_eq!(
+        motion["ended_unseen"], motion_before["ended_unseen"],
+        "a motion was ended as unseen"
+    );
 
     assert!(
         drawn.0 >= 10,

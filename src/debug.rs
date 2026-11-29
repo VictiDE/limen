@@ -37,8 +37,9 @@
 //! moves, every change has been rendered, the window manager is idle and
 //! nothing is held back for it: a scenario waits for it before comparing
 //! pictures. `motion` says whether anything moves, how many frames in a
-//! row motion asked for without anything changing (`unseen_frames`; at
-//! `state::UNSEEN_MOTION_FRAMES` the motions end, which `ended_unseen`
+//! row motion asked for without anything changing (`unseen_frames`, the
+//! most of any output; once every output that presents has
+//! `motion::unseen::UNSEEN_FRAMES` the motions end, which `ended_unseen`
 //! counts) and how many frames came out unchanged in all: a frame is drawn
 //! only for a change, and nothing stays "moving" without one. `glass` lists
 //! a surface's committed material regions (`limen_materials_v1`: rect in

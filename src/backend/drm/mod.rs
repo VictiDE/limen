@@ -267,6 +267,9 @@ struct DrmOutput {
     /// starts the next one late.
     budget: clock::RenderBudget,
     frame_timer: Option<RegistrationToken>,
+    /// After a frame that showed no change, the timer until the vblank it
+    /// was drawn for: no frame before it (`pump::unchanged_wait`).
+    paced: Option<RegistrationToken>,
     /// The frame being drawn or waiting for its flip (`CLOCK_MONOTONIC`).
     drawing: Option<pump::Drawing>,
     /// When the GPU finished the last submitted frame, if the queue said
@@ -956,6 +959,49 @@ impl DrmBackend {
             .is_some_and(|o| o.enabled && o.surface.is_some() && o.machine.connected)
     }
 
+    /// Whether the output makes frames now: connected, driven, powered on
+    /// (not DPMS off) and the session active.
+    pub fn output_presents(&self, output: &Output) -> bool {
+        self.output_visible(output)
+            && self
+                .get(output)
+                .is_some_and(|o| o.machine.power_on && o.machine.session_active)
+    }
+
+    /// The frame being drawn showed no change: the output's next frame
+    /// waits for the vblank this one was drawn for (`pump::unchanged_wait`,
+    /// `Backend::frame_unchanged`).
+    pub fn frame_unchanged(&mut self, output: &Output) {
+        let Some(i) = self.index(output) else {
+            return;
+        };
+        let o = &mut self.outputs[i];
+        if o.paced.is_some() {
+            return;
+        }
+        let now = clock::monotonic_now();
+        let wait = pump::unchanged_wait(o.drawing.and_then(|d| d.aimed), o.clock.interval(), now);
+        if wait.is_zero() {
+            return;
+        }
+        let connector = o.id();
+        let token = self
+            .handle
+            .insert_source(Timer::from_duration(wait), move |_, _, state| {
+                with_drm(state, |b| {
+                    if let Some(i) = b.index_of(connector) {
+                        b.outputs[i].paced = None;
+                        b.wake(i);
+                    }
+                });
+                TimeoutAction::Drop
+            });
+        match token {
+            Ok(token) => self.outputs[i].paced = Some(token),
+            Err(e) => tracing::warn!("cannot insert the frame pacing timer: {e}"),
+        }
+    }
+
     /// The GPU device was lost (`crate::gpu_loss`): a new one on the same
     /// card, a new Vulkan context and sync-file exporter, and every driven
     /// output built again on it (new scan-out buffers; the next frame of
@@ -1024,6 +1070,7 @@ impl DrmBackend {
         let o = &mut self.outputs[i];
         if o.idle_scheduled
             || o.frame_timer.is_some()
+            || o.paced.is_some()
             || o.surface.is_none()
             || !o.enabled
             || !(o.machine.should_render() || o.machine.should_power_off())
@@ -2022,6 +2069,7 @@ impl DrmBackend {
             clock: FrameClock::new(60_000),
             budget: clock::RenderBudget::default(),
             frame_timer: None,
+            paced: None,
             drawing: None,
             gpu_done: Arc::new(std::sync::Mutex::new(None)),
             frame_fence: None,
@@ -2755,7 +2803,7 @@ impl DrmBackend {
         if self.outputs[i].machine.should_power_off() {
             self.power_off(i);
         }
-        if !self.outputs[i].machine.should_render() {
+        if !self.outputs[i].machine.should_render() || self.outputs[i].paced.is_some() {
             return None;
         }
         let o = &self.outputs[i];

@@ -298,6 +298,37 @@ impl Backend {
         }
     }
 
+    /// A frame of `output` showed no change: nothing was committed, so
+    /// nothing paces the output's next frame. Its next frame comes no
+    /// sooner than its next refresh, as if one had been shown: headless,
+    /// by its timer anyway; DRM, not before the vblank this one was drawn
+    /// for; nested, a refresh of the host later. Without this, while
+    /// anything moved, the nested backend drew unchanged frame after
+    /// unchanged frame without waiting, and the DRM backend until the
+    /// vblank they were drawn for (all the time on an output without a
+    /// render budget yet): a busy loop that also ended motions after their
+    /// first frame (`crate::motion::unseen`: thirty frames came in well
+    /// under a millisecond in a release build).
+    pub fn frame_unchanged(&mut self, output: &Output) {
+        match self {
+            Self::Headless(_) => {}
+            Self::Drm(b) => b.frame_unchanged(output),
+            Self::Nested(b) => b.frame_unchanged(output),
+        }
+    }
+
+    /// Whether `output` presents frames now, so that it could show a
+    /// motion: plugged in, enabled and powered on (headless, DRM: also the
+    /// session active), not suspended by the host (nested). See
+    /// `crate::motion::unseen`.
+    pub fn output_presents(&self, output: &Output) -> bool {
+        match self {
+            Self::Headless(b) => b.presents(output),
+            Self::Drm(b) => b.output_presents(output),
+            Self::Nested(b) => b.output_visible(output),
+        }
+    }
+
     /// Whether a frame has been asked for and not produced yet, on any
     /// output.
     pub fn frame_pending(&self) -> bool {

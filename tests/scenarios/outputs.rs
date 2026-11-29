@@ -6,7 +6,11 @@
 //! Pictures go to `target/scenarios/`; references per output are
 //! `tests/references/outputs-*.png`.
 
-use std::time::Duration;
+use std::{
+    cell::Cell,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use limen::{
     backend::TestInput,
@@ -586,6 +590,160 @@ fn motion_follows_each_outputs_clock() {
     assert!(
         all.windows(2).all(|w| w[0].1 <= w[1].1),
         "the outputs' frames do not lie on one curve"
+    );
+}
+
+/// Targets and timed durations (ms) for windows `a` and `b`, set by the
+/// test, applied by the window manager's policy at each update.
+type Moves = Rc<Cell<[((i32, i32), u32); 2]>>;
+
+/// A window manager that puts `a` and `b` (40x40) where `moves` says, with
+/// a linear timed motion of the given duration.
+fn mover_wm(c: &mut Compositor, moves: &Moves) -> usize {
+    let wm = c.connect_wm();
+    let moves = Rc::clone(moves);
+    c.wm(wm).state.policy = Some(Box::new(move |wm, qh| {
+        for (i, app_id) in ["a", "b"].iter().enumerate() {
+            let Some(index) = wm.window_index(app_id) else {
+                continue;
+            };
+            let fresh = wm.windows[index].node.is_none();
+            let node = wm.node(index, qh);
+            let ((x, y), ms) = moves.get()[i];
+            if fresh {
+                wm.windows[index].object.propose_size(40, 40);
+            } else {
+                node.set_motion_timed(Property::Position, ms, 0.0, 0.0, 1.0, 1.0);
+            }
+            node.set_position(x, y);
+        }
+    }));
+    wm
+}
+
+/// Waits until `app_id` has arrived at `x` and nothing moves.
+fn wait_arrived(c: &mut Compositor, app_id: &str, x: i32) {
+    c.run_until(&format!("{app_id} to arrive at {x}"), |c| {
+        c.window_geometry(app_id).loc.x == x && !c.state.scene.is_moving()
+    });
+}
+
+/// A motion one output shows is not ended as unseen by another output's
+/// frames, however many of them come between two of its own: a window
+/// moving on a 10 Hz output next to a 1000 Hz one that shows nothing of it
+/// moves to its end, frame by frame. (One count of unseen frames for every
+/// output ended it after the first frame: a hundred unchanged frames of the
+/// fast output came between two of the slow one's.)
+#[test]
+fn another_outputs_frames_do_not_end_a_motion_shown_here() {
+    let mut c = Compositor::start_with("outputs-unseen-rates", |o| {
+        o.outputs = specs("320x240:hz=10,320x240:hz=1000");
+    });
+    c.state.renderer.verify_damage = false;
+    let moves: Moves = Rc::new(Cell::new([((0, 100), 0), ((400, 100), 0)]));
+    let wm = mover_wm(&mut c, &moves);
+    c.spawn_client(&["--window", "a=ff0000"]);
+    c.wait_for_windows_shown(&["a"]);
+    c.settle();
+    let one = c.state.scene.output_named("HEADLESS-1").unwrap().clone();
+    let frames = c.state.backend.frames_submitted(&one);
+    let unchanged = c.state.stats.unchanged;
+    moves.set([((270, 100), 1500), ((400, 100), 0)]);
+    c.wm(wm).request_update();
+    wait_arrived(&mut c, "a", 270);
+    let drawn = c.state.backend.frames_submitted(&one) - frames;
+    eprintln!(
+        "{drawn} frames on the 10 Hz output, {} unchanged frames in all",
+        c.state.stats.unchanged - unchanged
+    );
+    assert_eq!(
+        c.state.stats.motions_ended_unseen, 0,
+        "the motion was ended as unseen"
+    );
+    assert!(drawn >= 10, "the 10 Hz output drew {drawn} frames of it");
+}
+
+/// An output that stops presenting (powered off, as DPMS does; unplugged)
+/// in the middle of a motion on another output does not end that motion,
+/// and has no say about a motion only it would show: that one ends as
+/// unseen once the outputs that present have shown nothing of it, long
+/// before it would arrive. The same rule as on DRM with one monitor off or
+/// unplugged mid-animation (`docs/drm.md`).
+#[test]
+fn a_motion_goes_on_when_another_output_stops_presenting() {
+    let mut c = Compositor::start_with("outputs-unseen-off", |o| {
+        o.outputs = specs("320x240,320x240");
+    });
+    c.state.renderer.verify_damage = false;
+    let moves: Moves = Rc::new(Cell::new([((0, 100), 0), ((400, 100), 0)]));
+    let wm = mover_wm(&mut c, &moves);
+    c.spawn_client(&["--window", "a=ff0000", "--window", "b=0000ff"]);
+    c.wait_for_windows_shown(&["a", "b"]);
+    c.settle();
+    let one = c.state.scene.output_named("HEADLESS-1").unwrap().clone();
+    let two = c.state.scene.output_named("HEADLESS-2").unwrap().clone();
+
+    // HEADLESS-2 powered off while `a` moves on HEADLESS-1.
+    let frames = c.state.backend.frames_submitted(&one);
+    moves.set([((270, 100), 1000), ((400, 100), 0)]);
+    c.wm(wm).request_update();
+    c.run_for(Duration::from_millis(200));
+    assert!(c.state.scene.is_moving());
+    c.state.headless_set_power("HEADLESS-2", false).unwrap();
+    let off_frames = c.state.backend.frames_submitted(&two);
+    wait_arrived(&mut c, "a", 270);
+    let drawn = c.state.backend.frames_submitted(&one) - frames;
+    assert_eq!(
+        c.state.stats.motions_ended_unseen, 0,
+        "the motion was ended as unseen"
+    );
+    assert!(
+        drawn >= 15,
+        "HEADLESS-1 drew {drawn} frames of a 1 s motion"
+    );
+    assert_eq!(
+        c.state.backend.frames_submitted(&two),
+        off_frames,
+        "a powered-off output drew"
+    );
+    assert!(c.state.backend.output_presents(&one));
+    assert!(!c.state.backend.output_presents(&two));
+
+    // A motion only the powered-off output would show ends unseen.
+    let started = Instant::now();
+    moves.set([((270, 100), 0), ((500, 100), 5000)]);
+    c.wm(wm).request_update();
+    wait_arrived(&mut c, "b", 500);
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "a motion no output shows ran for {:?}",
+        started.elapsed()
+    );
+    assert_eq!(c.state.stats.motions_ended_unseen, 1);
+
+    // Back on: it draws again, in full.
+    c.state.headless_set_power("HEADLESS-2", true).unwrap();
+    c.settle();
+    assert!(c.state.backend.frames_submitted(&two) > off_frames);
+    let frame = c.output_frame("HEADLESS-2");
+    assert_pixel(&frame, 180 + 20, 120, BLUE, 2);
+
+    // HEADLESS-2 unplugged while `a` moves on HEADLESS-1.
+    let frames = c.state.backend.frames_submitted(&one);
+    moves.set([((0, 100), 1000), ((500, 100), 0)]);
+    c.wm(wm).request_update();
+    c.run_for(Duration::from_millis(200));
+    assert!(c.state.scene.is_moving());
+    c.state.headless_remove_output("HEADLESS-2").unwrap();
+    wait_arrived(&mut c, "a", 0);
+    let drawn = c.state.backend.frames_submitted(&one) - frames;
+    assert_eq!(
+        c.state.stats.motions_ended_unseen, 1,
+        "the motion was ended as unseen"
+    );
+    assert!(
+        drawn >= 15,
+        "HEADLESS-1 drew {drawn} frames of a 1 s motion"
     );
 }
 

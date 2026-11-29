@@ -7,6 +7,7 @@
 //!   way, which continues without a jump when the target changes, and the
 //!   direct mode used for drags (freeze, set directly, hand back with a
 //!   velocity).
+//! - [`unseen`]: motion that shows nothing on any output ends.
 //!
 //! Time is a [`Duration`](std::time::Duration) since an arbitrary start,
 //! given by the backend's clock; the headless backend's clock can be stepped
@@ -15,6 +16,7 @@
 pub mod spring;
 pub mod target;
 pub mod timed;
+pub mod unseen;
 
 pub use spring::Spring;
 pub use target::{Animated, Tolerance};
