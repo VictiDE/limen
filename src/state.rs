@@ -506,7 +506,7 @@ impl Limen {
         let moving = self.scene.advance(motion_time);
         self.evaluated_generation = self.generation;
         let output = self.backend.output().clone();
-        let scale = output.current_scale().integer_scale();
+        let scale = output.current_scale().fractional_scale();
         let surfaces = self.scene.visible_surfaces();
         let background = self.background.to_linear();
 
@@ -632,7 +632,12 @@ fn socket_display_name(option: &Option<String>, path: &Path) -> String {
 fn output_area(output: &smithay::output::Output) -> Rectangle<i32, Logical> {
     let size = output
         .current_mode()
-        .map(|m| m.size.to_logical(output.current_scale().integer_scale()))
+        .map(|m| {
+            m.size
+                .to_f64()
+                .to_logical(output.current_scale().fractional_scale())
+                .to_i32_round()
+        })
         .unwrap_or_default();
     Rectangle::new(output.current_location(), size)
 }
