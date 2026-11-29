@@ -36,11 +36,14 @@ use smithay::{
             xdg::{XdgShellState, decoration::XdgDecorationState},
         },
         shm::ShmState,
+        xdg_activation::XdgActivationState,
     },
 };
 
 use crate::{
-    backend::{Backend, BackendKind, DrmBackend, DrmOptions, HeadlessBackend},
+    backend::{
+        Backend, BackendKind, DrmBackend, DrmOptions, HeadlessBackend, NestedBackend, NestedOptions,
+    },
     input::InputState,
     motion::{Motion, property},
     protocol::{
@@ -69,7 +72,8 @@ pub struct Options {
     pub socket: Option<String>,
     /// Where sockets go; `None` means `$XDG_RUNTIME_DIR`.
     pub runtime_dir: Option<PathBuf>,
-    /// Size of the headless output in pixels.
+    /// Size of the headless output in pixels; the nested window's size
+    /// when the host leaves it to limen.
     pub size: (u32, u32),
     /// Refresh rate of the headless output in millihertz.
     pub refresh_mhz: u32,
@@ -94,6 +98,8 @@ pub struct Options {
     pub high_contrast: bool,
     /// Settings of the DRM backend.
     pub drm: DrmOptions,
+    /// Settings of the nested backend.
+    pub nested: NestedOptions,
     /// Offer `zwp_linux_dmabuf_v1` where the GPU can import dmabufs.
     pub dmabuf: bool,
     /// Offer `wp_linux_drm_syncobj_manager_v1` (explicit sync) with dmabufs.
@@ -119,6 +125,7 @@ impl Default for Options {
             record_frames: false,
             high_contrast: false,
             drm: DrmOptions::default(),
+            nested: NestedOptions::default(),
             dmabuf: true,
             explicit_sync: true,
             clients: Default::default(),
@@ -202,6 +209,7 @@ pub struct Limen {
     pub seat: Seat<Limen>,
     pub popups: PopupManager,
     pub layer_shell_state: WlrLayerShellState,
+    pub activation_state: XdgActivationState,
     pub wm: WmState,
     pub input: InputState,
     pub fallback_placement: bool,
@@ -265,8 +273,15 @@ impl Limen {
                 let (gpu, backend) = DrmBackend::new(&dh, &loop_handle, options.drm.clone())?;
                 (gpu, Backend::Drm(backend))
             }
-            kind @ BackendKind::Nested => {
-                anyhow::bail!("the {kind} backend is not implemented yet")
+            BackendKind::Nested => {
+                let (gpu, backend) = NestedBackend::new(
+                    &dh,
+                    &loop_handle,
+                    options.nested.clone(),
+                    options.size,
+                    options.software_gpu,
+                )?;
+                (gpu, Backend::Nested(backend))
             }
         };
         if options.backend == BackendKind::Headless {
@@ -337,6 +352,7 @@ impl Limen {
         let xdg_decoration_state = XdgDecorationState::new::<Self>(&dh);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&dh);
         let layer_shell_state = WlrLayerShellState::new::<Self>(&dh);
+        let activation_state = XdgActivationState::new::<Self>(&dh);
         let wm = WmState::new(&dh, options.hold_timeouts);
         let presentation_state = PresentationState::new::<Self>(&dh, clock.id() as u32);
         let mut seat_state = SeatState::new();
@@ -379,6 +395,7 @@ impl Limen {
             retire_timer: None,
             clients,
             layer_shell_state,
+            activation_state,
             wm,
             input: InputState::default(),
             fallback_placement: options.fallback_placement,

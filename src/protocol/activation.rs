@@ -1,0 +1,83 @@
+//! `xdg-activation-v1`: a client asks for one of its windows (or another
+//! client's) to be activated, with a token.
+//!
+//! limen decides nothing about focus. A request with a token it accepts
+//! reaches the window manager as `limen_window_v1.activation_requested`;
+//! any other request makes the window urgent (`limen_window_v1.urgent`)
+//! until it next gets keyboard focus.
+//!
+//! A token is accepted when it was made with the serial of an input event
+//! of limen's seat that is no older than the last keyboard enter (the
+//! client asking for it had the keyboard, as when a launcher starts an app
+//! or a chat opens a link), and it is used within [`TOKEN_LIFETIME`]. Each
+//! token is good for one request.
+
+use std::time::Duration;
+
+use smithay::{
+    delegate_xdg_activation,
+    input::Seat,
+    reexports::wayland_server::protocol::wl_surface::WlSurface,
+    wayland::xdg_activation::{
+        XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
+    },
+};
+
+use crate::{Limen, protocol::wm::WindowRequest};
+
+/// How long a token stays good.
+pub const TOKEN_LIFETIME: Duration = Duration::from_secs(10);
+
+/// Whether limen accepted a token when it was made; in its user data.
+struct Accepted(bool);
+
+impl XdgActivationHandler for Limen {
+    fn activation_state(&mut self) -> &mut XdgActivationState {
+        &mut self.activation_state
+    }
+
+    fn token_created(&mut self, _token: XdgActivationToken, data: XdgActivationTokenData) -> bool {
+        let accepted = data.serial.as_ref().is_some_and(|(serial, seat)| {
+            Seat::<Limen>::from_resource(seat).as_ref() == Some(&self.seat)
+                && self
+                    .seat
+                    .get_keyboard()
+                    .and_then(|k| k.last_enter())
+                    .is_some_and(|enter| serial.is_no_older_than(&enter))
+        });
+        data.user_data.insert_if_missing(|| Accepted(accepted));
+        // Every token is kept: a request with one limen does not accept
+        // still makes the window urgent.
+        true
+    }
+
+    fn request_activation(
+        &mut self,
+        token: XdgActivationToken,
+        token_data: XdgActivationTokenData,
+        surface: WlSurface,
+    ) {
+        let accepted = token_data.user_data.get::<Accepted>().is_some_and(|a| a.0)
+            && token_data.timestamp.elapsed() < TOKEN_LIFETIME;
+        self.activation_state.remove_token(&token);
+        let Some(id) = self.scene.node_for_surface(&surface) else {
+            return;
+        };
+        if accepted {
+            tracing::debug!(?id, "activation requested");
+            self.wm_window_request(id, WindowRequest::Activate);
+            return;
+        }
+        // Not accepted: the window asks for attention, unless it has the
+        // keyboard already.
+        let focused = self.input.keyboard_focus.as_ref() == Some(&surface);
+        if let Some(node) = self.scene.node_mut(id)
+            && !focused
+        {
+            tracing::debug!(?id, "activation refused, the window is urgent");
+            node.urgent = true;
+        }
+    }
+}
+
+delegate_xdg_activation!(Limen);

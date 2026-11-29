@@ -69,6 +69,11 @@ smithay = { version = "0.7.0", default-features = false, features = [
     "backend_session_libseat",
 ] }
 drm-fourcc = "2.2"
+# The nested backend (src/backend/nested) is a Wayland client of the host
+# compositor. `system`: through libwayland-client, so that Vulkan's Wayland
+# WSI can be handed the wl_display and wl_surface pointers.
+wayland-client = { version = "0.31.15", features = ["system"] }
+wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
 
 # The client protocols (cursor themes; settings). A table of its own so that
 # the lines above stay the same as on other branches.

@@ -387,7 +387,7 @@ fn fs_glass(in: VertexOutput) -> @location(0) vec4<f32> {
     return vec4<f32>(colour * coverage, coverage);
 }
 
-// High contrast: the region as an opaque fill in its tint colour.
+// High contrast: the region as an opaque fill of the high-contrast colour.
 @fragment
 fn fs_fill(in: VertexOutput) -> @location(0) vec4<f32> {
     let shape = rounded_rect(in.position.xy, in.rect, in.radii);

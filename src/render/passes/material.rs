@@ -35,13 +35,15 @@
 //! nodes, the nodes with their decorations and popups, layers above), each
 //! with where the compose pass draws it, its node's opacity and clip
 //! ([`SurfaceMapping`]). A surface's regions take the same mapping: they
-//! move, fit and scale with it, fade with the node and are cut by the
-//! node's clip; a node that is not drawn has no glass.
+//! move, fit and scale with it, fade with the node (times their own
+//! opacity) and are cut by the node's clip; a node that is not drawn has no
+//! glass.
 //!
 //! # High contrast
 //!
-//! Every region is an opaque fill in its tint colour (a neutral dark grey
-//! without a tint), no capture is taken and the backdrop is never sampled.
+//! Every region is an opaque fill of the one high-contrast colour
+//! ([`HIGH_CONTRAST_FILL`], which the `contrast` event tells clients), no
+//! capture is taken and the backdrop is never sampled.
 
 use std::ops::Range;
 
@@ -53,7 +55,9 @@ use super::{
     compose::{Quad, QuadClip},
 };
 use crate::{
-    protocol::materials::{MaterialRegion, SurfaceBackgroundEffect, SurfaceMaterials},
+    protocol::materials::{
+        HIGH_CONTRAST_FILL, MAX_BLUR, MaterialRegion, SurfaceBackgroundEffect, SurfaceMaterials,
+    },
     render::{Renderer, WORKING_FORMAT, color::LinearRgba, color::srgb_to_linear},
 };
 
@@ -121,8 +125,10 @@ pub fn bevel_tilt(depth: f32, band: f32) -> f32 {
     lo
 }
 
-/// The high-contrast fill when a region has no tint: dark grey (sRGB 0x20).
-const DEFAULT_FILL: [f32; 3] = [0.014_444, 0.014_444, 0.014_444];
+/// The high-contrast fill of every region, in linear light.
+fn high_contrast_fill() -> [f32; 3] {
+    HIGH_CONTRAST_FILL.map(|c| srgb_to_linear(f32::from(c) / 255.0))
+}
 
 /// One region ready to draw, in output pixels. Compared between frames by
 /// the damage tracker.
@@ -148,7 +154,7 @@ pub struct GlassRegion {
     pub tint: [f32; 4],
     /// Rim light intensity and width.
     pub rim: [f32; 2],
-    /// The node's opacity: multiplies the coverage.
+    /// The node's opacity times the region's: multiplies the coverage.
     pub opacity: f32,
     /// The node's rounded clip in output pixels, if it clips the surface;
     /// `bounds` are already cut to its rectangle.
@@ -386,7 +392,8 @@ pub fn surface_glass(
         let Some(shape) = region.shape else {
             continue;
         };
-        if shape.width <= 0 || shape.height <= 0 {
+        let region_opacity = opacity * region.opacity.clamp(0.0, 1.0) as f32;
+        if !(shape.width > 0.0 && shape.height > 0.0) || region_opacity <= 0.0 {
             continue;
         }
         let rect = [
@@ -396,9 +403,11 @@ pub fn surface_glass(
             shape.height as f32 * sy,
         ];
         let radii = clamp_radii(shape.radii.map(|r| r as f32 * scale), rect[2], rect[3]);
+        // Depth and band are each at most half the smaller side.
+        let half = 0.5 * rect[2].min(rect[3]);
         let (mut depth, mut band) = (
-            region.refraction.0 as f32 * scale,
-            (region.refraction.1 as f32 * scale).min(0.5 * rect[2].min(rect[3])),
+            (region.refraction.0 as f32 * scale).min(half),
+            (region.refraction.1 as f32 * scale).min(half),
         );
         if depth <= 0.0 || band <= 0.0 {
             (depth, band) = (0.0, 0.0);
@@ -407,13 +416,13 @@ pub fn surface_glass(
         let tint = region.tint;
         let rgb = srgb_colour([tint.rgba[0], tint.rgba[1], tint.rgba[2]]);
         let factor = (tint.rgba[3] * tint.amount).clamp(0.0, 1.0) as f32;
-        let fill = high_contrast.then_some(if factor > 0.0 { rgb } else { DEFAULT_FILL });
+        let fill = high_contrast.then(high_contrast_fill);
         push(rect, &|rect, bounds| GlassRegion {
             rect,
             bounds,
             radii,
             bevel_radii,
-            sigma: (region.blur as f32 * scale).min(MAX_SIGMA),
+            sigma: (region.blur.min(MAX_BLUR) as f32 * scale).min(MAX_SIGMA),
             frost: region.frost.clamp(0.0, 1.0) as f32,
             depth,
             band,
@@ -422,7 +431,7 @@ pub fn surface_glass(
                 region.rim_light.0.clamp(0.0, 1.0) as f32,
                 region.rim_light.1 as f32 * scale,
             ],
-            opacity,
+            opacity: region_opacity,
             clip: node_clip,
             scale,
             fill,
