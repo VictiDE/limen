@@ -29,7 +29,7 @@
 
 pub mod activation;
 pub mod clients;
-mod compositor;
+pub mod compositor;
 pub mod cursor;
 pub mod dmabuf;
 pub mod idle;

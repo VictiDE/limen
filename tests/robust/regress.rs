@@ -610,3 +610,31 @@ fn layer_surfaces_with_absurd_margins_and_sizes() {
         );
     }
 }
+
+/// A cursor surface whose hotspot is at the ends of i32: limen subtracted
+/// it from the pointer position for every frame (overflow).
+#[test]
+fn cursor_hotspot_at_the_ends_of_i32() {
+    use limen::backend::TestInput;
+    let (mut c, mut f) = start("regress-cursor-hotspot");
+    mapped_toplevel(&mut c, &mut f, 200, 200);
+    let seat = f.global("wl_seat").unwrap();
+    let pointer = f.req(seat, "get_pointer", vec![new()]).unwrap();
+    sync(&mut c, &mut f);
+    c.state.pointer_to(50.0, 50.0);
+    sync(&mut c, &mut f);
+    let enter = f.serials.back().copied().unwrap_or(0);
+    let cursor = f.surface().unwrap();
+    let b = f.shm_buffer(16, 16, 0).unwrap();
+    f.req(cursor, "attach", vec![O(b), I(0), I(0)]);
+    f.req(cursor, "commit", vec![]);
+    for (x, y) in [(i32::MIN, i32::MAX), (i32::MAX, i32::MIN), (-1, -1)] {
+        f.req(pointer, "set_cursor", vec![U(enter), O(cursor), I(x), I(y)]);
+        sync(&mut c, &mut f);
+        c.state.pointer_to(60.0, 70.0);
+        c.settle();
+        c.state.pointer_to(50.0, 50.0);
+        c.settle();
+    }
+    assert!(f.error.is_none(), "{:?}", f.error);
+}
