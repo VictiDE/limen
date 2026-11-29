@@ -265,7 +265,10 @@ struct CurrentNode {
 pub(crate) struct OutputEntry {
     /// Numbers the object (its `ObjectData` id), never reused.
     id: u64,
-    output: smithay::output::Output,
+    /// Weakly: an entry stays while the window manager holds its object,
+    /// which it need not destroy after `removed`, and must not keep an
+    /// unplugged output alive.
+    output: smithay::output::WeakOutput,
     object: LimenOutputV1,
     reported: Option<OutputReport>,
     /// `removed` was sent (the output left the layout), or the window
@@ -440,7 +443,7 @@ impl WmSession {
         self.outputs
             .iter()
             .find(|e| e.id == id)
-            .map(|e| e.output.clone())
+            .and_then(|e| e.output.upgrade())
     }
 
     /// The window manager destroyed output object `id`.
@@ -810,6 +813,17 @@ fn pending_content_size(surface: &WlSurface) -> Option<Size<i32, Logical>> {
 }
 
 impl Limen {
+    /// The outputs the window manager's session keeps entries for, by
+    /// name; see `Limen::output_residue`.
+    pub(crate) fn wm_output_entries(&self) -> Vec<(&'static str, String)> {
+        self.wm
+            .session
+            .iter()
+            .flat_map(|s| s.outputs.iter())
+            .filter_map(|e| Some(("window manager outputs", e.output.upgrade()?.name())))
+            .collect()
+    }
+
     /// A connection to the window manager's socket: served if no other
     /// process has clients there (the window manager may open several), else
     /// kept waiting.
@@ -1927,7 +1941,7 @@ impl Limen {
                 || session
                     .outputs
                     .iter()
-                    .any(|e| !e.closed && !outputs.contains(&e.output));
+                    .any(|e| !e.closed && !outputs.iter().any(|o| o == &e.output));
         if output_changed
             || (session.seat.is_none() && !session.seat_destroyed)
             || self.wm_lock_report_due()
@@ -2064,7 +2078,7 @@ impl Limen {
         // Outputs: removed ones first, then new ones and changes. An entry
         // stays (closed) while its object lives or its output is in the
         // layout, so a destroyed one is not announced again.
-        let in_layout = |o: &smithay::output::Output| output_facts.iter().any(|f| &f.0 == o);
+        let in_layout = |o: &smithay::output::WeakOutput| output_facts.iter().any(|f| &f.0 == o);
         for entry in session.outputs.iter_mut().filter(|e| !e.closed) {
             if !in_layout(&entry.output) {
                 entry.object.removed();
@@ -2097,7 +2111,7 @@ impl Limen {
             let _ = report;
             session.outputs.push(OutputEntry {
                 id,
-                output: output.clone(),
+                output: output.downgrade(),
                 object,
                 reported: None,
                 closed: false,
@@ -2353,7 +2367,7 @@ impl Limen {
             .outputs
             .iter()
             .filter(|e| !e.closed)
-            .map(|e| (e.output.name(), e.object.clone()))
+            .filter_map(|e| Some((e.output.upgrade()?.name(), e.object.clone())))
             .collect();
         let output_object_named = |name: &str| {
             output_objects
