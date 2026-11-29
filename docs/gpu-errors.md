@@ -10,7 +10,7 @@ wgpu reports a validation or out-of-memory error to the innermost error scope of
 
 Every frame runs inside an error scope of validation, out-of-memory and internal errors (`errors::Scope`). If the scope caught anything, the frame was not drawn:
 
-- what its encoding touched is forgotten: the damage tracker and the target's history (`OutputRenderState::forget`, so the next attempt paints in full), the kept glass capture, and the first acquire of each dmabuf it sampled (the barrier never ran, so the next acquire is again from `UNDEFINED`);
+- what its encoding touched is forgotten: the damage tracker and the target's history (`OutputRenderState::forget`, so the next attempt paints in full), and the kept glass capture;
 - the errors are counted (`Renderer::gpu_errors`); the first is logged as an error with its full message, later ones once per power of two, so an error repeated every frame cannot flood the log;
 - the frame is drawn again at once, each time with less:
   1. in full (a partial repaint's plan may have been wrong, as one for a glass capture at an output's edge was);
