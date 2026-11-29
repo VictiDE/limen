@@ -105,7 +105,7 @@ Ctrl+Alt+F1..F12 switch VTs, Ctrl+Alt+Backspace stops limen (not while the sessi
 
 ## Debug socket
 
-`limen --debug-socket NAME` listens on a Unix socket (a name in `$XDG_RUNTIME_DIR`, or an absolute path). Whoever can connect can read the screen and type into every window, so it is off unless asked for and belongs in a private runtime directory. One request per line, one JSON line per reply (`{"ok":true,...}` or `{"ok":false,"error":"..."}`):
+`limen --debug-socket NAME` listens on a Unix socket (a name in `$XDG_RUNTIME_DIR`, or an absolute path). Whoever can connect can read the screen and type into every window, so it is off unless asked for, and limen enforces the rest: the socket's directory must be the user's own with mode 0700, the socket is mode 0600, a peer of another uid is refused, a request line is at most 64 KiB, and a client that does not read its replies is dropped after 2 s. Screenshots and dumps it writes are mode 0600. One request per line, one JSON line per reply (`{"ok":true,...}` or `{"ok":false,"error":"..."}`):
 
 | Request | Reply / effect |
 |---|---|
