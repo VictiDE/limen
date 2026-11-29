@@ -50,11 +50,18 @@ struct WmGpu;
 /// The window's content size and its decoration's buffer size, as the next
 /// frame draws them.
 fn drawn_sizes(c: &Compositor) -> Option<((i32, i32), (i32, i32))> {
+    drawn(c).map(|(window, decoration, _)| (window, decoration))
+}
+
+/// [`drawn_sizes`] and the left edge the window manager set for the window
+/// (its node's target).
+fn drawn(c: &Compositor) -> Option<((i32, i32), (i32, i32), i32)> {
     let id = c.state.scene.toplevels().next()?.id;
     let node = c.state.scene.node(id)?;
     let window = node.committed_size();
     let decoration = limen::scene::tree::surface_size(&node.decorations.first()?.surface);
-    Some(((window.w, window.h), (decoration.w, decoration.h)))
+    let x = node.props.position.target()[0] as i32;
+    Some(((window.w, window.h), (decoration.w, decoration.h), x))
 }
 
 fn wm_bind<I: Proxy + 'static>(wm: &WmState, qh: &QueueHandle<WmState>, version: u32) -> I
@@ -206,10 +213,16 @@ fn synced_decoration(name: &str, never_ready: bool) {
         let modifiers = modifiers.clone();
         c.wm(wm).state.policy = Some(Box::new(move |wm, qh| {
             let (w, h) = proposed.get();
-            wm.place("win", qh, (100, 100, w, h));
             let Some(index) = wm.window_index("win") else {
                 return;
             };
+            // A resize at the left edge: the right edge stays at 400, the
+            // window moving left in the update that reports its new width
+            // (that move used to apply before the new buffer).
+            let x = wm.windows[index]
+                .dimensions
+                .map_or(100, |(width, _)| 400 - width);
+            wm.place("win", qh, (x, 100, w, h));
             let Some(dimensions) = wm.windows[index].dimensions else {
                 return;
             };
@@ -286,41 +299,42 @@ fn synced_decoration(name: &str, never_ready: bool) {
     let mut seen = Vec::new();
     while start.elapsed() < Duration::from_millis(300) {
         c.dispatch(Duration::from_millis(5));
-        let sizes = drawn_sizes(&c).unwrap();
-        if seen.last() != Some(&sizes) {
-            seen.push(sizes);
+        let now = drawn(&c).unwrap();
+        if seen.last() != Some(&now) {
+            seen.push(now);
         }
     }
     assert_eq!(
         seen,
-        [((300, 200), (320, 220))],
-        "the window's new buffer showed before its frame was ready"
+        [((300, 200), (320, 220), 100)],
+        "the window's new buffer or place showed before its frame was ready"
     );
 
-    // The frame's buffer is ready: both change, in the same turn.
+    // The frame's buffer is ready: the window's buffer, its frame and its
+    // new place change, in the same turn.
     signal(handle, 2);
     let deadline = Instant::now() + TIMEOUT;
     loop {
         assert!(Instant::now() < deadline, "never applied: {seen:?}");
         c.dispatch(Duration::from_millis(5));
-        let sizes = drawn_sizes(&c).unwrap();
-        if seen.last() != Some(&sizes) {
-            seen.push(sizes);
+        let now = drawn(&c).unwrap();
+        if seen.last() != Some(&now) {
+            seen.push(now);
         }
-        if sizes.0 == (400, 260) || sizes.1 == (420, 280) {
+        if now.0 == (400, 260) || now.1 == (420, 280) || now.2 != 100 {
             break;
         }
     }
     assert_eq!(
         seen,
-        [((300, 200), (320, 220)), ((400, 260), (420, 280))],
-        "the window and its frame were apart"
+        [((300, 200), (320, 220), 100), ((400, 260), (420, 280), 0)],
+        "the window, its frame and its place were apart"
     );
     c.settle();
     let frame = c.frame();
     c.save(&frame, "frame");
-    crate::harness::assert_pixel(&frame, 95, 95, [0, 0, 220], 0);
-    crate::harness::assert_pixel(&frame, 300, 200, [255, 0, 0], 0);
+    crate::harness::assert_pixel(&frame, 0, 95, [0, 0, 220], 0);
+    crate::harness::assert_pixel(&frame, 200, 200, [255, 0, 0], 0);
     assert!(c.wm(wm).conn.protocol_error().is_none());
 }
 
