@@ -28,7 +28,7 @@ Files marked `·` exist; the others are planned.
 limen/
   Cargo.toml           one package: the limen library and binary, and the stub-client binary
   src/
-  · main.rs            arguments, backend choice
+  · main.rs            arguments, backend choice (without --backend: nested inside a Wayland session, else drm)
   · lib.rs             start-up order and the run loop; a library so tests run limen in-process
   · debug.rs           the debug socket (--debug-socket): scene as JSON, screenshots, input
   · state.rs           the one state struct the event loop owns; the window-policy hook
@@ -36,7 +36,8 @@ limen/
     backend/
   · mod.rs             the backend enum: output, frame scheduling, frame targets
   ·   drm/             real session: libseat, KMS (atomic), scan-out images, page flips, libinput (docs/drm.md)
-      nested.rs        a window inside another compositor (development)
+  ·   nested/          a window inside another Wayland compositor: host connection, WSI or shm presentation,
+                       frame callbacks as the clock, size and scale, host input and the grab (docs/nested.md)
   · headless.rs        paints into an offscreen texture (tests)
     render/
   · device.rs          wgpu instance, adapter, device (opened through wgpu-hal); device-loss recovery (later)
@@ -67,6 +68,7 @@ limen/
   · xdg.rs             xdg-shell, xdg-decoration (mode chosen by the WM)
   · output.rs          wl_output, xdg-output, wp_presentation
   · layer.rs           wlr-layer-shell
+  · activation.rs      xdg-activation-v1, reported to the WM
   · wm.rs, wm/         limen_window_management_v1
   · materials.rs       limen_materials_v1 and ext-background-effect-v1
       lock.rs  screencopy.rs ...
@@ -81,6 +83,7 @@ limen/
       mode.rs  scale.rs  color.rs
   tests/
   · scenarios/         scripted runs against the headless backend (one test target)
+  · nested/            limen inside limen: the nested backend against a headless host in the test process
   · materials/         the materials protocol and the glass: protocol, pictures, glass with a window manager, glass on dmabufs, showcase, bench
   · dmabuf/            dmabuf import: the global, formats, failures, lifetimes, explicit sync, scaena
   · support/           an in-test window manager on limen-protocols (client side)
@@ -93,7 +96,7 @@ limen/
 ## How one frame is made
 
 1. Clients commit buffers; the WM sends the requests of an update. Commits apply to the scene when smithay applies them (unless held, below); the WM's requests collect in a `Transaction` and apply all at once at `update_finish`, between two frames.
-2. Frames are on demand: a change asks the backend for a frame, and the backend says when the output is due one (headless: a timer at the next refresh slot; DRM: after the previous page flip).
+2. Frames are on demand: a change asks the backend for a frame, and the backend says when the output is due one (headless: a timer at the next refresh slot; DRM: after the previous page flip; nested: at once, or at the host's frame callback for the frame it still shows).
 3. `motion` advances every animated property to the frame time. While anything moves, the next frame is asked for; once everything has settled, frames stop.
 4. `damage` works out what changed. If nothing did, no frame is painted.
 5. Passes run: compose, with the backdrop capture and the material pass between the surfaces that have glass (see Materials), then present.
@@ -110,23 +113,26 @@ Damage is all or nothing. Client pixels (shm or dmabuf, see Client buffers) are 
 - **Trust.** limen listens on a second socket for the window manager (`--wm-socket NAME`, default: the main socket's name with `-wm` appended; printed as `LIMEN_WM_DISPLAY=` at start). Clients accepted there are marked privileged; `GlobalDispatch::can_view` shows the global only to them. A second bind gets `already_bound`.
 - **Update sequence.** limen keeps what it last told the WM about each window, the output, the seat and each layer. After every dispatch, if the WM is idle and something differs (or a one-shot event such as a triggered binding is queued, or the WM sent `update_dirty`), limen sends the differences, then `update_start`. So state events never arrive during an update. Update-state requests go into the transaction; requests outside an update are `sequence_order`.
 - **Holds**, each until the update that reported the thing is finished, or a timeout (`HoldTimeouts`, 300 ms by default): a new window's initial configure; a window commit whose content size differs from the last one (a smithay commit blocker keeps the old buffer on screen; decorations committed after `sync_next_commit` are blocked until the same update and appear in the same frame); the seat's input after a triggered binding (queued, then replayed). An update open longer than 10 s gets `unresponsive`. A blocker holds the whole commit, not only the buffer: every double-buffered state of the surface (its material regions too, see Materials) waits and applies with it.
-- **Nodes.** A node object starts shown, whether its window is new or was there before the WM bound; of an existing window it keeps position, size, scale, opacity, clip and stacking, so a window the previous WM hid comes back with the next one.
-- **No WM.** Until a WM has placed a window, it is not shown; `--fallback-placement` puts such windows into columns (the step-1 behaviour, used by tests). When the WM goes away, windows keep their place, stacking and focus, holds are released, and a new WM is told the whole state in its first update.
+- **Nodes.** A node object takes effect with the next `update_finish` and starts shown, whether its window is new or was there before the WM bound; of an existing window it keeps position, size, scale, opacity, clip and stacking (not the motion parameters, which go back to the default), so a window the previous WM hid comes back with the next one. A never-placed window goes on top when its node takes effect. A destroyed node object leaves the node as it is (a direct mode ends with velocity 0) and a new one may be made at once. Decorations are attached at the request, shell surfaces shown once their node has taken effect.
+- **No WM.** New windows that appear while no WM is bound are handled by limen's fallback policy: they are not shown until a WM places them; `--fallback-placement` puts them into columns instead (the step-1 behaviour, used by tests). When the WM goes away, windows keep their place, stacking and focus, holds are released, and a new WM is told the whole state in its first update: windows in stacking order (placed ones bottom to top, then never-placed ones by age), `current_node` and `current_clip` for every placed window (the targets the previous WM left and whether it is shown), the output with its connector name and identity (DRM: the connector, `DP-1`, and make, model and serial from the EDID; headless: `HEADLESS-1`, make `VictiDE`, model `limen headless`, no serial; nested: `NESTED-1`, `limen nested`), and `focused_window`.
+- **Destroyed early.** A window, output, seat or layer object the WM destroys before limen said it is gone is not announced again to that WM; the window's entry stays, marked closed, until the window itself goes.
 - **Motion.** Each node has position, box size, scale, opacity and clip as `motion::Animated` values. The default motion is a critically damped spring of stiffness 800/s² (about a third of a second for a few hundred pixels). Springs are solved in closed form and keep their velocity on a retarget; timed motion follows a cubic Bézier; direct mode freezes the position, takes positions from the WM and hands back to the spring with the release velocity.
 - **Layers.** smithay's `LayerMap` arranges layer surfaces and gives the usable area; the WM can override a layer's position or hide it. Background and bottom layers draw below the nodes, top and overlay above.
-- **Input.** Key bindings are matched with xkbcommon before delivery (produced keysym minus consumed modifiers, or the level-1 keysym with exact modifiers). Keyboard focus follows the WM, except that an exclusive top or overlay layer surface takes it. A focused window is activated at once (its first configure already says so) but gets `wl_keyboard.enter` only once it has mapped. Pointer bindings and pointer operations drive drags. Hit testing uses where surfaces are drawn; input regions are not looked at yet.
+- **Input.** Key bindings are matched with xkbcommon before delivery (produced keysym minus consumed modifiers, or the level-1 keysym with exact modifiers; active modifiers are the effective ones without lock and mod2, consumed ones are xkb's default `XKB_CONSUMED_MODE_XKB`). Only the key that completes a binding is withheld; modifier keys reach the focused client. A pointer binding's `pressed` carries the window under the pointer (hit-tested on what is drawn) and the position. With `set_pointer_tracking(windows)` the window under the pointer is compared with what was last reported after every dispatch (pointer motion and motion of nodes alike) and a change starts an update with `pointer_window`; not during a pointer operation. A pointer operation started with no button held is released at once.
+- **Activation.** `protocol/activation.rs` serves `xdg-activation-v1`. A token is accepted if it was made with a serial of limen's seat no older than the last keyboard enter, and used within 10 s; accepted requests reach the WM as `activation_requested`, others set the window's `urgent` flag (reported with `urgent`), which keyboard focus clears.
+- **WM popups.** `get_popup` on a decoration or shell surface sets the xdg_popup's parent (as layer-shell's `get_popup` does in smithay) and places it again; `PopupManager` maps it on its first commit, and the scene draws the popups of decorations and shell surfaces with their node, above it. Keyboard focus follows the WM, except that an exclusive top or overlay layer surface takes it. A focused window is activated at once (its first configure already says so) but gets `wl_keyboard.enter` only once it has mapped. Pointer bindings and pointer operations drive drags. Hit testing uses where surfaces are drawn; input regions are not looked at yet.
 
 Not acted on yet: session lock events are never sent (there is no lock yet); outputs and seats are never removed (there is one of each).
 
 ## Materials
 
-A material region is a rounded rectangle (per-corner radii) in surface-local logical pixels with a material: blur (a Gaussian σ), refraction (depth and band width), frost, tint and rim light. Clients declare regions through `limen_materials_v1`; third-party programs get the same glass through `ext-background-effect-v1`. The compositor draws each region under the surface that declared it, in the same frame.
+A material region is a rounded rectangle (per-corner radii) in surface-local logical pixels, fractional (`wl_fixed`), with an opacity and a material: blur (a Gaussian σ, at most 64 logical px), refraction (depth and band width, each at most half the region's smaller side), frost, tint and rim light. Clients declare regions through `limen_materials_v1`; third-party programs get the same glass through `ext-background-effect-v1`. The compositor draws each region under the surface that declared it, in the same frame.
 
 ### Protocol state
 
 `protocol/materials.rs` keeps a surface's regions in smithay's cached surface state (`SurfaceMaterials`, a `Cacheable`): every region request changes the pending list, and `wl_surface.commit` makes it current, so a synchronized subsurface's regions apply with its parent's commit like its buffer. The renderer reads only the current list. A live `limen_surface_materials_v1` is recorded in the surface's data map (the `already_exists` check); region objects hold their parent materials object and become inert when it or the surface is destroyed, and the state goes away with the surface.
 
-High contrast is `Options::high_contrast` (`--high-contrast`); `Limen::set_high_contrast` switches it live, sends `contrast` to every bound manager and withdraws the blur capability of `ext-background-effect` (whose regions then draw nothing). The settings code calls it when the setting changes.
+High contrast is `Options::high_contrast` (`--high-contrast`); `Limen::set_high_contrast` switches it live, sends `contrast` (with the fill colour, `HIGH_CONTRAST_FILL`, sRGB `#202020`) to every bound manager and withdraws the blur capability of `ext-background-effect` (whose regions then draw nothing). The settings code calls it when the setting changes.
 
 `ext-background-effect-v1` comes from `wayland-protocols` (the `staging` feature, which smithay 0.7 already enables). Its blur region (a `wl_region`, double-buffered the same way) is cut into non-overlapping rectangles, each drawn as a square-cornered region with σ = 14 logical pixels and nothing else.
 
@@ -152,10 +158,10 @@ A capture computes only what its regions read: chain A down to the highest step,
 - blur: the two ladder steps around the region's σ (see above);
 - frost: more blur (σ grows by 14 logical px at frost 1) and a share of the light (up to 45%) scattered into a wide halo (σ at least 28 logical px). No noise: frosted glass here is diffusion only;
 - tint: `mix(backdrop, tint, alpha × amount)` in linear light;
-- rim light: a highlight along the inside of the edge over the rim width, falling off quadratically, brighter where the edge faces the light (from above, slightly left) and a little on the opposite edge;
+- rim light: white added in linear light along the inside of the edge over the rim width, falling off quadratically, at most 0.55 × intensity of full white where the edge faces the light (from above, slightly left), a quarter of that on edges at a right angle to the light and 0.65 of it on the opposite edge;
 - dither: static triangular noise per output pixel, under one step of the output's 8-bit sRGB encoding at the colour's own level, only inside glass, so smooth dark gradients do not band.
 
-In high contrast a region is an opaque fill in its tint colour (dark grey, sRGB 0x20, without a tint), drawn by a pipeline that has no backdrop bound; no capture is taken.
+In high contrast every region is an opaque fill of one colour, `HIGH_CONTRAST_FILL` (dark grey, sRGB `#202020`, which the `contrast` event tells clients so they pick readable text), whatever its tint, drawn by a pipeline that has no backdrop bound; no capture is taken. The region's and the node's opacity still apply.
 
 ### Where glass goes in a frame, and glass on glass
 
@@ -175,7 +181,7 @@ The plan works on the surfaces in the order the scene draws them (see below), so
 Any surface the scene draws can have regions: a window's content, its subsurfaces and popups, its decorations, shell surfaces, layer surfaces. `Scene::visible_surfaces` lists them back to front (background and bottom layers; per node in stacking order its decorations below, the content and subsurfaces, decorations above, popups; top and overlay layers), each with the rectangle it covers on screen, its node's opacity and clip. `frame::prepare_surface` hands exactly that mapping to `material::surface_glass`, so the glass is placed like the surface's pixels:
 
 - position, box fitting and scale: a region at (x, y, w, h) in the surface's logical coordinates lands at the surface's on-screen origin plus (x, y, w, h) times the surface's on-screen size over its logical size, per axis. Blur σ, radii, refraction and rim width scale by the mean of the two factors. While a spring moves a node, every frame recomputes this from the node's current box, so glass moves with its surface frame by frame; the rounding of a node's position to whole pixels applies to both;
-- opacity: the node's opacity multiplies the region's coverage, as it multiplies the surface's colour; a node at opacity 0 draws neither;
+- opacity: the node's opacity times the region's own (`set_opacity`) multiplies the region's coverage, as the node's multiplies the surface's colour; at opacity 0 nothing is drawn;
 - clip: the node's rounded clip cuts the region's bounds to its rectangle and its coverage per pixel, with the same signed distance and antialiasing as the compose shader, so glass and content share the edge. As the protocol says, the clip applies to the content (and its subsurfaces) only; decorations and popups, and their glass, are not clipped;
 - show and hide, stacking: a hidden node, an unmapped window or a hidden layer is not in the list, so neither is its glass. With no glass in a frame, `encode_layers` is the compose pass alone: no capture, no material pass.
 
@@ -285,6 +291,7 @@ wgpu's swapchain targets a window system, not DRM. limen allocates the output im
 - The `dmabuf` test target needs a GPU; on lavapipe it checks that no dmabuf global exists and every other test says why it is skipped. On a GPU: the global and its feedback against what the device reports; windows from dmabufs (stub client `--dmabuf`, allocated and filled with Vulkan) against the same windows from shm, byte for byte, for every format; failed imports (a modifier not offered, a memfd, a wrong plane count, `create_immed`); a buffer destroyed while shown; a swapchain of two buffers redrawn a hundred times (imported once each, every commit shown, every replaced buffer released, nothing piling up); `Y_INVERT`; explicit sync with real DRM timelines; and a real client: scaena drawing the bar of victi-shell, which allocates its own dmabufs (`LIMEN_SCAENA`, `LIMEN_SCENES`). Its tests take turns on the GPU (each uses the two shared devices and may start a stub client with a device of its own). The `materials` target draws the stripes and the panels scenes with every buffer a dmabuf and compares them with shm.
 - The `materials` test target drives `limen_materials_v1` and `ext-background-effect-v1` from a client inside the test (requests, then the compositor's loop, then a `wl_display.sync`), and checks the glass over a test backdrop of black and white stripes and colour blocks: blur in linear light and close to the requested Gaussian, untouched pixels outside, rounded corners, tint, refraction near the edge only, high contrast without a capture, glass following what moves behind it, and no frame for an unchanged scene. Its `wm` tests do the same with the test window manager, which gives its own surfaces glass: a glass bar over a window moving with a spring (stepped with the manual clock), a glass frame decoration following its window, node opacity, clip, box fitting, scale and hide/show applied to glass, glass on glass between a top layer and a decoration, and region changes held together with a held buffer. Showcase pictures for people go to `target/showcase/` (`glass.png`: panels of every material; `desktop.png`: a glass bar over two windows placed by a window manager, one with a glass frame); the ignored `bench` test measures frame cost.
 - Tests drive the `limen` binary itself (arguments, SIGTERM, the screenshot on exit, the debug socket).
+- The `nested` target runs `limen --backend nested` inside a headless limen in the test process (with test window managers on both): the host's frame shows the nested frame pixel for pixel (Vulkan WSI and the shm fallback), a resize is a new output mode, host input reaches a client inside, the grab key, stopping when the window is closed or the host dies, and frame pacing (nothing drawn while idle or hidden, never faster than the host). An ignored test runs the grab under niri. See [nested.md](nested.md).
 - The debug socket (`src/debug.rs`, `--debug-socket NAME`) is how scenarios outside the process look at limen: `state` returns the scene as JSON (node boxes as drawn, targets, focus, layers, usable area, whether everything has settled), `screenshot` and `dump` write the last frame as PNG, `key`, `pointer` and `button` inject input through the same path as a device. `victi-session/tests/scenarios` runs the whole session on it.
 - The `scanout` scenarios prove the DRM backend's GPU side without a display: the headless scene drawn again into exported scan-out images (8 and 10 bits, red/blue swapped too) and into GBM images, read back by importing the dmabuf into a second Vulkan device, equals the headless frame; frames round a swapchain with ownership transfers; a sync file from a wgpu submission signals, and covers its own frame while other threads submit to the device; the dmabuf imports into the DRM driver, and becomes a framebuffer where the card node may be opened. `--backend drm` itself is never started by a test (from a console login it would take the screen).
 - Lock scenarios: the lock client dying, an output removed while locked.
@@ -294,7 +301,7 @@ wgpu's swapchain targets a window system, not DRM. limen allocates the output im
 
 DRM backend on NVIDIA, shm and dmabuf import, the compose and present passes, one output, keyboard and pointer, `xdg-shell`, `layer-shell`, a minimal `limen_window_management_v1`, one material (blur with rounding and tint), the headless backend and one scenario test.
 
-Done so far: the headless backend, shm and dmabuf import (with explicit sync), compose and present, `xdg-shell`, `layer-shell`, `limen_window_management_v1` with motion, input from tests, materials (`limen_materials_v1`, `ext-background-effect-v1`, the backdrop and material passes), the DRM backend with libinput (its GPU side proven on NVIDIA without a display, see [drm.md](drm.md)). Left: the first run on the display.
+Done so far: the headless backend, shm and dmabuf import (with explicit sync), compose and present, `xdg-shell`, `layer-shell`, `limen_window_management_v1` with motion, input from tests, materials (`limen_materials_v1`, `ext-background-effect-v1`, the backdrop and material passes), the DRM backend with libinput (its GPU side proven on NVIDIA without a display, see [drm.md](drm.md)), the nested backend (limen as a window in another Wayland compositor, see [nested.md](nested.md)). Left: the first run on the display.
 
 ## Open
 

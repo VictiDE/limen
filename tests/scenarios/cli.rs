@@ -1,6 +1,9 @@
 //! The `limen` binary: arguments, the headless backend end to end, and the
-//! backend that does not exist yet. (`--backend drm` is never started here:
-//! run from a console login it would take over the screen.)
+//! nested backend without a host. (`--backend drm` is never started here:
+//! run from a console login it would take over the screen. Tests always
+//! name the backend; without `--backend` limen picks nested or DRM by
+//! `WAYLAND_DISPLAY`. The nested backend's own scenarios are in
+//! `tests/nested`.)
 
 use std::{
     process::Command,
@@ -26,17 +29,19 @@ fn limen_command(runtime_dir: &RuntimeDir) -> Command {
     command
 }
 
+/// Nested without a host compositor to connect to: a clear error.
 #[test]
-fn unimplemented_backends_fail_clearly() {
+fn nested_without_a_host_fails_clearly() {
     let runtime_dir = RuntimeDir::new("cli-backends");
     let output = limen_command(&runtime_dir)
-        .args(["--backend", "nested"])
+        .args(["--backend", "nested", "--socket", "limen-cli-nested"])
+        .env("WAYLAND_DISPLAY", "no-such-host")
         .output()
         .expect("running limen");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "--backend nested succeeded");
     assert!(
-        stderr.contains("the nested backend is not implemented yet"),
+        stderr.contains("cannot connect to the host compositor"),
         "unexpected error: {stderr}"
     );
 }
@@ -129,6 +134,8 @@ fn debug_socket_reports_the_scene_and_takes_input() {
 
     let mut command = limen_command(&runtime_dir);
     command.args([
+        "--backend",
+        "headless",
         "--socket",
         "limen-dbg",
         "--size",
@@ -142,7 +149,12 @@ fn debug_socket_reports_the_scene_and_takes_input() {
 
     let mut client = Command::new(env!("CARGO_BIN_EXE_stub-client"));
     client
-        .args(["--window", "dbg=00ff00"])
+        .args([
+            "--window",
+            "dbg=00ff00",
+            "--material",
+            "rect=10,20.5,100,50;opacity=0.5;blur=4",
+        ])
         .env("XDG_RUNTIME_DIR", runtime_dir.path())
         .env("WAYLAND_DISPLAY", "limen-dbg")
         .stderr(std::process::Stdio::null());
@@ -185,6 +197,12 @@ fn debug_socket_reports_the_scene_and_takes_input() {
     assert_eq!(rect[3], window["content"][1].as_f64().unwrap());
     // Without a window manager nothing has keyboard focus.
     assert_eq!(window["focused"], false);
+    // Its glass, as committed.
+    assert_eq!(
+        window["glass"],
+        serde_json::json!([{ "rect": [10.0, 20.5, 100.0, 50.0], "opacity": 0.5 }])
+    );
+    assert_eq!(state["high_contrast"], false);
     assert_eq!(state["wm"]["bound"], false);
 
     let (ok, _) = debug(&["screenshot", screenshot.to_str().unwrap()]);

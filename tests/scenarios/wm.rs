@@ -100,7 +100,17 @@ fn windows_go_where_the_wm_puts_them() {
     assert_eq!(output.usable_area, Some((0, 0, 1280, 720)));
     assert_eq!(output.scale, Some(1.0));
     assert!(output.wl_output.is_some());
+    // The output's identity: the connector name, and make and model as the
+    // headless backend calls them (it has no serial number).
+    assert_eq!(output.name.as_deref(), Some("HEADLESS-1"));
+    assert_eq!(
+        output.identity,
+        Some([Some("VictiDE".into()), Some("limen headless".into()), None])
+    );
     assert!(state.seats[0].wl_seat.is_some());
+    // A first window manager: nothing was focused, no window was placed.
+    assert_eq!(state.seats[0].focused_window, Some(None));
+    assert!(state.windows.iter().all(|w| w.current.is_none()));
 }
 
 /// Without a window manager (and without the fallback placement) windows
@@ -736,6 +746,7 @@ fn pointer_binding_drags_a_window_in_direct_mode() {
                 object,
                 pressed: 0,
                 released: 0,
+                pressed_on: None,
             });
         }
         let node = wm.node(index, qh);
@@ -774,6 +785,13 @@ fn pointer_binding_drags_a_window_in_direct_mode() {
     c.state.button(BTN_LEFT, true);
     c.run_until("direct mode", |_| drag.borrow().start.is_some());
     assert_eq!(drag.borrow().start, Some((100.0, 100.0)));
+    // The press said what was under the pointer, and where it was.
+    {
+        let state = &c.wm(wm).state;
+        let (window, x, y) = state.pointer_bindings[0].pressed_on.clone().unwrap();
+        assert_eq!(window.as_ref(), Some(&state.window("red").object));
+        assert_eq!((x, y), (150.0, 150.0));
+    }
 
     c.state.pointer_to(200.0, 180.0);
     c.run_until("the window to follow", |c| {
@@ -991,4 +1009,450 @@ fn a_new_node_shows_a_window_the_previous_window_manager_hid() {
     let frame = c.frame();
     assert_pixel(&frame, 250, 200, RED, 1);
     assert_pixel(&frame, 750, 200, BLUE, 1);
+}
+
+/// A window manager that takes over learns what the previous one left: the
+/// stacking order (window events bottom to top), each placed window's node
+/// (`current_node`, `current_clip`) and the focused window. Taking the
+/// nodes without any request changes nothing on screen but the hidden
+/// window, which comes back shown.
+#[test]
+fn a_new_window_manager_learns_stacking_nodes_and_focus() {
+    let mut c = Compositor::start("wm-takeover");
+    let first = c.connect_wm();
+    c.wm(first).state.policy = Some(Box::new(|wm, qh| {
+        wm.place("red", qh, (100, 100, 300, 200));
+        wm.place("blue", qh, (600, 100, 300, 200));
+        wm.place("green", qh, (350, 400, 300, 200));
+    }));
+    c.spawn_client(&[
+        "--window",
+        "red=ff0000",
+        "--window",
+        "blue=0000ff",
+        "--window",
+        "green=00ff00",
+    ]);
+    c.wait_for_windows(&["red", "blue", "green"]);
+
+    // Restack, hide, fade, clip and focus, in one update.
+    c.wm(first).state.policy = Some(Box::new(|wm, qh| {
+        let red = wm.window_index("red").unwrap();
+        let blue = wm.window_index("blue").unwrap();
+        let green = wm.window_index("green").unwrap();
+        let red_node = wm.node(red, qh);
+        red_node.place_top();
+        red_node.set_clip(0, 0, 300, 200, 12.0, 12.0, 0.0, 0.0);
+        wm.node(blue, qh).set_opacity(0.5);
+        wm.node(green, qh).hide();
+        let window = wm.windows[blue].object.clone();
+        wm.seats[0].object.focus_window(&window);
+    }));
+    c.wm(first).request_update();
+    c.run_until("the first window manager's changes", |c| {
+        let green = c.window_id("green");
+        c.state.scene.props(green).is_some_and(|p| p.hidden) && !c.wm(first).state.in_update
+    });
+    c.settle();
+    let stacking: Vec<NodeId> = ["blue", "green", "red"].map(|a| c.window_id(a)).to_vec();
+    assert_eq!(c.state.scene.stacking(), &stacking[..]);
+
+    c.disconnect_wm(first);
+    c.run_until("limen to notice", |c| !c.state.wm.is_bound());
+    c.settle();
+
+    let second = c.connect_wm();
+    c.run_until("the first update", |c| c.wm(second).state.updates >= 1);
+    {
+        let state = &c.wm(second).state;
+        // Window events in stacking order, bottom to top.
+        let order: Vec<_> = state
+            .windows
+            .iter()
+            .map(|w| w.app_id.clone().unwrap())
+            .collect();
+        assert_eq!(order, ["blue", "green", "red"]);
+        // What is kept of each node: targets, box following the content.
+        assert_eq!(
+            state.window("red").current,
+            Some((100, 100, 0, 0, 1.0, 1.0, 1))
+        );
+        assert_eq!(
+            state.window("red").current_clip,
+            Some((0, 0, 300, 200, [12.0, 12.0, 0.0, 0.0]))
+        );
+        assert_eq!(
+            state.window("blue").current,
+            Some((600, 100, 0, 0, 1.0, 0.5, 1))
+        );
+        assert_eq!(state.window("blue").current_clip, None);
+        assert_eq!(
+            state.window("green").current,
+            Some((350, 400, 0, 0, 1.0, 1.0, 0))
+        );
+        // The focused window.
+        let focused = state.seats[0]
+            .focused_window
+            .clone()
+            .expect("focused_window was sent");
+        assert_eq!(focused.as_ref(), Some(&state.window("blue").object));
+    }
+
+    // Taking every node in announcement order changes neither the places
+    // nor the stacking; the hidden window is shown again.
+    c.wm(second).state.policy = Some(Box::new(|wm, qh| {
+        for index in 0..wm.windows.len() {
+            wm.node(index, qh);
+        }
+    }));
+    c.wm(second).request_update();
+    c.run_until("the nodes", |c| {
+        c.wm(second).state.windows.iter().all(|w| w.node.is_some()) && !c.wm(second).state.in_update
+    });
+    c.settle();
+    assert_eq!(c.state.scene.stacking(), &stacking[..]);
+    assert_eq!(c.window_geometry("red").loc, (100, 100).into());
+    assert_eq!(c.window_geometry("green").loc, (350, 400).into());
+    let green = c.window_id("green");
+    assert!(!c.state.scene.props(green).unwrap().hidden);
+    let frame = c.frame();
+    assert_pixel(&frame, 500, 500, GREEN, 1);
+}
+
+/// A window object the window manager destroys before `closed` is not
+/// announced again to it; the window stays where it is.
+#[test]
+fn a_window_destroyed_early_is_not_announced_again() {
+    let mut c = Compositor::start("wm-destroy-early");
+    let wm = c.connect_wm();
+    c.wm(wm).state.policy = Some(Box::new(|wm, qh| {
+        wm.place("red", qh, (100, 100, 300, 200));
+    }));
+    c.spawn_client(&["--window", "red=ff0000"]);
+    c.wait_for_windows(&["red"]);
+    let windows_before = c.wm(wm).state.windows.len();
+    c.wm(wm).state.policy = None;
+    let object = c.wm(wm).state.window("red").object.clone();
+    object.destroy();
+    c.wm(wm).request_update();
+    let updates = c.wm(wm).state.updates;
+    c.run_until("an update after the destroy", |c| {
+        c.wm(wm).state.updates > updates
+    });
+    c.run_for(Duration::from_millis(50));
+    assert_eq!(
+        c.wm(wm).state.windows.len(),
+        windows_before,
+        "the window was announced again"
+    );
+    assert_eq!(c.window_geometry("red").loc, (100, 100).into());
+    assert!(c.wm(wm).conn.protocol_error().is_none());
+}
+
+/// Destroying a node object in direct mode ends the direct mode, as
+/// `end_direct` would: the node moves to the position target that was
+/// stored meanwhile.
+#[test]
+fn destroying_a_node_in_direct_mode_ends_it() {
+    let mut c = Compositor::start("wm-node-destroy-direct");
+    let wm = c.connect_wm();
+    c.wm(wm).state.policy = Some(Box::new(|wm, qh| {
+        wm.place("red", qh, (100, 100, 300, 200));
+    }));
+    c.spawn_client(&["--window", "red=ff0000"]);
+    c.wait_for_windows(&["red"]);
+    c.wm(wm).state.policy = Some(Box::new(|wm, qh| {
+        let red = wm.window_index("red").unwrap();
+        let node = wm.node(red, qh);
+        node.begin_direct();
+        // Stored, not moved to, while the position is direct.
+        node.set_position(400, 100);
+    }));
+    c.wm(wm).request_update();
+    let id = c.window_id("red");
+    c.run_until("direct mode", |c| {
+        c.state.scene.props(id).is_some_and(|p| p.direct) && !c.wm(wm).state.in_update
+    });
+    c.wm(wm).state.policy = None;
+    c.settle();
+    assert_eq!(c.window_geometry("red").loc, (100, 100).into());
+
+    let index = c.wm(wm).state.window_index("red").unwrap();
+    let node = c.wm(wm).state.windows[index].node.take().unwrap();
+    node.destroy();
+    let _ = c.wm(wm).queue.flush();
+    c.run_until("direct mode to end", |c| {
+        c.state.scene.props(id).is_some_and(|p| !p.direct)
+    });
+    c.run_until("red to reach its target", |c| {
+        c.window_geometry("red").loc == (400, 100).into()
+    });
+    assert!(c.wm(wm).conn.protocol_error().is_none());
+}
+
+/// Pointer tracking: with `windows`, a change of the window under the
+/// pointer starts an update and is reported with `pointer_window`; the
+/// background is null; moving within one window reports nothing. Without
+/// it nothing is reported.
+#[test]
+fn pointer_tracking_reports_the_window_under_the_pointer() {
+    let mut c = Compositor::start("wm-pointer-tracking");
+    let wm = c.connect_wm();
+    let track = Rc::new(Cell::new(false));
+    let policy_track = track.clone();
+    c.wm(wm).state.policy = Some(Box::new(move |wm, qh| {
+        wm.place("red", qh, (0, 100, 400, 300));
+        wm.place("blue", qh, (600, 100, 400, 300));
+        if policy_track.replace(false) {
+            wm.seats[0]
+                .object
+                .set_pointer_tracking(limen_seat_v1::PointerTracking::Windows);
+        }
+    }));
+    c.spawn_client(&["--window", "red=ff0000", "--window", "blue=0000ff"]);
+    c.wait_for_windows(&["red", "blue"]);
+    c.state.pointer_to(100.0, 200.0);
+    c.run_for(Duration::from_millis(50));
+    assert!(c.wm(wm).state.seats[0].pointer_windows.is_empty());
+
+    // Switching it on reports the window under the pointer at once.
+    track.set(true);
+    c.wm(wm).request_update();
+    c.run_until("red under the pointer", |c| {
+        c.wm(wm).state.seats[0].pointer_windows.len() == 1
+    });
+    let red = c.wm(wm).state.window("red").object.clone();
+    let blue = c.wm(wm).state.window("blue").object.clone();
+    assert_eq!(
+        c.wm(wm).state.seats[0].pointer_windows[0].as_ref(),
+        Some(&red)
+    );
+
+    // A move within red: nothing, and no update.
+    let updates = c.wm(wm).state.updates;
+    c.state.pointer_to(150.0, 250.0);
+    c.run_for(Duration::from_millis(50));
+    assert_eq!(c.wm(wm).state.updates, updates);
+    // Onto the background: null, in an update of its own.
+    c.state.pointer_to(500.0, 200.0);
+    c.run_until("nothing under the pointer", |c| {
+        c.wm(wm).state.seats[0].pointer_windows.len() == 2
+    });
+    assert!(c.wm(wm).state.updates > updates);
+    assert_eq!(c.wm(wm).state.seats[0].pointer_windows[1], None);
+    // Onto blue.
+    c.state.pointer_to(700.0, 200.0);
+    c.run_until("blue under the pointer", |c| {
+        c.wm(wm).state.seats[0].pointer_windows.len() == 3
+    });
+    assert_eq!(
+        c.wm(wm).state.seats[0].pointer_windows[2].as_ref(),
+        Some(&blue)
+    );
+    assert!(c.wm(wm).conn.protocol_error().is_none());
+}
+
+/// A pointer operation started with no button held is released at once:
+/// `pointer_op_release` with no velocity, before the next update.
+#[test]
+fn a_pointer_op_without_a_button_held_is_released_at_once() {
+    let mut c = Compositor::start("wm-pointer-op-released");
+    let wm = c.connect_wm();
+    let start = Rc::new(Cell::new(false));
+    let policy_start = start.clone();
+    c.wm(wm).state.policy = Some(Box::new(move |wm, qh| {
+        wm.place("red", qh, (100, 100, 300, 200));
+        if policy_start.replace(false) {
+            wm.seats[0].object.start_pointer_op();
+        }
+    }));
+    c.spawn_client(&["--window", "red=ff0000"]);
+    c.wait_for_windows(&["red"]);
+    start.set(true);
+    c.wm(wm).request_update();
+    c.run_until("the release", |c| {
+        c.wm(wm).state.pointer_op_release.is_some()
+    });
+    assert_eq!(c.wm(wm).state.pointer_op_release, Some((0.0, 0.0)));
+}
+
+/// xdg-activation: a token made with the serial of the client's keyboard
+/// enter is accepted and reported as `activation_requested`, with the seat;
+/// one without a serial makes the window urgent until it gets the keyboard.
+#[test]
+fn activation_requests_and_urgency_reach_the_window_manager() {
+    let mut c = Compositor::start("wm-activation");
+    let wm = c.connect_wm();
+    let focus = Rc::new(RefCell::new(String::from("red")));
+    let policy_focus = focus.clone();
+    c.wm(wm).state.policy = Some(Box::new(move |wm, qh| {
+        wm.place("red", qh, (0, 100, 400, 300));
+        wm.place("blue", qh, (600, 100, 400, 300));
+        wm.place("green", qh, (0, 450, 200, 200));
+        wm.place("yellow", qh, (600, 450, 200, 200));
+        if let Some(index) = wm.window_index(&policy_focus.borrow()) {
+            let window = wm.windows[index].object.clone();
+            wm.seats[0].object.focus_window(&window);
+        }
+    }));
+    // Red gets the keyboard; the client then asks for blue with a token of
+    // that keyboard enter.
+    let accepted = c.spawn_client(&[
+        "--window",
+        "red=ff0000",
+        "--window",
+        "blue=0000ff",
+        "--activate",
+        "blue",
+    ]);
+    c.wait_for_windows(&["red", "blue"]);
+    wait_for_line(&mut c, accepted, "activation-requested blue");
+    c.run_until("the activation request", |c| {
+        !c.wm(wm).state.window("blue").activation_requests.is_empty()
+    });
+    assert_eq!(c.wm(wm).state.window("blue").activation_requests, [true]);
+    assert_eq!(c.wm(wm).state.window("blue").urgent, None);
+
+    // A second client asks for its window without a serial: not accepted,
+    // the window asks for attention instead.
+    *focus.borrow_mut() = "yellow".into();
+    let refused = c.spawn_client(&[
+        "--window",
+        "yellow=ffff00",
+        "--window",
+        "green=00ff00",
+        "--activate-without-serial",
+        "green",
+    ]);
+    wait_for_line(&mut c, refused, "activation-requested green");
+    c.run_until("green to be urgent", |c| {
+        c.wm(wm)
+            .state
+            .window_index("green")
+            .is_some_and(|i| c.wm(wm).state.windows[i].urgent == Some(1))
+    });
+    assert!(
+        c.wm(wm)
+            .state
+            .window("green")
+            .activation_requests
+            .is_empty()
+    );
+    // Focused, it no longer is.
+    *focus.borrow_mut() = "green".into();
+    c.wm(wm).request_update();
+    c.run_until("green no longer urgent", |c| {
+        c.wm(wm).state.window("green").urgent == Some(0)
+    });
+}
+
+/// `get_popup`: an xdg_popup made without a parent gets a shell surface or
+/// a decoration as its parent; it is drawn with that node, placed relative
+/// to that surface, and moves with it. A popup that has a parent already
+/// is an error.
+#[test]
+fn window_manager_surfaces_have_popups() {
+    const MAGENTA: [u8; 3] = [255, 0, 255];
+    let mut c = Compositor::start("wm-popups");
+    let wm = c.connect_wm();
+    let made = Rc::new(Cell::new(false));
+    let shell_node = Rc::new(RefCell::new(None));
+    let keep = Rc::new(RefCell::new(Vec::new()));
+    let (policy_made, policy_node, policy_keep) = (made.clone(), shell_node.clone(), keep.clone());
+    c.wm(wm).state.policy = Some(Box::new(move |wm, qh| {
+        wm.place("red", qh, (100, 100, 300, 200));
+        let Some(index) = wm.window_index("red") else {
+            return;
+        };
+        if policy_made.replace(true) {
+            return;
+        }
+        // A shell surface at (500, 400) with a popup at its (10, 100).
+        let (surface, buffer) = wm.solid_surface(qh, (200, 100), YELLOW);
+        let shell = wm.manager().get_shell_surface(&surface, qh, Tag);
+        let node = shell.get_node(qh, Tag);
+        node.set_position(500, 400);
+        node.set_motion_instant(Property::all());
+        surface.attach(Some(&buffer), 0, 0);
+        surface.damage_buffer(0, 0, 200, 100);
+        surface.commit();
+        let popup = wm.popup(qh, (80, 60), (10, 100), GREEN, |p| shell.get_popup(p));
+        // A decoration of red, 20 px around it, with a popup at its
+        // top-right corner.
+        let (deco_surface, deco_buffer) = wm.solid_surface(qh, (340, 240), BLUE);
+        let decoration = wm.windows[index].object.get_decoration(
+            &deco_surface,
+            limen_decoration_v1::Placement::Below,
+            qh,
+            Tag,
+        );
+        decoration.set_offset(-20, -20);
+        deco_surface.attach(Some(&deco_buffer), 0, 0);
+        deco_surface.damage_buffer(0, 0, 340, 240);
+        deco_surface.commit();
+        let deco_popup = wm.popup(qh, (50, 40), (340, 0), MAGENTA, |p| decoration.get_popup(p));
+        *policy_node.borrow_mut() = Some(node);
+        policy_keep.borrow_mut().push((
+            surface,
+            shell,
+            popup,
+            deco_surface,
+            decoration,
+            deco_popup,
+        ));
+    }));
+    c.spawn_client(&["--window", "red=ff0000"]);
+    c.wait_for_windows(&["red"]);
+    c.run_until("both popups configured and drawn", |c| {
+        c.wm(wm).state.popup_configures.len() == 2 && c.wm(wm).state.popups_pending.is_empty()
+    });
+    c.settle();
+    // Relative to their parents: the shell's popup at (500 + 10, 400 + 100),
+    // the decoration's at (100 - 20 + 340, 100 - 20).
+    let mut configures = c.wm(wm).state.popup_configures.clone();
+    configures.sort();
+    assert_eq!(configures, [(10, 100, 80, 60), (340, 0, 50, 40)]);
+    let frame = c.frame();
+    c.save(&frame, "popups");
+    assert_pixel(&frame, 550, 530, GREEN, 1);
+    assert_pixel(&frame, 440, 100, MAGENTA, 1);
+    assert_pixel(&frame, 550, 450, YELLOW, 1);
+
+    // The shell surface moves; its popup goes with it.
+    c.wm(wm).state.policy = Some(Box::new(move |_, _| {
+        if let Some(node) = shell_node.borrow().as_ref() {
+            node.set_position(700, 400);
+        }
+    }));
+    c.wm(wm).request_update();
+    c.run_until("the shell surface to move", |c| {
+        c.state
+            .scene
+            .shells()
+            .any(|s| s.props.position.value() == [700.0, 400.0])
+    });
+    c.settle();
+    let frame = c.frame();
+    assert_pixel(&frame, 750, 530, GREEN, 1);
+    assert_pixel(&frame, 550, 530, bg(), 1);
+
+    // A popup that already has a parent cannot get another.
+    assert!(c.wm(wm).conn.protocol_error().is_none());
+    let shell = keep.borrow()[0].1.clone();
+    let qh = c.wm(wm).qh();
+    c.wm(wm).state.popup(&qh, (10, 10), (0, 0), GREEN, |p| {
+        shell.get_popup(p);
+        shell.get_popup(p);
+    });
+    let _ = c.wm(wm).queue.flush();
+    c.run_until("the protocol error", |c| {
+        c.wm(wm).conn.protocol_error().is_some()
+    });
+    let error = c.wm(wm).conn.protocol_error().unwrap();
+    assert_eq!(error.object_interface, "limen_shell_surface_v1");
+    assert_eq!(
+        error.code,
+        limen_protocols::window_management::client::limen_shell_surface_v1::Error::InvalidPopup
+            as u32
+    );
 }
