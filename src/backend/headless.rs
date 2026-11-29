@@ -339,7 +339,7 @@ impl Limen {
             output.current_location(),
             (size.0 as i32, size.1 as i32).into(),
         );
-        smithay::desktop::layer_map_for_output(&output).arrange();
+        self.arrange_layers();
         self.mark_changed();
     }
 }

@@ -1144,8 +1144,7 @@ fn geometry_changed(state: &mut Limen) {
         return;
     };
     state.scene.output_area = Rectangle::<i32, Logical>::new((0, 0).into(), (w, h).into());
-    let output = state.backend.output().clone();
-    smithay::desktop::layer_map_for_output(&output).arrange();
+    state.arrange_layers();
     state.windows_changed();
     state.mark_changed();
 }

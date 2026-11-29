@@ -316,6 +316,9 @@ pub struct ViewNode {
 pub struct LayerNode {
     pub id: NodeId,
     pub surface: LayerSurface,
+    /// Where the layer-shell arrangement puts it, in output coordinates
+    /// (`protocol::layer`).
+    pub arranged: Point<i32, Logical>,
     /// Where the window manager put it instead of the arrangement.
     pub position_override: Option<Point<i32, Logical>>,
     /// Hidden by the window manager.

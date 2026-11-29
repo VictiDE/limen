@@ -1195,7 +1195,7 @@ fn apply_output_change(state: &mut Limen) {
         .map(|m| m.size.to_logical(output.current_scale().integer_scale()))
         .unwrap_or_default();
     state.scene.output_area = Rectangle::<i32, Logical>::new(output.current_location(), size);
-    smithay::desktop::layer_map_for_output(&output).arrange();
+    state.arrange_layers();
     let area = state.scene.output_area;
     with_drm(state, |b| {
         b.pointer = input::move_pointer(

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use smithay::{
     backend::renderer::utils::RendererSurfaceStateUserData,
-    desktop::{LayerSurface, PopupManager, Window, layer_map_for_output},
+    desktop::{LayerSurface, PopupManager, Window},
     output::Output,
     reexports::wayland_server::{DisplayHandle, protocol::wl_surface::WlSurface},
     utils::{Logical, Point, Rectangle, Size},
@@ -187,6 +187,9 @@ pub struct Scene {
     output: Output,
     /// The output's area in the global space.
     pub output_area: Rectangle<i32, Logical>,
+    /// The part of the output the layer surfaces' exclusive zones leave, in
+    /// output coordinates, as last arranged (`protocol::layer`).
+    pub layer_zone: Rectangle<i32, Logical>,
     /// The session lock: while locked, only lock surfaces are drawn.
     pub lock: super::lock::SceneLock,
 }
@@ -203,6 +206,7 @@ impl Scene {
             next_decoration: 1,
             output,
             output_area,
+            layer_zone: Rectangle::from_size(output_area.size),
             lock: super::lock::SceneLock::default(),
         }
     }
@@ -478,6 +482,7 @@ impl Scene {
         self.layers.push(LayerNode {
             id,
             surface,
+            arranged: Point::default(),
             position_override: None,
             hidden: false,
             configured: false,
@@ -514,15 +519,9 @@ impl Scene {
     /// the window manager's override, and the size it was given (or its
     /// buffer's, once it has one).
     pub fn layer_geometry(&self, layer: &LayerNode) -> Rectangle<i32, Logical> {
-        let map = layer_map_for_output(&self.output);
-        let arranged = map
-            .layer_geometry(&layer.surface)
-            .map(|g| g.loc - layer.surface.bbox().loc)
-            .unwrap_or_default();
-        drop(map);
         let location = layer
             .position_override
-            .unwrap_or(self.output_area.loc + arranged);
+            .unwrap_or(self.output_area.loc + layer.arranged);
         let mut size = layer
             .surface
             .layer_surface()
@@ -539,7 +538,7 @@ impl Scene {
 
     /// The part of the output not reserved by exclusive zones.
     pub fn usable_area(&self) -> Rectangle<i32, Logical> {
-        let mut zone = layer_map_for_output(&self.output).non_exclusive_zone();
+        let mut zone = self.layer_zone;
         zone.loc += self.output_area.loc;
         zone
     }
