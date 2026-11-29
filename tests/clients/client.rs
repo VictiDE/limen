@@ -105,6 +105,8 @@ impl ClientState {
 
 /// A client connection driven from the test thread.
 pub struct TestClient {
+    /// The connection's socket, to shut it as a process dying would.
+    socket: UnixStream,
     pub conn: Connection,
     pub queue: EventQueue<ClientState>,
     pub qh: QueueHandle<ClientState>,
@@ -128,11 +130,19 @@ impl TestClient {
     /// Connects to another socket of the compositor (the window manager's).
     pub fn connect_to(compositor: &mut Compositor, path: &std::path::Path) -> Self {
         let stream = UnixStream::connect(path).expect("connecting");
+        Self::from_stream(compositor, stream)
+    }
+
+    /// A client on a connected socket (one end of a socket pair whose other
+    /// end the compositor was handed).
+    pub fn from_stream(compositor: &mut Compositor, stream: UnixStream) -> Self {
+        let socket = stream.try_clone().expect("cloning the socket");
         let conn = Connection::from_socket(stream).expect("wrapping the socket");
         let queue = conn.new_event_queue();
         let qh = queue.handle();
         let registry = conn.display().get_registry(&qh, ());
         let mut client = Self {
+            socket,
             conn,
             queue,
             qh,
@@ -141,6 +151,11 @@ impl TestClient {
         };
         client.roundtrip(compositor).expect("the first roundtrip");
         client
+    }
+
+    /// The process dies: its socket is shut without a word.
+    pub fn die(self) {
+        let _ = self.socket.shutdown(std::net::Shutdown::Both);
     }
 
     /// Sends everything, lets the compositor handle it, and reads what it

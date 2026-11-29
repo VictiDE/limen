@@ -26,6 +26,11 @@ use super::{
 };
 use crate::scene::SceneSurface;
 
+/// The buffer contents last refused by the import (`ImportedFrom`), in the
+/// surface's data map: drawn as nothing, not tried again until the client
+/// commits something else.
+type RefusedImport = std::sync::Mutex<Option<super::import::ImportedFrom>>;
+
 /// Which part of the global logical space a frame shows, and how.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FrameView {
@@ -994,6 +999,15 @@ fn prepare_surface(
             buffer: buffer.id(),
             commit,
         };
+        // A buffer that could not be imported (too large, a bad dmabuf) is
+        // not tried, nor logged, again every frame.
+        states
+            .data_map
+            .insert_if_missing_threadsafe(RefusedImport::default);
+        let refused = states.data_map.get::<RefusedImport>()?;
+        if refused.lock().unwrap().as_ref() == Some(&wanted) {
+            return None;
+        }
         if slot.as_ref().map(|t| &t.source) != Some(&wanted) {
             // What the client damaged since the contents the texture holds.
             let damage: Option<Vec<[i32; 4]>> = slot.as_ref().map(|t| {
@@ -1052,6 +1066,7 @@ fn prepare_surface(
                 }
                 Err(err) => {
                     tracing::warn!(surface = ?surface.surface.id(), "cannot import buffer: {err}");
+                    *refused.lock().unwrap() = Some(wanted);
                     return None;
                 }
             }

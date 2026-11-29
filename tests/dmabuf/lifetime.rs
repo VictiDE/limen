@@ -408,3 +408,50 @@ fn y_invert_flips_the_buffer() {
     assert_pixel(&frame, x, (g.loc.y + 4) as u32, BLUE, 0);
     assert_pixel(&frame, x, (g.loc.y + g.size.h - 4) as u32, RED, 0);
 }
+
+/// A dmabuf smaller than the image its layout
+/// describes is not imported, whether or not the driver would check. A
+/// 64x64 buffer (on the RTX 4060: 64 KiB, block-linear, stride 256) is
+/// announced 1024x64 with its own stride: smithay's check, the first
+/// plane's `offset + stride * height` against the file, passes; the Vulkan
+/// image needs 256 KiB, and limen compares that with the dmabuf's size
+/// (`lseek`): `failed`. Announced 64x4096 it passes the end of the file,
+/// which smithay refuses (`out_of_bounds`). limen goes on.
+#[test]
+fn a_dmabuf_smaller_than_its_image_fails() {
+    let _turn = gpu_turn();
+    let Some((mut compositor, _client, _dmabuf, allocator)) = setup("dmabuf-too-small") else {
+        return;
+    };
+    for (width, height) in [(1024, 64), (4096, 64), (64, 4096)] {
+        let mut client = DmabufClient::connect(&mut compositor);
+        let dmabuf = client.dmabuf(&mut compositor);
+        let buffer = solid(&client, &allocator, (64, 64), RED);
+        let params = client.params(&dmabuf, &buffer);
+        params.create(
+            width,
+            height,
+            Fourcc::Xrgb8888 as u32,
+            zwp_linux_buffer_params_v1::Flags::empty(),
+        );
+        match client.roundtrip(&mut compositor) {
+            Ok(()) => assert_eq!(
+                client.state.created.last(),
+                Some(&(params.id(), Created::Failed)),
+                "a 64x64 dmabuf announced as {width}x{height} was imported"
+            ),
+            Err(_) => {
+                let protocol = client.protocol_error().expect("a protocol error");
+                assert_eq!(
+                    protocol.code,
+                    zwp_linux_buffer_params_v1::Error::OutOfBounds as u32,
+                    "{width}x{height}: {protocol:?}"
+                );
+            }
+        }
+    }
+    let mut other = DmabufClient::connect(&mut compositor);
+    other
+        .roundtrip(&mut compositor)
+        .expect("a new client works");
+}

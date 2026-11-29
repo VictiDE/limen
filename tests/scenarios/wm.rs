@@ -430,6 +430,172 @@ fn key_binding_takes_its_key_and_others_reach_the_client() {
     );
 }
 
+/// The xkb layout index the seat's keyboard is in.
+fn active_layout(c: &mut Compositor) -> u32 {
+    let keyboard = c.state.seat.get_keyboard().unwrap();
+    keyboard.with_xkb_state(&mut c.state, |ctx| {
+        let xkb = ctx.xkb().lock().unwrap();
+        // SAFETY: the state does not outlive the lock.
+        let state = unsafe { xkb.state() };
+        state.serialize_layout(smithay::input::keyboard::xkb::STATE_LAYOUT_EFFECTIVE)
+    })
+}
+
+/// Key bindings do not depend on the keyboard layout: with `us,ru` and
+/// Alt+Shift to switch, Super+Shift+S (bound as the Latin `s`) fires on the
+/// physical S key in the Russian layout too, where that key is a Cyrillic
+/// letter, and Super+period stays on the US period key although the
+/// Russian layout has period elsewhere; the switch itself reaches the
+/// client and fires nothing; a
+/// keymap with no Latin layout at all still fires it. The bound key never
+/// reaches the client.
+#[test]
+fn key_bindings_work_in_every_layout() {
+    use smithay::input::keyboard::XkbConfig;
+
+    const KEY_LEFTMETA: u32 = 125;
+    const KEY_LEFTSHIFT: u32 = 42;
+    const KEY_LEFTALT: u32 = 56;
+    const KEY_S: u32 = 31;
+    const KEY_B: u32 = 48;
+    const KEY_DOT: u32 = 52;
+    const KEY_SLASH: u32 = 53;
+
+    let mut c = Compositor::start("wm-keys-layouts");
+    let set_layout = |c: &mut Compositor, layout: &str| {
+        let keyboard = c.state.seat.get_keyboard().unwrap();
+        keyboard
+            .set_xkb_config(
+                &mut c.state,
+                XkbConfig {
+                    rules: "evdev",
+                    layout,
+                    options: Some("grp:alt_shift_toggle".into()),
+                    ..XkbConfig::default()
+                },
+            )
+            .expect("the keymap");
+    };
+    set_layout(&mut c, "us,ru");
+    let wm = c.connect_wm();
+    c.wm(wm).state.policy = Some(Box::new(|wm, qh| {
+        wm.place("red", qh, (0, 0, 400, 300));
+        if let Some(index) = wm.window_index("red") {
+            let window = wm.windows[index].object.clone();
+            wm.seats[0].object.focus_window(&window);
+        }
+        if wm.key_bindings.is_empty() {
+            // Super+Shift+S as metator registers it: the Latin s.
+            let object = wm.seats[0].object.get_key_binding(
+                0x73,
+                limen_seat_v1::Modifiers::Mod4 | limen_seat_v1::Modifiers::Shift,
+                qh,
+                Tag,
+            );
+            object.enable();
+            wm.key_bindings.push(WmKeyBinding {
+                object,
+                pressed: 0,
+                released: 0,
+            });
+            // Super+period: ru has period too, on another key.
+            let object =
+                wm.seats[0]
+                    .object
+                    .get_key_binding(0x2e, limen_seat_v1::Modifiers::Mod4, qh, Tag);
+            object.enable();
+            wm.key_bindings.push(WmKeyBinding {
+                object,
+                pressed: 0,
+                released: 0,
+            });
+        }
+    }));
+    let client = c.spawn_client(&["--window", "red=ff0000"]);
+    c.wait_for_windows(&["red"]);
+    wait_for_line(&mut c, client, "keyboard-enter red");
+
+    let chord = |c: &mut Compositor| {
+        c.state.key(KEY_LEFTMETA, true);
+        c.state.key(KEY_LEFTSHIFT, true);
+        c.state.tap(KEY_S);
+        c.state.key(KEY_LEFTSHIFT, false);
+        c.state.key(KEY_LEFTMETA, false);
+    };
+    let fired = |c: &mut Compositor, n: u32| {
+        c.run_until(&format!("the binding to fire {n} times"), |c| {
+            let b = &c.wm(wm).state.key_bindings[0];
+            b.pressed == n && b.released == n
+        });
+    };
+
+    // English layout.
+    assert_eq!(active_layout(&mut c), 0);
+    chord(&mut c);
+    fired(&mut c, 1);
+
+    // Alt+Shift switches to Russian, as a user does; the client sees it.
+    c.state.key(KEY_LEFTALT, true);
+    c.state.tap(KEY_LEFTSHIFT);
+    c.state.key(KEY_LEFTALT, false);
+    c.state.tap(KEY_B);
+    wait_for_line(&mut c, client, &format!("key red {KEY_B} released"));
+    assert_eq!(active_layout(&mut c), 1);
+    assert!(
+        c.client(client)
+            .has_line(&format!("key red {KEY_LEFTALT} released"))
+    );
+    assert_eq!(c.wm(wm).state.key_bindings[0].pressed, 1);
+
+    // Russian layout: the same physical key fires the binding.
+    chord(&mut c);
+    fired(&mut c, 2);
+    // Super+period stays on the US period key; the key ru puts period on
+    // (slash in us) reaches the client.
+    c.state.key(KEY_LEFTMETA, true);
+    c.state.tap(KEY_DOT);
+    c.state.tap(KEY_SLASH);
+    c.state.key(KEY_LEFTMETA, false);
+    wait_for_line(&mut c, client, &format!("key red {KEY_SLASH} released"));
+    c.run_until("Super+period", |c| {
+        let b = &c.wm(wm).state.key_bindings[1];
+        b.pressed == 1 && b.released == 1
+    });
+    // And back with Alt+Shift.
+    c.state.key(KEY_LEFTALT, true);
+    c.state.tap(KEY_LEFTSHIFT);
+    c.state.key(KEY_LEFTALT, false);
+    c.run_until("the English layout", |c| active_layout(c) == 0);
+    chord(&mut c);
+    fired(&mut c, 3);
+
+    // Only Russian in the keymap: the key that is S on a US keyboard.
+    set_layout(&mut c, "ru");
+    chord(&mut c);
+    fired(&mut c, 4);
+
+    c.state.tap(KEY_B);
+    let released_b = format!("key red {KEY_B} released");
+    c.run_until("the last key at the client", |c| {
+        c.client(client)
+            .lines()
+            .iter()
+            .filter(|l| **l == released_b)
+            .count()
+            == 2
+    });
+    let lines = c.client(client).lines();
+    assert!(
+        !lines.iter().any(|l| {
+            l.starts_with(&format!("key red {KEY_S} "))
+                || l.starts_with(&format!("key red {KEY_DOT} "))
+        }),
+        "a bound key reached the client: {lines:?}"
+    );
+    assert_eq!(c.wm(wm).state.key_bindings[0].pressed, 4);
+    assert_eq!(c.wm(wm).state.key_bindings[1].pressed, 1);
+}
+
 /// (f) When the window manager goes away, windows stay where they are; a
 /// window manager that connects later is told about them and takes them
 /// over from where they are.
@@ -1539,4 +1705,37 @@ fn window_manager_surfaces_have_popups() {
         limen_protocols::window_management::client::limen_shell_surface_v1::Error::InvalidPopup
             as u32
     );
+}
+
+/// With a launcher channel (`--launcher-fd`) there is
+/// no window-manager socket to connect to early: the window manager is
+/// handed in by the launcher, an ordinary client never sees the global,
+/// and after the window manager goes only the launcher's next one binds.
+#[test]
+fn the_window_manager_comes_through_the_launcher() {
+    let mut c = Compositor::start_launched("wm-launcher", |o| o.fallback_placement = true);
+    assert!(c.state.wm_socket_name.is_empty());
+    let leftovers: Vec<String> = std::fs::read_dir(c.runtime_dir())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with("-wm"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "a window-manager socket: {leftovers:?}"
+    );
+    let first = c.connect_wm();
+    let mut plain = crate::support::wm::TestWm::connect_registry_only(&c.socket_path()).unwrap();
+    for _ in 0..10 {
+        c.dispatch(Duration::from_millis(5));
+        plain.pump().unwrap();
+    }
+    assert!(plain.has_global("wl_compositor"));
+    assert!(!plain.has_global("limen_window_manager_v1"));
+    c.disconnect_wm(first);
+    c.run_until("the window manager gone", |c| !c.state.wm.is_bound());
+    plain.pump().unwrap();
+    assert!(!plain.has_global("limen_window_manager_v1"));
+    c.connect_wm();
+    assert!(c.state.wm.is_bound());
 }

@@ -391,3 +391,54 @@ fn each_output_arranges_its_own_layer_surfaces() {
         client.state.with_prefix("layer-configure ")
     );
 }
+
+/// A sandboxed client cannot make layer surfaces, and
+/// nothing it can make, a window (asking for full screen) or a popup with
+/// a grab, is drawn or hit above an unsandboxed client's overlay layer
+/// surface (as the portal's consent dialog is). Layer order decides it:
+/// top and overlay layers come after every window and its popups.
+#[test]
+fn nothing_of_a_sandboxed_client_goes_above_an_overlay_layer() {
+    use limen::backend::TestInput;
+    let mut c = Compositor::start_fallback("layer-sandbox");
+    let mut shell = TestClient::connect(&mut c);
+    let mut spec = Spec::new("consent", Anchor::Top | Anchor::Left, (200, 100), 0);
+    spec.layer = Layer::Overlay;
+    let _dialog = open(&mut shell, &mut c, &spec, 0xff0000);
+    let (mut app, _context) = crate::shell::sandboxed_client(&mut c, &mut shell);
+    assert!(!app.has_global("zwlr_layer_shell_v1"));
+    let (seat, _pointer, _keyboard) = app.seat();
+    let window = app.window(&mut c, "sandboxed", 0x00ff00);
+    window.toplevel.set_fullscreen(None);
+    window.surface.commit();
+    app.roundtrip(&mut c).unwrap();
+    // A popup over the dialog's corner, grabbed with the app's own click.
+    let g = c.window_geometry("sandboxed");
+    c.state
+        .pointer_to(f64::from(g.loc.x + 400), f64::from(g.loc.y + 300));
+    c.state.button(0x110, true);
+    app.pump_until(&mut c, "the press", |s, _| s.has("button 272 pressed"));
+    let serial = app.state.input_serial;
+    c.state.button(0x110, false);
+    let positioner = app.positioner((150, 150), (0, 0, 1, 1));
+    let popup = app.popup(&mut c, Some(&window.xdg), &positioner, 0x0000ff, |p| {
+        p.grab(&seat, serial)
+    });
+    c.settle();
+    let frame = c.frame();
+    c.save(&frame, "sandbox-under-overlay");
+    // The dialog's pixels are its own, everywhere.
+    for (x, y) in [(5, 5), (100, 50), (195, 95)] {
+        crate::harness::assert_pixel(&frame, x, y, [255, 0, 0], 1);
+        let owner = c
+            .state
+            .scene
+            .surface_under((f64::from(x), f64::from(y)).into())
+            .map(|(s, _)| s.owner);
+        assert!(
+            matches!(owner, Some(limen::scene::Owner::Layer(_))),
+            "{owner:?} is above the overlay at {x},{y}"
+        );
+    }
+    drop(popup);
+}

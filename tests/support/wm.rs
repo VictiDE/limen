@@ -202,6 +202,12 @@ impl TestWm {
 
     fn connect_with(socket: &Path, bind: bool) -> Result<Self, String> {
         let stream = UnixStream::connect(socket).map_err(|e| format!("connect: {e}"))?;
+        Self::from_stream(stream, bind)
+    }
+
+    /// A window manager on a connected socket (one the launcher handed to
+    /// the compositor, `protocol::launcher`).
+    pub fn from_stream(stream: UnixStream, bind: bool) -> Result<Self, String> {
         let conn = Connection::from_socket(stream).map_err(|e| format!("connection: {e}"))?;
         let queue = conn.new_event_queue::<WmState>();
         let qh = queue.handle();

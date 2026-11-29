@@ -227,6 +227,8 @@ pub enum ImportError {
     ShmFormat(wl_shm::Format),
     #[error("the shm buffer does not fit in its pool")]
     ShmBounds,
+    #[error("the buffer is {0}x{1}, more than the device's textures ({2})")]
+    TooLarge(u32, u32, u32),
     #[error("cannot access the shm buffer: {0}")]
     ShmAccess(#[from] BufferAccessError),
     #[error("dmabufs cannot be imported on this device")]
@@ -440,6 +442,14 @@ impl Importer<'_> {
             other => return Err(ImportError::ShmFormat(other)),
         };
         let size = (data.width.max(0) as u32, data.height.max(0) as u32);
+        // A texture beyond the device's limit is invalid, and wgpu then
+        // refuses every frame that samples it: one client's buffer froze
+        // the whole screen. Such a buffer is not
+        // shown.
+        let max = self.gpu.device.limits().max_texture_dimension_2d;
+        if size.0 > max || size.1 > max {
+            return Err(ImportError::TooLarge(size.0, size.1, max));
+        }
         let reused = match previous {
             Some(SurfaceTexture {
                 kind: TextureKind::Shm(texture),
