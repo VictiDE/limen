@@ -300,6 +300,28 @@ pub enum DmabufError {
     MemoryType,
     #[error("cannot duplicate the dmabuf fd: {0}")]
     Fd(std::io::Error),
+    #[error("the dmabuf has {0} bytes, the image needs {1}")]
+    TooSmall(u64, u64),
+}
+
+/// The size of a dmabuf (`lseek(SEEK_END)`), for checking it against what
+/// an image of the client's layout needs before Vulkan imports it: a driver
+/// that does not check would read (or, for capture targets, write) past
+/// its end.
+/// Drops a descriptor handed to a failed Vulkan import, unless the driver
+/// closed it already. The spec says the import owns it only on success; a
+/// driver that closes it on failure too (seen on the RTX 4060 with a
+/// dmabuf smaller than its image) made the drop a second close, which
+/// aborts a debug build and in a release build may close another
+/// descriptor that took the number.
+pub fn drop_unless_closed(fd: std::os::fd::OwnedFd) {
+    if rustix::io::fcntl_getfd(&fd).is_err() {
+        std::mem::forget(fd);
+    }
+}
+
+pub fn dmabuf_size(fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<u64> {
+    Ok(rustix::fs::seek(fd, rustix::fs::SeekFrom::End(0))?)
 }
 
 impl DmabufError {
@@ -449,13 +471,16 @@ impl DmabufImporter {
             .lookup(format.code, modifier)
             .ok_or(DmabufError::Unsupported(format.code, modifier))?;
         let (width, height) = (dmabuf.width(), dmabuf.height());
-        if width == 0 || height == 0 || width > info.max_extent.0 || height > info.max_extent.1 {
-            return Err(DmabufError::TooLarge(
-                width,
-                height,
-                info.max_extent.0,
-                info.max_extent.1,
-            ));
+        // What Vulkan can import, and what wgpu takes as a texture: a
+        // texture beyond wgpu's limit is invalid and makes every frame that
+        // samples it fail.
+        let wgpu_max = gpu.device.limits().max_texture_dimension_2d;
+        let max = (
+            info.max_extent.0.min(wgpu_max),
+            info.max_extent.1.min(wgpu_max),
+        );
+        if width == 0 || height == 0 || width > max.0 || height > max.1 {
+            return Err(DmabufError::TooLarge(width, height, max.0, max.1));
         }
         let planes = dmabuf.num_planes();
         if planes != info.planes as usize {
@@ -638,6 +663,10 @@ impl DmabufImporter {
         let type_index = (0..self.memory_properties.memory_type_count)
             .find(|i| types & (1 << i) != 0)
             .ok_or(DmabufError::MemoryType)?;
+        let real = dmabuf_size(fd).map_err(DmabufError::Fd)?;
+        if real < requirements.size {
+            return Err(DmabufError::TooSmall(real, requirements.size));
+        }
 
         // Vulkan takes ownership of the fd only on success.
         let owned = fd.try_clone_to_owned().map_err(DmabufError::Fd)?;
@@ -652,8 +681,13 @@ impl DmabufImporter {
             .push_next(&mut dedicated);
         // SAFETY: the chain describes a dedicated import of `owned` for
         // `image`.
-        let memory =
-            unsafe { self.device.allocate_memory(&allocate, None) }.map_err(DmabufError::Vulkan)?;
+        let memory = match unsafe { self.device.allocate_memory(&allocate, None) } {
+            Ok(memory) => memory,
+            Err(err) => {
+                drop_unless_closed(owned);
+                return Err(DmabufError::Vulkan(err));
+            }
+        };
         // The memory owns the fd now.
         std::mem::forget(owned);
         // SAFETY: the memory was allocated for this image, at offset 0.

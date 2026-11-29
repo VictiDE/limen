@@ -217,8 +217,15 @@ impl Limen {
             return;
         };
         let serial = SERIAL_COUNTER.next_serial();
-        if pressed {
-            self.clients.note_press(serial);
+        // The press goes to the surface with pointer focus (also under a
+        // popup's grab, which keeps focus within its client): only that
+        // client may name its serial.
+        if pressed
+            && let Some(client) = pointer
+                .current_focus()
+                .and_then(|f| smithay::reexports::wayland_server::Resource::client(&f))
+        {
+            self.clients.note_press(serial, client.id());
         }
         let event = ButtonEvent {
             serial,

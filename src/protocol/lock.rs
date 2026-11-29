@@ -45,8 +45,9 @@ use smithay::{
             ext_session_lock_v1::{self, ExtSessionLockV1},
         },
         wayland_server::{
-            Client, DataInit, Dispatch, DisplayHandle, Resource, backend::ClientId,
-            protocol::wl_output::WlOutput,
+            Client, DataInit, Dispatch, DisplayHandle, Resource,
+            backend::ClientId,
+            protocol::{wl_output::WlOutput, wl_surface::WlSurface},
         },
     },
     utils::{SERIAL_COUNTER, Size},
@@ -86,8 +87,18 @@ pub struct SessionLock {
     held_keys: std::collections::VecDeque<(u32, bool)>,
     /// Keys whose press is in `held_keys`.
     held_down: std::collections::HashSet<u32>,
+    /// The lock `held_keys` were typed for: they go to its surface only.
+    held_for: Option<ExtSessionLockV1>,
     /// How many locks were taken over from a client that went away.
     pub takeovers: u64,
+    /// Only the launcher's lock program may lock (`--launcher-fd` without
+    /// `--allow-any-lock-client`).
+    trusted_only: bool,
+    /// The current lock took over from a client that went away: it may
+    /// unlock only after one of its lock surfaces got a key.
+    taken_over: bool,
+    /// A key was delivered to a lock surface of the current lock.
+    key_delivered: bool,
     /// Tests: every rendered frame, read back, and whether it was made while
     /// locked ([`Limen::record_lock_frames`]).
     pub frames: Option<Vec<RecordedFrame>>,
@@ -106,11 +117,26 @@ pub struct RecordedFrame {
     pub image: crate::render::capture::RgbaImage,
 }
 
+/// Whether `client` may see the lock manager and lock.
+/// Never a sandboxed client: a lock screen is the one place the
+/// password is typed, and a lock that holds the session decides when it
+/// ends. With the launcher's lock program trusted (`trusted_only`), only
+/// that program; otherwise (standalone use) any unsandboxed client.
+pub fn may_lock(client: &Client, trusted_only: bool) -> bool {
+    let Some(data) = client.get_data::<crate::state::ClientState>() else {
+        return false;
+    };
+    if data.security_context.is_some() {
+        return false;
+    }
+    data.locker || !trusted_only
+}
+
 impl SessionLock {
-    pub fn new(display: &DisplayHandle) -> Self {
-        // Any client may lock, as with every ext-session-lock compositor: a
-        // lock only keeps others out, it lets nobody in.
-        let manager = SessionLockManagerState::new::<Limen, _>(display, |_| true);
+    pub fn new(display: &DisplayHandle, trusted_only: bool) -> Self {
+        let manager = SessionLockManagerState::new::<Limen, _>(display, move |client| {
+            may_lock(client, trusted_only)
+        });
         Self {
             manager,
             current: None,
@@ -122,7 +148,11 @@ impl SessionLock {
             focus: None,
             held_keys: std::collections::VecDeque::new(),
             held_down: std::collections::HashSet::new(),
+            held_for: None,
             takeovers: 0,
+            trusted_only,
+            taken_over: false,
+            key_delivered: false,
             frames: None,
         }
     }
@@ -130,6 +160,11 @@ impl SessionLock {
     /// Whether the current lock's client is still there.
     pub fn client_alive(&self) -> bool {
         self.current.as_ref().is_some_and(|l| l.is_alive())
+    }
+
+    /// A key reached a surface of the current lock (`input::focus`).
+    pub(crate) fn key_delivered(&mut self) {
+        self.key_delivered = true;
     }
 
     /// Whether `locked` has been sent to the current lock.
@@ -160,6 +195,8 @@ impl Limen {
             // Its confirmation goes to an object that no longer exists.
             lock.pending = None;
             lock.confirmed = false;
+            // Keys kept for its surface die with it.
+            self.lock_forget_keys();
         }
         if !self.scene.lock.is_locked() {
             return;
@@ -167,6 +204,10 @@ impl Limen {
         if self.scene.lock.prune() {
             self.mark_changed();
         }
+        // A grab some request installed during this dispatch ends here at
+        // the latest (popup and input-method grabs are refused while locked
+        // anyway); the focus is checked again.
+        self.lock_guard_keyboard();
         self.lock_configure_surfaces();
         self.lock_try_confirm();
         let target = self.scene.lock.keyboard_target(
@@ -185,16 +226,100 @@ impl Limen {
         }
     }
 
+    /// The lock's keyboard invariant, checked where every key, `enter` and
+    /// `modifiers` event is sent (`input::focus`): while the session is
+    /// locked, a surface may have the keyboard only if it is a live lock
+    /// surface of the lock that holds the session, from that lock's client.
+    /// With no live holder (the lock program died) no surface may. Unlocked,
+    /// any surface may (focus is the window manager's business).
+    pub(crate) fn allowed_keyboard_target(&self, surface: &WlSurface) -> bool {
+        if !self.scene.lock.is_locked() {
+            return true;
+        }
+        let Some(holder) = self.session_lock.current.as_ref().filter(|l| l.is_alive()) else {
+            return false;
+        };
+        surface.is_alive()
+            && surface.id().same_client_as(&holder.id())
+            && self
+                .scene
+                .lock
+                .entries()
+                .iter()
+                .any(|e| e.surface.alive() && e.surface.wl_surface() == surface)
+    }
+
+    /// Keeps the keyboard where the invariant above allows, while locked:
+    /// ends any keyboard grab (a popup's, the input method's: nothing may
+    /// grab the keyboard while locked, and a grab decides where keys go
+    /// without asking the focus) and moves the focus off any surface that
+    /// may not have it. Called when the lock begins or is taken over, after
+    /// every dispatch, and before every key.
+    pub(crate) fn lock_guard_keyboard(&mut self) {
+        if !self.scene.lock.is_locked() {
+            return;
+        }
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        if keyboard.is_grabbed() {
+            tracing::info!("a keyboard grab while locked: ended");
+            keyboard.unset_grab(self);
+        }
+        let wanted = self
+            .session_lock
+            .focus
+            .clone()
+            .filter(|s| self.allowed_keyboard_target(s));
+        if keyboard.current_focus().map(|f| f.0) != wanted {
+            self.input.keyboard_focus = wanted.clone();
+            keyboard.set_focus(self, wanted.map(Into::into), SERIAL_COUNTER.next_serial());
+        }
+    }
+
+    /// Whether the keyboard is as the invariant wants it right before a key
+    /// is forwarded (just after [`Self::lock_guard_keyboard`]): no grab, and
+    /// a focus that is allowed or none. False only through a bug; the key is
+    /// then dropped (and debug builds panic).
+    pub(crate) fn lock_keyboard_clear(&self) -> bool {
+        if !self.scene.lock.is_locked() {
+            return true;
+        }
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return true;
+        };
+        let clear = !keyboard.is_grabbed()
+            && keyboard
+                .current_focus()
+                .is_none_or(|f| self.allowed_keyboard_target(&f.0));
+        debug_assert!(clear, "a key while locked with a grab or a foreign focus");
+        clear
+    }
+
     /// While locked and the lock surface cannot take keys yet (no buffer),
     /// keeps a key typed since the lock began for it (at most
     /// [`HELD_KEYS`]); true if the key was kept (or dropped as one too
     /// many). The release of a key pressed before the lock is not kept: it
     /// goes through, to nobody.
+    ///
+    /// Keys are kept only for the lock that holds the session while they
+    /// are typed: with no live lock client (it died,
+    /// and the screen is black) a key goes to nobody and is not kept, and
+    /// what was kept is forgotten when that client goes or another lock
+    /// takes over, so it is never given to a different client.
     pub(crate) fn lock_holds_key(&mut self, code: u32, pressed: bool) -> bool {
-        if !self.scene.lock.is_locked() || self.session_lock.focus.is_some() {
+        if !self.scene.lock.is_locked()
+            || self.session_lock.focus.is_some()
+            || !self.session_lock.client_alive()
+        {
             return false;
         }
         let lock = &mut self.session_lock;
+        if lock.held_for != lock.current {
+            lock.held_keys.clear();
+            lock.held_down.clear();
+            lock.held_for = lock.current.clone();
+        }
         if pressed {
             if lock.held_keys.len() < HELD_KEYS {
                 lock.held_keys.push_back((code, true));
@@ -214,6 +339,10 @@ impl Limen {
     fn lock_replay_keys(&mut self) {
         let keys = std::mem::take(&mut self.session_lock.held_keys);
         self.session_lock.held_down.clear();
+        let held_for = self.session_lock.held_for.take();
+        if held_for.is_none() || held_for != self.session_lock.current {
+            return;
+        }
         for (code, pressed) in keys {
             self.handle_key(code, pressed);
         }
@@ -222,6 +351,7 @@ impl Limen {
     fn lock_forget_keys(&mut self) {
         self.session_lock.held_keys.clear();
         self.session_lock.held_down.clear();
+        self.session_lock.held_for = None;
     }
 
     /// Tests: from now on every rendered frame is read back and kept in
@@ -323,20 +453,26 @@ impl Limen {
         // handed out; window captures go black.
         self.capture_poll();
 
-        // The pointer: no implicit grab keeps a window under it, no pointer
-        // operation sends its motion to the window manager.
+        // Every grab ends. The keyboard's first: a popup's pointer grab,
+        // when it ends, hands the keyboard back to the popup's root, which
+        // it must not do while locked. Then the pointer: no implicit grab
+        // keeps a window under it, no drag goes on, no pointer operation
+        // sends its motion to the window manager.
         self.input.pointer_op = None;
+        if let Some(keyboard) = self.seat.get_keyboard()
+            && keyboard.is_grabbed()
+        {
+            keyboard.unset_grab(self);
+        }
         if let Some(pointer) = self.seat.get_pointer()
             && pointer.is_grabbed()
         {
             let time = self.input.time_ms();
             pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), time);
         }
-        if let Some(keyboard) = self.seat.get_keyboard()
-            && keyboard.is_grabbed()
-        {
-            keyboard.unset_grab(self);
-        }
+        // Touches held from before the lock end.
+        self.cancel_touches();
+        self.lock_guard_keyboard();
         self.refresh_keyboard_focus();
         self.update_pointer_focus();
         self.mark_changed();
@@ -350,6 +486,8 @@ impl Limen {
         lock.current = None;
         lock.pending = None;
         lock.confirmed = false;
+        lock.taken_over = false;
+        lock.key_delivered = false;
         lock.first_lock_frames.clear();
         lock.focus = None;
         self.lock_forget_keys();
@@ -427,6 +565,17 @@ impl SessionLockHandler for Limen {
     }
 
     fn lock(&mut self, confirmation: SessionLocker) {
+        let lock_client = confirmation.ext_session_lock().client();
+        if !lock_client
+            .as_ref()
+            .is_some_and(|c| may_lock(c, self.session_lock.trusted_only))
+        {
+            // The global is not shown to such a client; refused all the
+            // same, also for a take-over.
+            tracing::warn!("a lock from a client that may not lock was refused");
+            drop(confirmation);
+            return;
+        }
         if self.session_lock.client_alive() {
             // Another lock holds the session; dropping the confirmation
             // sends `finished`.
@@ -439,9 +588,15 @@ impl SessionLockHandler for Limen {
         lock.current = Some(confirmation.ext_session_lock().clone());
         lock.pending = Some(confirmation);
         lock.confirmed = false;
+        lock.taken_over = was_locked;
+        lock.key_delivered = false;
         if was_locked {
             // Taking over a lock whose client went away: the outputs are
             // already black, so it is confirmed as soon as they are covered.
+            // Nothing typed before it existed is its.
+            lock.held_keys.clear();
+            lock.held_down.clear();
+            lock.held_for = None;
             lock.takeovers += 1;
             tracing::info!("a new lock client takes over the locked session");
             self.mark_changed();
@@ -508,6 +663,17 @@ impl Dispatch<ExtSessionLockV1, SessionLockState> for Limen {
                     lock.post_error(
                         ext_session_lock_v1::Error::InvalidUnlock,
                         "this lock does not hold a locked session",
+                    );
+                    return;
+                }
+                if state.session_lock.taken_over && !state.session_lock.key_delivered {
+                    // A take-over unlocks only after someone typed at its
+                    // surface: a client waiting for
+                    // the lock program to die cannot unlock at once.
+                    tracing::warn!("an unlock from a lock that took over and got no key yet");
+                    lock.post_error(
+                        ext_session_lock_v1::Error::InvalidUnlock,
+                        "a lock that took over may unlock only after a key reached its surface",
                     );
                     return;
                 }

@@ -102,6 +102,11 @@ fn headless_binary_serves_clients() {
         "the socket was not removed"
     );
 
+    // Screen contents are the user's alone.
+    let mode = std::os::unix::fs::PermissionsExt::mode(
+        &std::fs::metadata(&screenshot).unwrap().permissions(),
+    );
+    assert_eq!(mode & 0o777, 0o600, "the screenshot is {mode:o}");
     let image = RgbaImage::load_png(&screenshot).expect("loading the screenshot");
     keep_for_inspection(&image, "cli-run-screenshot");
     assert_eq!((image.width, image.height), (640, 480));
@@ -267,4 +272,110 @@ fn debug_socket_reports_the_scene_and_takes_input() {
         !runtime_dir.path().join("limen-dbg-debug").exists(),
         "the debug socket was not removed"
     );
+}
+
+/// Running out of descriptors does not end limen. Its
+/// descriptor limit is lowered (from outside, with `prlimit`, so that it
+/// cannot raise it again) to a few more than it has open; connections
+/// beyond that fail to be accepted (`EMFILE`). limen goes on, and once
+/// they are gone it serves a new client.
+#[test]
+fn running_out_of_descriptors_does_not_stop_limen() {
+    let runtime_dir = RuntimeDir::new("cli-emfile");
+    let mut command = limen_command(&runtime_dir);
+    command.args([
+        "--backend",
+        "headless",
+        "--socket",
+        "limen-emfile",
+        "--size",
+        "320x240",
+        "--fallback-placement",
+    ]);
+    let mut limen = ChildProcess::spawn(command);
+    wait_for(&limen, "WAYLAND_DISPLAY=limen-emfile");
+    let pid = limen.pid().as_raw_nonzero().get();
+    let open = std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .unwrap()
+        .count() as u64;
+    let limit = libc::rlimit {
+        rlim_cur: open + 6,
+        rlim_max: open + 6,
+    };
+    // SAFETY: prlimit on our own child with a valid struct.
+    let set = unsafe { libc::prlimit(pid, libc::RLIMIT_NOFILE, &limit, std::ptr::null_mut()) };
+    assert_eq!(set, 0, "prlimit: {}", std::io::Error::last_os_error());
+    let socket = runtime_dir.path().join("limen-emfile");
+    let held: Vec<std::os::unix::net::UnixStream> = (0..20)
+        .map(|_| std::os::unix::net::UnixStream::connect(&socket).expect("connecting"))
+        .collect();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        limen.try_wait().is_none(),
+        "limen exited when it ran out of descriptors: {:?}",
+        limen.lines()
+    );
+    drop(held);
+    std::thread::sleep(Duration::from_millis(500));
+    let mut client = Command::new(env!("CARGO_BIN_EXE_stub-client"));
+    client
+        .args(["--window", "after=00ff00"])
+        .env("XDG_RUNTIME_DIR", runtime_dir.path())
+        .env("WAYLAND_DISPLAY", "limen-emfile")
+        .stderr(std::process::Stdio::null());
+    let client = ChildProcess::spawn(client);
+    wait_for(&client, "frame after");
+    assert!(limen.try_wait().is_none(), "limen exited");
+    limen.terminate();
+    let status = limen.wait(TIMEOUT);
+    assert!(status.success(), "limen exited with {status}");
+}
+
+/// The debug socket (keys in, screenshots out) only in
+/// a directory that is the user's own with mode 0700; the socket itself
+/// is mode 0600.
+#[test]
+fn the_debug_socket_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let runtime_dir = RuntimeDir::new("cli-debug-private");
+    let open_dir = runtime_dir.path().join("shared");
+    std::fs::create_dir(&open_dir).unwrap();
+    std::fs::set_permissions(&open_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let output = limen_command(&runtime_dir)
+        .args([
+            "--backend",
+            "headless",
+            "--socket",
+            "limen-dbg-open",
+            "--debug-socket",
+        ])
+        .arg(open_dir.join("debug"))
+        .output()
+        .expect("running limen");
+    assert!(
+        !output.status.success(),
+        "limen served a debug socket in a shared directory"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("must be the user's own"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let mut command = limen_command(&runtime_dir);
+    command.args([
+        "--backend",
+        "headless",
+        "--socket",
+        "limen-dbg-private",
+        "--debug-socket",
+        "limen-dbg-private-debug",
+    ]);
+    let mut limen = ChildProcess::spawn(command);
+    wait_for(&limen, "WAYLAND_DISPLAY=limen-dbg-private");
+    let socket = runtime_dir.path().join("limen-dbg-private-debug");
+    let mode = std::fs::metadata(&socket).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600, "the debug socket is {mode:o}");
+    limen.terminate();
+    assert!(limen.wait(TIMEOUT).success());
 }

@@ -2,7 +2,7 @@
 
 use smithay::{
     backend::renderer::utils::{on_commit_buffer_handler, with_renderer_surface_state},
-    delegate_compositor, delegate_shm,
+    delegate_compositor,
     desktop::PopupKind,
     reexports::wayland_server::{
         Client,
@@ -168,4 +168,4 @@ impl ShmHandler for Limen {
 }
 
 delegate_compositor!(Limen);
-delegate_shm!(Limen);
+// wl_shm: smithay's, through `protocol::limits` (descriptors per client).

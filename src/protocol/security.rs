@@ -5,7 +5,8 @@
 //! [`is_restricted`] is the one predicate for privileged globals: a global
 //! that a sandboxed client must not see filters on it (`GlobalDispatch::can_view`,
 //! or the filter closure smithay's constructors take). Restricted from them
-//! today: data control (`zwlr_data_control_manager_v1`,
+//! today: the session lock manager (`protocol::lock::may_lock`),
+//! layer-shell (covering everything, exclusive keyboard), data control (`zwlr_data_control_manager_v1`,
 //! `ext_data_control_manager_v1`: reading every clipboard), the input method
 //! and virtual keyboard (reading and typing into every window), and the
 //! security-context manager itself (no nesting), and screen capture
@@ -52,6 +53,20 @@ impl SecurityContextHandler for Limen {
             app_id = context.app_id.as_deref().unwrap_or("?"),
             "security context created"
         );
+        if self.limits.security_contexts.get() >= crate::protocol::limits::SECURITY_CONTEXTS {
+            // Dropping the source closes its descriptors: the sandbox's
+            // clients get no connection (descriptors are limen's to
+            // keep).
+            tracing::warn!("too many security contexts: this one is not listened on");
+            return;
+        }
+        // smithay's listener returns accept errors to the event loop, which
+        // would end limen: wrapped, an error pauses it instead.
+        let (source, paused) =
+            crate::protocol::limits::Resilient::new(source, "a security context")
+                .0
+                .counted(&self.limits.security_contexts)
+                .with_paused();
         let inserted = self
             .loop_handle
             .insert_source(source, move |stream, _, state| {
@@ -60,12 +75,11 @@ impl SecurityContextHandler for Limen {
                     gone: Some(Arc::clone(&state.clients.selection.client_gone)),
                     ..ClientState::default()
                 };
-                if let Err(err) = state.display_handle.insert_client(stream, Arc::new(data)) {
-                    tracing::warn!("cannot add a sandboxed client: {err}");
-                }
+                state.admit_client(stream, data);
             });
-        if let Err(err) = inserted {
-            tracing::warn!("cannot listen for a security context: {err}");
+        match inserted {
+            Ok(token) => self.watch_paused(token, paused),
+            Err(err) => tracing::warn!("cannot listen for a security context: {err}"),
         }
     }
 }

@@ -1169,7 +1169,10 @@ impl Limen {
             };
             let image = cursor::image_size(scale);
             let (position, area) = match &cursor.source {
-                SourceKind::Output(output) => {
+                // While locked an output's cursor session hears no
+                // position either: where the pointer is over the lock (a
+                // PIN pad) is not the capture's.
+                SourceKind::Output(output) if !paused => {
                     let size = output.current_mode().map(|m| m.size).unwrap_or_default();
                     let position = output_buffer_point(output, pointer, scale);
                     (Some(position), (f64::from(size.w), f64::from(size.h)))
