@@ -55,8 +55,26 @@
 //!   same frame;
 //! - the seat's input after a triggered binding (see `input`).
 //!
-//! An update not finished within the unresponsive timeout gets the
-//! `unresponsive` error, which disconnects the window manager.
+//! # A slow window manager and a stuck one
+//!
+//! A window manager that has died closes its connection, and the session's
+//! launcher starts it again. One that is alive but does not finish an update
+//! gets the `unresponsive` error, which disconnects it (and the launcher then
+//! restarts it), but only once it has shown no sign of life for the
+//! unresponsive timeout ([`HoldTimeouts::unresponsive`], 10 s): a request
+//! of the update, or CPU time its process used since the last look. A
+//! window manager that is merely slow (drawing on a software renderer, a
+//! loaded machine) keeps its connection, up to [`UNRESPONSIVE_CAP`] times
+//! the timeout for one update; a restart costs the user more than a wait
+//! (the window manager rebuilds its state from what limen tells it). Holds
+//! have their own short timeouts and do not wait for this.
+//!
+//! Events are never dropped for a window manager that reads late: its
+//! connections queue up to [`WM_BUFFER_SIZE`] (wayland-backend's default of
+//! 4 KiB per client disconnected it when an output plug sent a burst while
+//! it was busy, found in a soak run), and what its socket did not take is
+//! written as soon as it does ([`Limen::wm_flush`]), not only when
+//! something else wakes limen.
 //!
 //! # Without a window manager
 //!
@@ -136,6 +154,17 @@ use crate::{
     state::ClientState,
 };
 
+/// How much a connection of the window manager's process may have queued
+/// for it before it is disconnected (see the module documentation).
+pub const WM_BUFFER_SIZE: usize = 4 << 20;
+
+/// An update of a window manager that keeps showing signs of life ends in
+/// `unresponsive` only after this many times the unresponsive timeout.
+pub const UNRESPONSIVE_CAP: u32 = 6;
+
+/// How often what a window manager's socket did not take is tried again.
+const FLUSH_RETRY: Duration = Duration::from_millis(4);
+
 /// How long limen holds things back for the window manager.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HoldTimeouts {
@@ -145,8 +174,9 @@ pub struct HoldTimeouts {
     pub buffer: Duration,
     /// Input after a triggered binding.
     pub input: Duration,
-    /// An update in progress, before the window manager is disconnected
-    /// with `unresponsive`.
+    /// An update in progress without a sign of life from the window
+    /// manager, before it is disconnected with `unresponsive` (see the
+    /// module documentation).
     pub unresponsive: Duration,
 }
 
@@ -362,6 +392,9 @@ pub struct WmSession {
     update: Option<u64>,
     last_update: u64,
     update_started: Option<Instant>,
+    /// The last sign of life in the update in progress: when it was seen,
+    /// and the CPU time of the window manager's process then.
+    alive_at: Option<(Instant, Option<u64>)>,
     /// The window manager asked for an update.
     dirty: bool,
     transaction: Transaction,
@@ -383,6 +416,8 @@ pub struct WmSession {
     one_shots: Vec<OneShot>,
     syncs: Vec<SyncRequest>,
     unresponsive_timer: Option<RegistrationToken>,
+    /// Retries writing what the window manager's socket did not take.
+    flush_timer: Option<RegistrationToken>,
     next_binding: u64,
     /// `set_pointer_tracking(windows)` is in effect.
     pointer_tracking: bool,
@@ -574,6 +609,9 @@ impl GlobalDispatch<LimenWindowManagerV1, ()> for Limen {
         state.wm.next_session += 1;
         let manager = data_init.init(resource, ManagerData { session: id });
         tracing::info!(session = id, "a window manager bound");
+        _handle
+            .backend_handle()
+            .set_client_max_buffer_size(client.id(), WM_BUFFER_SIZE);
         // Kiosk placement hands over: its views of the newest window go.
         state.kiosk_release_views();
         state.wm.session = Some(WmSession {
@@ -583,6 +621,7 @@ impl GlobalDispatch<LimenWindowManagerV1, ()> for Limen {
             update: None,
             last_update: 0,
             update_started: None,
+            alive_at: None,
             dirty: true,
             transaction: Transaction::default(),
             windows: Vec::new(),
@@ -601,6 +640,7 @@ impl GlobalDispatch<LimenWindowManagerV1, ()> for Limen {
             one_shots: Vec::new(),
             syncs: Vec::new(),
             unresponsive_timer: None,
+            flush_timer: None,
             next_binding: 1,
             pointer_tracking: false,
             reported_pointer_window: None,
@@ -704,6 +744,25 @@ fn peer_pid(stream: &std::os::unix::net::UnixStream) -> Option<i32> {
         .map(|c| c.pid.as_raw_nonzero().get())
 }
 
+/// The CPU time (user and system, in clock ticks) the process of `client`
+/// has used, from `/proc/PID/stat`. `None` when it cannot be read, and for
+/// a client in limen's own process (the tests' window manager), whose
+/// process time is limen's.
+fn process_cpu_time(dh: &DisplayHandle, client: &Client) -> Option<u64> {
+    let pid = client.get_credentials(dh).ok()?.pid;
+    if pid <= 0 || pid as u32 == std::process::id() {
+        return None;
+    }
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The command name (field 2) may hold spaces; the fields after its
+    // closing parenthesis are fixed: utime and stime are the 12th and 13th.
+    let rest = &stat[stat.rfind(')')? + 1..];
+    let mut fields = rest.split_whitespace().skip(11);
+    let utime: u64 = fields.next()?.parse().ok()?;
+    let stime: u64 = fields.next()?.parse().ok()?;
+    Some(utime + stime)
+}
+
 /// The content size a pending commit would give a toplevel: its window
 /// geometry, or its surface's size as the commit leaves it: the viewport's
 /// destination (or source) if it has one, else the buffer's size in logical
@@ -787,6 +846,8 @@ impl Limen {
             };
             match self.display_handle.insert_client(stream, Arc::new(data)) {
                 Ok(client) => {
+                    dh.backend_handle()
+                        .set_client_max_buffer_size(client.id(), WM_BUFFER_SIZE);
                     self.wm.socket_clients.push(client);
                     if self.wm.socket_pid.is_none() {
                         self.wm.socket_pid = pid.or(Some(-1));
@@ -819,6 +880,9 @@ impl Limen {
     pub(crate) fn wm_push(&mut self, session: u64, op: crate::scene::transaction::Op) {
         if let Some(s) = self.wm.current_mut(session) {
             s.transaction.push(op);
+            if let Some((at, _)) = &mut s.alive_at {
+                *at = Instant::now();
+            }
         }
     }
 
@@ -829,6 +893,9 @@ impl Limen {
             return;
         };
         if let Some(timer) = session.unresponsive_timer {
+            self.loop_handle.remove(timer);
+        }
+        if let Some(timer) = session.flush_timer {
             self.loop_handle.remove(timer);
         }
         let holds: Vec<u64> = self.wm.holds.iter().map(|h| h.id).collect();
@@ -1321,6 +1388,10 @@ impl Limen {
         let update = session.last_update;
         session.update = Some(update);
         session.update_started = Some(Instant::now());
+        session.alive_at = Some((
+            Instant::now(),
+            process_cpu_time(&self.display_handle, &session.client),
+        ));
         session.manager.update_start();
         let session_id = session.id;
 
@@ -1349,21 +1420,92 @@ impl Limen {
         let timer = self
             .loop_handle
             .insert_source(Timer::from_duration(timeout), move |_, _, state| {
-                if let Some(session) = state.wm.current_mut(session_id)
-                    && session.update == Some(update)
-                {
-                    session.unresponsive_timer = None;
-                    tracing::warn!("the window manager did not finish an update in time");
-                    session.manager.post_error(
-                        limen_window_manager_v1::Error::Unresponsive,
-                        "the update was not finished in time",
-                    );
-                    state.wm_end_session();
-                }
-                TimeoutAction::Drop
+                state.wm_unresponsive_check(session_id, update)
             })
             .ok();
         self.wm.session.as_mut().unwrap().unresponsive_timer = timer;
+    }
+
+    /// The unresponsive timeout of `update` ran out: the window manager is
+    /// disconnected unless it showed a sign of life since the last look
+    /// (see the module documentation); then the next look is a timeout
+    /// after that sign.
+    fn wm_unresponsive_check(&mut self, session_id: u64, update: u64) -> TimeoutAction {
+        let timeout = self.wm.timeouts.unresponsive;
+        let dh = self.display_handle.clone();
+        let Some(session) = self.wm.current_mut(session_id) else {
+            return TimeoutAction::Drop;
+        };
+        if session.update != Some(update) {
+            return TimeoutAction::Drop;
+        }
+        let started = session.update_started.unwrap_or_else(Instant::now);
+        let cpu = process_cpu_time(&dh, &session.client);
+        let (seen, cpu_then) = session.alive_at.unwrap_or((started, None));
+        let busy = cpu.is_some() && cpu_then.is_some() && cpu > cpu_then;
+        let seen = if busy { Instant::now() } else { seen };
+        session.alive_at = Some((seen, cpu));
+        let next = (seen + timeout).saturating_duration_since(Instant::now());
+        let cap = (started + timeout * UNRESPONSIVE_CAP).saturating_duration_since(Instant::now());
+        if !next.is_zero() && !cap.is_zero() {
+            tracing::debug!(
+                waited = ?started.elapsed(),
+                "the window manager is slow with an update; it is alive, so it keeps its connection"
+            );
+            return TimeoutAction::ToDuration(next.min(cap));
+        }
+        session.unresponsive_timer = None;
+        tracing::warn!(
+            waited = ?started.elapsed(),
+            "the window manager did not finish an update in time"
+        );
+        session.manager.post_error(
+            limen_window_manager_v1::Error::Unresponsive,
+            "the update was not finished in time",
+        );
+        self.wm_end_session();
+        TimeoutAction::Drop
+    }
+
+    /// Writes what the window manager's connection has queued, and while
+    /// its socket does not take all of it, tries again shortly (a window
+    /// manager catching up does not wake limen by reading). Called after
+    /// every dispatch, once the clients were flushed.
+    pub(crate) fn wm_flush(&mut self) {
+        let Some(session) = self.wm.session.as_mut() else {
+            return;
+        };
+        if session.flush_timer.is_some() {
+            return;
+        }
+        let client = session.client.id();
+        let pending = matches!(
+            self.display_handle.backend_handle().flush(Some(client)),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock
+        );
+        if !pending {
+            return;
+        }
+        let id = session.id;
+        let timer = self
+            .loop_handle
+            .insert_source(Timer::from_duration(FLUSH_RETRY), move |_, _, state| {
+                let Some(session) = state.wm.current_mut(id) else {
+                    return TimeoutAction::Drop;
+                };
+                let client = session.client.id();
+                match state.display_handle.backend_handle().flush(Some(client)) {
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        TimeoutAction::ToDuration(FLUSH_RETRY)
+                    }
+                    _ => {
+                        session.flush_timer = None;
+                        TimeoutAction::Drop
+                    }
+                }
+            })
+            .ok();
+        self.wm.session.as_mut().unwrap().flush_timer = timer;
     }
 
     /// `update_finish`: applies the update, sends configures, releases what
@@ -1372,6 +1514,7 @@ impl Limen {
         let session = self.wm.session.as_mut().unwrap();
         session.update = None;
         session.update_started = None;
+        session.alive_at = None;
         if let Some(timer) = session.unresponsive_timer.take() {
             self.loop_handle.remove(timer);
         }
