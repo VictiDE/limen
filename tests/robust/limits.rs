@@ -457,3 +457,51 @@ fn a_thousand_windows_come_and_go_in_bounded_turns() {
         "a turn took {slowest:?}"
     );
 }
+
+/// A client with as many surfaces as it may have goes away: smithay walks
+/// its list of every client's surfaces for each one destroyed
+/// (`docs/limits.md`, Work that grows with what a client holds), which
+/// `MAX_SURFACES` bounds. Measured on the test machine: about 15 ms in a release
+/// build (the package's tests), 0.2 to 0.7 s in a debug build.
+#[test]
+fn a_client_at_the_surface_limit_goes_in_a_bounded_turn() {
+    let (mut c, mut f) = start("limits-surfaces-go");
+    let n = limits::MAX_SURFACES - 16;
+    for i in 0..n {
+        f.surface();
+        flush_some(&mut c, &mut f, i);
+    }
+    sync(&mut c, &mut f);
+    assert!(f.error.is_none(), "{:?}", f.error);
+    let clients = |c: &Compositor| {
+        let mut n = 0;
+        c.state
+            .display_handle
+            .backend_handle()
+            .with_all_clients(|_| n += 1);
+        n
+    };
+    let before = clients(&c);
+    drop(f);
+    let started = std::time::Instant::now();
+    let mut slowest = std::time::Duration::ZERO;
+    while clients(&c) == before {
+        let turn = std::time::Instant::now();
+        c.dispatch(std::time::Duration::from_millis(1));
+        slowest = slowest.max(turn.elapsed());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "the client never went"
+        );
+    }
+    eprintln!("{n} surfaces went in a turn of {slowest:?}");
+    let bound = if cfg!(debug_assertions) {
+        std::time::Duration::from_secs(3)
+    } else {
+        std::time::Duration::from_millis(150)
+    };
+    assert!(
+        slowest < bound,
+        "{n} surfaces went in a turn of {slowest:?}"
+    );
+}
