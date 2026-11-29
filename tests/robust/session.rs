@@ -259,6 +259,11 @@ impl Bystander {
         if c.state.scene.lock.is_locked() {
             return;
         }
+        // Nor one put off every output (a client moved the outputs with
+        // wlr-output-management; `reset` puts them back).
+        if !c.state.outputs.overrides.is_empty() {
+            return;
+        }
         let deadline = Instant::now() + Duration::from_secs(20);
         while self.f.alive(cb) {
             assert!(
