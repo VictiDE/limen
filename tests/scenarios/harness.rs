@@ -271,6 +271,9 @@ pub struct Compositor {
     /// GPU errors are expected (a test that injects them): they are not
     /// fatal, the test looks at them itself.
     pub allow_gpu_errors: bool,
+    /// The device and its count of uncaptured errors at the last check:
+    /// only new ones are this compositor's (the device may be shared).
+    uncaptured_seen: (u64, u64),
     // Dropped last, after the compositor is gone.
     watch: Watch,
 }
@@ -309,7 +312,34 @@ impl Compositor {
         }
         configure(&mut options);
         let event_loop = EventLoop::try_new().expect("creating the event loop");
+        // A shared device's errors while the compositor starts are this
+        // test's (its own device counts them for it).
+        let shared = options.gpu.is_some();
+        let scope = options
+            .gpu
+            .as_ref()
+            .map(|gpu| limen::render::errors::Scope::push(&gpu.device));
         let state = Limen::new(&event_loop, options).expect("starting limen");
+        let started = scope.map(|s| s.pop()).unwrap_or_default();
+        assert!(
+            started.is_empty(),
+            "GPU error while the compositor started: {}",
+            started
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ")
+        );
+        // On a shared device, errors counted before are other tests'; on
+        // its own, every one is this compositor's.
+        let uncaptured_seen = (
+            state.renderer.gpu.id,
+            if shared {
+                state.renderer.gpu.uncaptured_errors()
+            } else {
+                0
+            },
+        );
         watch.phase("running the test");
         Self {
             _stopping: watch.phase_on_drop("stopping the compositor"),
@@ -320,6 +350,7 @@ impl Compositor {
             runtime_dir,
             name: name.to_string(),
             allow_gpu_errors: false,
+            uncaptured_seen,
             watch,
         }
     }
@@ -429,9 +460,21 @@ impl Compositor {
                 .collect::<Vec<_>>()
                 .join("; ")
         );
-        let uncaptured = self.state.renderer.gpu.uncaptured_errors();
+        // Uncaptured errors since the last check: on a device the tests
+        // share, another test's thread may have made one in the meantime,
+        // but one test's error no longer fails every later test.
+        let gpu = &self.state.renderer.gpu;
+        let seen = if self.uncaptured_seen.0 == gpu.id {
+            self.uncaptured_seen.1
+        } else {
+            // A new device (`crate::gpu_loss`): its own count.
+            0
+        };
+        let uncaptured = gpu.uncaptured_errors();
+        self.uncaptured_seen = (gpu.id, uncaptured);
         assert_eq!(
-            uncaptured, 0,
+            uncaptured - seen,
+            0,
             "GPU errors outside every error scope (see the log)"
         );
         if !self.allow_gpu_errors {
