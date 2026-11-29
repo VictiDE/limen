@@ -169,6 +169,31 @@ impl Default for Options {
     }
 }
 
+/// Puts `node` at `geometry` at once and asks its client for that size
+/// (`Limen::set_window_geometry`).
+fn place_window(
+    node: &mut crate::scene::ToplevelNode,
+    geometry: Rectangle<i32, Logical>,
+    now: Duration,
+) {
+    if node.placement == Placement::None {
+        node.placement = Placement::Fallback;
+    }
+    node.props.set_motion(property::ALL, Motion::Instant);
+    node.props
+        .position
+        .set_target([f64::from(geometry.loc.x), f64::from(geometry.loc.y)], now);
+    node.proposed_size = Some(geometry.size);
+    let toplevel = node.toplevel().clone();
+    toplevel.with_pending_state(|state| {
+        state.size = Some(geometry.size);
+    });
+    // The initial configure is sent in reply to the initial commit.
+    if toplevel.is_initial_configure_sent() {
+        toplevel.send_pending_configure();
+    }
+}
+
 /// Parses `WIDTHxHEIGHT`.
 pub fn parse_size(s: &str) -> Result<(u32, u32), String> {
     let parsed = s
@@ -314,6 +339,9 @@ pub struct Limen {
     pub frame_log: Option<Vec<FrameRecord>>,
     /// Recovery from a lost GPU device (`crate::gpu_loss`).
     pub gpu_recovery: crate::gpu_loss::GpuRecovery,
+    /// The fallback placement is to be done again
+    /// (`Limen::windows_changed_later`).
+    pub(crate) fallback_dirty: bool,
     /// The launcher channel (`--launcher-fd`, `protocol::launcher`).
     pub launcher: Option<crate::protocol::launcher::Launcher>,
     /// Where the lock state is written for whoever started limen
@@ -584,6 +612,7 @@ impl Limen {
             exit_requested: false,
             frame_log: options.record_frames.then(Vec::new),
             gpu_recovery: Default::default(),
+            fallback_dirty: false,
             launcher: None,
             state_file: None,
             generation: 1,
@@ -644,6 +673,7 @@ impl Limen {
     /// Call after every dispatch of the event loop.
     pub fn after_dispatch(&mut self) {
         self.gpu_loss_check();
+        self.arrange_fallback();
         self.popups.cleanup();
         self.lock_after_dispatch();
         self.after_dispatch_clients();
@@ -723,16 +753,43 @@ impl Limen {
     /// With `--fallback-placement`, windows that no window manager placed
     /// are put into equal columns while no window manager is bound.
     pub(crate) fn windows_changed(&mut self) {
-        if !self.fallback_placement || self.wm.is_bound() {
+        self.windows_changed_later();
+        self.arrange_fallback();
+    }
+
+    /// [`Self::windows_changed`], done at the end of the dispatch
+    /// ([`Self::arrange_fallback`]): a client that creates or destroys a
+    /// thousand toplevels in one go (or goes away with them) has them
+    /// arranged once, not once per window (each arrangement touches every
+    /// window and configures it: cubic, seconds of a frozen loop).
+    pub(crate) fn windows_changed_later(&mut self) {
+        if self.fallback_placement && !self.wm.is_bound() {
+            self.fallback_dirty = true;
+        }
+    }
+
+    /// Arranges the windows if [`Self::windows_changed_later`] asked for it
+    /// (after every dispatch, and before a toplevel's initial configure).
+    pub(crate) fn arrange_fallback(&mut self) {
+        if !std::mem::take(&mut self.fallback_dirty)
+            || !self.fallback_placement
+            || self.wm.is_bound()
+        {
             return;
         }
         if self.kiosk {
             self.kiosk_arrange();
             return;
         }
-        for (id, geometry) in placement::arrange(&self.scene) {
-            self.set_window_geometry(id, geometry);
+        let placed: std::collections::HashMap<NodeId, Rectangle<i32, Logical>> =
+            placement::arrange(&self.scene).into_iter().collect();
+        let now = self.backend.now();
+        for node in self.scene.toplevels_mut() {
+            if let Some(geometry) = placed.get(&node.id) {
+                place_window(node, *geometry, now);
+            }
         }
+        self.mark_changed();
         self.fallback_focus(None);
     }
 
@@ -744,24 +801,10 @@ impl Limen {
         let Some(node) = self.scene.node_mut(id) else {
             return;
         };
-        if node.placement == Placement::None {
-            node.placement = Placement::Fallback;
-        }
-        node.props.set_motion(property::ALL, Motion::Instant);
-        node.props
-            .position
-            .set_target([f64::from(geometry.loc.x), f64::from(geometry.loc.y)], now);
-        node.proposed_size = Some(geometry.size);
-        let toplevel = node.toplevel().clone();
-        toplevel.with_pending_state(|state| {
-            state.size = Some(geometry.size);
-        });
-        // The initial configure is sent in reply to the initial commit.
-        if toplevel.is_initial_configure_sent() {
-            toplevel.send_pending_configure();
-        }
+        place_window(node, geometry, now);
         self.mark_changed();
     }
+
 
     /// `output` is due a frame: advance motion, render it if anything it
     /// shows changed, then answer frame callbacks of what is on it. Called
