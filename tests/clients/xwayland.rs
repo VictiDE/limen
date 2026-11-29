@@ -75,3 +75,80 @@ fn satellite_is_started_restarted_and_stopped() {
     assert!(!alive(second), "the satellite outlived limen");
     let _ = std::fs::remove_dir_all(&scratch);
 }
+
+/// The X display's sockets are limen's. A display
+/// whose abstract socket another program holds (another user could bind
+/// it, and the session's X clients, which try it first, would connect
+/// there) is skipped; limen's path socket is mode 0700; its abstract socket
+/// refuses connections (X clients then use the path); the satellite gets
+/// the listening socket (`-listenfd`) and binds none of its own; all of it
+/// goes with limen.
+#[test]
+fn the_x_display_sockets_are_limens_own() {
+    use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
+    use std::os::{linux::net::SocketAddrExt, unix::fs::PermissionsExt};
+    let scratch = std::env::temp_dir().join(format!("limen-fake-sat-m8-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let log = scratch.join("log");
+    let command = scratch.join("fake-satellite");
+    std::fs::write(
+        &command,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> {}\nexec sleep 600\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // The display limen would have taken: its abstract name held by
+    // someone else (a squatter: listening, as an X server would).
+    let squatted = limen::xwayland::free_display(std::path::Path::new("/tmp"), 0).unwrap();
+    let name = format!("/tmp/.X11-unix/X{squatted}");
+    let squatter =
+        UnixListener::bind_addr(&SocketAddr::from_abstract_name(name.as_bytes()).unwrap())
+            .expect("squatting the abstract name");
+    let mut c = Compositor::start_with("xwayland-sockets", |o| {
+        o.clients.xwayland = Some(XwaylandOptions {
+            command: command.to_string_lossy().into_owned(),
+            display: None,
+        });
+    });
+    let display = c.state.clients.xwayland.as_ref().unwrap().display();
+    assert_ne!(
+        display, squatted,
+        "limen took a display another program holds"
+    );
+    let path = std::path::PathBuf::from(format!("/tmp/.X11-unix/X{display}"));
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700, "the X socket is {mode:o}");
+    assert!(std::path::Path::new(&format!("/tmp/.X{display}-lock")).exists());
+    let abstract_name = format!("/tmp/.X11-unix/X{display}");
+    let refused = UnixStream::connect_addr(
+        &SocketAddr::from_abstract_name(abstract_name.as_bytes()).unwrap(),
+    );
+    assert!(
+        refused.is_err(),
+        "the abstract X socket accepted a connection"
+    );
+    // The path socket listens (the satellite's X server will accept).
+    UnixStream::connect(&path).expect("connecting to the X socket");
+
+    c.run_until("the satellite to start", |_| log.exists());
+    let line = std::fs::read_to_string(&log).unwrap();
+    let words: Vec<&str> = line.split_whitespace().collect();
+    assert_eq!(words[0], format!(":{display}"));
+    assert_eq!(words[1], "-listenfd");
+    let pid = c.state.clients.xwayland.as_ref().unwrap().pid().unwrap();
+    let target = std::fs::read_link(format!("/proc/{pid}/fd/{}", words[2])).unwrap();
+    assert!(
+        target.to_string_lossy().starts_with("socket:"),
+        "the satellite's -listenfd is {target:?}"
+    );
+
+    drop(c);
+    assert!(!path.exists(), "the X socket outlived limen");
+    assert!(!std::path::Path::new(&format!("/tmp/.X{display}-lock")).exists());
+    drop(squatter);
+    let _ = std::fs::remove_dir_all(&scratch);
+}

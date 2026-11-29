@@ -420,6 +420,7 @@ impl Backend {
     pub fn frame_shown(&self, output: &Output, n: u64) -> bool {
         match self {
             Self::Nested(b) => b.frame_shown(output, n),
+            Self::Drm(b) => b.frames_seen(output) >= n || !self.output_visible(output),
             _ => self.frames_presented(output) >= n || !self.output_visible(output),
         }
     }

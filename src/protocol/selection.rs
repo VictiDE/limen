@@ -11,7 +11,11 @@
 //! - when the client owning a selection goes away its source dies and smithay
 //!   clears the selection: the other clients are told there is none;
 //! - drag and drop starts from a pointer grab (smithay's `DnDGrab`, entered
-//!   through the press's implicit grab), offers enter, motion and drop to the
+//!   through the press's implicit grab) only with the serial of a press
+//!   delivered to the client that asks, and never while the session is
+//!   locked (smithay checks only that the serial is the implicit grab's,
+//!   whoever got the press); it offers enter, motion
+//!   and drop to the
 //!   surfaces under the pointer; the drag icon is drawn at the pointer, moved
 //!   by its `wl_surface.offset`, above everything but the cursor, until the
 //!   drop;
@@ -31,8 +35,7 @@ use std::{
 };
 
 use smithay::{
-    delegate_data_control, delegate_data_device, delegate_ext_data_control,
-    delegate_primary_selection,
+    delegate_data_control, delegate_ext_data_control, delegate_primary_selection,
     input::Seat,
     reexports::wayland_server::{
         DisplayHandle, Resource,
@@ -238,7 +241,53 @@ impl ExtDataControlHandler for Limen {
     }
 }
 
-delegate_data_device!(Limen);
+// The data device: smithay's, except that `start_drag` is checked first
+// (see the module documentation).
+smithay::reexports::wayland_server::delegate_global_dispatch!(Limen: [
+    smithay::reexports::wayland_server::protocol::wl_data_device_manager::WlDataDeviceManager: ()
+] => DataDeviceState);
+smithay::reexports::wayland_server::delegate_dispatch!(Limen: [
+    smithay::reexports::wayland_server::protocol::wl_data_device_manager::WlDataDeviceManager: ()
+] => DataDeviceState);
+smithay::reexports::wayland_server::delegate_dispatch!(Limen: [
+    WlDataSource: smithay::wayland::selection::data_device::DataSourceUserData
+] => DataDeviceState);
+
+impl
+    smithay::reexports::wayland_server::Dispatch<
+        smithay::reexports::wayland_server::protocol::wl_data_device::WlDataDevice,
+        smithay::wayland::selection::data_device::DataDeviceUserData,
+    > for Limen
+{
+    fn request(
+        state: &mut Self,
+        client: &smithay::reexports::wayland_server::Client,
+        resource: &smithay::reexports::wayland_server::protocol::wl_data_device::WlDataDevice,
+        request: smithay::reexports::wayland_server::protocol::wl_data_device::Request,
+        data: &smithay::wayland::selection::data_device::DataDeviceUserData,
+        dh: &DisplayHandle,
+        data_init: &mut smithay::reexports::wayland_server::DataInit<'_, Self>,
+    ) {
+        use smithay::reexports::wayland_server::protocol::wl_data_device::Request;
+        if let Request::StartDrag { serial, .. } = &request {
+            let serial = smithay::utils::Serial::from(*serial);
+            if state.scene.lock.is_locked() || !state.clients.is_press_for(serial, &client.id()) {
+                // As smithay refuses a drag without its grab: nothing
+                // happens, the source is not told.
+                tracing::debug!(
+                    ?serial,
+                    "a drag without a press of its client, or while locked: refused"
+                );
+                return;
+            }
+        }
+        <DataDeviceState as smithay::reexports::wayland_server::Dispatch<
+            smithay::reexports::wayland_server::protocol::wl_data_device::WlDataDevice,
+            smithay::wayland::selection::data_device::DataDeviceUserData,
+            Limen,
+        >>::request(state, client, resource, request, data, dh, data_init);
+    }
+}
 delegate_primary_selection!(Limen);
 delegate_data_control!(Limen);
 delegate_ext_data_control!(Limen);
