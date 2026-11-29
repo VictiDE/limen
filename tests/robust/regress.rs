@@ -323,3 +323,110 @@ fn xdg_shell_numbers_at_the_ends_of_i32() {
     sync(&mut c, &mut f);
     assert!(f.error.is_none(), "a zero anchor rectangle: {:?}", f.error);
 }
+
+/// A security context whose listen fd is no listening socket: smithay
+/// accepts on it when it is readable, the accept fails, and smithay returns
+/// that error from its event source, which ends the compositor's event
+/// loop (the session). Each must be `invalid_listen_fd`, and a real listener
+/// still works.
+#[test]
+fn security_context_listeners_that_do_not_listen() {
+    let kinds = [
+        "socketpair",
+        "unbound socket",
+        "eventfd",
+        "pipe",
+        "memfd",
+        "datagram",
+    ];
+    for kind in kinds {
+        let (mut c, mut f) = start("regress-security-listener");
+        let manager = f.global("wp_security_context_manager_v1").unwrap();
+        let listen: std::os::fd::OwnedFd = match kind {
+            "socketpair" => {
+                let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+                std::io::Write::write_all(&mut &b, b"readable").unwrap();
+                f.kept.push(b.into());
+                a.into()
+            }
+            "unbound socket" => rustix::net::socket(
+                rustix::net::AddressFamily::UNIX,
+                rustix::net::SocketType::STREAM,
+                None,
+            )
+            .unwrap(),
+            "eventfd" => rustix::event::eventfd(1, rustix::event::EventfdFlags::empty()).unwrap(),
+            "pipe" => {
+                let (r, w) = rustix::pipe::pipe().unwrap();
+                rustix::io::write(&w, b"readable").unwrap();
+                f.kept.push(w);
+                r
+            }
+            "memfd" => f.memfd(4096),
+            _ => {
+                let path = c.runtime_dir().join("fuzz-datagram");
+                let s = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+                let _ = std::fs::remove_file(&path);
+                s.into()
+            }
+        };
+        let (close_r, close_w) = rustix::pipe::pipe().unwrap();
+        f.kept.push(close_w);
+        let context = f
+            .req(
+                manager,
+                "create_listener",
+                vec![new(), H(listen), H(close_r)],
+            )
+            .unwrap();
+        f.req(context, "commit", vec![]);
+        sync(&mut c, &mut f);
+        // The compositor goes on (the harness fails on an event loop error).
+        for _ in 0..5 {
+            c.dispatch(Duration::from_millis(2));
+        }
+        let error = f
+            .error
+            .clone()
+            .unwrap_or_else(|| panic!("{kind}: no error"));
+        assert_eq!(
+            (error.interface.as_str(), error.name),
+            ("wp_security_context_manager_v1", Some("invalid_listen_fd")),
+            "{kind}"
+        );
+    }
+    // A real listener: a client connecting there is sandboxed.
+    let (mut c, mut f) = start("regress-security-listener-ok");
+    let manager = f.global("wp_security_context_manager_v1").unwrap();
+    let path = c.runtime_dir().join("sandbox");
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let (close_r, close_w) = rustix::pipe::pipe().unwrap();
+    let context = f
+        .req(
+            manager,
+            "create_listener",
+            vec![new(), H(listener.into()), H(close_r)],
+        )
+        .unwrap();
+    f.req(
+        context,
+        "set_app_id",
+        vec![S(Some(b"org.example.Sandboxed".to_vec()))],
+    );
+    f.req(context, "commit", vec![]);
+    sync(&mut c, &mut f);
+    let runtime = c.runtime_dir().to_path_buf();
+    let mut sandboxed = Fuzzer::connect(&path, 1, "sandboxed", &runtime);
+    sandboxed.get_registry();
+    sync(&mut c, &mut sandboxed);
+    assert!(!sandboxed.globals.is_empty());
+    assert!(
+        !sandboxed
+            .globals
+            .iter()
+            .any(|g| g.1 == "wp_security_context_manager_v1"),
+        "a sandboxed client sees the security context manager"
+    );
+    drop(close_w);
+    assert!(f.error.is_none(), "{:?}", f.error);
+}
