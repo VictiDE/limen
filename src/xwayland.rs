@@ -7,10 +7,23 @@
 //!
 //! With `--xwayland` (and `[xwayland] enabled` in the settings) limen starts
 //! the satellite (`[xwayland] command`, default `xwayland-satellite`) on the
-//! first free display `:N` (no `/tmp/.X11-unix/XN` socket and no
-//! `/tmp/.XN-lock`), with `WAYLAND_DISPLAY` set to limen's socket, and prints
-//! `DISPLAY=:N` after its other start-up lines for whoever starts the
-//! programs. If it exits it is started again on the same display, up to five
+//! first display `:N` whose sockets limen can make itself ([`XSockets`]),
+//! with `WAYLAND_DISPLAY` set to limen's socket and the listening socket
+//! handed over as `-listenfd FD` (the satellite then binds none of its own;
+//! xwayland-satellite 0.8.3 takes it), and prints `DISPLAY=:N` after its
+//! other start-up lines for whoever starts the programs.
+//!
+//! The display's sockets are limen's: the lock file
+//! `/tmp/.XN-lock` (made exclusively), the abstract socket
+//! `@/tmp/.X11-unix/XN`, bound but never listening, so that no other user
+//! can bind it and X clients (libxcb tries it first) fall back to the path,
+//! and the path socket `/tmp/.X11-unix/XN`, mode 0700 before it listens, so
+//! only the user can connect. A display where any of the three exists
+//! already is skipped. Before, the satellite bound its own sockets: the
+//! path socket world-connectable, and with the abstract name taken by
+//! another user, the satellite exited without a word while `DISPLAY=:N`
+//! had been announced, so the session's X programs connected to that
+//! user's server. The sockets and the lock file go when limen stops. If it exits it is started again on the same display, up to five
 //! times in a row within ten seconds each, with growing delays. It dies with
 //! limen (and, through `PR_SET_PDEATHSIG`, if limen is killed).
 
@@ -42,11 +55,95 @@ impl Default for XwaylandOptions {
     }
 }
 
+/// An X display's sockets and lock file, made and held by limen.
+#[derive(Debug)]
+pub struct XSockets {
+    display: u32,
+    /// The path socket, listening; handed to the satellite.
+    listener: std::os::fd::OwnedFd,
+    /// The abstract socket, bound and never listening.
+    _abstract: std::os::fd::OwnedFd,
+    path: PathBuf,
+    lock: PathBuf,
+}
+
+impl XSockets {
+    /// Makes display `n`'s lock file and sockets under `tmp` (normally
+    /// `/tmp`); fails if any of them exists already.
+    pub fn bind(tmp: &Path, n: u32) -> std::io::Result<Self> {
+        use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+        let lock = tmp.join(format!(".X{n}-lock"));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o444)
+            .open(&lock)?;
+        let made =
+            (|| -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd, PathBuf)> {
+                writeln!(file, "{:>10}", std::process::id())?;
+                let new_socket = || {
+                    rustix::net::socket_with(
+                        AddressFamily::UNIX,
+                        SocketType::STREAM,
+                        SocketFlags::CLOEXEC,
+                        None,
+                    )
+                };
+                let path = tmp.join(format!(".X11-unix/X{n}"));
+                let name = path.as_os_str().as_encoded_bytes();
+                let abstract_socket = new_socket()?;
+                rustix::net::bind(&abstract_socket, &SocketAddrUnix::new_abstract_name(name)?)?;
+                let listener = new_socket()?;
+                rustix::net::bind(&listener, &SocketAddrUnix::new(&path)?)?;
+                // Before it listens: nobody else connects in between.
+                let restricted = rustix::fs::chmod(&path, rustix::fs::Mode::from_raw_mode(0o700))
+                    .and_then(|()| rustix::net::listen(&listener, 128));
+                if let Err(err) = restricted {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(err.into());
+                }
+                Ok((listener, abstract_socket, path))
+            })();
+        match made {
+            Ok((listener, abstract_socket, path)) => Ok(Self {
+                display: n,
+                listener,
+                _abstract: abstract_socket,
+                path,
+                lock,
+            }),
+            Err(err) => {
+                let _ = std::fs::remove_file(&lock);
+                Err(err)
+            }
+        }
+    }
+
+    /// The first display from `first` whose sockets limen could make.
+    pub fn first_free(tmp: &Path, first: u32) -> Option<Self> {
+        (first..first + 64).find_map(|n| Self::bind(tmp, n).ok())
+    }
+
+    pub fn display(&self) -> u32 {
+        self.display
+    }
+}
+
+impl Drop for XSockets {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_file(&self.lock);
+    }
+}
+
 /// The running satellite.
 #[derive(Debug)]
 pub struct Satellite {
     options: XwaylandOptions,
     display: u32,
+    /// The display's sockets (dropped after the satellite is stopped).
+    sockets: XSockets,
     socket: PathBuf,
     child: Option<Child>,
     started: Instant,
@@ -64,9 +161,12 @@ pub fn free_display(tmp: &Path, first: u32) -> Option<u32> {
 
 impl Satellite {
     fn spawn(&mut self) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let listener = self.sockets.listener.as_raw_fd();
         let mut command = Command::new(&self.options.command);
         command
             .arg(format!(":{}", self.display))
+            .args(["-listenfd", &listener.to_string()])
             .env("WAYLAND_DISPLAY", &self.socket)
             .env_remove("WAYLAND_SOCKET")
             .env_remove("DISPLAY")
@@ -78,8 +178,10 @@ impl Satellite {
             // SAFETY: only prctl, which is async-signal-safe, runs between
             // fork and exec.
             unsafe {
-                command.pre_exec(|| {
+                command.pre_exec(move || {
                     libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                    // The listening socket is the satellite's to keep.
+                    libc::fcntl(listener, libc::F_SETFD, 0);
                     // The descriptor limit limen raised for itself.
                     crate::protocol::limits::restore_fd_limit_in_child();
                     Ok(())
@@ -143,14 +245,19 @@ impl Drop for Satellite {
 impl Limen {
     /// Starts the satellite; returns the display number.
     pub fn start_xwayland(&mut self, options: XwaylandOptions) -> anyhow::Result<u32> {
-        let display = match options.display {
-            Some(n) => n,
-            None => free_display(Path::new("/tmp"), 0)
-                .ok_or_else(|| anyhow::anyhow!("no free X display"))?,
+        let tmp = Path::new("/tmp");
+        let sockets = match options.display {
+            Some(n) => XSockets::bind(tmp, n)
+                .map_err(|e| anyhow::anyhow!("cannot make the sockets of X display :{n}: {e}"))?,
+            None => {
+                XSockets::first_free(tmp, 0).ok_or_else(|| anyhow::anyhow!("no free X display"))?
+            }
         };
+        let display = sockets.display();
         let mut satellite = Satellite {
             options,
             display,
+            sockets,
             socket: self.socket_path.clone(),
             child: None,
             started: Instant::now(),
