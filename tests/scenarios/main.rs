@@ -5,6 +5,7 @@
 mod cli;
 mod harness;
 mod reference;
+mod scanout;
 #[path = "../support/mod.rs"]
 mod support;
 mod windows;
