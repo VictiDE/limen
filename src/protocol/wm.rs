@@ -826,10 +826,32 @@ impl Limen {
         self.loop_handle
             .insert_source(Timer::from_duration(timeout), move |_, _, state| {
                 tracing::debug!(hold = id, "hold timed out");
-                if let Some(hold) = state.wm.holds.iter_mut().find(|h| h.id == id) {
-                    hold.timer = None;
-                }
+                let window = state
+                    .wm
+                    .holds
+                    .iter_mut()
+                    .find(|h| h.id == id)
+                    .and_then(|h| {
+                        h.timer = None;
+                        h.deferred.then_some(h.window).flatten()
+                    });
                 state.release_hold(id);
+                // The holds deferred with it (its window's synced
+                // decoration, say) waited for the same moment: they go too,
+                // or one whose buffer never becomes ready stays held for
+                // good.
+                if let Some(window) = window {
+                    let group: Vec<u64> = state
+                        .wm
+                        .holds
+                        .iter()
+                        .filter(|h| h.deferred && h.window == Some(window))
+                        .map(|h| h.id)
+                        .collect();
+                    for id in group {
+                        state.release_hold(id);
+                    }
+                }
                 TimeoutAction::Drop
             })
             .ok()
@@ -1292,8 +1314,18 @@ impl Limen {
             .collect();
         for (id, window) in due {
             if window.is_some_and(|w| waiting.contains(&w)) {
-                if let Some(hold) = self.wm.holds.iter_mut().find(|h| h.id == id) {
-                    hold.deferred = true;
+                let Some(hold) = self.wm.holds.iter_mut().find(|h| h.id == id) else {
+                    continue;
+                };
+                hold.deferred = true;
+                // A hold without a timer (a synced decoration's) is bounded
+                // by the buffer hold time from here.
+                if hold.timer.is_none() {
+                    let timeout = self.wm.timeouts.buffer;
+                    let timer = self.hold_timer(id, timeout);
+                    if let Some(hold) = self.wm.holds.iter_mut().find(|h| h.id == id) {
+                        hold.timer = timer;
+                    }
                 }
             } else {
                 self.release_hold(id);

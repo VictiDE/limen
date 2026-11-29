@@ -54,6 +54,7 @@ pub(crate) fn reference_target<'a>(
         size: like.size,
         encoding: like.encoding,
         age: 0,
+        chained: true,
     }
 }
 

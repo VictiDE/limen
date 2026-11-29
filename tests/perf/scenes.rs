@@ -73,6 +73,9 @@ pub struct Panel {
     _shell: LimenShellSurfaceV1,
 }
 
+/// Requests on the scene's nodes, made in the window manager's next update.
+pub type NodeOp = Box<dyn FnOnce(&HashMap<String, LimenNodeV1>)>;
+
 /// What the window manager made, shared between its policy (which runs in
 /// its updates) and the test.
 #[derive(Default)]
@@ -83,10 +86,12 @@ pub struct Objects {
     pub nodes: HashMap<String, LimenNodeV1>,
     /// Node requests for the next update.
     pub pending: Vec<(String, (i32, i32))>,
+    /// Other requests on the nodes for the next update.
+    pub ops: Vec<NodeOp>,
     pub keep: Vec<Box<dyn Any>>,
 }
 
-type Setup = Box<dyn FnMut(&mut WmState, &QueueHandle<WmState>, &mut Objects) -> bool>;
+pub type Setup = Box<dyn FnMut(&mut WmState, &QueueHandle<WmState>, &mut Objects) -> bool>;
 
 /// A running scene.
 pub struct Scene {
@@ -290,7 +295,7 @@ fn document_panel(
 }
 
 /// A transparent panel that is all glass: a window's frame.
-fn glass_panel(
+pub fn glass_panel(
     wm: &WmState,
     qh: &QueueHandle<WmState>,
     objects: &mut Objects,
@@ -352,6 +357,9 @@ impl Scene {
                 if let Some(node) = objects.nodes.get(&name) {
                     node.set_position(x, y);
                 }
+            }
+            for op in std::mem::take(&mut objects.ops) {
+                op(&objects.nodes);
             }
         }));
         let built = objects.clone();
@@ -455,6 +463,32 @@ impl Scene {
     pub fn frame(&mut self) {
         self.change();
         self.advance();
+    }
+
+    /// The compositor's side of the panel's surface: the visible surface of
+    /// the window manager's connection with the same protocol id and the
+    /// panel's size.
+    pub fn server_surface(
+        &self,
+        panel: &str,
+    ) -> smithay::reexports::wayland_server::protocol::wl_surface::WlSurface {
+        use smithay::reexports::wayland_server::Resource as _;
+        use wayland_client::Proxy as _;
+        let objects = self.objects.borrow();
+        let p = &objects.panels[panel];
+        let id = p.surface.id().protocol_id();
+        self.c
+            .state
+            .scene
+            .visible_surfaces()
+            .into_iter()
+            .find(|s| {
+                s.surface.id().protocol_id() == id
+                    && s.dst[2] == f64::from(p.size.0)
+                    && s.dst[3] == f64::from(p.size.1)
+            })
+            .unwrap_or_else(|| panic!("panel {panel} is not shown"))
+            .surface
     }
 }
 
@@ -625,6 +659,61 @@ fn desktop_with(name: &str, outputs: &str, with_bar: bool, what: Blinking) -> Sc
         5 + usize::from(with_bar),
         setup,
         change,
+    )
+}
+
+/// A terminal at the output's left edge whose cursor cell (at
+/// the edge) blinks, under a glass window that hangs `off` pixels off the
+/// left edge (and `off_top` off the top). The glass's capture is kept and
+/// brought up to date around the cell every frame.
+pub fn glass_at_the_edge(name: &str, outputs: &str, off: i32, off_top: i32) -> Scene {
+    let size = size_of(outputs);
+    let (w, h) = size;
+    let term = (0, 0, (w / 2) / CELL.0 * CELL.0, (h / 2) / CELL.1 * CELL.1);
+    let cursor = (0, 2);
+    let rect = (cursor.0 * CELL.0, cursor.1 * CELL.1, CELL.0, CELL.1);
+    let setup: Setup = Box::new(move |wm, qh, o| {
+        let wp = buffer(wm, qh, size, true, wallpaper(size));
+        panel(wm, qh, o, "wallpaper", (0, 0), size, vec![wp], &[], true);
+        let tsize = (term.2, term.3);
+        let a = buffer(wm, qh, tsize, true, terminal(None));
+        let b = buffer(wm, qh, tsize, true, terminal(Some(cursor)));
+        panel(
+            wm,
+            qh,
+            o,
+            "terminal",
+            (term.0, term.1),
+            tsize,
+            vec![a, b],
+            &[],
+            true,
+        );
+        glass_panel(
+            wm,
+            qh,
+            o,
+            "glass",
+            (-off, -off_top, w / 3 + off, h / 3 + off_top),
+            Glass {
+                radius: 12.0,
+                ..Glass::new((0, 0, 1, 1), 16.0)
+            },
+            true,
+        );
+        true
+    });
+    Scene::start(
+        name,
+        outputs,
+        |_| {},
+        &[],
+        3,
+        setup,
+        Change::Blink {
+            panel: "terminal".into(),
+            rect,
+        },
     )
 }
 

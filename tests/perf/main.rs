@@ -7,7 +7,13 @@
 //! - `bench.rs`: the ignored benchmark over those scenes (see
 //!   `docs/performance.md`);
 //! - `damage.rs`: the same scenes, small, with every frame checked against
-//!   a full repaint, and what damage tracking saves.
+//!   a full repaint, and what damage tracking saves;
+//! - `ages.rs`: the same on a simulated swapchain of three images (buffer
+//!   ages 2 and 3), and the cases damage tracking must get right there
+//!   (failed presents, frames off the swapchain, output changes, hotplug,
+//!   resets, animations coming to rest);
+//! - `errors.rs`: frames the GPU rejects (`render::errors`): drawn again
+//!   without what caused it, never left on the screen stale.
 
 // The harness is shared with the scenario tests; not every helper is used
 // here.
@@ -21,6 +27,8 @@ mod support;
 #[path = "../scenarios/watchdog.rs"]
 mod watchdog;
 
+mod ages;
 mod bench;
 mod damage;
+mod errors;
 mod scenes;

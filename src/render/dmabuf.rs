@@ -348,6 +348,20 @@ pub struct DmabufTexture {
     acquired: AtomicBool,
 }
 
+impl DmabufTexture {
+    /// Whether an acquire barrier has been recorded for it.
+    pub(crate) fn was_acquired(&self) -> bool {
+        self.acquired.load(Ordering::Relaxed)
+    }
+
+    /// The submission that held its first acquire was rejected (the frame
+    /// failed, `render::errors`): the barrier never ran, so the next
+    /// acquire is again the first, from `UNDEFINED`.
+    pub(crate) fn forget_acquire(&self) {
+        self.acquired.store(false, Ordering::Relaxed);
+    }
+}
+
 /// Imports dmabufs and keeps them per `wl_buffer`.
 pub struct DmabufImporter {
     pub support: DmabufSupport,

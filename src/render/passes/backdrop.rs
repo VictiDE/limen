@@ -705,10 +705,9 @@ impl BackdropPass {
         let grown = [x0 - margin, y0 - margin, x1 + margin, y1 + margin];
 
         // The base: only the part of the output inside the grown area.
-        let copy = capture.copy_rect(pyramid.size);
-        if copy.is_empty() {
+        let Some(copy) = super::checked(&capture.copy_rect(pyramid.size), pyramid.size) else {
             return 0;
-        }
+        };
         let (bx0, by0, bx1, by1) = (
             copy.x0 as u32,
             copy.y0 as u32,
@@ -782,7 +781,11 @@ impl BackdropPass {
         let margin = capture_margin(capture.steps);
         let [x0, y0, x1, y1] = capture.area;
         let grown = [x0 - margin, y0 - margin, x1 + margin, y1 + margin];
-        let changed: Vec<Rect> = changed.iter().filter_map(|r| r.intersect(&copy)).collect();
+        let changed: Vec<Rect> = changed
+            .iter()
+            .filter_map(|r| r.intersect(&copy))
+            .filter_map(|r| super::checked(&r, pyramid.size))
+            .collect();
         for r in &changed {
             let origin = wgpu::Origin3d {
                 x: r.x0 as u32,
@@ -899,7 +902,10 @@ impl BackdropPass {
         render.set_bind_group(0, &pass.bind_group, &[pass.offset]);
         stats.pass();
         for (x0, y0, x1, y1) in scissors {
-            render.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
+            let r = Rect::new(x0 as i32, y0 as i32, x1 as i32, y1 as i32);
+            if !super::set_scissor(&mut render, &r, pass.size) {
+                continue;
+            }
             render.draw(0..3, 0..1);
             stats.draw(u64::from(x1 - x0) * u64::from(y1 - y0));
         }

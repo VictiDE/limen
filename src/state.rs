@@ -226,6 +226,9 @@ pub struct FrameStats {
     pub rendered: u64,
     /// Times an output was due a frame but nothing had changed.
     pub unchanged: u64,
+    /// Frames the GPU rejected every attempt at (`render::errors`): not
+    /// shown, tried again with the next frame.
+    pub failed: u64,
     /// CPU time of every `output_due` so far (building, encoding and
     /// submitting frames, frame callbacks), rendered or not.
     pub cpu_time: Duration,
@@ -295,6 +298,8 @@ pub struct Limen {
     pub exit_requested: bool,
     /// Every rendered frame, when `Options::record_frames` is set.
     pub frame_log: Option<Vec<FrameRecord>>,
+    /// Recovery from a lost GPU device (`crate::gpu_loss`).
+    pub gpu_recovery: crate::gpu_loss::GpuRecovery,
 
     /// Bumped by every change that can alter the picture; each output
     /// records the generation its last frame looked at
@@ -556,6 +561,7 @@ impl Limen {
             stats: FrameStats::default(),
             exit_requested: false,
             frame_log: options.record_frames.then(Vec::new),
+            gpu_recovery: Default::default(),
             generation: 1,
             keep_until_display_gone,
         };
@@ -602,6 +608,7 @@ impl Limen {
 
     /// Call after every dispatch of the event loop.
     pub fn after_dispatch(&mut self) {
+        self.gpu_loss_check();
         self.popups.cleanup();
         self.lock_after_dispatch();
         self.after_dispatch_clients();
@@ -617,17 +624,13 @@ impl Limen {
     /// Gives clients back the buffers the GPU is done with; while some are
     /// still waiting, polls again shortly.
     fn release_retired_buffers(&mut self) {
-        let waiting = self.renderer.retirement.collect(&self.renderer.gpu.device);
+        let waiting = self.renderer.retirement.collect(&self.renderer.gpu);
         if !waiting || self.retire_timer.is_some() {
             return;
         }
         let timer = Timer::from_duration(Duration::from_millis(1));
         let token = self.loop_handle.insert_source(timer, |_, _, state| {
-            if state
-                .renderer
-                .retirement
-                .collect(&state.renderer.gpu.device)
-            {
+            if state.renderer.retirement.collect(&state.renderer.gpu) {
                 TimeoutAction::ToDuration(Duration::from_millis(1))
             } else {
                 state.retire_timer = None;
@@ -772,11 +775,14 @@ impl Limen {
 
         let capture_policy = self.capture_policy();
         let capture_windows = self.capture_windows_for(output);
+        // A lost device draws nothing (`crate::gpu_loss`): the frame goes
+        // on without drawing, for its frame callbacks.
+        let lost = self.renderer.gpu.is_lost();
         // The cursor plane (DRM, `--drm-cursor-plane`): the cursor is drawn
         // into the plane's image when it changes, moved there, and left out
         // of the frame.
         let mut cursor_on_plane = false;
-        if let Backend::Drm(b) = &mut self.backend {
+        if !lost && let Backend::Drm(b) = &mut self.backend {
             match cursors.as_slice() {
                 [c] if view.transform == smithay::utils::Transform::Normal => {
                     let size = (
@@ -825,7 +831,8 @@ impl Limen {
         // Direct scan-out (DRM, `--drm-direct-scanout`): a full-screen
         // client buffer on the primary plane, nothing composed.
         let mut direct = false;
-        if let Backend::Drm(b) = &self.backend
+        if !lost
+            && let Backend::Drm(b) = &self.backend
             && b.direct_scanout_enabled()
             && !locked
             && !self.renderer.verify_damage
@@ -855,40 +862,53 @@ impl Limen {
                 }
             }
         }
-        let Some((target, render_state)) = self.backend.frame_parts(output) else {
-            return;
-        };
-        let outcome = if direct {
-            // Nothing composed: captures and the rest see no new frame.
-            FrameOutcome::Unchanged
+        let outcome = if lost {
+            FrameOutcome::Failed
         } else {
-            render_frame_with_cursor(
-                &mut self.renderer,
-                render_state,
-                target,
-                view,
-                background,
-                &surfaces,
-                &cursors,
-            )
+            let Some((target, render_state)) = self.backend.frame_parts(output) else {
+                return;
+            };
+            let mut outcome = if direct {
+                // Nothing composed: captures and the rest see no new frame.
+                FrameOutcome::Unchanged
+            } else {
+                render_frame_with_cursor(
+                    &mut self.renderer,
+                    render_state,
+                    target,
+                    view,
+                    background,
+                    &surfaces,
+                    &cursors,
+                )
+            };
+            if outcome == FrameOutcome::Rendered && self.renderer.gpu.is_lost() {
+                // Lost while the frame was submitted: wgpu dropped it.
+                render_state.forget();
+                outcome = FrameOutcome::Failed;
+            }
+            // Captures that are due, while this frame's working image is current
+            // (a failed frame has none: they wait for the next).
+            if outcome != FrameOutcome::Failed {
+                crate::capture::frame_rendered(
+                    &mut self.capture,
+                    &mut self.renderer,
+                    render_state,
+                    &self.scene,
+                    crate::capture::FrameInfo {
+                        output,
+                        outcome,
+                        time: frame_time.into(),
+                        pointer: self.input.pointer,
+                        scale,
+                        background,
+                        policy: capture_policy,
+                        windows: &capture_windows,
+                    },
+                );
+            }
+            outcome
         };
-        // Captures that are due, while this frame's working image is current.
-        crate::capture::frame_rendered(
-            &mut self.capture,
-            &mut self.renderer,
-            render_state,
-            &self.scene,
-            crate::capture::FrameInfo {
-                output,
-                outcome,
-                time: frame_time.into(),
-                pointer: self.input.pointer,
-                scale,
-                background,
-                policy: capture_policy,
-                windows: &capture_windows,
-            },
-        );
         let refresh = output
             .current_mode()
             .map(|m| {
@@ -916,6 +936,18 @@ impl Limen {
                     .frame_submitted(output, feedback, frame_time, refresh);
                 self.lock_record_frame(output, locked);
             }
+            FrameOutcome::Failed => {
+                // Nothing was drawn: nothing is shown or committed, and the
+                // next frame (in full, without what made the GPU refuse
+                // this one) is asked for at once. Frame callbacks still go
+                // out below, so clients keep drawing. (With the device
+                // lost, `crate::gpu_loss` runs the frames instead.)
+                feedback.discarded();
+                if !lost {
+                    self.stats.failed += 1;
+                    self.mark_changed();
+                }
+            }
             FrameOutcome::Unchanged if direct => {
                 // Shown on the primary plane; its feedback went with it.
                 self.stats.rendered += 1;
@@ -927,13 +959,26 @@ impl Limen {
                 if cursor_on_plane && let Backend::Drm(b) = &mut self.backend {
                     b.cursor_plane_commit(output);
                 }
-                // What is on screen already shows these commits.
-                feedback.presented(
-                    frame_time,
-                    refresh,
-                    0,
-                    wp_presentation_feedback::Kind::empty(),
-                );
+                // What is on screen already shows these commits: when it
+                // was shown, where the backend knows it (DRM: the last
+                // flip's time and vblank sequence).
+                match self.backend.last_presented(output) {
+                    Some((time, sequence)) => {
+                        use wp_presentation_feedback::Kind;
+                        feedback.presented::<_, Monotonic>(
+                            time,
+                            refresh,
+                            sequence,
+                            Kind::Vsync | Kind::HwClock | Kind::HwCompletion,
+                        );
+                    }
+                    None => feedback.presented(
+                        frame_time,
+                        refresh,
+                        0,
+                        wp_presentation_feedback::Kind::empty(),
+                    ),
+                }
             }
         }
 

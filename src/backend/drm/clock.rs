@@ -136,11 +136,20 @@ impl FrameClock {
             return None;
         }
         if now < last {
-            return Some(last);
+            // A stamp after `now` (the event and the read raced): within
+            // an interval it is the next vblank; further ahead it is
+            // nonsense, and the next vblank is at most an interval away.
+            return Some(last.min(now + interval));
         }
-        let elapsed = now - last;
-        let n = elapsed.as_nanos() / interval.as_nanos() + 1;
-        Some(last + interval * n as u32)
+        // In u128 nanoseconds: `interval * n as u32` truncated `n` after
+        // 2^32 intervals (about 207 days idle at 240 Hz).
+        let interval_ns = interval.as_nanos();
+        let n = (now - last).as_nanos() / interval_ns + 1;
+        let ahead = u64::try_from(interval_ns.saturating_mul(n)).unwrap_or(u64::MAX);
+        Some(
+            last.checked_add(Duration::from_nanos(ahead))
+                .unwrap_or(now + interval),
+        )
     }
 
     /// When to start drawing a frame asked for at `now` so that it makes
@@ -306,6 +315,15 @@ mod tests {
         assert_eq!(clock.next_vblank(us(95_500)), Some(us(100_000)));
         // An event stamped after `now` (clock skew between reads).
         assert_eq!(clock.next_vblank(us(49_000)), Some(us(50_000)));
+        // One far in the future is not believed: an interval from now.
+        assert_eq!(clock.next_vblank(us(10_000)), Some(us(20_000)));
+        // More than 2^32 intervals after the last flip (a long idle).
+        let later = us(50_000) + Duration::from_millis(10) * u32::MAX + us(4_000);
+        let next = clock.next_vblank(later).unwrap();
+        assert!(
+            next > later && next - later <= us(10_000),
+            "{next:?} after {later:?}"
+        );
     }
 
     #[test]
