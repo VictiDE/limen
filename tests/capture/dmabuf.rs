@@ -166,9 +166,12 @@ fn output_capture_into_dmabufs_equals_the_screenshot() {
         if i > 0 {
             // Each frame after the first waits for a change.
             let id = c.window_id(if i % 2 == 0 { "red" } else { "green" });
+            // Moves without a new size: one frame each, nothing for the
+            // client to redraw.
             let g = c.window_geometry(if i % 2 == 0 { "red" } else { "green" });
+            let dx = if i % 4 < 2 { 4 } else { -4 };
             c.state
-                .set_window_geometry(id, crate::rect(g.loc.x, g.loc.y, g.size.w, g.size.h - 2));
+                .set_window_geometry(id, crate::rect(g.loc.x + dx, g.loc.y, g.size.w, g.size.h));
         }
         assert!(client.wait_frame(&mut c, &frame).ready);
         frame.destroy();
@@ -176,7 +179,7 @@ fn output_capture_into_dmabufs_equals_the_screenshot() {
     assert_eq!(c.state.capture.dmabuf_imports(), before + 1);
     c.settle();
     let (d, at) = max_difference(&read_back(&reader, &buffer), &c.frame());
-    assert!(d == 0 || d <= 2, "the last frame differs by {d} at {at:?}");
+    assert_eq!(d, 0, "the last frame differs by {d} at {at:?}");
 }
 
 /// A window captured into a dmabuf equals the same window captured into

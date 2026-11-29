@@ -202,7 +202,7 @@ fn wlr_screencopy_equals_the_screenshot() {
         !client.wlr_events(&frame).ready,
         "a frame without any change"
     );
-    move_window(&mut c, "green", rect(100, 40, 160, 160));
+    move_window(&mut c, "green", rect(100, 0, 160, 240));
     let events = client.wait_wlr(&mut c, &frame);
     assert!(events.ready);
     assert_eq!(events.damage, vec![[0, 0, SIZE.0, SIZE.1]]);
@@ -362,7 +362,9 @@ fn frames_come_only_after_a_change() {
         !client.frame_events(&frame).finished(),
         "a frame of an unchanged scene"
     );
-    move_window(&mut c, "green", rect(120, 30, 160, 160));
+    // A move without a new size: one frame, nothing for the client to
+    // redraw (a resize would show an intermediate frame first).
+    move_window(&mut c, "green", rect(120, 0, 160, 240));
     let events = client.wait_frame(&mut c, &frame);
     assert!(events.ready);
     assert_same(&buffer.read_rgba(), &c.frame(), "after the change");
