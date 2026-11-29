@@ -335,6 +335,10 @@ impl Scene {
         self.stacking.retain(|s| *s != id);
     }
 
+    pub fn views(&self) -> impl Iterator<Item = &ViewNode> {
+        self.views.iter()
+    }
+
     pub fn view(&self, id: NodeId) -> Option<&ViewNode> {
         self.views.iter().find(|v| v.id == id)
     }

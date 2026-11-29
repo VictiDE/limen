@@ -11,7 +11,7 @@
 //!
 //! | Request | Reply / effect |
 //! |---|---|
-//! | `state` | the scene: output, usable area, windows, shell surfaces, layers, focus, window manager, motion, live captures per output and window, the session lock (see [`state`]) |
+//! | `state` | the scene: output, usable area, windows (with their decorations and the decorations' popups), shell surfaces, views, layers, focus, window manager, motion, live captures per output and window, the session lock (see [`state`]) |
 //! | `screenshot PATH` | writes the last rendered frame as PNG |
 //! | `dump DIR` | writes `DIR/state.json` and `DIR/frame.png` (the directory is created) |
 //! | `key CODE press\|release` | a key event by Linux code, as from a keyboard |
@@ -373,7 +373,30 @@ impl Limen {
                         "above": d.above,
                         "size": size_json(surface_size(&d.surface)),
                         "glass": glass_json(&d.surface),
+                        // Its xdg_popups (`get_popup`): where and how large.
+                        "popups": smithay::desktop::PopupManager::popups_for_surface(&d.surface)
+                            .map(|(p, at)| json!({
+                                "at": [at.x, at.y],
+                                "size": size_json(surface_size(p.wl_surface())),
+                            }))
+                            .collect::<Vec<_>>(),
                     })).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+
+        let views: Vec<Value> = self
+            .scene
+            .views()
+            .map(|view| {
+                let content = self.scene.content_size(view.id);
+                let (position, size) = view.props.current_box(content);
+                json!({
+                    "id": view.id.0,
+                    "window": view.window.0,
+                    "visible": self.scene.visible_surfaces().iter().any(|s| s.owner == crate::scene::tree::Owner::View(view.id)),
+                    "rect": box_json(position, size, view.props.scale.value()[0]),
+                    "stack": stack_index(view.id),
                 })
             })
             .collect();
@@ -463,6 +486,7 @@ impl Limen {
             "stacking": stacking.iter().map(|id| id.0).collect::<Vec<_>>(),
             "windows": windows,
             "shells": shells,
+            "views": views,
             "layers": layers,
             "lock": self.lock_debug_state(),
             "capture": self.capture_json(),
