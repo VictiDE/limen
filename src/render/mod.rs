@@ -8,12 +8,15 @@ pub mod capture;
 pub mod color;
 pub mod damage;
 pub mod device;
+pub mod dmabuf;
 pub mod frame;
 pub mod import;
 pub mod passes;
 
 pub use device::GpuDevice;
 
+use dmabuf::{DmabufImporter, DmabufSupport};
+use import::Retirement;
 use passes::{
     backdrop::BackdropPass, compose::ComposePass, material::MaterialPass, present::PresentPass,
 };
@@ -61,20 +64,67 @@ pub struct Renderer {
     pub(crate) present: PresentPass,
     pub(crate) backdrop: BackdropPass,
     pub(crate) material: MaterialPass,
+    /// dmabuf import, when the device can do it (see [`dmabuf`]).
+    pub dmabuf: Option<DmabufImporter>,
+    /// Client buffers waiting for the GPU before they are released.
+    pub retirement: Retirement,
 }
 
 impl Renderer {
-    pub fn new(gpu: GpuDevice) -> Self {
+    /// Creates the passes. `dmabuf: false` leaves dmabuf import off even
+    /// where the device could do it.
+    pub fn new(gpu: GpuDevice, dmabuf: bool) -> Self {
         let compose = ComposePass::new(&gpu.device);
         let present = PresentPass::new(&gpu.device);
         let backdrop = BackdropPass::new(&gpu.device);
         let material = MaterialPass::new(&gpu.device);
+        let dmabuf = if dmabuf {
+            match DmabufSupport::query(&gpu) {
+                Ok(support) => {
+                    tracing::info!(
+                        main_device = support.main_device,
+                        render_node = %support.render_node.display(),
+                        formats = ?support
+                            .formats
+                            .iter()
+                            .map(|(f, m)| (f.fourcc, m.len()))
+                            .collect::<Vec<_>>(),
+                        "dmabuf import available"
+                    );
+                    Some(DmabufImporter::new(&gpu, support))
+                }
+                Err(reason) => {
+                    tracing::info!("no dmabuf import: {reason}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         Self {
             gpu,
             compose,
             present,
             backdrop,
             material,
+            dmabuf,
+            retirement: Retirement::default(),
         }
+    }
+
+    /// Imports a client dmabuf, so that a failure is known when the client
+    /// creates the buffer, not when it is first drawn.
+    pub fn import_dmabuf(
+        &self,
+        dmabuf: &smithay::backend::allocator::dmabuf::Dmabuf,
+    ) -> Result<(), import::ImportError> {
+        let importer = self.dmabuf.as_ref().ok_or(import::ImportError::NoDmabuf)?;
+        importer.import(
+            &self.gpu,
+            &self.compose.texture_layout,
+            &self.compose.sampler,
+            dmabuf,
+        )?;
+        Ok(())
     }
 }

@@ -1,4 +1,4 @@
-//! wl_compositor, wl_subcompositor and wl_shm.
+//! wl_compositor, wl_subcompositor, wl_shm and wl_buffer.
 
 use smithay::{
     backend::renderer::utils::{on_commit_buffer_handler, with_renderer_surface_state},
@@ -38,12 +38,16 @@ impl CompositorHandler for Limen {
 
     fn new_surface(&mut self, surface: &WlSurface) {
         track_surface_offset(surface);
+        super::dmabuf::add_dmabuf_pre_commit_hook(surface);
     }
 
     fn commit(&mut self, surface: &WlSurface) {
         // Lets smithay track the buffer, its damage and the surface view
         // (size, viewport, subsurface position) in RendererSurfaceState.
         on_commit_buffer_handler::<Self>(surface);
+        // A dmabuf the surface no longer shows goes back to the client once
+        // the GPU is done with it.
+        crate::render::import::surface_committed(surface, &self.renderer.retirement);
         if is_sync_subsurface(surface) {
             // Applied when the parent commits.
             return;
@@ -127,7 +131,14 @@ impl Limen {
 }
 
 impl BufferHandler for Limen {
-    fn buffer_destroyed(&mut self, _buffer: &WlBuffer) {}
+    fn buffer_destroyed(&mut self, buffer: &WlBuffer) {
+        if let (Ok(dmabuf), Some(importer)) = (
+            smithay::wayland::dmabuf::get_dmabuf(buffer),
+            &self.renderer.dmabuf,
+        ) {
+            importer.forget(dmabuf);
+        }
+    }
 }
 
 impl ShmHandler for Limen {

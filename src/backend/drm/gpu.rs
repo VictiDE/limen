@@ -10,59 +10,19 @@
 //!   when the device has them, and reports
 //!   `Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF`;
 //! - `VK_KHR_external_semaphore_fd` (sync files for `IN_FENCE_FD`): wgpu-hal
-//!   does not, so the device is opened through
-//!   `hal::vulkan::Adapter::open_with_callback`, which may add extensions;
+//!   does not; `render::device` adds it through
+//!   `hal::vulkan::Adapter::open_with_callback`;
 //! - `VK_EXT_physical_device_drm` (a physical-device query, nothing to
 //!   enable) tells which Vulkan device drives which DRM node.
-
-use std::ffi::CStr;
 
 use anyhow::Context;
 use ash::{ext, khr, vk};
 use wgpu::hal::api::Vulkan;
 
-use crate::render::GpuDevice;
-
-/// Major and minor numbers of a device's DRM nodes, from
-/// `VK_EXT_physical_device_drm`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct DrmNodes {
-    pub primary: Option<(i64, i64)>,
-    pub render: Option<(i64, i64)>,
-}
-
-impl DrmNodes {
-    /// Whether `dev` (an `st_rdev`) is one of these nodes.
-    pub fn contains(&self, dev: libc::dev_t) -> bool {
-        let ids = (
-            i64::from(libc::major(dev) as u32),
-            i64::from(libc::minor(dev) as u32),
-        );
-        self.primary == Some(ids) || self.render == Some(ids)
-    }
-}
-
-/// The DRM nodes of a wgpu adapter, if its driver says.
-pub fn adapter_drm_nodes(adapter: &wgpu::Adapter) -> Option<DrmNodes> {
-    // SAFETY: the guard is used only inside this function.
-    let hal = unsafe { adapter.as_hal::<Vulkan>() }?;
-    if !hal
-        .physical_device_capabilities()
-        .supports_extension(ext::physical_device_drm::NAME)
-    {
-        return None;
-    }
-    let instance = hal.shared_instance().raw_instance();
-    let mut drm = vk::PhysicalDeviceDrmPropertiesEXT::default();
-    let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut drm);
-    // SAFETY: the physical device belongs to this instance; the extension
-    // is supported, so the chained struct is valid.
-    unsafe { instance.get_physical_device_properties2(hal.raw_physical_device(), &mut props) };
-    Some(DrmNodes {
-        primary: (drm.has_primary == vk::TRUE).then_some((drm.primary_major, drm.primary_minor)),
-        render: (drm.has_render == vk::TRUE).then_some((drm.render_major, drm.render_minor)),
-    })
-}
+use crate::render::{
+    GpuDevice,
+    device::{DrmNodes, adapter_drm_nodes},
+};
 
 /// Which adapter to take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,8 +36,9 @@ pub enum AdapterChoice {
     Hardware,
 }
 
-/// Creates the GPU device for the DRM backend (and for the scan-out
-/// tests): Vulkan only, the extensions for dmabuf export and sync files.
+/// Creates the GPU device for the DRM backend (and for the scan-out tests):
+/// Vulkan only, opened like the headless device (`GpuDevice::from_adapter`)
+/// on the adapter `choice` names.
 pub fn create_gpu(choice: AdapterChoice) -> anyhow::Result<GpuDevice> {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
     descriptor.backends = wgpu::Backends::VULKAN;
@@ -118,75 +79,7 @@ pub fn create_gpu(choice: AdapterChoice) -> anyhow::Result<GpuDevice> {
             .context("no Vulkan GPU found")?
             .clone(),
     };
-    let info = adapter.get_info();
-    tracing::info!(
-        adapter = %info.name,
-        driver = %info.driver,
-        driver_info = %info.driver_info,
-        kind = ?info.device_type,
-        drm_nodes = ?adapter_drm_nodes(&adapter),
-        "using GPU"
-    );
-
-    let mut features = wgpu::Features::empty();
-    if adapter
-        .features()
-        .contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF)
-    {
-        features |= wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
-    }
-    let limits = wgpu::Limits::default().using_resolution(adapter.limits());
-    let memory_hints = wgpu::MemoryHints::default();
-
-    let open = {
-        // SAFETY: the guard lives only for this block.
-        let hal = unsafe { adapter.as_hal::<Vulkan>() }.context("not a Vulkan adapter")?;
-        let extra: Vec<&'static CStr> = [khr::external_semaphore_fd::NAME]
-            .into_iter()
-            .filter(|e| hal.physical_device_capabilities().supports_extension(e))
-            .collect();
-        let callback = Box::new(
-            move |args: wgpu::hal::vulkan::CreateDeviceCallbackArgs<'_, '_, '_>| {
-                for e in extra {
-                    if !args.extensions.contains(&e) {
-                        args.extensions.push(e);
-                    }
-                }
-            },
-        );
-        // SAFETY: the callback only adds extensions the device supports.
-        unsafe { hal.open_with_callback(features, &limits, &memory_hints, Some(callback)) }
-            .context("opening the Vulkan device")?
-    };
-    // SAFETY: `open` was created from this adapter with these features and
-    // limits.
-    let (device, queue) = unsafe {
-        adapter.create_device_from_hal::<Vulkan>(
-            open,
-            &wgpu::DeviceDescriptor {
-                label: Some("limen"),
-                required_features: features,
-                required_limits: limits,
-                memory_hints,
-                ..Default::default()
-            },
-        )
-    }
-    .context("creating the GPU device")?;
-
-    device.on_uncaptured_error(std::sync::Arc::new(|error| {
-        tracing::error!("GPU error: {error}");
-    }));
-    device.set_device_lost_callback(|reason, message| {
-        tracing::error!(?reason, "GPU device lost: {message}");
-    });
-    Ok(GpuDevice {
-        instance,
-        adapter,
-        device,
-        queue,
-        info,
-    })
+    GpuDevice::from_adapter(instance, adapter)
 }
 
 /// Raw Vulkan handles of a wgpu device, and the extension functions
@@ -248,7 +141,7 @@ impl VulkanCtx {
                 .device
                 .features()
                 .contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF),
-            drm_nodes: adapter_drm_nodes(&gpu.adapter),
+            drm_nodes: gpu.drm,
             instance,
             device,
             wgpu_device: gpu.device.clone(),

@@ -1,41 +1,164 @@
 //! Client buffers into GPU textures.
 //!
-//! Only `wl_shm` buffers in `Argb8888` and `Xrgb8888` exist so far. Both are
-//! B, G, R, A/X bytes in memory and are uploaded unchanged into a
-//! `Bgra8Unorm` texture; the compose shader decodes sRGB and forces alpha to
-//! one for `Xrgb8888`.
+//! - `wl_shm` buffers in `Argb8888` and `Xrgb8888`: both are B, G, R, A/X
+//!   bytes in memory and are uploaded unchanged into a `Bgra8Unorm` texture.
+//! - dmabufs (`zwp_linux_dmabuf_v1`): imported once per `wl_buffer` by
+//!   [`super::dmabuf::DmabufImporter`] when the client creates the buffer, and
+//!   sampled in place; see that module.
 //!
-//! dmabuf import goes into [`import_buffer`] as a second arm: wrap the planes
-//! as a Vulkan image with `VK_EXT_image_drm_format_modifier` and
-//! `VK_EXT_external_memory_dma_buf` (wgpu-hal's
-//! `vulkan::Device::texture_from_dmabuf_fd` does this for single-plane
-//! buffers), then `wgpu::Device::create_texture_from_hal`. The result is the
-//! same [`SurfaceTexture`], so nothing after import changes.
+//! Either way the result is a [`SurfaceTexture`]; the compose shader decodes
+//! sRGB and forces alpha to one for `X` formats, so nothing after import
+//! depends on where a buffer came from.
+//!
+//! A dmabuf is the client's memory: limen must not let the client have it
+//! back (`wl_buffer.release`, or the release point of explicit sync) while a
+//! submitted frame may still read it. The surface's [`SurfaceTexture`] holds
+//! the buffer (smithay's [`Buffer`], whose last drop sends the release); when
+//! the surface's buffer changes, the old one goes to the [`Retirement`],
+//! which drops it once the GPU has finished every frame submitted so far.
 
-use std::sync::Mutex;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 
 use smithay::{
-    backend::renderer::{BufferType, buffer_type, utils::CommitCounter},
+    backend::renderer::{
+        BufferType, buffer_type,
+        utils::{Buffer, CommitCounter, RendererSurfaceStateUserData},
+    },
     reexports::wayland_server::{
         Resource,
         backend::ObjectId,
-        protocol::{wl_buffer::WlBuffer, wl_shm},
+        protocol::{wl_buffer::WlBuffer, wl_shm, wl_surface::WlSurface},
     },
-    wayland::shm::{BufferAccessError, BufferData, with_buffer_contents},
+    wayland::{
+        compositor::with_states,
+        dmabuf::get_dmabuf,
+        shm::{BufferAccessError, BufferData, with_buffer_contents},
+    },
 };
 
-use super::GpuDevice;
+use super::{
+    GpuDevice,
+    dmabuf::{DmabufError, DmabufImporter, DmabufTexture},
+};
 
 /// A client buffer on the GPU, ready to be sampled by the compose pass.
 #[derive(Debug)]
 pub struct SurfaceTexture {
-    texture: wgpu::Texture,
+    kind: TextureKind,
     pub bind_group: wgpu::BindGroup,
     pub size: (u32, u32),
     /// The buffer has no alpha channel: sample alpha as one.
     pub opaque: bool,
+    /// The first row of the buffer is the bottom one.
+    pub y_inverted: bool,
     /// Which buffer contents this texture holds.
     pub source: ImportedFrom,
+}
+
+#[derive(Debug)]
+enum TextureKind {
+    /// A copy of an shm buffer, ours.
+    Shm(wgpu::Texture),
+    /// The client's dmabuf, and the buffer: it is released when this goes.
+    Dmabuf {
+        texture: Arc<DmabufTexture>,
+        buffer: Buffer,
+    },
+}
+
+impl SurfaceTexture {
+    /// The dmabuf this texture samples, if it is one.
+    pub fn dmabuf(&self) -> Option<&Arc<DmabufTexture>> {
+        match &self.kind {
+            TextureKind::Dmabuf { texture, .. } => Some(texture),
+            TextureKind::Shm(_) => None,
+        }
+    }
+
+    /// The client buffer this texture holds on to (dmabufs only).
+    fn held_buffer(&self) -> Option<&Buffer> {
+        match &self.kind {
+            TextureKind::Dmabuf { buffer, .. } => Some(buffer),
+            TextureKind::Shm(_) => None,
+        }
+    }
+}
+
+/// Client buffers waiting for the GPU to finish the frames that read them.
+#[derive(Debug, Default)]
+pub struct Retirement {
+    /// Serial of the last submitted frame.
+    submitted: AtomicU64,
+    /// Highest serial whose GPU work is known to be done.
+    completed: Arc<AtomicU64>,
+    pending: Mutex<Vec<(u64, SurfaceTexture)>>,
+}
+
+impl Retirement {
+    /// Keeps `texture` until every frame submitted so far is done. A shm
+    /// texture holds nothing of the client's and goes at once.
+    pub fn retire(&self, texture: SurfaceTexture) {
+        let submitted = self.submitted.load(Ordering::Relaxed);
+        if texture.held_buffer().is_none() || self.completed.load(Ordering::Relaxed) >= submitted {
+            return;
+        }
+        self.pending.lock().unwrap().push((submitted, texture));
+    }
+
+    /// Call right after a frame's `Queue::submit`.
+    pub fn frame_submitted(&self, queue: &wgpu::Queue) {
+        let serial = self.submitted.fetch_add(1, Ordering::Relaxed) + 1;
+        let completed = Arc::clone(&self.completed);
+        queue.on_submitted_work_done(move || {
+            completed.fetch_max(serial, Ordering::Relaxed);
+        });
+    }
+
+    /// Releases what the GPU is done with. Returns whether anything is
+    /// still waiting.
+    pub fn collect(&self, device: &wgpu::Device) -> bool {
+        let mut pending = self.pending.lock().unwrap();
+        if pending.is_empty() {
+            return false;
+        }
+        if let Err(err) = device.poll(wgpu::PollType::Poll) {
+            tracing::warn!("polling the GPU: {err}");
+        }
+        let done = self.completed.load(Ordering::Relaxed);
+        pending.retain(|(serial, _)| *serial > done);
+        !pending.is_empty()
+    }
+
+    /// How many buffers are waiting.
+    pub fn waiting(&self) -> usize {
+        self.pending.lock().unwrap().len()
+    }
+}
+
+/// Called after `surface` committed: if the texture limen keeps for it holds
+/// a client buffer that is no longer the surface's current buffer (a new
+/// one was attached, or none), that buffer is retired, so the client gets
+/// it back even while the surface is not drawn.
+pub fn surface_committed(surface: &WlSurface, retirement: &Retirement) {
+    with_states(surface, |states| {
+        let Some(slot) = states.data_map.get::<SurfaceTextureSlot>() else {
+            return;
+        };
+        let mut slot = slot.lock().unwrap();
+        let Some(held) = slot.as_ref().and_then(|t| t.held_buffer()) else {
+            return;
+        };
+        let current = states
+            .data_map
+            .get::<RendererSurfaceStateUserData>()
+            .and_then(|s| s.lock().unwrap().buffer().map(|b| b.id()));
+        if current.as_ref() != Some(&held.id()) {
+            retirement.retire(slot.take().unwrap());
+        }
+    });
 }
 
 /// Identifies the buffer contents a texture was made from. A new buffer, or
@@ -62,6 +185,10 @@ pub enum ImportError {
     ShmBounds,
     #[error("cannot access the shm buffer: {0}")]
     ShmAccess(#[from] BufferAccessError),
+    #[error("dmabufs cannot be imported on this device")]
+    NoDmabuf,
+    #[error("dmabuf: {0}")]
+    Dmabuf(#[from] DmabufError),
 }
 
 /// The pieces of the renderer import needs.
@@ -70,13 +197,17 @@ pub struct Importer<'a> {
     pub gpu: &'a GpuDevice,
     pub layout: &'a wgpu::BindGroupLayout,
     pub sampler: &'a wgpu::Sampler,
+    pub dmabuf: Option<&'a DmabufImporter>,
+    pub retirement: &'a Retirement,
 }
 
 impl Importer<'_> {
-    /// Uploads `buffer`, reusing `previous` when its size and kind still fit.
+    /// Makes a texture of `buffer`: uploads an shm buffer, reusing
+    /// `previous` when its size and kind still fit, or takes a dmabuf's
+    /// imported texture.
     pub fn import_buffer(
         &self,
-        buffer: &WlBuffer,
+        buffer: &Buffer,
         commit: CommitCounter,
         previous: Option<SurfaceTexture>,
     ) -> Result<SurfaceTexture, ImportError> {
@@ -85,11 +216,48 @@ impl Importer<'_> {
             commit,
         };
         match buffer_type(buffer) {
-            Some(BufferType::Shm) => self.import_shm(buffer, source, previous),
-            Some(BufferType::Dma) => Err(ImportError::Unsupported("dmabuf")),
+            Some(BufferType::Shm) => {
+                let previous = match previous {
+                    Some(p) if p.held_buffer().is_some() => {
+                        self.retirement.retire(p);
+                        None
+                    }
+                    p => p,
+                };
+                self.import_shm(buffer, source, previous)
+            }
+            Some(BufferType::Dma) => {
+                // Even the same wl_buffer committed again: the previous
+                // attachment is released only when the GPU is done with it.
+                if let Some(p) = previous {
+                    self.retirement.retire(p);
+                }
+                self.import_dmabuf(buffer, source)
+            }
             Some(BufferType::SinglePixel) => Err(ImportError::Unsupported("single-pixel")),
             _ => Err(ImportError::Unknown),
         }
+    }
+
+    fn import_dmabuf(
+        &self,
+        buffer: &Buffer,
+        source: ImportedFrom,
+    ) -> Result<SurfaceTexture, ImportError> {
+        let importer = self.dmabuf.ok_or(ImportError::NoDmabuf)?;
+        let dmabuf = get_dmabuf(buffer).map_err(|_| ImportError::Unknown)?;
+        let texture = importer.import(self.gpu, self.layout, self.sampler, dmabuf)?;
+        Ok(SurfaceTexture {
+            bind_group: texture.bind_group.clone(),
+            size: texture.size,
+            opaque: texture.opaque,
+            y_inverted: texture.y_inverted,
+            source,
+            kind: TextureKind::Dmabuf {
+                texture,
+                buffer: buffer.clone(),
+            },
+        })
     }
 
     fn import_shm(
@@ -109,7 +277,11 @@ impl Importer<'_> {
         let size = (data.width as u32, data.height as u32);
 
         let texture = match previous {
-            Some(previous) if previous.size == size => previous.texture,
+            Some(SurfaceTexture {
+                kind: TextureKind::Shm(texture),
+                size: previous_size,
+                ..
+            }) if previous_size == size => texture,
             _ => self.gpu.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("shm surface"),
                 size: wgpu::Extent3d {
@@ -165,10 +337,11 @@ impl Importer<'_> {
                 ],
             });
         Ok(SurfaceTexture {
-            texture,
+            kind: TextureKind::Shm(texture),
             bind_group,
             size,
             opaque,
+            y_inverted: false,
             source,
         })
     }

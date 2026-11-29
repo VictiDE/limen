@@ -7,7 +7,7 @@ use limen::{Options, RunExtras, state::parse_size};
 const USAGE: &str = "\
 usage: limen [--backend headless|drm|nested] [--socket NAME] [--wm-socket NAME]
              [--size WxH] [--fallback-placement] [--screenshot-on-exit FILE.png]
-             [--high-contrast] [DRM options]
+             [--high-contrast] [--no-dmabuf] [--no-explicit-sync] [DRM options]
        limen --drm-probe [--drm-device PATH] [--drm-connector NAME] [--drm-mode MODE]
              [--drm-format FORMAT]
 
@@ -20,6 +20,8 @@ usage: limen [--backend headless|drm|nested] [--socket NAME] [--wm-socket NAME]
   --fallback-placement  show windows no window manager has placed, in equal columns
   --screenshot-on-exit  save the last frame as PNG when stopped by SIGINT/SIGTERM
   --high-contrast       draw materials (glass) as opaque fills
+  --no-dmabuf           do not offer zwp_linux_dmabuf_v1 (clients fall back to wl_shm)
+  --no-explicit-sync    do not offer wp_linux_drm_syncobj_manager_v1
 
 DRM backend (see docs/drm.md):
   --drm-probe           print what the DRM backend would do on this machine and exit;
@@ -73,6 +75,8 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
             "--drm-vrr" => options.drm.vrr = true,
             "--no-tap" => options.drm.input.tap = false,
             "--natural-scroll" => options.drm.input.natural_scroll = true,
+            "--no-dmabuf" => options.dmabuf = false,
+            "--no-explicit-sync" => options.explicit_sync = false,
             "-h" | "--help" => return Err(USAGE.to_string()),
             other => return Err(format!("unknown argument {other:?}\n{USAGE}")),
         }
@@ -155,6 +159,9 @@ mod tests {
         assert_eq!(extras.screenshot_on_exit, Some(PathBuf::from("/tmp/x.png")));
         assert!(!options.high_contrast);
         assert!(parse(&["--high-contrast"]).unwrap().0.high_contrast);
+        assert!(options.dmabuf && options.explicit_sync);
+        assert!(!parse(&["--no-dmabuf"]).unwrap().0.dmabuf);
+        assert!(!parse(&["--no-explicit-sync"]).unwrap().0.explicit_sync);
     }
 
     #[test]
