@@ -96,14 +96,44 @@ fn wm_buffer(dmabuf: &ZwpLinuxDmabufV1, qh: &QueueHandle<WmState>, buffer: &GpuB
 
 #[test]
 fn a_synced_decoration_waiting_for_its_acquire_point_keeps_the_window_held() {
-    const NAME: &str = "a_synced_decoration_waiting_for_its_acquire_point_keeps_the_window_held";
+    synced_decoration(
+        "a_synced_decoration_waiting_for_its_acquire_point_keeps_the_window_held",
+        false,
+    );
+}
+
+/// The decoration's acquire point is never signalled, and no
+/// other dmabuf becomes ready. The window's buffer hold times out after
+/// the real buffer hold time (300 ms); the decoration's hold, deferred
+/// with it, used to stay for good.
+#[test]
+fn a_synced_decoration_whose_acquire_point_never_signals_is_released_with_the_window() {
+    synced_decoration(
+        "a_synced_decoration_whose_acquire_point_never_signals_is_released_with_the_window",
+        true,
+    );
+}
+
+fn synced_decoration(name: &str, never_ready: bool) {
     let _turn = gpu_turn();
-    let mut c = Compositor::start("dmabuf-wm-sync");
-    if skip_without_dmabuf(&c, NAME) {
+    let mut c = Compositor::start_with(
+        if never_ready {
+            "dmabuf-wm-sync-never"
+        } else {
+            "dmabuf-wm-sync"
+        },
+        |o| {
+            if never_ready {
+                // The real hold times, not the harness's generous ones.
+                o.hold_timeouts = limen::protocol::wm::HoldTimeouts::default();
+            }
+        },
+    );
+    if skip_without_dmabuf(&c, name) {
         return;
     }
     if !c.state.explicit_sync_available() {
-        eprintln!("skipping {NAME}: no syncobj eventfd on this device");
+        eprintln!("skipping {name}: no syncobj eventfd on this device");
         return;
     }
     let node = RenderNode(
@@ -232,6 +262,27 @@ fn a_synced_decoration_waiting_for_its_acquire_point_keeps_the_window_held() {
     c.wm(wm).request_update();
     c.run_until("the redraw at the new size", |_| point.get() == 2);
     let start = Instant::now();
+    if never_ready {
+        let timeout = limen::protocol::wm::HoldTimeouts::default().buffer;
+        c.run_until("every hold to be released", |c| c.state.wm.held() == 0);
+        let took = start.elapsed();
+        assert!(
+            took < timeout * 4,
+            "held {took:?}, beyond the buffer hold time {timeout:?}"
+        );
+        // The window shows its new size; its frame keeps its old buffer,
+        // the new one's commit still waiting for its own acquire point.
+        c.settle();
+        assert_eq!(drawn_sizes(&c), Some(((400, 260), (320, 220))));
+        // The window manager goes on: another size, another update.
+        proposed.set((350, 240));
+        c.wm(wm).request_update();
+        c.run_until("the next size", |c| {
+            drawn_sizes(c).is_some_and(|(w, _)| w == (350, 240)) && c.state.wm.held() == 0
+        });
+        assert!(c.wm(wm).conn.protocol_error().is_none());
+        return;
+    }
     let mut seen = Vec::new();
     while start.elapsed() < Duration::from_millis(300) {
         c.dispatch(Duration::from_millis(5));

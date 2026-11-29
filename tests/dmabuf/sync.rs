@@ -175,3 +175,82 @@ fn explicit_sync_waits_and_releases() {
         compositor.dispatch(Duration::from_millis(5));
     }
 }
+
+/// Commits whose acquire points are never signalled.
+/// Each such commit's wait is an event source with an eventfd in the
+/// compositor's loop; they used to stay there for good, also after the
+/// surface and its client were gone (one fd each: a client looping
+/// connect, commit, disconnect drained the compositor's fd table). Now at
+/// most `MAX_WAITS` commits of a surface wait, and their waits go with it.
+#[test]
+fn waits_for_acquire_points_never_signalled_leave_no_fds_behind() {
+    const NAME: &str = "waits_for_acquire_points_never_signalled_leave_no_fds_behind";
+    let _turn = gpu_turn();
+    let mut compositor = Compositor::start_fallback("dmabuf-never-signalled");
+    if skip_without_dmabuf(&compositor, NAME) {
+        return;
+    }
+    if !compositor.state.explicit_sync_available() {
+        eprintln!("skipping {NAME}: no syncobj eventfd on this device");
+        return;
+    }
+    let node = RenderNode(
+        File::options()
+            .read(true)
+            .write(true)
+            .open(&importer(&compositor).support.render_node)
+            .expect("opening the render node"),
+    );
+    let allocator =
+        GpuAllocator::with_gpu(crate::harness::second_gpu()).expect("a GPU that exports dmabufs");
+    let fds_at_start = crate::open_fds();
+    for round in 0..3 {
+        let mut client = DmabufClient::connect(&mut compositor);
+        let dmabuf = client.dmabuf(&mut compositor);
+        let manager: WpLinuxDrmSyncobjManagerV1 = client.bind(1);
+        let window = client.toplevel(&mut compositor, "never");
+        let syncobj_surface = manager.get_surface(&window.surface, &client.qh, ());
+        let acquire = Timeline::new(&node, &manager, &client);
+        let release = Timeline::new(&node, &manager, &client);
+        let size = (window.size.0 as u32, window.size.1 as u32);
+        let mut gpu_buffer = allocator
+            .allocate(Fourcc::Xrgb8888, &client.offered(Fourcc::Xrgb8888), size)
+            .unwrap();
+        allocator
+            .write(&mut gpu_buffer, &solid_bgra(size, [0, 200, 0]))
+            .unwrap();
+        let buffer = client.create_immed(&dmabuf, &gpu_buffer);
+        client
+            .roundtrip(&mut compositor)
+            .expect("no protocol error");
+        let before = crate::open_fds();
+        for point in 1..=64 {
+            syncobj_surface.set_acquire_point(&acquire.object, 0, point);
+            syncobj_surface.set_release_point(&release.object, 0, point);
+            window.surface.attach(Some(&buffer), 0, 0);
+            window.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+            window.surface.commit();
+        }
+        client
+            .roundtrip(&mut compositor)
+            .expect("no protocol error");
+        compositor.run_for(Duration::from_millis(50));
+        let waiting = crate::open_fds().saturating_sub(before);
+        assert!(
+            waiting <= limen::protocol::dmabuf::MAX_WAITS,
+            "round {round}: {waiting} fds held for 64 commits waiting for their buffers"
+        );
+        // The client goes without ever signalling: its waits go too.
+        drop(syncobj_surface);
+        drop(window);
+        drop(client);
+        drop(acquire);
+        drop(release);
+        compositor.run_for(Duration::from_millis(100));
+    }
+    let left = crate::open_fds().saturating_sub(fds_at_start);
+    assert!(
+        left <= 2,
+        "{left} fds stayed open after three clients left with waits pending"
+    );
+}
