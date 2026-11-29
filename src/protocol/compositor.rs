@@ -105,7 +105,8 @@ impl Limen {
         let has_buffer =
             with_renderer_surface_state(root, |s| s.buffer().is_some()).unwrap_or(false);
         let node = self.scene.node_mut(id).expect("node exists");
-        if node.mapped != has_buffer {
+        let mapped_changed = node.mapped != has_buffer;
+        if mapped_changed {
             node.mapped = has_buffer;
             if !has_buffer {
                 node.latest_size = None;
@@ -122,6 +123,10 @@ impl Limen {
                 node.latest_size = Some(content);
             }
             node.props.retarget_size(content, now);
+        }
+        if mapped_changed {
+            // A focused window gets the keyboard once it maps.
+            self.refresh_keyboard_focus();
         }
     }
 }

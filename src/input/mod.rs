@@ -70,6 +70,8 @@ pub struct InputState {
     pub wm_focus: FocusTarget,
     /// The surface that has keyboard focus now.
     pub keyboard_focus: Option<WlSurface>,
+    /// The window shown as activated: the focused one, mapped or not.
+    pub activated: Option<NodeId>,
     /// Keys whose press went to a binding: the release goes there too. The
     /// value is the binding, `None` when it was destroyed since.
     pub swallowed_keys: HashMap<u32, Option<u64>>,
@@ -163,6 +165,12 @@ impl Limen {
     /// Works out which surface gets keyboard focus and tells the seat.
     /// Returns the windows whose activated state changed (they need a
     /// configure).
+    ///
+    /// A window the window manager focuses is activated at once (so its
+    /// initial configure already says so), but it gets the keyboard only
+    /// once it is mapped: `wl_keyboard.enter` never goes to a surface that
+    /// has not shown a buffer yet. [`Limen::refresh_keyboard_focus`] is
+    /// called again when it maps.
     pub(crate) fn update_keyboard_focus(&mut self) -> Vec<NodeId> {
         let exclusive_layer = self.scene.layers().rev().find(|l| {
             use smithay::wayland::shell::wlr_layer::{KeyboardInteractivity, Layer};
@@ -171,45 +179,53 @@ impl Limen {
                 && l.surface.cached_state().keyboard_interactivity
                     == KeyboardInteractivity::Exclusive
         });
-        let surface = if let Some(layer) = exclusive_layer {
-            Some(layer.surface.wl_surface().clone())
+        let (surface, activated) = if let Some(layer) = exclusive_layer {
+            (Some(layer.surface.wl_surface().clone()), None)
         } else {
             match self.input.wm_focus {
-                FocusTarget::None => None,
-                FocusTarget::Window(id) => self.scene.node(id).map(|n| n.wl_surface().clone()),
-                FocusTarget::Shell(id) => self.scene.shell(id).map(|s| s.surface.clone()),
-                FocusTarget::Layer(id) => self.scene.layer(id).and_then(|l| {
-                    l.surface
-                        .can_receive_keyboard_focus()
-                        .then(|| l.surface.wl_surface().clone())
-                }),
+                FocusTarget::None => (None, None),
+                FocusTarget::Window(id) => match self.scene.node(id) {
+                    Some(n) => (n.mapped.then(|| n.wl_surface().clone()), Some(id)),
+                    None => (None, None),
+                },
+                FocusTarget::Shell(id) => (self.scene.shell(id).map(|s| s.surface.clone()), None),
+                FocusTarget::Layer(id) => (
+                    self.scene.layer(id).and_then(|l| {
+                        l.surface
+                            .can_receive_keyboard_focus()
+                            .then(|| l.surface.wl_surface().clone())
+                    }),
+                    None,
+                ),
             }
         };
         let surface = surface.filter(|s| s.is_alive());
-        if surface == self.input.keyboard_focus {
+        if surface != self.input.keyboard_focus {
+            self.input.keyboard_focus = surface.clone();
+            if let Some(keyboard) = self.seat.get_keyboard() {
+                let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+                keyboard.set_focus(self, surface, serial);
+            }
+        }
+        // The activated state follows the focused window.
+        if activated == self.input.activated {
             return Vec::new();
         }
-        let old = std::mem::replace(&mut self.input.keyboard_focus, surface.clone());
-        if let Some(keyboard) = self.seat.get_keyboard() {
-            let serial = smithay::utils::SERIAL_COUNTER.next_serial();
-            keyboard.set_focus(self, surface.clone(), serial);
-        }
-        // The activated state follows keyboard focus.
+        let old = std::mem::replace(&mut self.input.activated, activated);
         use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State;
         let mut changed = Vec::new();
-        for (target, activated) in [(old, false), (surface, true)] {
-            let Some(target) = target else { continue };
-            if let Some(id) = self.scene.node_for_surface(&target) {
-                let node = self.scene.node(id).unwrap();
-                node.toplevel().with_pending_state(|state| {
-                    if activated {
-                        state.states.set(State::Activated);
-                    } else {
-                        state.states.unset(State::Activated);
-                    }
-                });
-                changed.push(id);
-            }
+        for (target, on) in [(old, false), (activated, true)] {
+            let Some(node) = target.and_then(|id| self.scene.node(id)) else {
+                continue;
+            };
+            node.toplevel().with_pending_state(|state| {
+                if on {
+                    state.states.set(State::Activated);
+                } else {
+                    state.states.unset(State::Activated);
+                }
+            });
+            changed.push(node.id);
         }
         changed
     }

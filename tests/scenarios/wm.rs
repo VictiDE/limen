@@ -919,3 +919,30 @@ fn a_held_buffer_shows_after_the_timeout() {
     c.settle();
     assert_pixel(&c.frame(), 450, 100, RED, 1);
 }
+
+/// A window focused in the update that announces it is activated in its
+/// first configure, but gets the keyboard only once it has mapped: no
+/// `wl_keyboard.enter` before the surface has been configured and shown.
+#[test]
+fn keyboard_focus_waits_for_the_window_to_map() {
+    let mut c = Compositor::start("wm-focus-map");
+    let wm = c.connect_wm();
+    c.wm(wm).state.policy = Some(Box::new(|wm, qh| {
+        wm.place("red", qh, (0, 0, 400, 300));
+        if let Some(index) = wm.window_index("red") {
+            let window = wm.windows[index].object.clone();
+            wm.seats[0].object.focus_window(&window);
+        }
+    }));
+    let client = c.spawn_client(&["--window", "red=ff0000"]);
+    c.wait_for_windows(&["red"]);
+    wait_for_line(&mut c, client, "keyboard-enter red");
+    let lines = c.client(client).lines();
+    let at = |line: &str| lines.iter().position(|l| l.starts_with(line));
+    let configure = at("configure red").expect("a configure");
+    let enter = at("keyboard-enter red").expect("keyboard enter");
+    assert!(
+        configure < enter,
+        "keyboard enter before the first configure: {lines:?}"
+    );
+}
