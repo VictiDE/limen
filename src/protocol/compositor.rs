@@ -1,18 +1,33 @@
 //! wl_compositor, wl_subcompositor, wl_shm and wl_buffer.
+//!
+//! `wl_region` and `wl_surface` requests pass through [`sane_rect`] before
+//! smithay handles them: smithay builds a `Rectangle` of the client's
+//! numbers as they come, which asserts on a negative size (a debug build
+//! panics) and overflows on edges beyond `i32` later. A negative width or
+//! height is an empty rectangle (as in pixman); edges are kept within
+//! [`COORDINATE_LIMIT`].
 
 use smithay::{
     backend::renderer::utils::{on_commit_buffer_handler, with_renderer_surface_state},
-    delegate_compositor, delegate_shm,
+    delegate_shm,
     desktop::PopupKind,
     reexports::wayland_server::{
-        Client,
-        protocol::{wl_buffer::WlBuffer, wl_surface::WlSurface},
+        Client, DataInit, Dispatch, DisplayHandle, delegate_dispatch, delegate_global_dispatch,
+        protocol::{
+            wl_buffer::WlBuffer,
+            wl_callback::WlCallback,
+            wl_compositor::WlCompositor,
+            wl_region::{self, WlRegion},
+            wl_subcompositor::WlSubcompositor,
+            wl_subsurface::WlSubsurface,
+            wl_surface::{self, WlSurface},
+        },
     },
     wayland::{
         buffer::BufferHandler,
         compositor::{
-            CompositorClientState, CompositorHandler, CompositorState, get_parent,
-            is_sync_subsurface,
+            CompositorClientState, CompositorHandler, CompositorState, RegionUserData,
+            SubsurfaceUserData, SurfaceUserData, get_parent, is_sync_subsurface,
         },
         shm::{ShmHandler, ShmState},
     },
@@ -160,5 +175,173 @@ impl ShmHandler for Limen {
     }
 }
 
-delegate_compositor!(Limen);
+/// How far from the origin a region or damage rectangle may reach, in
+/// either direction: far beyond any surface, and far from `i32::MAX`, so
+/// that edges and scaled values never overflow.
+pub const COORDINATE_LIMIT: i32 = 1 << 24;
+
+/// A client's rectangle (x, y, width, height) as one that cannot hurt:
+/// `None` if it is empty (a width or height of zero or less), else with
+/// its edges clamped to [`COORDINATE_LIMIT`].
+pub fn sane_rect(x: i32, y: i32, width: i32, height: i32) -> Option<(i32, i32, i32, i32)> {
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    let l = i64::from(COORDINATE_LIMIT);
+    let x0 = i64::from(x).clamp(-l, l);
+    let y0 = i64::from(y).clamp(-l, l);
+    let x1 = (i64::from(x) + i64::from(width)).clamp(-l, l);
+    let y1 = (i64::from(y) + i64::from(height)).clamp(-l, l);
+    (x1 > x0 && y1 > y0).then_some((x0 as i32, y0 as i32, (x1 - x0) as i32, (y1 - y0) as i32))
+}
+
+impl Dispatch<WlRegion, RegionUserData> for Limen {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        resource: &WlRegion,
+        request: wl_region::Request,
+        data: &RegionUserData,
+        dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let request = match request {
+            wl_region::Request::Add {
+                x,
+                y,
+                width,
+                height,
+            } => match sane_rect(x, y, width, height) {
+                Some((x, y, width, height)) => wl_region::Request::Add {
+                    x,
+                    y,
+                    width,
+                    height,
+                },
+                None => return,
+            },
+            wl_region::Request::Subtract {
+                x,
+                y,
+                width,
+                height,
+            } => match sane_rect(x, y, width, height) {
+                Some((x, y, width, height)) => wl_region::Request::Subtract {
+                    x,
+                    y,
+                    width,
+                    height,
+                },
+                None => return,
+            },
+            other => other,
+        };
+        <CompositorState as Dispatch<WlRegion, RegionUserData, Self>>::request(
+            state, client, resource, request, data, dh, data_init,
+        );
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        client: smithay::reexports::wayland_server::backend::ClientId,
+        resource: &WlRegion,
+        data: &RegionUserData,
+    ) {
+        <CompositorState as Dispatch<WlRegion, RegionUserData, Self>>::destroyed(
+            state, client, resource, data,
+        );
+    }
+}
+
+impl Dispatch<WlSurface, SurfaceUserData> for Limen {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        resource: &WlSurface,
+        request: wl_surface::Request,
+        data: &SurfaceUserData,
+        dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let request = match request {
+            wl_surface::Request::Damage {
+                x,
+                y,
+                width,
+                height,
+            } => match sane_rect(x, y, width, height) {
+                Some((x, y, width, height)) => wl_surface::Request::Damage {
+                    x,
+                    y,
+                    width,
+                    height,
+                },
+                None => return,
+            },
+            wl_surface::Request::DamageBuffer {
+                x,
+                y,
+                width,
+                height,
+            } => match sane_rect(x, y, width, height) {
+                Some((x, y, width, height)) => wl_surface::Request::DamageBuffer {
+                    x,
+                    y,
+                    width,
+                    height,
+                },
+                None => return,
+            },
+            other => other,
+        };
+        <CompositorState as Dispatch<WlSurface, SurfaceUserData, Self>>::request(
+            state, client, resource, request, data, dh, data_init,
+        );
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        client: smithay::reexports::wayland_server::backend::ClientId,
+        resource: &WlSurface,
+        data: &SurfaceUserData,
+    ) {
+        <CompositorState as Dispatch<WlSurface, SurfaceUserData, Self>>::destroyed(
+            state, client, resource, data,
+        );
+    }
+}
+
+// smithay's `delegate_compositor!`, without wl_region and wl_surface (above).
+delegate_global_dispatch!(Limen: [WlCompositor: ()] => CompositorState);
+delegate_global_dispatch!(Limen: [WlSubcompositor: ()] => CompositorState);
+delegate_dispatch!(Limen: [WlCompositor: ()] => CompositorState);
+delegate_dispatch!(Limen: [WlCallback: ()] => CompositorState);
+delegate_dispatch!(Limen: [WlSubcompositor: ()] => CompositorState);
+delegate_dispatch!(Limen: [WlSubsurface: SubsurfaceUserData] => CompositorState);
 delegate_shm!(Limen);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rectangles_from_clients_are_made_harmless() {
+        assert_eq!(sane_rect(1, 2, 3, 4), Some((1, 2, 3, 4)));
+        assert_eq!(sane_rect(0, 0, -5, 10), None);
+        assert_eq!(sane_rect(0, 0, 5, 0), None);
+        assert_eq!(
+            sane_rect(i32::MAX, 0, i32::MAX, 1),
+            None,
+            "entirely beyond the limit"
+        );
+        assert_eq!(
+            sane_rect(i32::MIN, i32::MIN, i32::MAX, i32::MAX),
+            Some((
+                -COORDINATE_LIMIT,
+                -COORDINATE_LIMIT,
+                COORDINATE_LIMIT - 1,
+                COORDINATE_LIMIT - 1
+            ))
+        );
+    }
+}
