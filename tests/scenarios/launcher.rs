@@ -148,17 +148,18 @@ fn the_binary_exits_with_4_when_its_launcher_is_gone() {
         "--launcher-fd",
         "10",
     ]);
-    // Only this child gets the channel, as descriptor 10.
-    // SAFETY: dup2 is async-signal-safe.
+    // Only this child gets the channel, as descriptor 10 (dup2 to itself,
+    // when it is 10 already, keeps close-on-exec: cleared explicitly).
+    // SAFETY: dup2 and fcntl are async-signal-safe.
     unsafe {
         command.pre_exec(move || {
-            if libc::dup2(raw, 10) < 0 {
+            if libc::dup2(raw, 10) < 0 || libc::fcntl(10, libc::F_SETFD, 0) < 0 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
         });
     }
-    let mut limen = ChildProcess::spawn(command);
+    let mut limen = ChildProcess::spawn_echoing_stderr(command);
     drop(theirs);
     let deadline = Instant::now() + TIMEOUT;
     let state_file = loop {
@@ -168,6 +169,9 @@ fn the_binary_exits_with_4_when_its_launcher_is_gone() {
             .find_map(|l| l.strip_prefix("LIMEN_STATE_FILE=").map(str::to_string))
         {
             break line;
+        }
+        if let Some(status) = limen.try_wait() {
+            panic!("limen exited with {status}: {}", limen.stderr());
         }
         assert!(Instant::now() < deadline, "no LIMEN_STATE_FILE line");
         std::thread::sleep(Duration::from_millis(10));
