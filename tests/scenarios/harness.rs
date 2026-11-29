@@ -53,12 +53,49 @@ pub fn software_gpu() -> bool {
 /// process-wide lock or the Vulkan loader's lock in its next Vulkan call.
 /// A compositor in a session
 /// has one device for its whole life, which is what this gives each test.
-/// A test that needs a device of its own sets `Options::gpu` to `None`.
+/// A test that needs a second device takes [`second_gpu`].
 pub fn hardware_gpu() -> Arc<GpuDevice> {
-    static GPU: OnceLock<Arc<GpuDevice>> = OnceLock::new();
-    Arc::clone(GPU.get_or_init(|| {
-        Arc::new(GpuDevice::new_headless_bounded(false).expect("creating the shared GPU device"))
-    }))
+    static GPU: OnceLock<Result<Arc<GpuDevice>, String>> = OnceLock::new();
+    shared_device(&GPU, "the shared GPU device")
+}
+
+/// A second device of this process, independent of the compositors' one:
+/// what a client's driver, or a reader of exported dmabufs, would be. On
+/// the GPU it is created on first use and never destroyed, like
+/// [`hardware_gpu`] (so a test process has at most two); on lavapipe each
+/// call opens a new one.
+pub fn second_gpu() -> Arc<GpuDevice> {
+    static GPU: OnceLock<Result<Arc<GpuDevice>, String>> = OnceLock::new();
+    if software_gpu() {
+        return Arc::new(GpuDevice::new_headless_bounded(true).expect("a second lavapipe device"));
+    }
+    shared_device(&GPU, "the second shared GPU device")
+}
+
+/// The device for a test that draws without a compositor: [`hardware_gpu`]
+/// on the GPU, a new lavapipe device otherwise.
+pub fn test_gpu() -> Arc<GpuDevice> {
+    if software_gpu() {
+        return Arc::new(GpuDevice::new_headless_bounded(true).expect("a lavapipe device"));
+    }
+    hardware_gpu()
+}
+
+/// Opens a device for `cell` once per process. Shared devices are opened
+/// one at a time. A failure is kept: every later test fails at once with
+/// it.
+fn shared_device(cell: &OnceLock<Result<Arc<GpuDevice>, String>>, what: &str) -> Arc<GpuDevice> {
+    static OPENING: Mutex<()> = Mutex::new(());
+    let device = cell.get_or_init(|| {
+        let _one_at_a_time = OPENING.lock().unwrap_or_else(|e| e.into_inner());
+        GpuDevice::new_headless_bounded(false)
+            .map(Arc::new)
+            .map_err(|e| format!("{e:#}"))
+    });
+    match device {
+        Ok(device) => Arc::clone(device),
+        Err(err) => panic!("creating {what}: {err}"),
+    }
 }
 
 pub fn init_logging() {
@@ -427,7 +464,8 @@ impl Drop for Compositor {
     /// the destructors that run on a disconnect break the cycle), and with
     /// them the GPU textures they hold, which keep the whole wgpu device
     /// alive: on NVIDIA about 200 MB of video memory per test, until the
-    /// test process runs out.
+    /// test process runs out. (With the device shared on the GPU, the
+    /// textures would pile up in its memory instead.)
     fn drop(&mut self) {
         self.wms.clear();
         for client in &mut self.clients {
