@@ -649,7 +649,7 @@ fn sync_global(
         o.global = Some(o.output.create_global::<Limen>(display));
     } else if !active {
         if let Some(global) = o.global.take() {
-            display.remove_global::<Limen>(global);
+            crate::protocol::output::retire_global(display, handle, global);
         }
         if let Some(token) = o.timer.take() {
             handle.remove(token);
