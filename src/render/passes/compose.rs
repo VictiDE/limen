@@ -100,6 +100,10 @@ pub fn to_half_precision(x: f32) -> f32 {
 #[derive(Debug)]
 pub struct ComposePass {
     pipeline: wgpu::RenderPipeline,
+    /// The same without blending, for quads that are opaque everywhere
+    /// (alpha 1, opacity 1, no clip): blending would give the source
+    /// exactly, but read the target first.
+    replace_pipeline: wgpu::RenderPipeline,
     /// Writes the background over whatever is there, no blending.
     fill_pipeline: wgpu::RenderPipeline,
     globals: wgpu::Buffer,
@@ -152,45 +156,49 @@ impl ComposePass {
             bind_group_layouts: &[Some(&globals_layout), Some(&texture_layout)],
             immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("compose"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<QuadInstance>() as u64,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![
-                        0 => Float32x4,
-                        1 => Float32x4,
-                        2 => Float32x4,
-                        3 => Float32x4,
-                        4 => Float32x4,
-                        5 => Float32x4,
-                    ],
-                })],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: WORKING_FORMAT,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let quad_pipeline = |blend: Option<wgpu::BlendState>| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("compose"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<QuadInstance>() as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &wgpu::vertex_attr_array![
+                            0 => Float32x4,
+                            1 => Float32x4,
+                            2 => Float32x4,
+                            3 => Float32x4,
+                            4 => Float32x4,
+                            5 => Float32x4,
+                        ],
+                    })],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleStrip,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: WORKING_FORMAT,
+                        blend,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let pipeline = quad_pipeline(Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING));
+        let replace_pipeline = quad_pipeline(None);
         let fill_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("compose fill"),
             bind_group_layouts: &[Some(&globals_layout)],
@@ -245,6 +253,7 @@ impl ComposePass {
         });
         Self {
             pipeline,
+            replace_pipeline,
             fill_pipeline,
             globals,
             globals_group,
@@ -307,26 +316,44 @@ impl ComposePass {
     }
 
     /// Records one pass into `target` (of `size` pixels): first the
-    /// background into each rectangle of `fill`, then `quads[range]` (as
-    /// uploaded), each inside its scissor rectangles `scissors[i]` only
-    /// (nothing where it has none). Pixels outside every rectangle keep
-    /// what they hold. Records nothing if there is nothing to draw.
+    /// background, cleared over all of it (`clear`) or filled into each
+    /// rectangle of `fill`, then `quads[range]` (as uploaded), each inside
+    /// its scissor rectangles `scissors[i]` only (nothing where it has
+    /// none). Pixels outside every rectangle keep what they hold. Records
+    /// nothing if there is nothing to draw.
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
         size: (u32, u32),
+        clear: Option<LinearRgba>,
         fill: &[Rect],
         range: std::ops::Range<usize>,
         quads: &[Quad<'_>],
         scissors: &Scissors,
         stats: &mut FrameStats,
     ) {
-        let any = !fill.is_empty() || range.clone().any(|i| !scissors.of(i).is_empty());
+        let any = clear.is_some()
+            || !fill.is_empty()
+            || range.clone().any(|i| !scissors.of(i).is_empty());
         if !any {
             return;
         }
+        // The clear value rounded as the fill rounds it: both write the
+        // same half floats.
+        let load = match clear {
+            Some(c) => {
+                stats.pixels += u64::from(size.0) * u64::from(size.1);
+                wgpu::LoadOp::Clear(wgpu::Color {
+                    r: f64::from(to_half_precision(c.r)),
+                    g: f64::from(to_half_precision(c.g)),
+                    b: f64::from(to_half_precision(c.b)),
+                    a: f64::from(to_half_precision(c.a)),
+                })
+            }
+            None => wgpu::LoadOp::Load,
+        };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("compose"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -334,7 +361,7 @@ impl ComposePass {
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
+                    load,
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -353,13 +380,22 @@ impl ComposePass {
         if range.is_empty() || self.instances.is_none() {
             return;
         }
-        pass.set_pipeline(&self.pipeline);
         pass.set_vertex_buffer(0, self.instances.as_ref().unwrap().slice(..));
         let whole = Rect::of_size(size);
+        let mut replacing = None;
         for (i, quad) in quads.iter().enumerate().take(range.end).skip(range.start) {
             let rects = scissors.of(i);
             if rects.is_empty() {
                 continue;
+            }
+            let replace = quad.opaque && quad.opacity >= 1.0 && quad.clip.is_none();
+            if replacing != Some(replace) {
+                pass.set_pipeline(if replace {
+                    &self.replace_pipeline
+                } else {
+                    &self.pipeline
+                });
+                replacing = Some(replace);
             }
             let dst = Rect::around(quad.dst);
             pass.set_bind_group(1, quad.bind_group, &[]);
