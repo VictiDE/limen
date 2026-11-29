@@ -1,33 +1,42 @@
-//! The nested backend: limen as a window inside another Wayland compositor,
+//! The nested backend: limen as windows inside another Wayland compositor,
 //! for development and for showing the desktop without taking over the
 //! machine. See `docs/nested.md`.
 //!
 //! - Host: limen is a Wayland client of the compositor `WAYLAND_DISPLAY`
-//!   names, with one `xdg_toplevel` (title and app id `limen`) as its one
-//!   output (`host.rs`).
-//! - Frames: rendered by the normal pipeline into a frame texture, then
-//!   presented through Vulkan's Wayland WSI or, where that is unusable, as
-//!   `wl_shm` buffers (`present.rs`). The present pass encodes to sRGB as
-//!   on DRM.
-//! - Frame clock: the host's frame callbacks. A frame is drawn at once when
-//!   something changes and no frame is with the host; otherwise when the
-//!   host's frame callback for the last one comes. A hidden window gets no
-//!   callbacks, so limen draws nothing. Presentation feedback is answered
-//!   from the host's (`wp_presentation`), else at the frame callback.
-//! - Size and scale: the toplevel's configured size is the output's logical
-//!   size, the host's preferred scale (fractional with a viewport, else
-//!   integer) the output's scale (`geometry.rs`). A new size or scale is a
-//!   new mode of the output; the window manager hears of it like of any
-//!   output change.
+//!   names, with one `xdg_toplevel` per output (`--nested-outputs N`, one
+//!   by default; app id `limen`, titled `limen` when alone, `limen
+//!   NESTED-2` among several; `host.rs`).
+//! - Outputs: window k is output `NESTED-k` ([`NestedOutput`]), with its
+//!   own `wl_output` global, size and scale, presenter, frame texture,
+//!   render state, frame clock, presentation feedback and counters. limen
+//!   lays the outputs out like any others (left to right unless
+//!   configured); every presenter is on the one GPU device.
+//! - Frames: rendered by the normal pipeline into the output's frame
+//!   texture, then presented through Vulkan's Wayland WSI or, where that is
+//!   unusable, as `wl_shm` buffers (`present.rs`), chosen per window. The
+//!   present pass encodes to sRGB as on DRM.
+//! - Frame clock: each window's own frame callbacks. A frame of an output
+//!   is drawn at once when something changes and no frame of it is with the
+//!   host; otherwise when the host's frame callback for its last one comes.
+//!   A hidden window gets no callbacks, so limen draws nothing for its
+//!   output. Presentation feedback is answered from the host's
+//!   (`wp_presentation`), else at the frame callback.
+//! - Size and scale: a toplevel's configured size is its output's logical
+//!   size, the host's preferred scale for it (fractional with a viewport,
+//!   else integer) the output's scale (`geometry.rs`). A new size or scale
+//!   is a new mode of that output; the window manager hears of it like of
+//!   any output change.
 //! - Input: the host seat's keyboard (with its keymap, locked modifiers,
 //!   layout and repeat rate), pointer motion, buttons and scrolling go into
-//!   limen's input path. Ctrl+Alt+G grabs the host's input: keyboard
-//!   shortcuts inhibited and the pointer confined to the window, where the
-//!   host offers that, so that Super bindings reach the nested session
-//!   (`input.rs`). Over the window the host shows limen's arrow cursor
-//!   (`cursor.rs`), or its theme's default cursor through
-//!   `wp_cursor_shape_v1`.
-//! - The host closing the window stops limen; losing the connection to the
+//!   limen's input path; pointer positions are local to the window the
+//!   pointer is in, and that window's output's position in the layout is
+//!   added. Ctrl+Alt+G grabs the host's input: keyboard shortcuts
+//!   inhibited on every window and the pointer confined to the window with
+//!   the keyboard focus, where the host offers that, so that Super bindings
+//!   reach the nested session (`input.rs`). Over the windows the host shows
+//!   limen's arrow cursor (`cursor.rs`), or its theme's default cursor
+//!   through `wp_cursor_shape_v1`.
+//! - The host closing any window stops limen; losing the connection to the
 //!   host stops it with an error.
 
 pub mod cursor;
@@ -48,6 +57,7 @@ use anyhow::Context;
 use calloop::{
     Interest, LoopHandle, Mode as PollMode, PostAction, RegistrationToken,
     generic::Generic,
+    ping::{Ping, make_ping},
     timer::{TimeoutAction, Timer},
 };
 use smithay::{
@@ -61,7 +71,7 @@ use smithay::{
     utils::{Monotonic, Time, Transform},
     wayland::presentation::Refresh,
 };
-use wayland_client::{Connection, EventQueue, Proxy};
+use wayland_client::{Connection, EventQueue, Proxy, protocol::wl_surface::WlSurface};
 use wayland_protocols::wp::{
     cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape,
     keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1,
@@ -72,14 +82,16 @@ use wayland_protocols::wp::{
 
 use self::{
     geometry::{Geometry, HostScale, configured_size},
-    host::{CursorTag, FrameTag, Host, HostEvent, PresentTag},
+    host::{
+        CursorTag, FrameTag, Host, HostEvent, PresentTag, WindowTag, output_name, window_title,
+    },
     input::{BackendKeys, GRAB_KEY_NAME, KeyVerdict},
     present::{PresentChoice, PresentOutcome, Presenter, Shm, Wsi},
     shm::ShmBuffer,
 };
 use crate::{
     Limen,
-    backend::{Backend, drm::readback},
+    backend::{Backend, OutputPins, drm::readback},
     input::InputEvent,
     render::{
         GpuDevice, OutputEncoding, RenderTarget,
@@ -98,26 +110,48 @@ pub struct NestedOptions {
     pub outputs: usize,
 }
 
-/// How long to wait for the host's first configure.
+/// How long to wait for the host's first configure of every window.
 const CONFIGURE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// `CLOCK_MONOTONIC`, the clock limen's presentation feedback uses.
 const CLOCK_MONOTONIC: u32 = libc::CLOCK_MONOTONIC as u32;
 
-/// The input grab on the host.
+/// The input grab on the host: a shortcuts inhibitor on every window (the
+/// host applies the one of the window with its keyboard focus) and the
+/// pointer confined to one window. Confining it to every window would trap
+/// it in the first one it enters, cutting the other outputs off.
 #[derive(Debug, Default)]
 struct Grab {
     on: bool,
-    inhibitor: Option<ZwpKeyboardShortcutsInhibitorV1>,
-    confined: Option<ZwpConfinedPointerV1>,
-    /// What the host says is in effect.
-    inhibited: bool,
+    inhibitors: Vec<ZwpKeyboardShortcutsInhibitorV1>,
+    /// The window the pointer is confined to, and the confinement.
+    confined: Option<(usize, ZwpConfinedPointerV1)>,
+    /// What the host says is in effect: the windows whose inhibitor is
+    /// active, and the confinement.
+    inhibited: Vec<usize>,
     confined_active: bool,
 }
 
-/// The arrow over the window, as a host cursor surface.
+impl Grab {
+    fn inhibited(&self) -> bool {
+        !self.inhibited.is_empty()
+    }
+
+    /// Ends the grab: the host's objects destroyed.
+    fn release(&mut self) {
+        for i in self.inhibitors.drain(..) {
+            i.destroy();
+        }
+        if let Some((_, c)) = self.confined.take() {
+            c.destroy();
+        }
+        *self = Self::default();
+    }
+}
+
+/// The arrow over the windows, as a host cursor surface.
 struct HostCursor {
-    surface: wayland_client::protocol::wl_surface::WlSurface,
+    surface: WlSurface,
     _buffer: ShmBuffer,
     scale: u32,
 }
@@ -128,28 +162,17 @@ impl Drop for HostCursor {
     }
 }
 
-pub struct NestedBackend {
-    // Dropped in this order: the wgpu surface before the host's wl_surface,
-    // the host's objects before the connection.
-    presenter: Option<Presenter>,
-    cursor: Option<HostCursor>,
-    host: Host,
-    queue: EventQueue<Host>,
-    conn: Connection,
-
-    /// The device the renderer draws with too; every submission and
-    /// present goes through its submission lock.
-    gpu: Arc<GpuDevice>,
-    device: wgpu::Device,
-    adapter: String,
+/// One host window and the output it is: everything of the output that is
+/// the window's own. Its host objects are `Host::windows` at the same
+/// index.
+struct NestedOutput {
     output: Output,
-    output_global: GlobalId,
-    start: Instant,
+    global: GlobalId,
+    presenter: Option<Presenter>,
     render_state: OutputRenderState,
     frame: Option<(wgpu::Texture, wgpu::TextureView)>,
 
     geometry: Geometry,
-    default_size: (u32, u32),
     refresh_mhz: i32,
     fractional_120: Option<u32>,
     buffer_scale: Option<i32>,
@@ -162,7 +185,8 @@ pub struct NestedBackend {
     frame_wanted: bool,
     /// A committed frame's callback has not come yet.
     callback_pending: bool,
-    idle_scheduled: bool,
+    /// A frame is due as soon as the event loop turns (see `wake`).
+    due: bool,
     retry: Option<RegistrationToken>,
     waiting_for_buffer: bool,
     next_frame_id: u64,
@@ -180,18 +204,85 @@ pub struct NestedBackend {
     commits: Vec<(u64, u64)>,
     /// The host said the window is `suspended` (shown nowhere).
     suspended: bool,
+}
 
+impl NestedOutput {
+    /// Whether a frame is wanted and may be drawn now: none waits for the
+    /// host's frame callback, no present is to be retried.
+    fn may_draw(&self) -> bool {
+        self.frame_wanted
+            && !self.callback_pending
+            && self.retry.is_none()
+            && !self.waiting_for_buffer
+    }
+
+    /// A rendered frame did not reach the host: draw it again later.
+    fn not_shown(&mut self) {
+        self.render_state.reset_damage();
+        self.frame_wanted = true;
+    }
+
+    fn describe(&self, index: usize, count: usize) -> serde_json::Value {
+        serde_json::json!({
+            "output": self.output.name(),
+            "title": window_title(index, count),
+            "present": self.presenter.as_ref().map(Presenter::describe),
+            "logical_size": [self.geometry.logical.0, self.geometry.logical.1],
+            "buffer_size": self.geometry.physical(),
+            "scale": self.geometry.scale.value(),
+            "presented": self.presented,
+            "shown": self.shown,
+            "suspended": self.suspended,
+            "callback_pending": self.callback_pending,
+        })
+    }
+}
+
+pub struct NestedBackend {
+    // Dropped in this order: the wgpu surfaces (in `outputs`; `drop` takes
+    // them first) before the host's wl_surfaces, the host's objects before
+    // the connection.
+    outputs: Vec<NestedOutput>,
+    cursor: Option<HostCursor>,
+    host: Host,
+    queue: EventQueue<Host>,
+    conn: Connection,
+
+    /// The device the renderer draws with too; every submission and
+    /// present goes through its submission lock.
+    gpu: Arc<GpuDevice>,
+    device: wgpu::Device,
+    adapter: String,
+    start: Instant,
+    default_size: (u32, u32),
+
+    /// The window the host's pointer is in.
+    pointer_window: Option<usize>,
+    /// The window with the host's keyboard focus.
+    keyboard_window: Option<usize>,
     keys: BackendKeys,
     grab: Grab,
     exit_error: Option<String>,
     handle: LoopHandle<'static, Limen>,
+    /// Wakes the event loop to draw the outputs that are `due`.
+    ping: Ping,
 }
 
 impl std::fmt::Debug for NestedBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let windows: Vec<_> = self
+            .outputs
+            .iter()
+            .map(|o| {
+                (
+                    o.output.name(),
+                    o.geometry,
+                    o.presenter.as_ref().map(Presenter::name),
+                )
+            })
+            .collect();
         f.debug_struct("NestedBackend")
-            .field("geometry", &self.geometry)
-            .field("presenter", &self.presenter)
+            .field("windows", &windows)
             .finish_non_exhaustive()
     }
 }
@@ -205,17 +296,17 @@ fn with_nested<R>(state: &mut Limen, f: impl FnOnce(&mut NestedBackend) -> R) ->
 }
 
 /// Which adapter to render on: the host's GPU (its dmabuf main device)
-/// where the window can be presented from, else a GPU that can present to
-/// the window, else any GPU, else a software adapter. `software` asks for
-/// a CPU adapter (tests).
+/// where every window can be presented from, else a GPU that can present
+/// to every window, else any GPU, else a software adapter. `software` asks
+/// for a CPU adapter (tests).
 fn choose_adapter(
     adapters: &[wgpu::Adapter],
-    surface: Option<&wgpu::Surface<'_>>,
+    surfaces: &[&wgpu::Surface<'_>],
     main_device: Option<libc::dev_t>,
     software: bool,
 ) -> Option<wgpu::Adapter> {
     let is_cpu = |a: &wgpu::Adapter| a.get_info().device_type == wgpu::DeviceType::Cpu;
-    let presents = |a: &wgpu::Adapter| surface.is_none_or(|s| a.is_surface_supported(s));
+    let presents = |a: &wgpu::Adapter| surfaces.iter().all(|s| a.is_surface_supported(s));
     let host_gpu = |a: &wgpu::Adapter| {
         main_device.is_some_and(|dev| {
             crate::render::device::adapter_drm_nodes(a).is_some_and(|n| n.contains(dev))
@@ -236,10 +327,84 @@ fn choose_adapter(
         .cloned()
 }
 
+/// How logs and errors name window `index` of `count`.
+fn window_label(index: usize, count: usize) -> String {
+    if count <= 1 {
+        "the window".to_string()
+    } else {
+        format!("window {}", output_name(index))
+    }
+}
+
+/// A Vulkan surface on a host window's `wl_surface`.
+fn vulkan_surface(
+    instance: &wgpu::Instance,
+    conn: &Connection,
+    surface: &WlSurface,
+) -> anyhow::Result<wgpu::Surface<'static>> {
+    let display_ptr =
+        NonNull::new(conn.backend().display_ptr().cast()).context("no wl_display pointer")?;
+    let surface_ptr =
+        NonNull::new(surface.id().as_ptr().cast()).context("no wl_surface pointer")?;
+    let target = wgpu::SurfaceTargetUnsafe::RawHandle {
+        raw_display_handle: Some(wgpu::rwh::RawDisplayHandle::Wayland(
+            wgpu::rwh::WaylandDisplayHandle::new(display_ptr),
+        )),
+        raw_window_handle: wgpu::rwh::RawWindowHandle::Wayland(
+            wgpu::rwh::WaylandWindowHandle::new(surface_ptr),
+        ),
+    };
+    // SAFETY: the wl_display and wl_surface live in the backend's `conn`
+    // and `host`, which it keeps until after the surface (its window's
+    // presenter) is dropped.
+    unsafe { instance.create_surface_unsafe(target) }.map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+/// The presentation path of window `window`, as `choice` asks: WSI on
+/// `surface`, else (`auto`) or always (`shm`) `wl_shm` buffers.
+fn presenter_for(
+    choice: PresentChoice,
+    surface: Option<wgpu::Surface<'static>>,
+    host: &Host,
+    gpu: &GpuDevice,
+    window: usize,
+    physical: (u32, u32),
+) -> anyhow::Result<Presenter> {
+    let shm = || -> anyhow::Result<Presenter> {
+        let shm = host
+            .shm
+            .clone()
+            .context("the host offers no wl_shm for the fallback")?;
+        Ok(Presenter::Shm(Shm::new(shm, window, physical)))
+    };
+    match (choice, surface) {
+        (PresentChoice::Shm, _) | (PresentChoice::Auto, None) => shm(),
+        (choice, Some(surface)) => match Wsi::new(surface, &gpu.adapter, &gpu.device, physical) {
+            Ok(w) => Ok(Presenter::Wsi(w)),
+            Err(e) if choice == PresentChoice::Auto => {
+                tracing::warn!(window, "nested: Vulkan WSI unusable ({e:#}); using wl_shm");
+                shm()
+            }
+            Err(e) => Err(e.context("presenting through Vulkan WSI")),
+        },
+        (PresentChoice::Wsi, None) => unreachable!("a surface was made or start failed"),
+    }
+}
+
+/// What the host said of a window before limen started: its first
+/// configure and preferred scale.
+struct FirstConfigure {
+    logical: (i32, i32),
+    pending_ack: Option<u32>,
+    fractional_120: Option<u32>,
+    buffer_scale: Option<i32>,
+    suspended: bool,
+}
+
 impl NestedBackend {
-    /// Connects to the host, makes the window, waits for its first
-    /// configure, opens the GPU and the presentation path, and inserts the
-    /// host connection into the event loop.
+    /// Connects to the host, makes the windows, waits for the first
+    /// configure of each, opens the GPU and the presentation paths, and
+    /// inserts the host connection into the event loop.
     pub fn new(
         display: &DisplayHandle,
         handle: &LoopHandle<'static, Limen>,
@@ -247,8 +412,13 @@ impl NestedBackend {
         default_size: (u32, u32),
         software: bool,
     ) -> anyhow::Result<(Arc<GpuDevice>, Self)> {
-        let (conn, mut queue, mut host) = Host::connect()?;
-        tracing::info!(protocols = ?host.protocols(), "nested: connected to the host compositor");
+        let count = options.outputs.max(1);
+        let (conn, mut queue, mut host) = Host::connect(count)?;
+        tracing::info!(
+            protocols = ?host.protocols(),
+            windows = count,
+            "nested: connected to the host compositor"
+        );
         // Seat capabilities, the keymap, the dmabuf feedback, the clock.
         queue
             .roundtrip(&mut host)
@@ -258,136 +428,152 @@ impl NestedBackend {
             &mut queue,
             &mut host,
             Instant::now() + CONFIGURE_TIMEOUT,
-            |h| h.configured,
+            |h| h.windows.iter().all(|w| w.configured),
         )?;
         anyhow::ensure!(
             configured,
-            "the host compositor did not configure the window within {CONFIGURE_TIMEOUT:?}"
+            "the host compositor did not configure {} within {CONFIGURE_TIMEOUT:?}",
+            if count == 1 {
+                "the window".to_string()
+            } else {
+                format!("all {count} windows")
+            }
         );
 
-        // The GPU: an instance, the window's Vulkan surface, an adapter.
+        // The GPU: an instance, each window's Vulkan surface, an adapter.
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
         descriptor.backends = wgpu::Backends::VULKAN;
         let instance = wgpu::Instance::new(descriptor);
-        let surface = if options.present == PresentChoice::Shm {
-            None
-        } else {
-            let display_ptr = NonNull::new(conn.backend().display_ptr().cast())
-                .context("no wl_display pointer")?;
-            let surface_ptr =
-                NonNull::new(host.surface.id().as_ptr().cast()).context("no wl_surface pointer")?;
-            let target = wgpu::SurfaceTargetUnsafe::RawHandle {
-                raw_display_handle: Some(wgpu::rwh::RawDisplayHandle::Wayland(
-                    wgpu::rwh::WaylandDisplayHandle::new(display_ptr),
-                )),
-                raw_window_handle: wgpu::rwh::RawWindowHandle::Wayland(
-                    wgpu::rwh::WaylandWindowHandle::new(surface_ptr),
-                ),
-            };
-            // SAFETY: the wl_display and wl_surface live in `conn` and
-            // `host`, which the backend keeps until after the surface (the
-            // presenter) is dropped.
-            match unsafe { instance.create_surface_unsafe(target) } {
-                Ok(s) => Some(s),
+        let mut surfaces = Vec::with_capacity(count);
+        for (index, window) in host.windows.iter().enumerate() {
+            if options.present == PresentChoice::Shm {
+                surfaces.push(None);
+                continue;
+            }
+            match vulkan_surface(&instance, &conn, &window.surface) {
+                Ok(s) => surfaces.push(Some(s)),
                 Err(e) => {
                     anyhow::ensure!(
                         options.present == PresentChoice::Auto,
-                        "cannot make a Vulkan surface for the window: {e}"
+                        "cannot make a Vulkan surface for {}: {e:#}",
+                        window_label(index, count)
                     );
-                    tracing::warn!("nested: no Vulkan surface for the window: {e}");
-                    None
+                    tracing::warn!(
+                        "nested: no Vulkan surface for {}: {e:#}",
+                        window_label(index, count)
+                    );
+                    surfaces.push(None);
                 }
             }
-        };
+        }
         let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN));
-        let adapter = choose_adapter(&adapters, surface.as_ref(), host.main_device, software)
-            .with_context(|| {
-                if software {
-                    "no software Vulkan adapter (lavapipe) found"
-                } else {
-                    "no Vulkan adapter found"
-                }
-            })?;
+        let adapter = {
+            let presentable: Vec<&wgpu::Surface<'_>> = surfaces.iter().flatten().collect();
+            choose_adapter(&adapters, &presentable, host.main_device, software)
+        }
+        .with_context(|| {
+            if software {
+                "no software Vulkan adapter (lavapipe) found"
+            } else {
+                "no Vulkan adapter found"
+            }
+        })?;
         let adapter_name = adapter.get_info().name;
         let gpu = Arc::new(create_bounded(move || {
             GpuDevice::from_adapter(instance, adapter)
         })?);
 
-        // The first configure.
-        let mut pending_ack = None;
-        let mut logical = (default_size.0 as i32, default_size.1 as i32);
-        let mut fractional_120 = None;
-        let mut buffer_scale = None;
-        let mut suspended = false;
+        // The first configures.
+        let mut first: Vec<FirstConfigure> = (0..count)
+            .map(|_| FirstConfigure {
+                logical: (default_size.0 as i32, default_size.1 as i32),
+                pending_ack: None,
+                fractional_120: None,
+                buffer_scale: None,
+                suspended: false,
+            })
+            .collect();
         for event in std::mem::take(&mut host.events) {
             match event {
                 HostEvent::Configure {
+                    window,
                     size,
                     bounds,
                     serial,
-                    suspended: s,
-                } => {
-                    logical = configured_size(size, None, default_size, bounds);
-                    pending_ack = Some(serial);
-                    suspended = s;
+                    suspended,
+                } if window < count => {
+                    let f = &mut first[window];
+                    f.logical = configured_size(size, None, default_size, bounds);
+                    f.pending_ack = Some(serial);
+                    f.suspended = suspended;
                 }
-                HostEvent::PreferredScale(v) => fractional_120 = Some(v),
-                HostEvent::PreferredBufferScale(n) => buffer_scale = Some(n),
+                HostEvent::PreferredScale { window, scale } if window < count => {
+                    first[window].fractional_120 = Some(scale);
+                }
+                HostEvent::PreferredBufferScale { window, factor } if window < count => {
+                    first[window].buffer_scale = Some(factor);
+                }
                 other => host.events.push(other),
             }
         }
-        let geometry = Geometry {
-            logical,
-            scale: scale_for(&host, fractional_120, buffer_scale),
-        };
-        let physical = geometry.physical();
 
-        let presenter = {
-            let shm = |host: &Host| -> anyhow::Result<Presenter> {
-                let shm = host
-                    .shm
-                    .clone()
-                    .context("the host offers no wl_shm for the fallback")?;
-                Ok(Presenter::Shm(Shm::new(shm, physical)))
-            };
-            match (options.present, surface) {
-                (PresentChoice::Shm, _) | (PresentChoice::Auto, None) => shm(&host)?,
-                (choice, Some(surface)) => {
-                    match Wsi::new(surface, &gpu.adapter, &gpu.device, physical) {
-                        Ok(w) => Presenter::Wsi(w),
-                        Err(e) if choice == PresentChoice::Auto => {
-                            tracing::warn!("nested: Vulkan WSI unusable ({e:#}); using wl_shm");
-                            shm(&host)?
-                        }
-                        Err(e) => return Err(e.context("presenting through Vulkan WSI")),
-                    }
-                }
-                (PresentChoice::Wsi, None) => unreachable!("a surface was made or start failed"),
-            }
-        };
-
-        let output = Output::new(
-            "NESTED-1".to_string(),
-            PhysicalProperties {
-                size: (0, 0).into(),
-                subpixel: Subpixel::Unknown,
-                make: "VictiDE".to_string(),
-                model: "limen nested".to_string(),
-            },
-        );
         let refresh_mhz = 60_000;
-        let mode = Mode {
-            size: (physical.0 as i32, physical.1 as i32).into(),
-            refresh: refresh_mhz,
-        };
-        output.change_current_state(
-            Some(mode),
-            Some(Transform::Normal),
-            Some(geometry.scale.output_scale()),
-            Some((0, 0).into()),
-        );
-        output.set_preferred(mode);
-        let output_global = output.create_global::<Limen>(display);
+        let mut outputs = Vec::with_capacity(count);
+        for (index, (f, surface)) in first.into_iter().zip(surfaces).enumerate() {
+            let geometry = Geometry {
+                logical: f.logical,
+                scale: scale_for(&host, f.fractional_120, f.buffer_scale),
+            };
+            let physical = geometry.physical();
+            let presenter = presenter_for(options.present, surface, &host, &gpu, index, physical)?;
+            let output = Output::new(
+                output_name(index),
+                PhysicalProperties {
+                    size: (0, 0).into(),
+                    subpixel: Subpixel::Unknown,
+                    make: "VictiDE".to_string(),
+                    model: "limen nested".to_string(),
+                },
+            );
+            let mode = Mode {
+                size: (physical.0 as i32, physical.1 as i32).into(),
+                refresh: refresh_mhz,
+            };
+            // Placed by the layout once the compositor takes the outputs.
+            output.change_current_state(
+                Some(mode),
+                Some(Transform::Normal),
+                Some(geometry.scale.output_scale()),
+                Some((0, 0).into()),
+            );
+            output.set_preferred(mode);
+            let global = output.create_global::<Limen>(display);
+            outputs.push(NestedOutput {
+                output,
+                global,
+                presenter: Some(presenter),
+                render_state: OutputRenderState::default(),
+                frame: None,
+                geometry,
+                refresh_mhz,
+                fractional_120: f.fractional_120,
+                buffer_scale: f.buffer_scale,
+                pending_ack: f.pending_ack,
+                presented_once: false,
+                frame_wanted: false,
+                callback_pending: false,
+                due: false,
+                retry: None,
+                waiting_for_buffer: false,
+                next_frame_id: 0,
+                feedback: Vec::new(),
+                callback_feedback: Vec::new(),
+                presented: 0,
+                shown: 0,
+                commits: Vec::new(),
+                suspended: f.suspended,
+            });
+        }
 
         let fd: OwnedFd = conn
             .backend()
@@ -400,9 +586,13 @@ impl NestedBackend {
                 |_, _, state| Ok(host_readable(state)),
             )
             .map_err(|e| anyhow::anyhow!("inserting the host connection: {e}"))?;
+        let (ping, ping_source) = make_ping().context("making the frame ping")?;
+        handle
+            .insert_source(ping_source, |_, _, state| frames_due(state))
+            .map_err(|e| anyhow::anyhow!("inserting the frame ping: {e}"))?;
 
         let mut backend = Self {
-            presenter: Some(presenter),
+            outputs,
             cursor: None,
             host,
             queue,
@@ -410,59 +600,67 @@ impl NestedBackend {
             device: gpu.device.clone(),
             gpu: Arc::clone(&gpu),
             adapter: adapter_name,
-            output,
-            output_global,
             start: Instant::now(),
-            render_state: OutputRenderState::default(),
-            frame: None,
-            geometry,
             default_size,
-            refresh_mhz,
-            fractional_120,
-            buffer_scale,
-            pending_ack,
-            presented_once: false,
-            frame_wanted: false,
-            callback_pending: false,
-            idle_scheduled: false,
-            retry: None,
-            waiting_for_buffer: false,
-            next_frame_id: 0,
-            feedback: Vec::new(),
-            callback_feedback: Vec::new(),
-            presented: 0,
-            shown: 0,
-            commits: Vec::new(),
-            suspended,
+            pointer_window: None,
+            keyboard_window: None,
             keys: BackendKeys::default(),
             grab: Grab::default(),
             exit_error: None,
             handle: handle.clone(),
+            ping,
         };
-        backend.set_window_geometry();
+        for index in 0..count {
+            backend.set_window_geometry(index);
+        }
         let _ = backend.conn.flush();
-        tracing::info!(
-            adapter = %backend.adapter,
-            logical = ?backend.geometry.logical,
-            scale = ?backend.geometry.scale,
-            present = ?backend.presenter.as_ref().map(Presenter::describe),
-            "nested: window configured"
-        );
+        for o in &backend.outputs {
+            tracing::info!(
+                adapter = %backend.adapter,
+                output = o.output.name(),
+                logical = ?o.geometry.logical,
+                scale = ?o.geometry.scale,
+                present = ?o.presenter.as_ref().map(Presenter::describe),
+                "nested: window configured"
+            );
+        }
         Ok((gpu, backend))
     }
 
-    /// The outputs, one per window.
+    fn index_of(&self, output: &Output) -> Option<usize> {
+        self.outputs.iter().position(|o| &o.output == output)
+    }
+
+    fn get(&self, output: &Output) -> Option<&NestedOutput> {
+        self.outputs.iter().find(|o| &o.output == output)
+    }
+
+    /// The outputs, one per window, in the windows' order.
     pub fn outputs(&self) -> Vec<Output> {
-        vec![self.output.clone()]
+        self.outputs.iter().map(|o| o.output.clone()).collect()
     }
 
     pub fn output_global(&self, output: &Output) -> Option<&GlobalId> {
-        (output == &self.output).then_some(&self.output_global)
+        self.get(output).map(|o| &o.global)
+    }
+
+    /// What the host decides of an output, over `limen.toml`: its scale is
+    /// the host's preferred scale for the window.
+    pub fn pins(&self, output: &Output) -> OutputPins {
+        OutputPins {
+            scale: self.get(output).map(|o| o.geometry.scale.value()),
+            ..OutputPins::default()
+        }
     }
 
     /// A window cannot be switched off: its output stays enabled.
-    pub fn set_enabled(&mut self, _display: &DisplayHandle, output: &Output, enabled: bool) -> bool {
-        if !enabled && output == &self.output {
+    pub fn set_enabled(
+        &mut self,
+        _display: &DisplayHandle,
+        output: &Output,
+        enabled: bool,
+    ) -> bool {
+        if !enabled && self.get(output).is_some() {
             tracing::warn!(
                 output = output.name(),
                 "a nested output cannot be disabled; close its window instead"
@@ -472,7 +670,7 @@ impl NestedBackend {
     }
 
     pub fn is_enabled(&self, output: &Output) -> bool {
-        output == &self.output
+        self.get(output).is_some()
     }
 
     pub fn now(&self) -> Duration {
@@ -480,51 +678,56 @@ impl NestedBackend {
     }
 
     pub fn frame_pending(&self) -> bool {
-        self.frame_wanted
+        self.outputs.iter().any(|o| o.frame_wanted)
     }
 
-    pub fn schedule_frame(&mut self, handle: &LoopHandle<'static, Limen>) {
-        self.frame_wanted = true;
-        self.wake(handle);
+    /// Asks every output for a frame; each draws when its window may.
+    pub fn schedule_frame(&mut self, _handle: &LoopHandle<'static, Limen>) {
+        for index in 0..self.outputs.len() {
+            self.outputs[index].frame_wanted = true;
+            self.wake(index);
+        }
     }
 
-    /// Draws soon if a frame is wanted and may be drawn: no frame waits
-    /// for the host's frame callback, no present is to be retried.
-    fn wake(&mut self, handle: &LoopHandle<'static, Limen>) {
-        if self.idle_scheduled
-            || !self.frame_wanted
-            || self.callback_pending
-            || self.retry.is_some()
-            || self.waiting_for_buffer
-            || self.exit_error.is_some()
-        {
+    /// Draws output `index` soon (on the next turn of the event loop) if a
+    /// frame is wanted and may be drawn.
+    fn wake(&mut self, index: usize) {
+        if self.exit_error.is_some() {
             return;
         }
-        self.idle_scheduled = true;
-        handle.insert_idle(frame);
+        let Some(o) = self.outputs.get_mut(index) else {
+            return;
+        };
+        if o.due || !o.may_draw() {
+            return;
+        }
+        // Not an idle callback: one asked for outside an event source's
+        // callback (the window manager's update, after a dispatch) would
+        // wait for the next event, and with nothing else to come the loop
+        // sleeps. The ping wakes it.
+        o.due = true;
+        self.ping.ping();
     }
 
-    /// What one frame renders into: the frame texture, made at the
-    /// window's buffer size.
+    /// What one frame of `output` renders into: its frame texture, made at
+    /// its window's buffer size.
     pub fn frame_parts(
         &mut self,
         output: &Output,
     ) -> Option<(RenderTarget<'_>, &mut OutputRenderState)> {
-        if output != &self.output {
-            return None;
-        }
-        let size = self.geometry.physical();
-        let format = self
+        let device = &self.device;
+        let o = self.outputs.iter_mut().find(|o| &o.output == output)?;
+        let size = o.geometry.physical();
+        let format = o
             .presenter
             .as_ref()
             .map(Presenter::format)
             .unwrap_or(present::SHM_FORMAT);
-        if self
-            .frame
+        if o.frame
             .as_ref()
             .is_none_or(|(t, _)| (t.width(), t.height()) != size || t.format() != format)
         {
-            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("nested frame"),
                 size: wgpu::Extent3d {
                     width: size.0,
@@ -539,9 +742,9 @@ impl NestedBackend {
                 view_formats: &[],
             });
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            self.frame = Some((texture, view));
+            o.frame = Some((texture, view));
         }
-        let (texture, view) = self.frame.as_ref().unwrap();
+        let (texture, view) = o.frame.as_ref().unwrap();
         Some((
             RenderTarget {
                 view,
@@ -549,69 +752,80 @@ impl NestedBackend {
                 size,
                 encoding: OutputEncoding::default(),
             },
-            &mut self.render_state,
+            &mut o.render_state,
         ))
     }
 
-    /// The frame was rendered into the frame texture: present it.
+    /// A frame of `output` was rendered into its frame texture: present it
+    /// in its window.
     pub fn frame_submitted(
         &mut self,
-        _output: &Output,
+        output: &Output,
         mut feedback: OutputPresentationFeedback,
         _time: Time<Monotonic>,
         _refresh: Refresh,
     ) {
-        let (Some(presenter), Some((texture, _))) = (self.presenter.as_mut(), self.frame.as_ref())
-        else {
+        let Some(index) = self.index_of(output) else {
             feedback.discarded();
             return;
         };
-        let id = self.next_frame_id;
-        self.next_frame_id += 1;
         let qh = self.queue.handle();
         let host = &self.host;
-        let pending_ack = &mut self.pending_ack;
-        let outcome = presenter.present(&self.gpu, texture, &host.surface, &qh, || {
+        let window = &host.windows[index];
+        let o = &mut self.outputs[index];
+        let id = o.next_frame_id;
+        let NestedOutput {
+            presenter,
+            frame,
+            pending_ack,
+            ..
+        } = &mut *o;
+        let (Some(presenter), Some((texture, _))) = (presenter.as_mut(), frame.as_ref()) else {
+            feedback.discarded();
+            return;
+        };
+        let outcome = presenter.present(&self.gpu, texture, &window.surface, &qh, || {
             if let Some(serial) = pending_ack.take() {
-                host.xdg_surface.ack_configure(serial);
+                window.xdg_surface.ack_configure(serial);
             }
-            host.surface.frame(&qh, FrameTag);
+            window.surface.frame(&qh, FrameTag(index));
             if let Some(p) = &host.presentation {
-                p.feedback(&host.surface, &qh, PresentTag(id));
+                p.feedback(&window.surface, &qh, PresentTag { window: index, id });
             }
         });
+        o.next_frame_id += 1;
         match outcome {
             Ok(PresentOutcome::Committed) => {
-                self.callback_pending = true;
-                self.presented_once = true;
-                self.presented += 1;
-                if self.host.presentation.is_some() {
+                o.callback_pending = true;
+                o.presented_once = true;
+                o.presented += 1;
+                if host.presentation.is_some() {
                     // A host that never answers (a hidden window) must not
                     // make this grow without end.
-                    if self.commits.len() >= 64 {
-                        self.commits.remove(0);
+                    if o.commits.len() >= 64 {
+                        o.commits.remove(0);
                     }
-                    self.commits.push((id, self.presented));
-                    self.feedback.push((id, feedback));
+                    o.commits.push((id, o.presented));
+                    o.feedback.push((id, feedback));
                 } else {
-                    self.callback_feedback.push(feedback);
+                    o.callback_feedback.push(feedback);
                 }
             }
             Ok(PresentOutcome::Retry(after)) => {
                 feedback.discarded();
-                self.not_shown();
-                self.arm_retry(after);
+                o.not_shown();
+                self.arm_retry(index, after);
             }
             Ok(PresentOutcome::WaitForBuffer) => {
                 feedback.discarded();
-                self.not_shown();
-                self.waiting_for_buffer = true;
+                o.not_shown();
+                o.waiting_for_buffer = true;
             }
             Err(e) => {
-                tracing::error!("nested: presenting a frame: {e:#}");
+                tracing::error!(output = output.name(), "nested: presenting a frame: {e:#}");
                 feedback.discarded();
-                self.not_shown();
-                self.arm_retry(Duration::from_secs(1));
+                o.not_shown();
+                self.arm_retry(index, Duration::from_secs(1));
             }
         }
         if let Err(e) = self.conn.flush() {
@@ -619,70 +833,76 @@ impl NestedBackend {
         }
     }
 
-    /// Frames committed to the host so far (`Backend::frames_submitted`).
-    pub fn frames_submitted(&self, _output: &Output) -> u64 {
-        self.presented
+    /// Frames committed to `output`'s window so far
+    /// (`Backend::frames_submitted`).
+    pub fn frames_submitted(&self, output: &Output) -> u64 {
+        self.get(output).map_or(0, |o| o.presented)
     }
 
-    /// The last committed frame the host has shown.
-    pub fn frames_presented(&self, _output: &Output) -> u64 {
-        self.shown
+    /// The last committed frame of `output` the host has shown.
+    pub fn frames_presented(&self, output: &Output) -> u64 {
+        self.get(output).map_or(0, |o| o.shown)
     }
 
-    /// Whether the host shows the window anywhere: not while it says the
-    /// window is suspended. A host without the `suspended` state (or a
+    /// Whether the host shows `output`'s window anywhere: not while it says
+    /// the window is suspended. A host without the `suspended` state (or a
     /// window merely hidden without it) counts as showing it.
-    pub fn output_visible(&self, _output: &Output) -> bool {
-        !self.suspended
+    pub fn output_visible(&self, output: &Output) -> bool {
+        self.get(output).is_some_and(|o| !o.suspended)
     }
 
-    /// Whether frame `n` (or a later one) is what the host shows, or the
-    /// first thing it will show: shown, or committed while the window is
-    /// suspended (the host shows a window's last committed buffer when it
-    /// shows it again). See `Backend::frame_shown`.
-    pub fn frame_shown(&self, _output: &Output, n: u64) -> bool {
-        frame_shown(self.shown, self.presented, self.suspended, n)
+    /// Whether frame `n` (or a later one) of `output` is what the host
+    /// shows, or the first thing it will show: shown, or committed while
+    /// the window is suspended (the host shows a window's last committed
+    /// buffer when it shows it again). See `Backend::frame_shown`.
+    pub fn frame_shown(&self, output: &Output, n: u64) -> bool {
+        self.get(output)
+            .is_none_or(|o| frame_shown(o.shown, o.presented, o.suspended, n))
     }
 
-    /// See `Backend::forget_frames`. Also lets the next frame be committed
-    /// without waiting for the host's frame callback of the last one,
-    /// where presenting never waits in the driver: a hidden window may get
-    /// no callbacks, and the lock frame must be the host's buffer before
-    /// the window is shown again.
+    /// See `Backend::forget_frames`. Also lets the next frame of every
+    /// output be committed without waiting for the host's frame callback
+    /// of the last one, where presenting never waits in the driver: a
+    /// hidden window may get no callbacks, and the lock frame must be the
+    /// host's buffer before the window is shown again.
     pub fn forget_frames(&mut self) {
-        self.render_state.forget();
-        if self.presenter.as_ref().is_some_and(Presenter::never_waits) {
-            self.callback_pending = false;
-            self.wake(&self.handle.clone());
+        for index in 0..self.outputs.len() {
+            let o = &mut self.outputs[index];
+            o.render_state.forget();
+            if o.presenter.as_ref().is_some_and(Presenter::never_waits) {
+                o.callback_pending = false;
+                self.wake(index);
+            }
         }
     }
 
-    /// A rendered frame did not reach the host: draw it again later.
-    fn not_shown(&mut self) {
-        self.render_state.reset_damage();
-        self.frame_wanted = true;
-    }
-
-    fn arm_retry(&mut self, after: Duration) {
-        if self.retry.is_some() {
+    fn arm_retry(&mut self, index: usize, after: Duration) {
+        let Some(o) = self.outputs.get_mut(index) else {
+            return;
+        };
+        if o.retry.is_some() {
             return;
         }
         let token = self
             .handle
-            .insert_source(Timer::from_duration(after), |_, _, state| {
-                let handle = state.loop_handle.clone();
+            .insert_source(Timer::from_duration(after), move |_, _, state| {
                 with_nested(state, |b| {
-                    b.retry = None;
-                    b.wake(&handle);
+                    if let Some(o) = b.outputs.get_mut(index) {
+                        o.retry = None;
+                    }
+                    b.wake(index);
                 });
                 TimeoutAction::Drop
             });
-        self.retry = token.ok();
+        o.retry = token.ok();
     }
 
-    /// Reads back the last rendered frame.
-    pub fn read_last_frame(&self, _output: &Output) -> anyhow::Result<RgbaImage> {
-        let (texture, _) = self.frame.as_ref().context("no frame rendered yet")?;
+    /// Reads back the last rendered frame of `output`.
+    pub fn read_last_frame(&self, output: &Output) -> anyhow::Result<RgbaImage> {
+        let o = self
+            .get(output)
+            .with_context(|| format!("no nested output {}", output.name()))?;
+        let (texture, _) = o.frame.as_ref().context("no frame rendered yet")?;
         readback::read_texture(&self.gpu, texture, false)
     }
 
@@ -691,32 +911,48 @@ impl NestedBackend {
         self.exit_error.as_deref()
     }
 
-    /// For the debug socket and logs.
+    /// For the debug socket and logs: the first window's state at the top
+    /// (as with one window), every window's under `windows`.
     pub fn describe(&self) -> serde_json::Value {
+        let count = self.outputs.len();
+        let first = &self.outputs[0];
         serde_json::json!({
             "kind": "nested",
             "adapter": self.adapter,
-            "present": self.presenter.as_ref().map(Presenter::describe),
-            "logical_size": [self.geometry.logical.0, self.geometry.logical.1],
-            "buffer_size": self.geometry.physical(),
-            "scale": self.geometry.scale.value(),
-            "presented": self.presented,
+            "present": first.presenter.as_ref().map(Presenter::describe),
+            "logical_size": [first.geometry.logical.0, first.geometry.logical.1],
+            "buffer_size": first.geometry.physical(),
+            "scale": first.geometry.scale.value(),
+            "presented": first.presented,
+            "windows": self
+                .outputs
+                .iter()
+                .enumerate()
+                .map(|(i, o)| o.describe(i, count))
+                .collect::<Vec<_>>(),
+            "pointer_window": self.pointer_window.map(output_name),
+            "keyboard_window": self.keyboard_window.map(output_name),
             "grab": {
                 "on": self.grab.on,
-                "shortcuts_inhibited": self.grab.inhibited,
+                "shortcuts_inhibited": self.grab.inhibited(),
                 "pointer_confined": self.grab.confined_active,
+                "confined_to": self.grab.confined.as_ref().map(|(w, _)| output_name(*w)),
             },
             "host_protocols": self.host.protocols(),
         })
     }
 
-    /// The window's state on the host that follows its size and scale;
+    /// Window `index`'s state on the host that follows its size and scale;
     /// applied with the next commit.
-    fn set_window_geometry(&mut self) {
-        let (w, h) = self.geometry.logical;
-        match (&self.host.viewport, self.geometry.scale) {
+    fn set_window_geometry(&mut self, index: usize) {
+        let (Some(o), Some(window)) = (self.outputs.get(index), self.host.windows.get(index))
+        else {
+            return;
+        };
+        let (w, h) = o.geometry.logical;
+        match (&window.viewport, o.geometry.scale) {
             (Some(viewport), _) => {
-                self.host.surface.set_buffer_scale(1);
+                window.surface.set_buffer_scale(1);
                 viewport.set_destination(w, h);
             }
             (None, scale) => {
@@ -724,76 +960,90 @@ impl NestedBackend {
                     HostScale::Integer(n) => n,
                     HostScale::Fractional(s) => s.ceil() as i32,
                 };
-                self.host.surface.set_buffer_scale(n.max(1));
+                window.surface.set_buffer_scale(n.max(1));
             }
         }
         let qh = self.queue.handle();
         let region = self.host.compositor.create_region(&qh, ());
         region.add(0, 0, w, h);
-        self.host.surface.set_opaque_region(Some(&region));
+        window.surface.set_opaque_region(Some(&region));
         region.destroy();
     }
 
-    fn set_title(&self) {
-        let title = match (
+    /// Every window's title: its name, and the grab while it is on.
+    fn set_titles(&self) {
+        let suffix = match (
             &self.grab,
             self.host.inhibit_manager.is_some() || self.host.constraints.is_some(),
         ) {
-            (g, _) if !g.on => host::TITLE.to_string(),
-            (_, false) => format!("{} [no input grab on this host]", host::TITLE),
+            (g, _) if !g.on => String::new(),
+            (_, false) => " [no input grab on this host]".to_string(),
             (g, true) => format!(
-                "{} [input grabbed{}: {GRAB_KEY_NAME} releases]",
-                host::TITLE,
-                if g.inhibited {
+                " [input grabbed{}: {GRAB_KEY_NAME} releases]",
+                if g.inhibited() {
                     ""
                 } else {
                     ", shortcuts not inhibited"
                 }
             ),
         };
-        self.host.toplevel.set_title(title);
+        let count = self.host.windows.len();
+        for (index, window) in self.host.windows.iter().enumerate() {
+            window
+                .toplevel
+                .set_title(format!("{}{suffix}", window_title(index, count)));
+        }
     }
 
+    /// Ctrl+Alt+G: grabs the host's input (every window's shortcuts
+    /// inhibited, the pointer confined to the window with the keyboard
+    /// focus) or releases it.
     fn toggle_grab(&mut self) {
         let qh = self.queue.handle();
         if self.grab.on {
-            if let Some(i) = self.grab.inhibitor.take() {
-                i.destroy();
-            }
-            if let Some(c) = self.grab.confined.take() {
-                c.destroy();
-            }
-            self.grab = Grab::default();
+            self.grab.release();
             tracing::info!("nested: input released");
         } else {
             self.grab.on = true;
             if let (Some(manager), Some(seat)) = (&self.host.inhibit_manager, &self.host.seat) {
-                self.grab.inhibitor =
-                    Some(manager.inhibit_shortcuts(&self.host.surface, seat, &qh, ()));
+                self.grab.inhibitors = self
+                    .host
+                    .windows
+                    .iter()
+                    .enumerate()
+                    .map(|(i, w)| manager.inhibit_shortcuts(&w.surface, seat, &qh, WindowTag(i)))
+                    .collect();
             }
+            let window = self
+                .keyboard_window
+                .or(self.pointer_window)
+                .unwrap_or(0)
+                .min(self.host.windows.len() - 1);
             if let (Some(constraints), Some(pointer)) = (&self.host.constraints, &self.host.pointer)
             {
-                self.grab.confined = Some(constraints.confine_pointer(
-                    &self.host.surface,
+                let confined = constraints.confine_pointer(
+                    &self.host.windows[window].surface,
                     pointer,
                     None,
                     Lifetime::Persistent,
                     &qh,
                     (),
-                ));
+                );
+                self.grab.confined = Some((window, confined));
             }
             tracing::info!(
-                inhibit = self.grab.inhibitor.is_some(),
+                inhibit = !self.grab.inhibitors.is_empty(),
                 confine = self.grab.confined.is_some(),
+                confined_to = output_name(window),
                 "nested: input grabbed ({GRAB_KEY_NAME} releases)"
             );
         }
-        self.set_title();
+        self.set_titles();
     }
 
-    /// Shows limen's cursor over the window: the host's default shape, or
-    /// the arrow as a cursor surface.
-    fn set_cursor(&mut self, serial: u32) {
+    /// Shows limen's cursor over window `window`: the host's default
+    /// shape, or the arrow as a cursor surface at the window's scale.
+    fn set_cursor(&mut self, serial: u32, window: usize) {
         let Some(pointer) = self.host.pointer.clone() else {
             return;
         };
@@ -805,7 +1055,12 @@ impl NestedBackend {
             pointer.set_cursor(serial, None, 0, 0);
             return;
         };
-        let scale = self.geometry.scale.value().ceil().max(1.0) as u32;
+        let scale = self
+            .outputs
+            .get(window)
+            .map_or(1.0, |o| o.geometry.scale.value())
+            .ceil()
+            .max(1.0) as u32;
         if self.cursor.as_ref().is_none_or(|c| c.scale != scale) {
             let qh = self.queue.handle();
             let (w, h, pixels) = cursor::arrow(scale);
@@ -831,19 +1086,35 @@ impl NestedBackend {
         }
     }
 
+    /// Where window `window`'s output is in the layout: what turns its
+    /// window-local pointer positions into global ones.
+    fn window_offset(&self, window: Option<usize>) -> (f64, f64) {
+        let location = self
+            .outputs
+            .get(window.unwrap_or(0))
+            .map(|o| o.output.current_location())
+            .unwrap_or_default();
+        (f64::from(location.x), f64::from(location.y))
+    }
+
     fn answer_feedback(
         &mut self,
+        index: usize,
         id: u64,
         time: Duration,
         refresh: Duration,
         seq: u64,
         flags: u32,
     ) {
-        let Some(i) = self.feedback.iter().position(|(f, _)| *f == id) else {
+        let clock = self.host.presentation_clock;
+        let Some(o) = self.outputs.get_mut(index) else {
             return;
         };
-        let (_, mut feedback) = self.feedback.swap_remove(i);
-        let time = match self.host.presentation_clock {
+        let Some(i) = o.feedback.iter().position(|(f, _)| *f == id) else {
+            return;
+        };
+        let (_, mut feedback) = o.feedback.swap_remove(i);
+        let time = match clock {
             Some(CLOCK_MONOTONIC) => time,
             // Another clock than limen's: the time it was learnt.
             _ => smithay::utils::Clock::<Monotonic>::new().now().into(),
@@ -865,7 +1136,7 @@ fn frame_shown(shown: u64, committed: u64, suspended: bool, n: u64) -> bool {
 
 /// The scale to use from what the host said.
 fn scale_for(host: &Host, fractional_120: Option<u32>, buffer_scale: Option<i32>) -> HostScale {
-    let fractional = if host.fractional.is_some() && host.viewport.is_some() {
+    let fractional = if host.fractional_manager.is_some() && host.viewporter.is_some() {
         fractional_120
     } else {
         None
@@ -873,23 +1144,31 @@ fn scale_for(host: &Host, fractional_120: Option<u32>, buffer_scale: Option<i32>
     HostScale::choose(fractional, buffer_scale)
 }
 
-/// Draws a frame if one is wanted and may be drawn now.
-fn frame(state: &mut Limen) {
-    let go = with_nested(state, |b| {
-        b.idle_scheduled = false;
-        if !b.frame_wanted
-            || b.callback_pending
-            || b.retry.is_some()
-            || b.waiting_for_buffer
-            || b.exit_error.is_some()
-        {
-            return false;
+/// The frame ping: draws every output that is due.
+fn frames_due(state: &mut Limen) {
+    let due: Vec<usize> = with_nested(state, |b| {
+        (0..b.outputs.len()).filter(|i| b.outputs[*i].due).collect()
+    })
+    .unwrap_or_default();
+    for index in due {
+        frame(state, index);
+    }
+}
+
+/// Draws a frame of output `index` if one is wanted and may be drawn now.
+fn frame(state: &mut Limen, index: usize) {
+    let output = with_nested(state, |b| {
+        let exiting = b.exit_error.is_some();
+        let o = b.outputs.get_mut(index)?;
+        o.due = false;
+        if exiting || !o.may_draw() {
+            return None;
         }
-        b.frame_wanted = false;
-        true
-    });
-    if go == Some(true) {
-        let output = state.backend.output();
+        o.frame_wanted = false;
+        Some(o.output.clone())
+    })
+    .flatten();
+    if let Some(output) = output {
         state.output_due(&output);
     }
 }
@@ -938,55 +1217,66 @@ fn handle_events(state: &mut Limen) {
 }
 
 fn handle_event(state: &mut Limen, event: HostEvent) {
-    let handle = state.loop_handle.clone();
     match event {
         HostEvent::Configure {
+            window,
             size,
             bounds,
             serial,
             suspended,
         } => {
             let changed = with_nested(state, |b| {
-                if b.suspended != suspended {
+                let default_size = b.default_size;
+                let o = b.outputs.get_mut(window)?;
+                let w = &b.host.windows[window];
+                if o.suspended != suspended {
                     tracing::debug!(
+                        output = o.output.name(),
                         suspended,
                         "nested: the host suspends the window or shows it"
                     );
-                    b.suspended = suspended;
+                    o.suspended = suspended;
                 }
-                let logical =
-                    configured_size(size, Some(b.geometry.logical), b.default_size, bounds);
-                if logical == b.geometry.logical && b.presented_once && b.pending_ack.is_none() {
+                let logical = configured_size(size, Some(o.geometry.logical), default_size, bounds);
+                if logical == o.geometry.logical && o.presented_once && o.pending_ack.is_none() {
                     // Nothing to redraw for: acknowledge at once. (With an
                     // earlier configure still waiting for its frame, this
                     // one replaces it and is acknowledged with that frame.)
-                    b.host.xdg_surface.ack_configure(serial);
-                    b.host.surface.commit();
-                    false
+                    w.xdg_surface.ack_configure(serial);
+                    w.surface.commit();
+                    Some(false)
                 } else {
-                    b.pending_ack = Some(serial);
-                    let changed = logical != b.geometry.logical;
-                    b.geometry.logical = logical;
-                    changed
+                    o.pending_ack = Some(serial);
+                    let changed = logical != o.geometry.logical;
+                    o.geometry.logical = logical;
+                    Some(changed)
                 }
-            });
+            })
+            .flatten();
             if changed == Some(true) {
-                geometry_changed(state);
+                geometry_changed(state, window);
             }
             state.mark_changed();
         }
-        HostEvent::Close => {
-            tracing::info!("nested: the host closed the window; stopping");
+        HostEvent::Close { window } => {
+            tracing::info!(
+                output = output_name(window),
+                "nested: the host closed a window; stopping"
+            );
             state.loop_signal.stop();
         }
-        HostEvent::FrameDone => {
+        HostEvent::FrameDone { window } => {
             with_nested(state, |b| {
-                b.callback_pending = false;
-                if b.host.presentation.is_none() {
+                let has_presentation = b.host.presentation.is_some();
+                let Some(o) = b.outputs.get_mut(window) else {
+                    return;
+                };
+                o.callback_pending = false;
+                if !has_presentation {
                     // The callback rides on the last commit.
-                    b.shown = b.presented;
+                    o.shown = o.presented;
                 }
-                for mut f in std::mem::take(&mut b.callback_feedback) {
+                for mut f in std::mem::take(&mut o.callback_feedback) {
                     f.presented::<_, Monotonic>(
                         smithay::utils::Clock::<Monotonic>::new().now(),
                         Refresh::Unknown,
@@ -994,10 +1284,11 @@ fn handle_event(state: &mut Limen, event: HostEvent) {
                         Kind::empty(),
                     );
                 }
-                b.wake(&handle);
+                b.wake(window);
             });
         }
         HostEvent::Presented {
+            window,
             id,
             time,
             refresh,
@@ -1005,40 +1296,48 @@ fn handle_event(state: &mut Limen, event: HostEvent) {
             flags,
         } => {
             let changed = with_nested(state, |b| {
-                if let Some(&(_, n)) = b.commits.iter().find(|(f, _)| *f == id) {
-                    b.shown = b.shown.max(n);
+                let o = b.outputs.get_mut(window)?;
+                if let Some(&(_, n)) = o.commits.iter().find(|(f, _)| *f == id) {
+                    o.shown = o.shown.max(n);
                 }
                 // Feedback comes in commit order: older ones are done too.
-                b.commits.retain(|(f, _)| *f > id);
-                b.answer_feedback(id, time, refresh, seq, flags);
+                o.commits.retain(|(f, _)| *f > id);
                 // The host's refresh is the output's.
                 let mhz = if refresh.is_zero() {
                     0
                 } else {
                     (1e12 / refresh.as_nanos() as f64).round() as i32
                 };
-                if mhz > 0 && (mhz - b.refresh_mhz).abs() > 500 {
-                    b.refresh_mhz = mhz;
-                    true
-                } else {
-                    false
+                let changed = mhz > 0 && (mhz - o.refresh_mhz).abs() > 500;
+                if changed {
+                    o.refresh_mhz = mhz;
                 }
-            });
+                b.answer_feedback(window, id, time, refresh, seq, flags);
+                Some(changed)
+            })
+            .flatten();
             if changed == Some(true) {
-                set_output_mode(state);
+                set_output_mode(state, window);
             }
         }
-        HostEvent::Discarded { id } => {
+        HostEvent::Discarded { window, id } => {
             with_nested(state, |b| {
-                b.commits.retain(|(f, _)| *f != id);
-                if let Some(i) = b.feedback.iter().position(|(f, _)| *f == id) {
-                    let (_, mut f) = b.feedback.swap_remove(i);
+                let Some(o) = b.outputs.get_mut(window) else {
+                    return;
+                };
+                o.commits.retain(|(f, _)| *f != id);
+                if let Some(i) = o.feedback.iter().position(|(f, _)| *f == id) {
+                    let (_, mut f) = o.feedback.swap_remove(i);
                     f.discarded();
                 }
             });
         }
-        HostEvent::PreferredScale(v) => rescale(state, Some(Some(v)), None),
-        HostEvent::PreferredBufferScale(n) => rescale(state, None, Some(Some(n))),
+        HostEvent::PreferredScale { window, scale } => {
+            rescale(state, window, Some(Some(scale)), None);
+        }
+        HostEvent::PreferredBufferScale { window, factor } => {
+            rescale(state, window, None, Some(Some(factor)));
+        }
         HostEvent::Keymap(text) => {
             if let Some(keyboard) = state.seat.get_keyboard() {
                 match keyboard.set_keymap_from_string(state, text) {
@@ -1047,9 +1346,15 @@ fn handle_event(state: &mut Limen, event: HostEvent) {
                 }
             }
         }
-        HostEvent::KeyboardEnter => {}
+        HostEvent::KeyboardEnter { window } => {
+            with_nested(state, |b| b.keyboard_window = Some(window));
+        }
         HostEvent::KeyboardLeave => {
-            let keys = with_nested(state, |b| b.keys.release_all()).unwrap_or_default();
+            let keys = with_nested(state, |b| {
+                b.keyboard_window = None;
+                b.keys.release_all()
+            })
+            .unwrap_or_default();
             for code in keys {
                 state.inject(InputEvent::Key {
                     code,
@@ -1073,100 +1378,146 @@ fn handle_event(state: &mut Limen, event: HostEvent) {
                 keyboard.change_repeat_info(rate, delay);
             }
         }
-        HostEvent::PointerEnter { serial, x, y } => {
-            with_nested(state, |b| b.set_cursor(serial));
-            state.inject(InputEvent::PointerMotion { x, y });
+        HostEvent::PointerEnter {
+            window,
+            serial,
+            x,
+            y,
+        } => {
+            let offset = with_nested(state, |b| {
+                b.pointer_window = Some(window);
+                b.set_cursor(serial, window);
+                b.window_offset(Some(window))
+            });
+            if let Some((dx, dy)) = offset {
+                state.inject(InputEvent::PointerMotion {
+                    x: x + dx,
+                    y: y + dy,
+                });
+            }
         }
-        HostEvent::PointerLeave => {}
+        HostEvent::PointerLeave => {
+            with_nested(state, |b| b.pointer_window = None);
+        }
+        HostEvent::Pointer(InputEvent::PointerMotion { x, y }) => {
+            let (dx, dy) =
+                with_nested(state, |b| b.window_offset(b.pointer_window)).unwrap_or_default();
+            state.inject(InputEvent::PointerMotion {
+                x: x + dx,
+                y: y + dy,
+            });
+        }
         HostEvent::Pointer(event) => state.inject(event),
         HostEvent::Confined(on) => {
             with_nested(state, |b| {
                 b.grab.confined_active = on;
             });
         }
-        HostEvent::ShortcutsInhibited(on) => {
+        HostEvent::ShortcutsInhibited { window, on } => {
             with_nested(state, |b| {
                 if b.grab.on {
-                    b.grab.inhibited = on;
-                    b.set_title();
+                    b.grab.inhibited.retain(|w| *w != window);
+                    if on {
+                        b.grab.inhibited.push(window);
+                    }
+                    b.set_titles();
                 }
             });
         }
-        HostEvent::BufferReleased(slot) => {
+        HostEvent::BufferReleased { window, slot } => {
             with_nested(state, |b| {
-                if let Some(p) = b.presenter.as_mut() {
+                let Some(o) = b.outputs.get_mut(window) else {
+                    return;
+                };
+                if let Some(p) = o.presenter.as_mut() {
                     p.released(slot);
                 }
-                if b.waiting_for_buffer {
-                    b.waiting_for_buffer = false;
-                    b.wake(&handle);
+                if o.waiting_for_buffer {
+                    o.waiting_for_buffer = false;
+                    b.wake(window);
                 }
             });
         }
     }
 }
 
-/// The host's scale preference changed.
-fn rescale(state: &mut Limen, fractional: Option<Option<u32>>, buffer: Option<Option<i32>>) {
+/// The host's scale preference for window `index` changed.
+fn rescale(
+    state: &mut Limen,
+    index: usize,
+    fractional: Option<Option<u32>>,
+    buffer: Option<Option<i32>>,
+) {
     let changed = with_nested(state, |b| {
+        let o = b.outputs.get_mut(index)?;
         if let Some(v) = fractional {
-            b.fractional_120 = v;
+            o.fractional_120 = v;
         }
         if let Some(n) = buffer {
-            b.buffer_scale = n;
+            o.buffer_scale = n;
         }
-        let scale = scale_for(&b.host, b.fractional_120, b.buffer_scale);
-        let changed = scale != b.geometry.scale;
-        b.geometry.scale = scale;
-        changed
-    });
+        let scale = scale_for(&b.host, o.fractional_120, o.buffer_scale);
+        let changed = scale != o.geometry.scale;
+        o.geometry.scale = scale;
+        Some(changed)
+    })
+    .flatten();
     if changed == Some(true) {
-        tracing::info!("nested: the host's scale changed");
-        geometry_changed(state);
+        tracing::info!(
+            output = output_name(index),
+            "nested: the host's scale changed"
+        );
+        geometry_changed(state, index);
         state.mark_changed();
     }
 }
 
-/// Sets the output's mode from the window's buffer size and the host's
+/// Sets output `index`'s mode from its window's buffer size and the host's
 /// refresh.
-fn set_output_mode(state: &mut Limen) {
+fn set_output_mode(state: &mut Limen, index: usize) {
     with_nested(state, |b| {
-        let physical = b.geometry.physical();
+        let Some(o) = b.outputs.get(index) else {
+            return;
+        };
+        let physical = o.geometry.physical();
         let mode = Mode {
             size: (physical.0 as i32, physical.1 as i32).into(),
-            refresh: b.refresh_mhz,
+            refresh: o.refresh_mhz,
         };
-        b.output.change_current_state(
+        o.output.change_current_state(
             Some(mode),
             None,
-            Some(b.geometry.scale.output_scale()),
+            Some(o.geometry.scale.output_scale()),
             None,
         );
-        b.output.set_preferred(mode);
+        o.output.set_preferred(mode);
     });
 }
 
-/// The window's size or scale changed: a new mode for the output, the
-/// presentation path resized, the scene's output area and everything laid
-/// out on it.
-fn geometry_changed(state: &mut Limen) {
-    set_output_mode(state);
-    let logical = with_nested(state, |b| {
-        let physical = b.geometry.physical();
-        if let Some(p) = b.presenter.as_mut() {
+/// Window `index`'s size or scale changed: a new mode for its output, its
+/// presentation path resized, the layout, the scene's output areas and
+/// everything laid out on them.
+fn geometry_changed(state: &mut Limen, index: usize) {
+    set_output_mode(state, index);
+    let changed = with_nested(state, |b| {
+        let o = b.outputs.get_mut(index)?;
+        let physical = o.geometry.physical();
+        if let Some(p) = o.presenter.as_mut() {
             p.resize(&b.device, physical);
         }
-        b.set_window_geometry();
-        b.render_state.reset_damage();
+        o.render_state.reset_damage();
         tracing::info!(
-            logical = ?b.geometry.logical,
+            output = o.output.name(),
+            logical = ?o.geometry.logical,
             buffer = ?physical,
-            scale = b.geometry.scale.value(),
+            scale = o.geometry.scale.value(),
             "nested: new output mode"
         );
-        b.geometry.logical
-    });
-    if logical.is_none() {
+        b.set_window_geometry(index);
+        Some(())
+    })
+    .flatten();
+    if changed.is_none() {
         return;
     }
     state.outputs_changed();
@@ -1208,29 +1559,32 @@ fn sync_locks(state: &mut Limen, locked: u32, group: u32) {
 
 impl Drop for NestedBackend {
     fn drop(&mut self) {
-        // The Vulkan surface goes before the wl_surface it was made on.
-        // Dropping its swapchain makes wgpu-hal wait for the device to be
+        // The Vulkan surfaces go before the wl_surfaces they were made on.
+        // Dropping a swapchain makes wgpu-hal wait for the device to be
         // idle without a bound: wait with one first, and leave the
-        // swapchain to the process's exit if the GPU does not finish.
+        // swapchains to the process's exit if the GPU does not finish.
         match wait_for_gpu(&self.device, None, GPU_WAIT) {
-            Ok(()) => self.presenter = None,
+            Ok(()) => {
+                for o in &mut self.outputs {
+                    o.presenter = None;
+                }
+            }
             Err(e) => {
-                tracing::error!("{e:#}; leaking the swapchain instead of waiting for the GPU");
-                std::mem::forget(self.presenter.take());
+                tracing::error!("{e:#}; leaking the swapchains instead of waiting for the GPU");
+                for o in &mut self.outputs {
+                    std::mem::forget(o.presenter.take());
+                }
             }
         }
-        if let Some(i) = self.grab.inhibitor.take() {
-            i.destroy();
-        }
-        if let Some(c) = self.grab.confined.take() {
-            c.destroy();
-        }
+        self.grab.release();
         self.cursor = None;
-        for (_, mut f) in self.feedback.drain(..) {
-            f.discarded();
-        }
-        for mut f in self.callback_feedback.drain(..) {
-            f.discarded();
+        for o in &mut self.outputs {
+            for (_, mut f) in o.feedback.drain(..) {
+                f.discarded();
+            }
+            for mut f in o.callback_feedback.drain(..) {
+                f.discarded();
+            }
         }
         let _ = self.conn.flush();
     }
@@ -1238,7 +1592,10 @@ impl Drop for NestedBackend {
 
 #[cfg(test)]
 mod tests {
-    use super::{frame_shown, host::has_state};
+    use super::{
+        frame_shown,
+        host::{has_state, output_name, window_title},
+    };
     use wayland_protocols::xdg::shell::client::xdg_toplevel::State;
 
     #[test]
@@ -1262,5 +1619,15 @@ mod tests {
         assert!(has_state(&states, State::Suspended));
         assert!(!has_state(&states, State::Fullscreen));
         assert!(!has_state(&[], State::Suspended));
+    }
+
+    #[test]
+    fn windows_are_named_after_their_outputs() {
+        assert_eq!(output_name(0), "NESTED-1");
+        assert_eq!(output_name(2), "NESTED-3");
+        // One window keeps the plain title.
+        assert_eq!(window_title(0, 1), "limen");
+        assert_eq!(window_title(0, 2), "limen NESTED-1");
+        assert_eq!(window_title(1, 2), "limen NESTED-2");
     }
 }

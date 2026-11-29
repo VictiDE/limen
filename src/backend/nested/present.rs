@@ -1,4 +1,5 @@
-//! Getting a finished frame onto the host.
+//! Getting a finished frame onto the host: one [`Presenter`] per window,
+//! all on the one GPU device.
 //!
 //! Every frame is rendered by the normal pipeline into limen's own frame
 //! texture: 8-bit, not `*Srgb`, so the present pass encodes linear light to
@@ -355,6 +356,8 @@ struct Slot {
 /// `wl_shm` buffers, filled from the frame through memory.
 pub struct Shm {
     shm: WlShm,
+    /// The window the buffers are for (their user data says it).
+    window: usize,
     slots: Vec<Option<Slot>>,
     size: (u32, u32),
     /// Copy target of the frame; rows padded to wgpu's alignment.
@@ -371,10 +374,11 @@ impl std::fmt::Debug for Shm {
 }
 
 impl Shm {
-    pub fn new(shm: WlShm, size: (u32, u32)) -> Self {
-        tracing::info!("nested: presenting through wl_shm buffers");
+    pub fn new(shm: WlShm, window: usize, size: (u32, u32)) -> Self {
+        tracing::info!(window, "nested: presenting through wl_shm buffers");
         Self {
             shm,
+            window,
             slots: Vec::new(),
             size,
             staging: None,
@@ -429,7 +433,10 @@ impl Shm {
             qh,
             size,
             wl_shm::Format::Xrgb8888,
-            SlotTag(index),
+            SlotTag {
+                window: self.window,
+                slot: index,
+            },
         )?;
         self.slots[index] = Some(Slot {
             buffer,

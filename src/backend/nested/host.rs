@@ -1,7 +1,10 @@
-//! The connection to the host compositor: its globals, limen's window
-//! there (one `xdg_toplevel`), the host seat. Events are collected as
-//! [`HostEvent`]s while the queue is dispatched and handled afterwards with
-//! the whole compositor at hand (see `mod.rs`).
+//! The connection to the host compositor: its globals, limen's windows
+//! there (one `xdg_toplevel` per nested output, [`HostWindow`]), the host
+//! seat. Events are collected as [`HostEvent`]s while the queue is
+//! dispatched and handled afterwards with the whole compositor at hand (see
+//! `mod.rs`). Every host object that belongs to one window carries the
+//! window's index as its user data ([`WindowTag`], [`FrameTag`],
+//! [`PresentTag`], [`SlotTag`]), and so do the events it brings.
 
 use std::{
     io,
@@ -74,16 +77,34 @@ use wayland_protocols::{
 use super::input::AxisAccumulator;
 use crate::input::InputEvent;
 
-/// The window's title and app id on the host.
+/// The windows' app id on the host, and the title of a lone window.
 pub const APP_ID: &str = "limen";
 pub const TITLE: &str = "limen";
+
+/// The title of window `index` (from 0) of `count`: `limen` when it is the
+/// only one, else `limen NESTED-2` (its output's name), so that people and
+/// window rules tell them apart.
+pub fn window_title(index: usize, count: usize) -> String {
+    if count <= 1 {
+        TITLE.to_string()
+    } else {
+        format!("{TITLE} {}", output_name(index))
+    }
+}
+
+/// The name of the output of window `index`: `NESTED-1`, `NESTED-2`, ...
+pub fn output_name(index: usize) -> String {
+    format!("NESTED-{}", index + 1)
+}
 
 /// What happened on the host since the last look.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HostEvent {
-    /// `xdg_surface.configure` with the toplevel's size (0 = ours to pick)
-    /// and the bounds the host gave for sizes limen picks.
+    /// `xdg_surface.configure` of window `window` with the toplevel's size
+    /// (0 = ours to pick) and the bounds the host gave for sizes limen
+    /// picks.
     Configure {
+        window: usize,
         size: (i32, i32),
         bounds: Option<(i32, i32)>,
         serial: u32,
@@ -92,11 +113,16 @@ pub enum HostEvent {
         suspended: bool,
     },
     /// The host asks the window to close.
-    Close,
-    /// The frame callback of the last presented frame.
-    FrameDone,
-    /// `wp_presentation_feedback.presented` of frame `id`.
+    Close {
+        window: usize,
+    },
+    /// The frame callback of the window's last presented frame.
+    FrameDone {
+        window: usize,
+    },
+    /// `wp_presentation_feedback.presented` of the window's frame `id`.
     Presented {
+        window: usize,
         id: u64,
         /// In the host's presentation clock.
         time: Duration,
@@ -105,14 +131,24 @@ pub enum HostEvent {
         flags: u32,
     },
     Discarded {
+        window: usize,
         id: u64,
     },
-    /// `wp_fractional_scale_v1.preferred_scale`, in 120ths.
-    PreferredScale(u32),
-    /// `wl_surface.preferred_buffer_scale`.
-    PreferredBufferScale(i32),
+    /// `wp_fractional_scale_v1.preferred_scale` of the window, in 120ths.
+    PreferredScale {
+        window: usize,
+        scale: u32,
+    },
+    /// `wl_surface.preferred_buffer_scale` of the window.
+    PreferredBufferScale {
+        window: usize,
+        factor: i32,
+    },
     Keymap(String),
-    KeyboardEnter,
+    /// The window got the host's keyboard focus.
+    KeyboardEnter {
+        window: usize,
+    },
     KeyboardLeave,
     Key {
         code: u32,
@@ -126,26 +162,47 @@ pub enum HostEvent {
         rate: i32,
         delay: i32,
     },
+    /// The pointer entered window `window`, at window-local logical `x`,
+    /// `y`.
     PointerEnter {
+        window: usize,
         serial: u32,
         x: f64,
         y: f64,
     },
     PointerLeave,
-    /// Motion, buttons, scrolling, in window-local logical pixels.
+    /// Motion, buttons, scrolling; motion in logical pixels local to the
+    /// window the pointer last entered.
     Pointer(InputEvent),
     Confined(bool),
-    ShortcutsInhibited(bool),
-    /// The host is done with shm frame buffer `slot`.
-    BufferReleased(usize),
+    /// The shortcuts inhibitor of window `window` is active or not.
+    ShortcutsInhibited {
+        window: usize,
+        on: bool,
+    },
+    /// The host is done with shm frame buffer `slot` of window `window`.
+    BufferReleased {
+        window: usize,
+        slot: usize,
+    },
 }
 
-/// User data of frame callbacks.
-pub struct FrameTag;
-/// User data of presentation feedback: the frame's id.
-pub struct PresentTag(pub u64);
-/// User data of the shm frame buffers: the slot.
-pub struct SlotTag(pub usize);
+/// User data of one window's objects (its surface, xdg_surface, toplevel,
+/// fractional scale, shortcuts inhibitor): the window's index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowTag(pub usize);
+/// User data of frame callbacks: the window.
+pub struct FrameTag(pub usize);
+/// User data of presentation feedback: the window and the frame's id.
+pub struct PresentTag {
+    pub window: usize,
+    pub id: u64,
+}
+/// User data of the shm frame buffers: the window and the slot.
+pub struct SlotTag {
+    pub window: usize,
+    pub slot: usize,
+}
 /// User data of the cursor buffer.
 pub struct CursorTag;
 
@@ -169,6 +226,20 @@ pub struct Host {
     pub main_device: Option<libc::dev_t>,
     dmabuf_feedback: Option<ZwpLinuxDmabufFeedbackV1>,
 
+    /// limen's windows, one per nested output, in the outputs' order.
+    pub windows: Vec<HostWindow>,
+
+    pub keyboard: Option<WlKeyboard>,
+    pub pointer: Option<WlPointer>,
+    pub cursor_shape_device: Option<WpCursorShapeDeviceV1>,
+    pointer_version: u32,
+
+    axis: AxisAccumulator,
+    pub events: Vec<HostEvent>,
+}
+
+/// One of limen's windows on the host and what the host said of it.
+pub struct HostWindow {
     pub surface: WlSurface,
     pub xdg_surface: XdgSurface,
     pub toplevel: XdgToplevel,
@@ -176,25 +247,35 @@ pub struct Host {
     pub viewport: Option<WpViewport>,
     pub fractional: Option<WpFractionalScaleV1>,
 
-    pub keyboard: Option<WlKeyboard>,
-    pub pointer: Option<WlPointer>,
-    pub cursor_shape_device: Option<WpCursorShapeDeviceV1>,
-    pointer_version: u32,
-
     /// The first configure came.
     pub configured: bool,
     pending_size: (i32, i32),
     pending_suspended: bool,
     bounds: Option<(i32, i32)>,
-    axis: AxisAccumulator,
-    pub events: Vec<HostEvent>,
+}
+
+impl Drop for HostWindow {
+    fn drop(&mut self) {
+        if let Some(f) = self.fractional.take() {
+            f.destroy();
+        }
+        if let Some(v) = self.viewport.take() {
+            v.destroy();
+        }
+        if let Some(d) = self.decoration.take() {
+            d.destroy();
+        }
+        self.toplevel.destroy();
+        self.xdg_surface.destroy();
+        self.surface.destroy();
+    }
 }
 
 impl Host {
     /// Connects to the compositor `WAYLAND_DISPLAY` names, binds the
-    /// globals and makes the window. Its first configure comes later
-    /// ([`wait_for_configure`]).
-    pub fn connect() -> anyhow::Result<(Connection, EventQueue<Host>, Host)> {
+    /// globals and makes `count` windows. Their first configures come later
+    /// ([`dispatch_until`]).
+    pub fn connect(count: usize) -> anyhow::Result<(Connection, EventQueue<Host>, Host)> {
         let conn = Connection::connect_to_env().map_err(|e| {
             let display = std::env::var("WAYLAND_DISPLAY").unwrap_or_default();
             anyhow::anyhow!(
@@ -227,28 +308,20 @@ impl Host {
         let dmabuf: Option<ZwpLinuxDmabufV1> = globals.bind(&qh, 4..=5, ()).ok();
         let dmabuf_feedback = dmabuf.as_ref().map(|d| d.get_default_feedback(&qh, ()));
 
-        let surface = compositor.create_surface(&qh, ());
-        let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
-        let toplevel = xdg_surface.get_toplevel(&qh, ());
-        toplevel.set_title(TITLE.to_string());
-        toplevel.set_app_id(APP_ID.to_string());
-        toplevel.set_min_size(160, 120);
-        let decoration = decoration_manager.as_ref().map(|m| {
-            let d = m.get_toplevel_decoration(&toplevel, &qh, ());
-            d.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
-            d
-        });
-        // A fractional scale needs a viewport to give the buffer its
-        // logical size.
-        let (viewport, fractional) = match (&viewporter, &fractional_manager) {
-            (Some(v), Some(f)) => (
-                Some(v.get_viewport(&surface, &qh, ())),
-                Some(f.get_fractional_scale(&surface, &qh, ())),
-            ),
-            (Some(v), None) => (Some(v.get_viewport(&surface, &qh, ())), None),
-            _ => (None, None),
-        };
-        surface.commit();
+        let windows = (0..count.max(1))
+            .map(|index| {
+                make_window(
+                    &compositor,
+                    &wm_base,
+                    decoration_manager.as_ref(),
+                    viewporter.as_ref(),
+                    fractional_manager.as_ref(),
+                    &qh,
+                    index,
+                    count.max(1),
+                )
+            })
+            .collect();
 
         let host = Host {
             compositor,
@@ -266,20 +339,11 @@ impl Host {
             dmabuf,
             main_device: None,
             dmabuf_feedback,
-            surface,
-            xdg_surface,
-            toplevel,
-            decoration,
-            viewport,
-            fractional,
+            windows,
             keyboard: None,
             pointer: None,
             cursor_shape_device: None,
             pointer_version: 0,
-            configured: false,
-            pending_size: (0, 0),
-            pending_suspended: false,
-            bounds: None,
             axis: AxisAccumulator::default(),
             events: Vec::new(),
         };
@@ -307,6 +371,62 @@ impl Host {
         add(self.dmabuf.is_some(), "linux_dmabuf");
         list
     }
+}
+
+/// Makes window `index` of `count`: its surface, toplevel (title, app id,
+/// minimum size), server-side decoration, viewport and fractional scale;
+/// commits it without a buffer, so that the host configures it.
+#[allow(clippy::too_many_arguments)]
+fn make_window(
+    compositor: &WlCompositor,
+    wm_base: &XdgWmBase,
+    decoration_manager: Option<&ZxdgDecorationManagerV1>,
+    viewporter: Option<&WpViewporter>,
+    fractional_manager: Option<&WpFractionalScaleManagerV1>,
+    qh: &QueueHandle<Host>,
+    index: usize,
+    count: usize,
+) -> HostWindow {
+    let tag = WindowTag(index);
+    let surface = compositor.create_surface(qh, tag);
+    let xdg_surface = wm_base.get_xdg_surface(&surface, qh, tag);
+    let toplevel = xdg_surface.get_toplevel(qh, tag);
+    toplevel.set_title(window_title(index, count));
+    toplevel.set_app_id(APP_ID.to_string());
+    toplevel.set_min_size(160, 120);
+    let decoration = decoration_manager.map(|m| {
+        let d = m.get_toplevel_decoration(&toplevel, qh, ());
+        d.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+        d
+    });
+    // A fractional scale needs a viewport to give the buffer its logical
+    // size.
+    let (viewport, fractional) = match (viewporter, fractional_manager) {
+        (Some(v), Some(f)) => (
+            Some(v.get_viewport(&surface, qh, ())),
+            Some(f.get_fractional_scale(&surface, qh, tag)),
+        ),
+        (Some(v), None) => (Some(v.get_viewport(&surface, qh, ())), None),
+        _ => (None, None),
+    };
+    surface.commit();
+    HostWindow {
+        surface,
+        xdg_surface,
+        toplevel,
+        decoration,
+        viewport,
+        fractional,
+        configured: false,
+        pending_size: (0, 0),
+        pending_suspended: false,
+        bounds: None,
+    }
+}
+
+/// The window a surface the host names is, if it is one of limen's.
+fn window_of(surface: Option<&WlSurface>) -> Option<usize> {
+    surface.and_then(|s| s.data::<WindowTag>()).map(|t| t.0)
 }
 
 /// Reads what the host sent, if anything, and dispatches it.
@@ -423,80 +543,106 @@ impl Dispatch<XdgWmBase, ()> for Host {
     }
 }
 
-impl Dispatch<XdgSurface, ()> for Host {
+impl Dispatch<XdgSurface, WindowTag> for Host {
     fn event(
         host: &mut Self,
         _: &XdgSurface,
         event: xdg_surface::Event,
-        _: &(),
+        tag: &WindowTag,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let xdg_surface::Event::Configure { serial } = event {
-            host.configured = true;
-            host.events.push(HostEvent::Configure {
-                size: host.pending_size,
-                bounds: host.bounds,
+        if let xdg_surface::Event::Configure { serial } = event
+            && let Some(w) = host.windows.get_mut(tag.0)
+        {
+            w.configured = true;
+            let event = HostEvent::Configure {
+                window: tag.0,
+                size: w.pending_size,
+                bounds: w.bounds,
                 serial,
-                suspended: host.pending_suspended,
-            });
+                suspended: w.pending_suspended,
+            };
+            host.events.push(event);
         }
     }
 }
 
-impl Dispatch<XdgToplevel, ()> for Host {
+impl Dispatch<XdgToplevel, WindowTag> for Host {
     fn event(
         host: &mut Self,
         _: &XdgToplevel,
         event: xdg_toplevel::Event,
-        _: &(),
+        tag: &WindowTag,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        let Some(w) = host.windows.get_mut(tag.0) else {
+            return;
+        };
         match event {
             xdg_toplevel::Event::Configure {
                 width,
                 height,
                 states,
             } => {
-                host.pending_size = (width, height);
-                host.pending_suspended = has_state(&states, xdg_toplevel::State::Suspended);
+                w.pending_size = (width, height);
+                w.pending_suspended = has_state(&states, xdg_toplevel::State::Suspended);
             }
             xdg_toplevel::Event::ConfigureBounds { width, height } => {
-                host.bounds = Some((width, height));
+                w.bounds = Some((width, height));
             }
-            xdg_toplevel::Event::Close => host.events.push(HostEvent::Close),
+            xdg_toplevel::Event::Close => host.events.push(HostEvent::Close { window: tag.0 }),
             _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlSurface, WindowTag> for Host {
+    fn event(
+        host: &mut Self,
+        _: &WlSurface,
+        event: wl_surface::Event,
+        tag: &WindowTag,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_surface::Event::PreferredBufferScale { factor } = event {
+            host.events.push(HostEvent::PreferredBufferScale {
+                window: tag.0,
+                factor,
+            });
         }
     }
 }
 
 impl Dispatch<WlSurface, ()> for Host {
     fn event(
-        host: &mut Self,
+        _: &mut Self,
         _: &WlSurface,
-        event: wl_surface::Event,
+        _: wl_surface::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_surface::Event::PreferredBufferScale { factor } = event {
-            host.events.push(HostEvent::PreferredBufferScale(factor));
-        }
+        // The cursor surface: its scale is the window's under the pointer.
     }
 }
 
-impl Dispatch<WpFractionalScaleV1, ()> for Host {
+impl Dispatch<WpFractionalScaleV1, WindowTag> for Host {
     fn event(
         host: &mut Self,
         _: &WpFractionalScaleV1,
         event: wp_fractional_scale_v1::Event,
-        _: &(),
+        tag: &WindowTag,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
-            host.events.push(HostEvent::PreferredScale(scale));
+            host.events.push(HostEvent::PreferredScale {
+                window: tag.0,
+                scale,
+            });
         }
     }
 }
@@ -506,12 +652,12 @@ impl Dispatch<WlCallback, FrameTag> for Host {
         host: &mut Self,
         _: &WlCallback,
         event: wl_callback::Event,
-        _: &FrameTag,
+        tag: &FrameTag,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if let wl_callback::Event::Done { .. } = event {
-            host.events.push(HostEvent::FrameDone);
+            host.events.push(HostEvent::FrameDone { window: tag.0 });
         }
     }
 }
@@ -552,7 +698,8 @@ impl Dispatch<WpPresentationFeedback, PresentTag> for Host {
             } => {
                 let secs = (u64::from(tv_sec_hi) << 32) | u64::from(tv_sec_lo);
                 host.events.push(HostEvent::Presented {
-                    id: tag.0,
+                    window: tag.window,
+                    id: tag.id,
                     time: Duration::new(secs, tv_nsec),
                     refresh: Duration::from_nanos(u64::from(refresh)),
                     seq: (u64::from(seq_hi) << 32) | u64::from(seq_lo),
@@ -562,9 +709,10 @@ impl Dispatch<WpPresentationFeedback, PresentTag> for Host {
                     },
                 });
             }
-            wp_presentation_feedback::Event::Discarded => {
-                host.events.push(HostEvent::Discarded { id: tag.0 })
-            }
+            wp_presentation_feedback::Event::Discarded => host.events.push(HostEvent::Discarded {
+                window: tag.window,
+                id: tag.id,
+            }),
             _ => {}
         }
     }
@@ -646,7 +794,10 @@ impl Dispatch<WlKeyboard, ()> for Host {
                     }
                 }
             }
-            wl_keyboard::Event::Enter { .. } => HostEvent::KeyboardEnter,
+            wl_keyboard::Event::Enter { surface, .. } => match window_of(Some(&surface)) {
+                Some(window) => HostEvent::KeyboardEnter { window },
+                None => return,
+            },
             wl_keyboard::Event::Leave { .. } => HostEvent::KeyboardLeave,
             wl_keyboard::Event::Key { key, state, .. } => HostEvent::Key {
                 code: key,
@@ -682,14 +833,19 @@ impl Dispatch<WlPointer, ()> for Host {
         match event {
             E::Enter {
                 serial,
+                surface,
                 surface_x,
                 surface_y,
-                ..
-            } => host.events.push(HostEvent::PointerEnter {
-                serial,
-                x: surface_x,
-                y: surface_y,
-            }),
+            } => {
+                if let Some(window) = window_of(Some(&surface)) {
+                    host.events.push(HostEvent::PointerEnter {
+                        window,
+                        serial,
+                        x: surface_x,
+                        y: surface_y,
+                    });
+                }
+            }
             E::Leave { .. } => host.events.push(HostEvent::PointerLeave),
             E::Motion {
                 surface_x,
@@ -754,24 +910,22 @@ impl Dispatch<ZwpConfinedPointerV1, ()> for Host {
     }
 }
 
-impl Dispatch<ZwpKeyboardShortcutsInhibitorV1, ()> for Host {
+impl Dispatch<ZwpKeyboardShortcutsInhibitorV1, WindowTag> for Host {
     fn event(
         host: &mut Self,
         _: &ZwpKeyboardShortcutsInhibitorV1,
         event: zwp_keyboard_shortcuts_inhibitor_v1::Event,
-        _: &(),
+        tag: &WindowTag,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        match event {
-            zwp_keyboard_shortcuts_inhibitor_v1::Event::Active => {
-                host.events.push(HostEvent::ShortcutsInhibited(true))
-            }
-            zwp_keyboard_shortcuts_inhibitor_v1::Event::Inactive => {
-                host.events.push(HostEvent::ShortcutsInhibited(false))
-            }
-            _ => {}
-        }
+        let on = match event {
+            zwp_keyboard_shortcuts_inhibitor_v1::Event::Active => true,
+            zwp_keyboard_shortcuts_inhibitor_v1::Event::Inactive => false,
+            _ => return,
+        };
+        host.events
+            .push(HostEvent::ShortcutsInhibited { window: tag.0, on });
     }
 }
 
@@ -785,7 +939,10 @@ impl Dispatch<WlBuffer, SlotTag> for Host {
         _: &QueueHandle<Self>,
     ) {
         if let wl_buffer::Event::Release = event {
-            host.events.push(HostEvent::BufferReleased(tag.0));
+            host.events.push(HostEvent::BufferReleased {
+                window: tag.window,
+                slot: tag.slot,
+            });
         }
     }
 }
@@ -829,18 +986,7 @@ impl Drop for Host {
         if let Some(d) = self.cursor_shape_device.take() {
             d.destroy();
         }
-        if let Some(f) = self.fractional.take() {
-            f.destroy();
-        }
-        if let Some(v) = self.viewport.take() {
-            v.destroy();
-        }
-        if let Some(d) = self.decoration.take() {
-            d.destroy();
-        }
-        self.toplevel.destroy();
-        self.xdg_surface.destroy();
-        self.surface.destroy();
+        // The windows' objects go with `windows` (`HostWindow::drop`).
     }
 }
 
