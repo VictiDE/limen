@@ -203,6 +203,11 @@ pub struct ModesetOptions {
     pub disable_others: bool,
     /// `VRR_ENABLED` on the CRTC, if it has it. `None` leaves it as it is.
     pub vrr: Option<bool>,
+    /// The CRTC already drives the connector in this mode (another master
+    /// left it so, `handover::adoptable`): leave `MODE_ID`, `ACTIVE` and the
+    /// connector's `CRTC_ID` as they are, so that the commit needs no
+    /// modeset.
+    pub keep_mode: bool,
 }
 
 impl Default for ModesetOptions {
@@ -211,6 +216,7 @@ impl Default for ModesetOptions {
             reset_color: true,
             disable_others: true,
             vrr: Some(false),
+            keep_mode: false,
         }
     }
 }
@@ -309,9 +315,11 @@ pub fn build_modeset(
         }
     }
 
-    request.set(table, pipe.connector, "CRTC_ID", u64::from(pipe.crtc))?;
-    request.set(table, pipe.crtc, "MODE_ID", mode_blob)?;
-    request.set(table, pipe.crtc, "ACTIVE", 1)?;
+    if !options.keep_mode {
+        request.set(table, pipe.connector, "CRTC_ID", u64::from(pipe.crtc))?;
+        request.set(table, pipe.crtc, "MODE_ID", mode_blob)?;
+        request.set(table, pipe.crtc, "ACTIVE", 1)?;
+    }
     if let Some(vrr) = options.vrr {
         request.set_optional(table, pipe.crtc, "VRR_ENABLED", u64::from(vrr));
     }
@@ -660,6 +668,7 @@ mod tests {
             reset_color: false,
             disable_others: false,
             vrr: None,
+            keep_mode: false,
         };
         let r = build_modeset(&t, &objects, PIPE, &[], 99, &frame, options).unwrap();
         let objects_touched: std::collections::BTreeSet<ObjectId> =
@@ -765,5 +774,45 @@ mod tests {
         assert_eq!(r.get(CRTC2, "ACTIVE"), None);
         assert_eq!(r.get(CURSOR, "FB_ID"), None);
         assert!(r.describe().contains(&format!("{CRTC}.MODE_ID=99")));
+    }
+
+    /// Taking a pipe over as another master left it in the same mode: the
+    /// plane, the rest turned off as in a modeset, but not the mode, the
+    /// CRTC's activity or the connector's routing.
+    #[test]
+    fn a_kept_mode_touches_neither_mode_nor_routing() {
+        let (t, objects) = table();
+        let pipe = Pipe {
+            connector: CONN2,
+            crtc: CRTC,
+            plane: PRIMARY,
+        };
+        let frame = PlaneFrame::full(42, (1920, 1080));
+        let options = ModesetOptions {
+            keep_mode: true,
+            ..ModesetOptions::default()
+        };
+        let request = build_modeset(&t, &objects, pipe, &[], 88, &frame, options).unwrap();
+        assert_eq!(request.get(CRTC, "MODE_ID"), None);
+        assert_eq!(request.get(CRTC, "ACTIVE"), None);
+        assert_eq!(request.get(CONN2, "CRTC_ID"), None);
+        assert_eq!(request.get(PRIMARY, "FB_ID"), Some(42));
+        // The previous master's cursor plane on our CRTC goes, as in a
+        // modeset; so do the CRTCs nobody drives.
+        assert_eq!(request.get(CURSOR, "FB_ID"), Some(0));
+        assert_eq!(request.get(CRTC3, "ACTIVE"), Some(0));
+        // Without it: the full modeset.
+        let full = build_modeset(
+            &t,
+            &objects,
+            pipe,
+            &[],
+            88,
+            &frame,
+            ModesetOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(full.get(CRTC, "MODE_ID"), Some(88));
+        assert_eq!(full.get(CONN2, "CRTC_ID"), Some(u64::from(CRTC)));
     }
 }
