@@ -646,6 +646,40 @@ fn sync_file_covers_its_own_submission_on_a_shared_device() {
     eprintln!("{exported} of {frames} frames had a sync file to wait for");
 }
 
+/// The cursor plane's image is LINEAR, which a driver need not
+/// render or export (the RTX 4060 does not). The cursor plane is used only
+/// where it can; then the image is made LINEAR and exported as such.
+#[test]
+fn a_cursor_plane_image_only_where_linear_is_exportable() {
+    let _watch = Watch::new("a cursor plane image");
+    let gpu = test_gpu();
+    let Some(ctx) = vulkan_ctx(&gpu, "the cursor plane test") else {
+        return;
+    };
+    let format = scanout_format(DrmFourcc::Argb8888).unwrap();
+    for size in [(64, 64), (256, 256)] {
+        let linear_exportable = ctx
+            .exportable_modifiers(&format, size)
+            .contains(&limen::backend::drm::formats::MOD_LINEAR);
+        let modifier = ctx.cursor_modifier(&format, size);
+        assert_eq!(modifier.is_some(), linear_exportable, "{size:?}");
+        eprintln!(
+            "{}: cursor plane at {size:?}: {}",
+            gpu.info.name,
+            if modifier.is_some() {
+                "LINEAR"
+            } else {
+                "none (composed cursor)"
+            }
+        );
+        if let Some(modifier) = modifier {
+            let image = alloc::allocate_vulkan(&ctx, size, &format, &[modifier])
+                .expect("allocating the cursor image");
+            assert_eq!(image.dmabuf.modifier, modifier);
+        }
+    }
+}
+
 /// The exported dmabuf imports into the DRM driver (PRIME on the render
 /// node) and, if this user may open the card node, becomes a framebuffer
 /// (`ADDFB2` with its modifier) that is removed again. Never takes master.
