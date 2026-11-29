@@ -923,6 +923,55 @@ fn unresponsive_window_manager_is_disconnected() {
     assert_pixel(&c.frame(), 250, 200, RED, 1);
 }
 
+/// The hold time of a window's new buffer counts from the update that
+/// reports it, not from the commit: a window that commits while the window
+/// manager is busy in an earlier update (redrawing a frame, under load)
+/// still has its buffer held for the whole hold time of the update that
+/// reports it.
+#[test]
+fn a_held_buffer_waits_for_its_update_also_after_a_busy_one() {
+    let mut c = Compositor::start_with("wm-resize-busy", |o| {
+        o.hold_timeouts.buffer = Duration::from_millis(300);
+    });
+    let wm = c.connect_wm();
+    let width = Rc::new(Cell::new(300));
+    let policy_width = width.clone();
+    c.wm(wm).state.policy = Some(Box::new(move |wm, qh| {
+        wm.place("red", qh, (0, 0, policy_width.get(), 200));
+    }));
+    let client = c.spawn_client(&["--window", "red=ff0000"]);
+    c.wait_for_windows(&["red"]);
+    let id = c.window_id("red");
+    let committed = |c: &Compositor| c.state.scene.node(id).unwrap().committed_size();
+
+    // The new size goes out with an update; right after it the window
+    // manager is busy in another one when the client commits.
+    c.wm(wm).state.auto_finish = false;
+    width.set(600);
+    c.wm(wm).request_update();
+    c.run_until("the update with the new size", |c| c.wm(wm).state.in_update);
+    c.wm(wm).finish_update();
+    c.wm(wm).request_update();
+    c.run_until("a busy update", |c| c.wm(wm).state.in_update);
+    wait_for_line(&mut c, client, "configure red 600 200");
+    c.run_until("the commit, held", |c| {
+        c.state.scene.node(id).unwrap().latest_size == Some((600, 200).into())
+    });
+    let committed_at = std::time::Instant::now();
+    c.run_for(Duration::from_millis(250));
+    c.wm(wm).finish_update();
+    // The update that reports the size; the window manager takes 200 ms.
+    c.run_until("the dimensions", |c| {
+        c.wm(wm).state.window("red").dimensions == Some((600, 200)) && c.wm(wm).state.in_update
+    });
+    c.run_for(Duration::from_millis(200));
+    assert!(committed_at.elapsed() > Duration::from_millis(400));
+    assert_eq!(committed(&c), (300, 200).into(), "released before its update was finished");
+    c.wm(wm).finish_update();
+    c.wm(wm).state.auto_finish = true;
+    c.run_until("the new size", |c| committed(c) == (600, 200).into());
+}
+
 /// A held buffer is shown after the hold timeout even if the window manager
 /// never finishes the update that reported it.
 #[test]
