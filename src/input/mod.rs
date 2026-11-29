@@ -95,6 +95,9 @@ pub struct InputState {
     pub wm_focus: FocusTarget,
     /// The surface that has keyboard focus now.
     pub keyboard_focus: Option<WlSurface>,
+    /// The popup grab that holds the keyboard (and the pointer), if any
+    /// (`protocol::popup`): ended by limen as soon as its popups are gone.
+    pub popup_grab: Option<smithay::desktop::PopupGrab<crate::Limen>>,
     /// The window shown as activated: the focused one, mapped or not.
     pub activated: Option<NodeId>,
     /// Keys whose press went to a binding: the release goes there too. The

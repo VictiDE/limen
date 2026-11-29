@@ -32,14 +32,126 @@ use smithay::{
         find_popup_root_surface, get_popup_toplevel_coords,
     },
     input::{Seat, pointer::Focus},
-    reexports::wayland_server::protocol::wl_seat::WlSeat,
-    utils::{Logical, Rectangle, Serial},
+    reexports::wayland_server::{Resource, protocol::wl_seat::WlSeat},
+    utils::{Logical, Rectangle, SERIAL_COUNTER, Serial},
     wayland::shell::xdg::PopupSurface,
 };
 
 use crate::Limen;
 
 impl Limen {
+    /// Ends the popup grab once its popups are gone, by whatever path (the
+    /// client destroyed them or went, their parent unmapped, limen
+    /// dismissed them), and gives the keyboard back to what should have it
+    /// (`input.keyboard_focus`: the exclusive layer surface if any, else
+    /// the window manager's focus). smithay's grabs notice an ended grab
+    /// only at the next key or pointer event, so until then the keyboard
+    /// stayed grabbed by nothing, with its focus on a dead popup. While
+    /// popups of the grab remain, the keyboard follows the topmost live one.
+    /// Called after every dispatch and before every key.
+    pub(crate) fn popup_grab_check(&mut self) {
+        let Some(grab) = self.input.popup_grab.clone() else {
+            return;
+        };
+        let serial = grab.serial();
+        let previous = grab.previous_serial().unwrap_or(serial);
+        let keyboard = self.seat.get_keyboard();
+        let holds = keyboard
+            .as_ref()
+            .is_some_and(|k| k.is_grabbed() && (k.has_grab(serial) || k.has_grab(previous)));
+        if !holds {
+            // Ended elsewhere (the lock, an exclusive layer surface, a
+            // newer grab); nothing to hand back here.
+            self.input.popup_grab = None;
+            return;
+        }
+        let keyboard = keyboard.unwrap();
+        // The topmost popup of the grab still open (smithay's current grab
+        // falls back to the root once none is).
+        let live = grab
+            .current_grab()
+            .filter(|f| f.0.is_alive() && self.popups.find_popup(&f.0).is_some());
+        if !grab.has_ended() && live.is_some() {
+            if keyboard.current_focus() != live {
+                // A nested popup went: its parent popup has the keyboard.
+                keyboard.set_focus(self, live, SERIAL_COUNTER.next_serial());
+            }
+            return;
+        }
+        tracing::debug!("the popups of a grab are gone: the grab ends");
+        self.end_popup_grab(grab);
+    }
+
+    /// Ends the popup grab `grab` holds now: the keyboard's and the
+    /// pointer's grabs go, and the keyboard goes back to what should have
+    /// it.
+    fn end_popup_grab(&mut self, grab: smithay::desktop::PopupGrab<Limen>) {
+        let serial = grab.serial();
+        let previous = grab.previous_serial().unwrap_or(serial);
+        self.input.popup_grab = None;
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        if keyboard.is_grabbed() && (keyboard.has_grab(serial) || keyboard.has_grab(previous)) {
+            keyboard.unset_grab(self);
+        }
+        if let Some(pointer) = self.seat.get_pointer()
+            && pointer.is_grabbed()
+            && (pointer.has_grab(serial) || pointer.has_grab(previous))
+        {
+            let time = self.input.time_ms();
+            pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), time);
+        }
+        let wanted = self.input.keyboard_focus.clone().filter(|s| s.is_alive());
+        if keyboard.current_focus().map(|f| f.0) != wanted {
+            keyboard.set_focus(self, wanted.map(Into::into), SERIAL_COUNTER.next_serial());
+        }
+        self.update_pointer_focus();
+    }
+
+    /// `surface` (a window or a layer surface) was unmapped: its popups are
+    /// dismissed (`popup_done`; xdg-shell has no popup of an unmapped
+    /// parent), and a grab of them ends now, not when the client gets round
+    /// to destroying them.
+    pub(crate) fn popups_parent_unmapped(
+        &mut self,
+        surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+    ) {
+        if let Some(mut grab) = self.input.popup_grab.clone()
+            && grab.keyboard_grab_start_data().focus.as_ref().map(|f| &f.0) == Some(surface)
+        {
+            grab.ungrab(PopupUngrabStrategy::All);
+            self.end_popup_grab(grab);
+        }
+        let popups: Vec<PopupKind> = smithay::desktop::PopupManager::popups_for_surface(surface)
+            .map(|(popup, _)| popup)
+            .collect();
+        for popup in popups {
+            let _ = smithay::desktop::PopupManager::dismiss_popup(surface, &popup);
+        }
+    }
+
+    /// The debug state's invariant: a popup grab that holds the keyboard
+    /// has a live popup, and the keyboard is on it.
+    pub(crate) fn popup_grab_consistent(&self) -> bool {
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return true;
+        };
+        match &self.input.popup_grab {
+            Some(grab) => {
+                !grab.has_ended()
+                    && grab
+                        .current_grab()
+                        .is_some_and(|f| f.0.is_alive() && self.popups.find_popup(&f.0).is_some())
+            }
+            // A keyboard grabbed with no popup grab is an input method's.
+            None => {
+                use smithay::wayland::input_method::InputMethodSeat;
+                !keyboard.is_grabbed() || self.seat.input_method().keyboard_grabbed()
+            }
+        }
+    }
+
     /// Where a window's content is drawn now, rounded as
     /// [`crate::scene::ToplevelNode::geometry`] rounds it, its group
     /// counted.
@@ -177,6 +289,7 @@ impl Limen {
             }
             keyboard.set_focus(self, grab.current_grab(), serial);
             keyboard.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
+            self.input.popup_grab = Some(grab.clone());
         }
         if let Some(pointer) = seat.get_pointer() {
             if pointer.is_grabbed()

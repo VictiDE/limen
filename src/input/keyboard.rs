@@ -308,6 +308,8 @@ impl Limen {
         // surface (the invariant `input::focus` checks again per event).
         self.lock_guard_keyboard();
         self.exclusive_guard_keyboard();
+        self.popups.cleanup();
+        self.popup_grab_check();
         let locked = self.scene.lock.is_locked();
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;

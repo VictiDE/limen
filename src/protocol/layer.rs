@@ -109,6 +109,7 @@ impl Limen {
             // Not configured until its next (initial) commit; the
             // unmapping commit itself is not answered.
             layer.configured = false;
+            self.popups_parent_unmapped(surface);
         }
         self.arrange_layers();
         let layer = self.scene.layer_mut(id).unwrap();

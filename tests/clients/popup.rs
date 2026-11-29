@@ -395,6 +395,222 @@ fn layer_input_regions_let_clicks_through() {
     );
 }
 
+/// A press on `window` at (5, 5) of its geometry, and a popup of it that
+/// grabs with that press; the button is let go after.
+pub fn grabbing_popup(
+    client: &mut TestClient,
+    c: &mut Compositor,
+    app_id: &str,
+    window: &XdgSurface,
+    seat: &wayland_client::protocol::wl_seat::WlSeat,
+) -> Popup {
+    let g = c.window_geometry(app_id);
+    c.state
+        .pointer_to(f64::from(g.loc.x + 5), f64::from(g.loc.y + 5));
+    c.state.button(BTN_LEFT, true);
+    client.roundtrip(c).unwrap();
+    let serial = client.state.input_serial;
+    let positioner = client.positioner((100, 40), (5, 5, 1, 1));
+    let popup = client.popup(c, Some(window), &positioner, 0xff0000, |p| {
+        p.grab(seat, serial)
+    });
+    c.state.button(BTN_LEFT, false);
+    client.roundtrip(c).unwrap();
+    assert!(
+        client
+            .state
+            .has(&format!("keyboard-enter {}", pid(&popup.surface))),
+        "the popup did not get the keyboard: {:?}",
+        client.state.log
+    );
+    popup
+}
+
+/// The keyboard as limen's debug state has it: grabbed, a popup has it,
+/// the grab invariant holds, and the windows `focused` is true for.
+pub fn keyboard_state(c: &Compositor) -> (bool, bool, bool, Vec<String>) {
+    let state = c.state.debug_state();
+    let k = &state["keyboard"];
+    let focused = state["windows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|w| w["focused"] == true)
+        .map(|w| w["app_id"].as_str().unwrap_or("?").to_string())
+        .collect();
+    (
+        k["grabbed"] == true,
+        k["popup"] == true,
+        k["grab_consistent"] == true,
+        focused,
+    )
+}
+
+/// After a popup grab's popups went by `how`: the keyboard is not grabbed
+/// any more, the invariant holds, `focus` has it (by the debug state), and
+/// a key reaches `client` (the one that should have the keyboard).
+fn assert_grab_ended(c: &mut Compositor, client: &mut TestClient, focus: &str, how: &str) {
+    assert_grab_gone(c, how);
+    assert_eq!(keyboard_state(c).3, vec![focus.to_string()], "after {how}");
+    const KEY_A: u32 = 30;
+    let before = client.state.with_prefix(&format!("key {KEY_A} ")).len();
+    c.state.tap(KEY_A);
+    client.roundtrip(c).unwrap();
+    assert_eq!(
+        client.state.with_prefix(&format!("key {KEY_A} ")).len(),
+        before + 2,
+        "after {how} the key did not reach {focus}"
+    );
+}
+
+/// The keyboard is not grabbed after `how`, no popup has it, and the
+/// grab invariant holds.
+fn assert_grab_gone(c: &mut Compositor, how: &str) {
+    c.run_until(&format!("the grab to end after {how}"), |c| {
+        !keyboard_state(c).0
+    });
+    let (grabbed, popup, consistent, _) = keyboard_state(c);
+    assert_eq!(
+        (grabbed, popup, consistent),
+        (false, false, true),
+        "after {how}"
+    );
+}
+
+/// A popup grab ends as soon as its popups are gone, whichever way they go,
+/// and the keyboard goes back where it belongs: smithay noticed only at the
+/// next key or button, so after a client closed its menu the keyboard stayed
+/// grabbed by nothing (metator's window menu closed by Escape left
+/// `keyboard.grabbed` true with no popup and no window focused).
+#[test]
+fn a_popup_grab_ends_with_its_popups() {
+    let mut c = Compositor::start_fallback("popup-grab-ends");
+    let mut client = TestClient::connect(&mut c);
+    let (seat, _pointer, _keyboard) = client.seat();
+    let window = client.window(&mut c, "owner", 0x303030);
+
+    // The client destroys its popup (the menu closed by Escape).
+    let popup = grabbing_popup(&mut client, &mut c, "owner", &window.xdg, &seat);
+    assert_eq!(keyboard_state(&c), (true, true, true, vec!["owner".into()]));
+    popup.popup.destroy();
+    popup.xdg.destroy();
+    popup.surface.destroy();
+    client.roundtrip(&mut c).unwrap();
+    assert_grab_ended(
+        &mut c,
+        &mut client,
+        "owner",
+        "the client destroyed the popup",
+    );
+
+    // A nested popup goes first: the outer one keeps the grab and the
+    // keyboard; then the outer one goes too.
+    let outer = grabbing_popup(&mut client, &mut c, "owner", &window.xdg, &seat);
+    let g = c.window_geometry("owner");
+    c.state
+        .pointer_to(f64::from(g.loc.x + 5 + 20), f64::from(g.loc.y + 5 + 20));
+    c.state.button(BTN_LEFT, true);
+    client.roundtrip(&mut c).unwrap();
+    let serial = client.state.input_serial;
+    let positioner = client.positioner((60, 30), (20, 20, 1, 1));
+    let inner = client.popup(&mut c, Some(&outer.xdg), &positioner, 0x00ff00, |p| {
+        p.grab(&seat, serial)
+    });
+    c.state.button(BTN_LEFT, false);
+    client.roundtrip(&mut c).unwrap();
+    inner.popup.destroy();
+    inner.xdg.destroy();
+    inner.surface.destroy();
+    client.roundtrip(&mut c).unwrap();
+    c.run_until("the outer popup to have the keyboard", |c| {
+        c.state
+            .seat
+            .get_keyboard()
+            .and_then(|k| k.current_focus())
+            .is_some_and(|f| {
+                smithay::reexports::wayland_server::Resource::id(&f.0).protocol_id()
+                    == pid(&outer.surface)
+            })
+    });
+    assert_eq!(keyboard_state(&c), (true, true, true, vec!["owner".into()]));
+    outer.popup.destroy();
+    outer.xdg.destroy();
+    outer.surface.destroy();
+    client.roundtrip(&mut c).unwrap();
+    assert_grab_ended(
+        &mut c,
+        &mut client,
+        "owner",
+        "nested popups destroyed one by one",
+    );
+
+    // The parent unmaps (attaches no buffer).
+    let _popup = grabbing_popup(&mut client, &mut c, "owner", &window.xdg, &seat);
+    window.surface.attach(None, 0, 0);
+    window.surface.commit();
+    client.roundtrip(&mut c).unwrap();
+    assert_grab_gone(&mut c, "the parent unmapped");
+
+    // The client goes with its popup grabbing.
+    let mut third = TestClient::connect(&mut c);
+    let (third_seat, _tp, _tk) = third.seat();
+    let third_window = third.window(&mut c, "third", 0x909090);
+    let _popup = grabbing_popup(&mut third, &mut c, "third", &third_window.xdg, &third_seat);
+    third.die();
+    c.run_until("the third window to go", |c| {
+        c.state
+            .scene
+            .toplevels()
+            .all(|n| n.app_id().as_deref() != Some("third"))
+    });
+    assert_grab_gone(&mut c, "the client went");
+}
+
+/// The same when the output under a grabbing popup goes: the popup's window
+/// moves to the other output and the keyboard ends up on a live surface.
+#[test]
+fn a_popup_grab_survives_nothing_when_its_output_goes() {
+    let mut c = Compositor::start_with("popup-grab-output", |o| {
+        o.fallback_placement = true;
+        o.outputs = limen::output::spec::parse_list("1280x720,1280x720").unwrap();
+    });
+    let mut client = TestClient::connect(&mut c);
+    let (seat, _pointer, _keyboard) = client.seat();
+    let window = client.window(&mut c, "owner", 0x303030);
+    let _popup = grabbing_popup(&mut client, &mut c, "owner", &window.xdg, &seat);
+    let output = c
+        .state
+        .scene
+        .output_for_rect({
+            let g = c.window_geometry("owner");
+            [
+                f64::from(g.loc.x),
+                f64::from(g.loc.y),
+                f64::from(g.size.w),
+                f64::from(g.size.h),
+            ]
+        })
+        .unwrap()
+        .name();
+    c.state.headless_remove_output(&output).unwrap();
+    client.roundtrip(&mut c).unwrap();
+    c.run_for(std::time::Duration::from_millis(100));
+    client.roundtrip(&mut c).unwrap();
+    let (grabbed, popup, consistent, focused) = keyboard_state(&c);
+    assert!(consistent, "the grab outlived its popup");
+    assert_eq!(focused, vec!["owner".to_string()]);
+    assert_eq!(grabbed, popup, "grabbed {grabbed}, popup {popup}");
+    // A key reaches the client, on the popup or the window.
+    const KEY_A: u32 = 30;
+    let before = client.state.with_prefix(&format!("key {KEY_A} ")).len();
+    c.state.tap(KEY_A);
+    client.roundtrip(&mut c).unwrap();
+    assert_eq!(
+        client.state.with_prefix(&format!("key {KEY_A} ")).len(),
+        before + 2
+    );
+}
+
 /// An overlay layer surface with exclusive keyboard interactivity (the
 /// session menu) of another client, mapped at a centred 400x300; returns
 /// its surface.

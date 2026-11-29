@@ -46,7 +46,9 @@
 //! `high_contrast` says whether they are drawn as fills. `focused` is where
 //! keys go now (the seat keyboard's own focus, a popup counting for the
 //! surface it belongs to); `keyboard.grabbed` and `keyboard.popup` say
-//! whether a grab holds the keyboard and whether a popup has it.
+//! whether a grab holds the keyboard and whether a popup has it, and
+//! `keyboard.grab_consistent` that a popup grab holding the keyboard has a
+//! live popup (debug builds assert it after every dispatch).
 
 use std::{
     io::{self, BufRead, BufReader, Write},
@@ -684,6 +686,8 @@ impl Limen {
             "pointer": self.input.pointer,
             "keyboard": {
                 "grabbed": self.seat.get_keyboard().is_some_and(|k| k.is_grabbed()),
+                // A popup grab that holds the keyboard has a live popup.
+                "grab_consistent": self.popup_grab_consistent(),
                 "popup": real_focus.as_ref().is_some_and(|s| self.popups.find_popup(s).is_some()),
                 "layouts": self.keyboard_layouts().0,
                 "active": self.keyboard_layouts().1,
