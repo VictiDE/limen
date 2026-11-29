@@ -169,15 +169,12 @@ impl Limen {
         }
         self.lock_configure_surfaces();
         self.lock_try_confirm();
-        let target = self
-            .scene
-            .lock
-            .keyboard_target(
-                self.scene.outputs(),
-                self.scene
-                    .output_at((self.input.pointer[0], self.input.pointer[1]).into()),
-                self.session_lock.focus.as_ref(),
-            );
+        let target = self.scene.lock.keyboard_target(
+            self.scene.outputs(),
+            self.scene
+                .output_at((self.input.pointer[0], self.input.pointer[1]).into()),
+            self.session_lock.focus.as_ref(),
+        );
         if target != self.session_lock.focus {
             self.session_lock.focus = target;
             self.refresh_keyboard_focus();

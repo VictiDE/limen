@@ -1916,7 +1916,13 @@ delegate_noop!(App: ignore ZxdgDecorationManagerV1);
 fn output_names(
     conn: &Connection,
     globals: &GlobalList,
-) -> Result<Vec<(wayland_client::protocol::wl_output::WlOutput, Option<String>)>, String> {
+) -> Result<
+    Vec<(
+        wayland_client::protocol::wl_output::WlOutput,
+        Option<String>,
+    )>,
+    String,
+> {
     use wayland_client::protocol::wl_output::{self, WlOutput};
     struct Names(Vec<(WlOutput, Option<String>)>);
     impl Dispatch<WlOutput, ()> for Names {

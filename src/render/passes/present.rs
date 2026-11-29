@@ -44,9 +44,9 @@ impl PresentParams {
     /// The size of the frame in the mode's orientation: what the present
     /// pass writes.
     pub fn target_size(&self) -> (u32, u32) {
-        let s = self
-            .transform
-            .transform_size(smithay::utils::Size::<u32, smithay::utils::Logical>::from(self.size));
+        let s = self.transform.transform_size(
+            smithay::utils::Size::<u32, smithay::utils::Logical>::from(self.size),
+        );
         (s.w, s.h)
     }
 }

@@ -57,10 +57,7 @@ fn outputs_are_laid_out_and_announced() {
     assert_eq!(area(&c, "HEADLESS-1"), (0, 0, 1280, 720));
     assert_eq!(area(&c, "HEADLESS-2"), (1280, 0, 1280, 720));
     assert_eq!(area(&c, "HEADLESS-3"), (-800, 0, 800, 600));
-    assert_eq!(
-        c.state.scene.primary_output().unwrap().name(),
-        "HEADLESS-1"
-    );
+    assert_eq!(c.state.scene.primary_output().unwrap().name(), "HEADLESS-1");
     let state = &c.wm(wm).state;
     let by_name = |n: &str| {
         state
@@ -203,7 +200,10 @@ fn glass_across_a_seam_matches_one_wide_output() {
             off += 1;
         }
     }
-    assert!(off == 0, "{off} pixels differ by more than 2 (worst {worst})");
+    assert!(
+        off == 0,
+        "{off} pixels differ by more than 2 (worst {worst})"
+    );
     // The glass is there on both sides of the seam: not the stripes'
     // sharp black and white.
     let seam = layout.pixel(1280, 200);
@@ -257,7 +257,9 @@ fn rotated_output_turns_its_frame() {
         });
         c.settle();
         let frame = c.frame();
-        let upright = transform.transform_size(smithay::utils::Size::<u32, smithay::utils::Logical>::from((640, 480)));
+        let upright = transform.transform_size(
+            smithay::utils::Size::<u32, smithay::utils::Logical>::from((640, 480)),
+        );
         let (x, y) = limen::output::frame_pixel(transform, (20, 20), (upright.w, upright.h));
         assert_pixel(&frame, x, y, RED, 1);
     }
@@ -306,11 +308,9 @@ fn outputs_come_and_go_with_clients_alive() {
     ]);
     c.wait_for_windows_shown(&["b"]);
     c.run_until("the bar's exclusive zone on HEADLESS-2", |c| {
-        c.wm(wm)
-            .state
-            .outputs
-            .iter()
-            .any(|o| o.name.as_deref() == Some("HEADLESS-2") && o.usable_area == Some((1280, 30, 512, 354)))
+        c.wm(wm).state.outputs.iter().any(|o| {
+            o.name.as_deref() == Some("HEADLESS-2") && o.usable_area == Some((1280, 30, 512, 354))
+        })
     });
     // Only HEADLESS-2's usable area changed.
     assert_eq!(c.state.scene.usable_area().size.h, 720);
@@ -342,12 +342,25 @@ fn outputs_come_and_go_with_clients_alive() {
             .iter()
             .any(|o| o.name.as_deref() == Some("HEADLESS-2") && o.removed)
     });
-    c.run_until("the bar closed", |c| c.client(bar).has_line("layer-closed bar"));
+    c.run_until("the bar closed", |c| {
+        c.client(bar).has_line("layer-closed bar")
+    });
     assert!(c.client(bar).try_wait().is_none(), "the client is alive");
-    assert!(c.client(windows).try_wait().is_none(), "the client is alive");
-    assert!(c.state.scene.toplevels().any(|n| n.app_id().as_deref() == Some("b")));
+    assert!(
+        c.client(windows).try_wait().is_none(),
+        "the client is alive"
+    );
+    assert!(
+        c.state
+            .scene
+            .toplevels()
+            .any(|n| n.app_id().as_deref() == Some("b"))
+    );
     let p = c.state.input.pointer;
-    assert!(p[0] < 1280.0 && p[1] < 720.0, "the pointer is in the layout: {p:?}");
+    assert!(
+        p[0] < 1280.0 && p[1] < 720.0,
+        "the pointer is in the layout: {p:?}"
+    );
     assert_eq!(c.state.scene.outputs().len(), 1);
     c.settle();
 
@@ -423,9 +436,15 @@ fn pointer_crosses_outputs() {
             })
             .count()
     };
-    assert!(not_bg(&one, 1270, 1280, 195, 230) > 10, "no cursor on HEADLESS-1");
+    assert!(
+        not_bg(&one, 1270, 1280, 195, 230) > 10,
+        "no cursor on HEADLESS-1"
+    );
     // On HEADLESS-2 (scale 2) the part right of the seam, twice as large.
-    assert!(not_bg(&two, 0, 40, 390, 460) > 20, "no cursor on HEADLESS-2");
+    assert!(
+        not_bg(&two, 0, 40, 390, 460) > 20,
+        "no cursor on HEADLESS-2"
+    );
 }
 
 /// A frame is rendered on an output only when something it shows changed;
@@ -457,7 +476,9 @@ fn only_outputs_with_damage_render() {
     c.run_until("the update", |c| {
         c.wm(wm).state.updates > updates && !c.wm(wm).state.in_update
     });
-    c.run_until("the move", |c| c.window_geometry("a").loc == (1700, 300).into());
+    c.run_until("the move", |c| {
+        c.window_geometry("a").loc == (1700, 300).into()
+    });
     c.settle();
     let after = (
         c.state.backend.frames_submitted(&one),
@@ -503,12 +524,22 @@ fn motion_follows_each_outputs_clock() {
     let ys = |name: &str| -> Vec<(Duration, f64)> {
         log.iter()
             .filter(|f| f.output == name)
-            .filter_map(|f| f.nodes.iter().find(|n| n.id == id).map(|n| (f.time, n.rect[1])))
+            .filter_map(|f| {
+                f.nodes
+                    .iter()
+                    .find(|n| n.id == id)
+                    .map(|n| (f.time, n.rect[1]))
+            })
             .collect()
     };
     let slow = ys("HEADLESS-1");
     let fast = ys("HEADLESS-2");
-    assert!(slow.len() > 10 && fast.len() > 10, "{} {}", slow.len(), fast.len());
+    assert!(
+        slow.len() > 10 && fast.len() > 10,
+        "{} {}",
+        slow.len(),
+        fast.len()
+    );
     // Each output's frames are paced by its own refresh: the 60 Hz one
     // never faster than every 16.7 ms, the 144 Hz one faster than that
     // (on a GPU about 2.4 times as many frames; lavapipe under load may
@@ -521,14 +552,29 @@ fn motion_follows_each_outputs_clock() {
     };
     let slow_min = intervals(&slow).into_iter().fold(f64::MAX, f64::min);
     let fast_min = intervals(&fast).into_iter().fold(f64::MAX, f64::min);
-    assert!(slow_min > 16.0, "the 60 Hz output drew frames {slow_min} ms apart");
-    assert!(fast_min < 12.0, "the 144 Hz output never drew faster than {fast_min} ms");
+    assert!(
+        slow_min > 16.0,
+        "the 60 Hz output drew frames {slow_min} ms apart"
+    );
+    assert!(
+        fast_min < 12.0,
+        "the 144 Hz output never drew faster than {fast_min} ms"
+    );
     if !crate::harness::software_gpu() {
         let ratio = fast.len() as f64 / slow.len() as f64;
-        assert!(ratio > 1.7, "144 Hz drew {} frames, 60 Hz {}", fast.len(), slow.len());
+        assert!(
+            ratio > 1.7,
+            "144 Hz drew {} frames, 60 Hz {}",
+            fast.len(),
+            slow.len()
+        );
     }
     for frames in [&slow, &fast] {
-        assert!(frames.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 <= w[1].1));
+        assert!(
+            frames
+                .windows(2)
+                .all(|w| w[0].0 < w[1].0 && w[0].1 <= w[1].1)
+        );
     }
     let mut all: Vec<(Duration, f64)> = slow.iter().chain(&fast).copied().collect();
     all.sort_by_key(|(t, _)| *t);
@@ -577,7 +623,9 @@ fn output_settings_apply_live() {
         scale = 2.0
         "#,
     );
-    c.run_until("HEADLESS-2 disabled", |c| c.state.scene.outputs().len() == 2);
+    c.run_until("HEADLESS-2 disabled", |c| {
+        c.state.scene.outputs().len() == 2
+    });
     c.run_until("the new mode", |c| {
         c.state
             .scene

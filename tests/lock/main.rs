@@ -739,7 +739,14 @@ fn lock_with_two_outputs() {
     c.settle();
     let frame = c.output_frame("HEADLESS-3");
     c.save(&frame, "3-black");
-    assert!(frame.pixels.as_chunks::<4>().0.iter().all(|p| p[..3] == [0, 0, 0]));
+    assert!(
+        frame
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| p[..3] == [0, 0, 0])
+    );
     lock.make_surfaces();
     lock.roundtrip(&mut c).unwrap();
     lock.draw(LOCK_BLUE);

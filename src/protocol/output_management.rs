@@ -153,7 +153,9 @@ pub struct ConfigHeadData {
     change: std::sync::Arc<Mutex<HeadChange>>,
 }
 
-fn transform_to_wl(t: Transform) -> smithay::reexports::wayland_server::protocol::wl_output::Transform {
+fn transform_to_wl(
+    t: Transform,
+) -> smithay::reexports::wayland_server::protocol::wl_output::Transform {
     use smithay::reexports::wayland_server::protocol::wl_output::Transform as W;
     match t {
         Transform::Normal => W::Normal,
@@ -167,7 +169,9 @@ fn transform_to_wl(t: Transform) -> smithay::reexports::wayland_server::protocol
     }
 }
 
-fn transform_from_wl(t: smithay::reexports::wayland_server::protocol::wl_output::Transform) -> Transform {
+fn transform_from_wl(
+    t: smithay::reexports::wayland_server::protocol::wl_output::Transform,
+) -> Transform {
     use smithay::reexports::wayland_server::protocol::wl_output::Transform as W;
     match t {
         W::_90 => Transform::_90,
@@ -282,10 +286,7 @@ impl Limen {
                         && refresh_mhz.is_none_or(|r| (m.refresh - r as i32).abs() <= 500)
                 });
                 if !listed && !self.backend.custom_modes() {
-                    return Err(format!(
-                        "{} has no mode {width}x{height}",
-                        output.name()
-                    ));
+                    return Err(format!("{} has no mode {width}x{height}", output.name()));
                 }
                 if width == 0 || height == 0 || width > 16384 || height > 16384 {
                     return Err(format!("{width}x{height} is not a size"));
@@ -304,11 +305,7 @@ impl Limen {
     /// outputs laid out again.
     fn apply_configuration(&mut self, changes: Vec<(Output, HeadChange)>) {
         for (output, change) in changes {
-            let entry = self
-                .outputs
-                .overrides
-                .entry(output.name())
-                .or_default();
+            let entry = self.outputs.overrides.entry(output.name()).or_default();
             entry.enabled = Some(change.enabled);
             if change.enabled {
                 if change.mode.is_some() {
@@ -334,7 +331,11 @@ impl Limen {
 
 /// Brings one manager's heads in line with `heads`. Returns whether
 /// anything was sent.
-fn update_manager(dh: &DisplayHandle, manager: &mut ManagerEntry, heads: &[(Output, HeadState)]) -> bool {
+fn update_manager(
+    dh: &DisplayHandle,
+    manager: &mut ManagerEntry,
+    heads: &[(Output, HeadState)],
+) -> bool {
     let mut changed = false;
     let Ok(client) = dh.get_client(manager.object.id()) else {
         return false;
@@ -441,9 +442,8 @@ fn update_manager(dh: &DisplayHandle, manager: &mut ManagerEntry, heads: &[(Outp
             head.enabled(i32::from(state.enabled));
         }
         if state.enabled {
-            let differs = |f: &dyn Fn(&HeadState) -> bool| {
-                old.as_ref().is_none_or(|o| !o.enabled || f(o))
-            };
+            let differs =
+                |f: &dyn Fn(&HeadState) -> bool| old.as_ref().is_none_or(|o| !o.enabled || f(o));
             if let Some(current) = state.current
                 && differs(&|o| o.current != state.current)
                 && let Some(m) = entry.modes.iter().find(|m| m.mode == current)
@@ -583,7 +583,8 @@ impl Dispatch<ZwlrOutputConfigurationV1, ConfigData> for Limen {
             config.post_error(Error::AlreadyUsed, "the configuration was already used");
             return;
         }
-        let head_output = |head: &ZwlrOutputHeadV1| head.data::<HeadData>().map(|d| d.output.clone());
+        let head_output =
+            |head: &ZwlrOutputHeadV1| head.data::<HeadData>().map(|d| d.output.clone());
         match request {
             Request::EnableHead { id, head } => {
                 let Some(output) = head_output(&head) else {
@@ -591,7 +592,10 @@ impl Dispatch<ZwlrOutputConfigurationV1, ConfigData> for Limen {
                 };
                 let mut heads = data.heads.lock().unwrap();
                 if heads.iter().any(|(o, _)| *o == output) {
-                    config.post_error(Error::AlreadyConfiguredHead, "the head is configured already");
+                    config.post_error(
+                        Error::AlreadyConfiguredHead,
+                        "the head is configured already",
+                    );
                     return;
                 }
                 let change = std::sync::Arc::new(Mutex::new(HeadChange {
@@ -607,16 +611,28 @@ impl Dispatch<ZwlrOutputConfigurationV1, ConfigData> for Limen {
                 };
                 let mut heads = data.heads.lock().unwrap();
                 if heads.iter().any(|(o, _)| *o == output) {
-                    config.post_error(Error::AlreadyConfiguredHead, "the head is configured already");
+                    config.post_error(
+                        Error::AlreadyConfiguredHead,
+                        "the head is configured already",
+                    );
                     return;
                 }
-                heads.push((output, std::sync::Arc::new(Mutex::new(HeadChange::default()))));
+                heads.push((
+                    output,
+                    std::sync::Arc::new(Mutex::new(HeadChange::default())),
+                ));
             }
             Request::Apply | Request::Test => {
                 *data.used.lock().unwrap() = true;
                 let apply = matches!(request, Request::Apply);
                 // Every head must be named.
-                let named: Vec<Output> = data.heads.lock().unwrap().iter().map(|(o, _)| o.clone()).collect();
+                let named: Vec<Output> = data
+                    .heads
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(o, _)| o.clone())
+                    .collect();
                 if state.backend.outputs().iter().any(|o| !named.contains(o)) {
                     if data.serial != state.output_management.serial {
                         // A head appeared since the client's serial.
@@ -733,9 +749,7 @@ impl Dispatch<ZwlrOutputConfigurationHeadV1, ConfigHeadData> for Limen {
                 }
                 match state.into_result() {
                     Ok(s) => change.adaptive_sync = Some(s == AdaptiveSyncState::Enabled),
-                    Err(_) => {
-                        head.post_error(Error::InvalidAdaptiveSyncState, "not a state")
-                    }
+                    Err(_) => head.post_error(Error::InvalidAdaptiveSyncState, "not a state"),
                 }
             }
             _ => {}

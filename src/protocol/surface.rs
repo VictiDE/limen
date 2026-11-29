@@ -147,7 +147,12 @@ pub fn set_tree_outputs(root: &WlSurface, on: &[Output], all: &[Output]) {
 /// `enter` for each of `on`, `leave` for the rest of `all`, and the
 /// preferred scale and transform from `on` (see the module
 /// documentation). Nothing changes for an empty `on`, except leaving.
-pub fn set_surface_outputs(surface: &WlSurface, states: &SurfaceData, on: &[Output], all: &[Output]) {
+pub fn set_surface_outputs(
+    surface: &WlSurface,
+    states: &SurfaceData,
+    on: &[Output],
+    all: &[Output],
+) {
     for output in all {
         if on.contains(output) {
             output.enter(surface);
@@ -198,8 +203,8 @@ impl Limen {
     /// Called after every frame and when outputs change; only changes go
     /// out.
     pub(crate) fn send_output_state_to_surfaces(&mut self) {
-        use std::collections::HashMap;
         use smithay::reexports::wayland_server::backend::ObjectId;
+        use std::collections::HashMap;
         let all = self.scene.outputs().to_vec();
         if all.is_empty() {
             return;

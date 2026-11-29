@@ -72,7 +72,12 @@ pub struct OutputsState {
     /// Each output of the layout as last laid out: area, scale and
     /// transform, to notice what a backend changed by itself (a nested
     /// window resized by its host, a new mode after hotplug).
-    pub(crate) laid_out: Vec<(Output, smithay::utils::Rectangle<i32, smithay::utils::Logical>, f64, Transform)>,
+    pub(crate) laid_out: Vec<(
+        Output,
+        smithay::utils::Rectangle<i32, smithay::utils::Logical>,
+        f64,
+        Transform,
+    )>,
 }
 
 impl OutputsState {
@@ -124,7 +129,12 @@ impl Limen {
         let identity = self.backend.output_identity(output);
         let config = config_for(&self.outputs.config, &name, &identity);
         let pins = self.backend.output_pins(output);
-        let over = self.outputs.overrides.get(&name).cloned().unwrap_or_default();
+        let over = self
+            .outputs
+            .overrides
+            .get(&name)
+            .cloned()
+            .unwrap_or_default();
         let scale_pinned = self.clients.config_pinned.scale;
         OutputSettings {
             enabled: over
@@ -154,9 +164,9 @@ impl Limen {
                 .position
                 .or(pins.position)
                 .or_else(|| config.and_then(|c| c.position.map(|p| (p.x, p.y)))),
-            vrr: over.vrr.unwrap_or_else(|| {
-                config.is_some_and(|c| matches!(c.vrr, victi_config::Vrr::On))
-            }),
+            vrr: over
+                .vrr
+                .unwrap_or_else(|| config.is_some_and(|c| matches!(c.vrr, victi_config::Vrr::On))),
         }
     }
 

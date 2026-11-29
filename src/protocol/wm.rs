@@ -1450,15 +1450,17 @@ impl Limen {
         }
         // Outputs that came, went or changed.
         let outputs = self.scene.outputs();
-        let output_changed = outputs.iter().any(|o| {
-            match session.outputs.iter().find(|e| &e.output == o) {
-                None => true,
-                Some(e) => !e.closed && e.reported.as_ref() != Some(&self.output_report(o)),
-            }
-        }) || session
-            .outputs
-            .iter()
-            .any(|e| !e.closed && !outputs.contains(&e.output));
+        let output_changed =
+            outputs
+                .iter()
+                .any(|o| match session.outputs.iter().find(|e| &e.output == o) {
+                    None => true,
+                    Some(e) => !e.closed && e.reported.as_ref() != Some(&self.output_report(o)),
+                })
+                || session
+                    .outputs
+                    .iter()
+                    .any(|e| !e.closed && !outputs.contains(&e.output));
         if output_changed
             || (session.seat.is_none() && !session.seat_destroyed)
             || self.wm_lock_report_due()
@@ -1511,10 +1513,7 @@ impl Limen {
                 (
                     o.clone(),
                     self.output_report(o),
-                    self.backend
-                        .output_global(o)
-                        .as_ref()
-                        .and_then(global_name),
+                    self.backend.output_global(o).as_ref().and_then(global_name),
                     o.name(),
                     self.backend.output_identity(o),
                 )

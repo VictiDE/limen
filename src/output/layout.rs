@@ -78,7 +78,11 @@ mod tests {
 
     #[test]
     fn outputs_without_positions_go_left_to_right() {
-        let items = [item(1280, 720, None), item(1280, 720, None), item(800, 600, None)];
+        let items = [
+            item(1280, 720, None),
+            item(1280, 720, None),
+            item(800, 600, None),
+        ];
         assert_eq!(points(arrange(&items)), [(0, 0), (1280, 0), (2560, 0)]);
     }
 
@@ -91,15 +95,24 @@ mod tests {
         ];
         // The positioned one first; the others after its right edge, at
         // its top.
-        assert_eq!(points(arrange(&items)), [(0, -200), (-1920, -200), (1280, -200)]);
+        assert_eq!(
+            points(arrange(&items)),
+            [(0, -200), (-1920, -200), (1280, -200)]
+        );
     }
 
     #[test]
     fn an_overlapping_position_is_ignored() {
-        let items = [item(1280, 720, Some((0, 0))), item(1280, 720, Some((640, 0)))];
+        let items = [
+            item(1280, 720, Some((0, 0))),
+            item(1280, 720, Some((640, 0))),
+        ];
         assert_eq!(points(arrange(&items)), [(0, 0), (1280, 0)]);
         // Touching is not overlapping.
-        let items = [item(1280, 720, Some((0, 0))), item(1280, 720, Some((0, 720)))];
+        let items = [
+            item(1280, 720, Some((0, 0))),
+            item(1280, 720, Some((0, 720))),
+        ];
         assert_eq!(points(arrange(&items)), [(0, 0), (0, 720)]);
     }
 

@@ -381,7 +381,11 @@ fn each_output_arranges_its_own_layer_surfaces() {
     assert_eq!(geometry(&c, "left-bar").loc, (0, 0).into());
     assert_eq!(usable(&c, "HEADLESS-1"), rect(0, 30, 640, 330));
     assert_eq!(
-        client.state.with_prefix("layer-configure ").last().map(|l| l.ends_with(" 640 30")),
+        client
+            .state
+            .with_prefix("layer-configure ")
+            .last()
+            .map(|l| l.ends_with(" 640 30")),
         Some(true),
         "{:?}",
         client.state.with_prefix("layer-configure ")

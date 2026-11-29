@@ -237,9 +237,17 @@ impl Limen {
             return;
         }
         let dnd_icon = self.dnd_icon().map(|(icon, _)| icon);
-        let cursor = self.clients.cursor.surface(self.input.pointer).map(|(s, _)| s);
+        let cursor = self
+            .clients
+            .cursor
+            .surface(self.input.pointer)
+            .map(|(s, _)| s);
         for surface in dnd_icon.into_iter().chain(cursor) {
-            super::surface::set_tree_outputs(&surface, std::slice::from_ref(output), self.scene.outputs());
+            super::surface::set_tree_outputs(
+                &surface,
+                std::slice::from_ref(output),
+                self.scene.outputs(),
+            );
             smithay::desktop::utils::send_frames_surface_tree(
                 &surface,
                 output,
