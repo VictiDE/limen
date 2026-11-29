@@ -317,19 +317,16 @@ fn commits_queued_behind_an_unsignalled_acquire_point_are_limited() {
     client
         .roundtrip(&mut compositor)
         .expect("within the limit: still connected");
-    // One more: disconnected.
+    // One more: disconnected with `wl_display.no_memory`, which
+    // libwayland-client reports as ENOMEM, not as a protocol error.
     commit(max as u32 + 2);
     let error = client
         .roundtrip(&mut compositor)
         .expect_err("still connected");
-    let protocol = client
-        .protocol_error()
-        .unwrap_or_else(|| panic!("no protocol error: {error}"));
-    assert_eq!(
-        (protocol.object_interface.as_str(), protocol.code),
-        ("wl_display", 2)
+    assert!(
+        error.contains("os error 12"),
+        "not wl_display.no_memory: {error}"
     );
-    assert!(protocol.message.contains("limit"), "{protocol:?}");
     drop(syncobj_surface);
     drop(window);
     drop(client);
