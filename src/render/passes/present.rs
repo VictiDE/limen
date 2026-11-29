@@ -51,16 +51,39 @@ impl PresentParams {
     }
 }
 
+/// The cursor the present pass lays over the frame: the pointer's picture
+/// is not composed into the working image, so that captures can take the
+/// frame with it or without it (`crate::capture`), and a moving pointer
+/// repaints only where it was and is.
+#[derive(Debug, Clone)]
+pub struct PresentCursor {
+    /// The cursor's texture, with the compose pass's texture layout.
+    pub texture: wgpu::BindGroup,
+    /// x0, y0, x1, y1 in the working image's pixels.
+    pub rect: [f32; 4],
+    pub uv: super::compose::UvMap,
+}
+
 #[derive(Debug)]
 pub struct PresentPass {
     shader: wgpu::ShaderModule,
     pub layout: wgpu::BindGroupLayout,
+    cursor_layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
     pipelines: HashMap<(wgpu::TextureFormat, OutputEncoding), wgpu::RenderPipeline>,
+    /// A transparent texel and the disabled cursor, for frames without one.
+    no_cursor: (wgpu::BindGroup, wgpu::BindGroup),
 }
 
 impl PresentPass {
-    pub fn new(device: &wgpu::Device) -> Self {
+    /// `texture_layout` and `sampler` are the compose pass's: a cursor's
+    /// texture is a surface texture.
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        texture_layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+    ) -> Self {
         let shader = device.create_shader_module(wgpu::include_wgsl!("../shaders/present.wgsl"));
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("present input"),
@@ -87,16 +110,81 @@ impl PresentPass {
                 },
             ],
         });
+        let cursor_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("present cursor"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("present"),
-            bind_group_layouts: &[Some(&layout)],
+            bind_group_layouts: &[Some(&layout), Some(texture_layout), Some(&cursor_layout)],
             immediate_size: 0,
         });
+        // A transparent texel to bind where there is no cursor.
+        let blank = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("no cursor"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &blank,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &[0, 0, 0, 0],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let blank_view = blank.create_view(&wgpu::TextureViewDescriptor::default());
+        let blank_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("no cursor"),
+            layout: texture_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&blank_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        });
+        let disabled = cursor_params(device, &cursor_layout, None);
         Self {
             shader,
             layout,
+            cursor_layout,
             pipeline_layout,
             pipelines: HashMap::new(),
+            no_cursor: (blank_group, disabled),
         }
     }
 
@@ -191,7 +279,8 @@ impl PresentPass {
 
     /// Records the pass from `input` (see [`Self::input`]) into `target`:
     /// all of it, or only inside `only` (rectangles inside the target),
-    /// keeping the rest of what the target holds.
+    /// keeping the rest of what the target holds; with `cursor` laid over
+    /// the frame.
     #[allow(clippy::too_many_arguments)]
     pub fn encode(
         &mut self,
@@ -202,10 +291,17 @@ impl PresentPass {
         format: wgpu::TextureFormat,
         encoding: OutputEncoding,
         only: Option<&[Rect]>,
+        cursor: Option<&PresentCursor>,
     ) {
         if only.is_some_and(|r| r.is_empty()) {
             return;
         }
+        let params = cursor.map(|c| cursor_params(device, &self.cursor_layout, Some(c)));
+        let (cursor_texture, cursor_params) = match (cursor, &params) {
+            (Some(c), Some(p)) => (&c.texture, p),
+            _ => (&self.no_cursor.0, &self.no_cursor.1),
+        };
+        let (cursor_texture, cursor_params) = (cursor_texture.clone(), cursor_params.clone());
         let pipeline = self.pipeline(device, format, encoding);
         let load = match only {
             None => wgpu::LoadOp::Clear(wgpu::Color::BLACK),
@@ -226,6 +322,8 @@ impl PresentPass {
         });
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, input, &[]);
+        pass.set_bind_group(1, &cursor_texture, &[]);
+        pass.set_bind_group(2, &cursor_params, &[]);
         match only {
             None => pass.draw(0..3, 0..1),
             Some(rects) => {
@@ -236,4 +334,50 @@ impl PresentPass {
             }
         }
     }
+}
+
+/// The cursor's uniform (`Cursor` in present.wgsl): the rectangle at 0,
+/// origin at 16, across at 24, down at 32, enabled at 40; 48 bytes.
+fn cursor_params(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    cursor: Option<&PresentCursor>,
+) -> wgpu::BindGroup {
+    let mut words = [0u32; 12];
+    if let Some(c) = cursor {
+        let floats = [
+            c.rect[0],
+            c.rect[1],
+            c.rect[2],
+            c.rect[3],
+            c.uv.origin[0],
+            c.uv.origin[1],
+            c.uv.x[0],
+            c.uv.x[1],
+            c.uv.y[0],
+            c.uv.y[1],
+        ];
+        for (w, f) in words.iter_mut().zip(floats) {
+            *w = f.to_bits();
+        }
+        words[10] = 1;
+    } else {
+        // A rectangle of one pixel keeps the shader's divisions finite.
+        words[2] = 1.0f32.to_bits();
+        words[3] = 1.0f32.to_bits();
+    }
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_ne_bytes()).collect();
+    let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("present cursor"),
+        contents: &bytes,
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("present cursor"),
+        layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: uniform.as_entire_binding(),
+        }],
+    })
 }

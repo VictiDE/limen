@@ -98,6 +98,7 @@ impl Dispatch<ExtImageCopyCaptureManagerV1, ()> for Limen {
                     stopped: false,
                     window: None,
                     window_damage: Default::default(),
+                    scale: 1.0,
                 };
                 match state.capture_source_size(&session.source) {
                     Some(size) => {
@@ -131,6 +132,7 @@ impl Dispatch<ExtImageCopyCaptureManagerV1, ()> for Limen {
                         session: None,
                         inside: false,
                         position: None,
+                        hotspot: None,
                     },
                 );
                 // Tell it where the pointer is after this dispatch.
@@ -359,6 +361,7 @@ impl Dispatch<ExtImageCopyCaptureCursorSessionV1, u64> for Limen {
                     stopped: false,
                     window: None,
                     window_damage: Default::default(),
+                    scale: 1.0,
                 };
                 if matches!(session.source, SourceKind::Gone) {
                     session.stopped = true;
@@ -369,7 +372,32 @@ impl Dispatch<ExtImageCopyCaptureCursorSessionV1, u64> for Limen {
                         SourceKind::Toplevel(node) => state.window_scale(*node),
                         SourceKind::Gone => 1.0,
                     };
-                    let size = cursor::image_size(scale);
+                    session.scale = scale;
+                    // The screen's cursor now (the default arrow's size
+                    // while it is hidden); a new picture sends new
+                    // constraints with the next frame.
+                    let size = state
+                        .cursor_picture(scale)
+                        .or_else(|| {
+                            let renderer = &state.renderer;
+                            let (image, factor) = state.clients.cursor.named_image(
+                                renderer,
+                                smithay::input::pointer::CursorIcon::Default,
+                                scale,
+                            );
+                            Some(cursor::Picture {
+                                key: 0,
+                                size: (
+                                    ((f64::from(image.width) * factor * scale).round() as u32)
+                                        .max(1),
+                                    ((f64::from(image.height) * factor * scale).round() as u32)
+                                        .max(1),
+                                ),
+                                hotspot: (0, 0),
+                                pixels: Vec::new(),
+                            })
+                        })
+                        .map_or((1, 1), |p| p.size);
                     send_constraints(&mut session, size, false, &state.capture.gpu);
                 }
                 state.capture.sessions.insert(session_id, session);
@@ -445,19 +473,24 @@ pub fn source_gone(capture: &mut CaptureState, node: NodeId) {
 
 /// Tells a cursor session where the hotspot is (`position`, in the
 /// source's buffer pixels, `None` when the source does not show the
-/// pointer) given the source's size `area` and the cursor image's size.
+/// pointer) given the source's size `area` and the cursor picture's size
+/// and hotspot (`None` while the cursor is hidden).
 pub fn update_cursor_session(
     cursor: &mut CursorSession,
     position: Option<[f64; 2]>,
     area: (f64, f64),
-    image: (u32, u32),
+    picture: Option<((u32, u32), (i32, i32))>,
 ) {
     let position = position.map(|p| [p[0].floor() as i32, p[1].floor() as i32]);
-    let inside = position.is_some_and(|p| {
-        let x = f64::from(p[0] - cursor::HOTSPOT.0);
-        let y = f64::from(p[1] - cursor::HOTSPOT.1);
-        x < area.0 && y < area.1 && x + f64::from(image.0) > 0.0 && y + f64::from(image.1) > 0.0
-    });
+    let inside = match (position, picture) {
+        (Some(p), Some((image, hotspot))) => {
+            let x = f64::from(p[0] - hotspot.0);
+            let y = f64::from(p[1] - hotspot.1);
+            x < area.0 && y < area.1 && x + f64::from(image.0) > 0.0 && y + f64::from(image.1) > 0.0
+        }
+        _ => false,
+    };
+    let hotspot = picture.map(|(_, h)| h).unwrap_or_default();
     if !inside {
         if cursor.inside {
             cursor.resource.leave();
@@ -471,11 +504,14 @@ pub fn update_cursor_session(
         cursor.resource.enter();
         cursor.inside = true;
         cursor.resource.position(position[0], position[1]);
-        cursor
-            .resource
-            .hotspot(cursor::HOTSPOT.0, cursor::HOTSPOT.1);
+        cursor.resource.hotspot(hotspot.0, hotspot.1);
         cursor.position = Some(position);
+        cursor.hotspot = Some(hotspot);
         return;
+    }
+    if cursor.hotspot != Some(hotspot) {
+        cursor.resource.hotspot(hotspot.0, hotspot.1);
+        cursor.hotspot = Some(hotspot);
     }
     if cursor.position != Some(position) {
         cursor.resource.position(position[0], position[1]);

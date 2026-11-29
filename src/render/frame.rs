@@ -20,7 +20,7 @@ use super::{
     passes::{
         compose::{Quad, QuadClip, UvMap},
         material::{self, Cover, GlassOutputState, Repaint, Repainting, SurfaceMapping, Working},
-        present::PresentParams,
+        present::{PresentCursor, PresentParams},
     },
 };
 use crate::scene::SceneSurface;
@@ -82,6 +82,10 @@ pub struct OutputRenderState {
     /// The repaint plan, kept so that its lists are not allocated anew
     /// every frame.
     repaint: Repaint,
+    /// The cursor the last frame laid over the image (its contents and its
+    /// rectangle in the working image): a cursor that moved or changed
+    /// repaints where it was and is.
+    cursor: Option<(ImportedFrom, [i32; 4])>,
     /// The reference render of the damage check (`render::verify`): its
     /// state and its target.
     shadow: Option<Box<OutputRenderState>>,
@@ -92,6 +96,7 @@ impl OutputRenderState {
     /// Makes the next frame paint in full.
     pub fn reset_damage(&mut self) {
         self.damage.reset();
+        self.cursor = None;
     }
 
     /// Makes the next frame paint in full and drops the glass backdrop
@@ -99,6 +104,7 @@ impl OutputRenderState {
     /// capture writes. They are made again (cleared) by the next capture.
     pub fn forget(&mut self) {
         self.damage.reset();
+        self.cursor = None;
         self.glass = GlassOutputState::default();
         self.history.clear();
     }
@@ -185,8 +191,10 @@ pub fn render_frame(
     )
 }
 
-/// [`render_frame`] with cursors drawn last, over everything
-/// (`crate::cursor`).
+/// [`render_frame`] with the cursor laid over everything (`crate::cursor`):
+/// by the present pass, not composed into the working image, so that the
+/// working image is the frame without it (what captures that do not paint
+/// the cursor take). Only the first of `cursors` is drawn.
 pub fn render_frame_with_cursor(
     renderer: &mut Renderer,
     state: &mut OutputRenderState,
@@ -310,9 +318,13 @@ fn render(
             glass.sigma = glass.sigma.min(max * glass.scale);
         }
     }
-    for (i, cursor) in cursors.iter().enumerate() {
-        prepared.push(cursor_quad(cursor, i as u32, &view, offset));
-    }
+    // The cursor is laid over the frame by the present pass.
+    let cursor = cursors.first().map(|c| present_cursor(c, &view, offset));
+    let cursor_key = cursors
+        .first()
+        .zip(cursor.as_ref())
+        .map(|(c, p)| (c.contents.clone(), pixel_rect(p.rect)));
+    let cursor_moved = state.cursor != cursor_key;
     let params = PresentParams {
         transform: view.transform,
         offset: (view.pad[0], view.pad[1]),
@@ -334,7 +346,7 @@ fn render(
             .collect()
     });
     let mut damage = state.damage.damage(description, &contents);
-    if damage == Damage::None {
+    if damage == Damage::None && !cursor_moved {
         return FrameOutcome::Unchanged;
     }
 
@@ -346,6 +358,9 @@ fn render(
         state.working = Some(create_working_image(renderer, size, params));
         damage = Damage::Full;
     }
+    // Only the cursor changed: nothing is composed, the present pass
+    // repaints where it was and is.
+    let compose = damage != Damage::None;
     let working = state.working.as_ref().unwrap();
     let quads: Vec<Quad<'_>> = prepared
         .iter()
@@ -395,30 +410,46 @@ fn render(
     let mut repaint = std::mem::take(&mut state.repaint);
     let reference = renderer.reference;
     let no_covers = vec![Cover::default(); covers.len()];
-    material::plan_repaint(
-        &mut repaint,
-        &plan,
-        &dsts,
-        if reference { &no_covers } else { &covers },
-        &keys,
-        size,
-        repainting,
-        state.glass.persisted().filter(|_| !reference),
-    );
-    material::encode_layers(
-        renderer,
-        &mut state.glass,
-        &mut encoder,
-        Working {
-            texture: &working.texture,
-            view: &working.view,
+    if compose {
+        material::plan_repaint(
+            &mut repaint,
+            &plan,
+            &dsts,
+            if reference { &no_covers } else { &covers },
+            &keys,
             size,
-        },
-        background,
-        &quads,
-        &plan,
-        &repaint,
-    );
+            repainting,
+            state.glass.persisted().filter(|_| !reference),
+        );
+        material::encode_layers(
+            renderer,
+            &mut state.glass,
+            &mut encoder,
+            Working {
+                texture: &working.texture,
+                view: &working.view,
+                size,
+            },
+            background,
+            &quads,
+            &plan,
+            &repaint,
+        );
+    } else {
+        repaint.region.clear();
+    }
+    // Where the cursor was and is, when it moved or changed.
+    let mut changed = repaint.region.clone();
+    if cursor_moved {
+        for r in state
+            .cursor
+            .iter()
+            .map(|(_, r)| *r)
+            .chain(cursor_key.iter().map(|(_, r)| *r))
+        {
+            changed.add(Rect::new(r[0], r[1], r[2], r[3]));
+        }
+    }
 
     // What this frame changed in the target's orientation, and what the
     // target needs: that, and what it missed since it was drawn.
@@ -433,7 +464,7 @@ fn render(
             (view.pad[0] + upright.0) as i32,
             (view.pad[1] + upright.1) as i32,
         );
-        for r in repaint.region.rects() {
+        for r in changed.rects() {
             if let Some(r) = r.intersect(&frame) {
                 let local = Rect::new(
                     r.x0 - frame.x0,
@@ -466,6 +497,7 @@ fn render(
             target.format,
             target.encoding,
             (!full).then_some(present.rects()),
+            cursor.as_ref(),
         );
         renderer.frame_stats.pass();
         let drawn = [whole];
@@ -476,6 +508,7 @@ fn render(
     state.history.push_front(frame_damage.clone());
     state.history.truncate(HISTORY);
     state.last_damage = frame_damage;
+    state.cursor = cursor_key;
     if timed && let Some(timer) = renderer.gpu_timer.as_mut() {
         timer.end(&mut encoder);
     }
@@ -960,31 +993,86 @@ fn surface_uv(
     }
 }
 
-/// The cursor as the frame's last quad.
-fn cursor_quad(
+/// The cursor as the present pass lays it over a frame of `view` (whose
+/// working image has `offset` pixels of margin): its edges on whole pixels
+/// as a composed quad's are.
+pub fn present_cursor(
     cursor: &crate::cursor::CursorDraw,
-    index: u32,
     view: &FrameView,
     offset: [f64; 2],
-) -> Prepared {
-    let dst = working_rect(cursor.dst, view, offset);
-    Prepared {
-        bind_group: cursor.bind_group.clone(),
-        dmabuf: None,
-        content_damage: None,
-        cover: Cover::default(),
-        drawn: DrawnSurface {
-            key: SurfaceKey::Cursor(index),
-            contents: cursor.contents.clone(),
-            dst,
-            src: smithay::utils::Rectangle::default(),
-            uv: UvMap::rect([0.0, 0.0, 1.0, 1.0]),
-            opaque: false,
-            opacity: 1.0,
-            clip: None,
-            glass: Vec::new(),
-        },
+) -> PresentCursor {
+    let [x, y, w, h] = working_rect(cursor.dst, view, offset);
+    PresentCursor {
+        texture: cursor.bind_group.clone(),
+        rect: [x, y, x + w, y + h],
+        uv: cursor.uv,
     }
+}
+
+/// The whole pixels a cursor rectangle (x0, y0, x1, y1) touches.
+fn pixel_rect(r: [f32; 4]) -> [i32; 4] {
+    [
+        r[0].floor() as i32,
+        r[1].floor() as i32,
+        r[2].ceil() as i32,
+        r[3].ceil() as i32,
+    ]
+}
+
+/// A client's cursor surface as the present pass draws it: its buffer
+/// imported like any surface's (and kept in the same slot), at `dst`
+/// (global logical coordinates). Its subsurfaces are not drawn.
+pub fn import_cursor_surface(
+    renderer: &Renderer,
+    surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+    origin: smithay::utils::Point<i32, smithay::utils::Logical>,
+) -> Option<crate::cursor::CursorDraw> {
+    let scene = SceneSurface {
+        surface: surface.clone(),
+        dst: [0.0; 4],
+        logical_size: [0.0; 2],
+        opacity: 1.0,
+        clip: None,
+        owner: crate::scene::Owner::Cursor,
+    };
+    let size = crate::scene::tree::surface_size(surface);
+    if size.w <= 0 || size.h <= 0 {
+        return None;
+    }
+    let scene = SceneSurface {
+        dst: [
+            f64::from(origin.x),
+            f64::from(origin.y),
+            f64::from(size.w),
+            f64::from(size.h),
+        ],
+        logical_size: [f64::from(size.w), f64::from(size.h)],
+        ..scene
+    };
+    let importer = Importer {
+        gpu: &renderer.gpu,
+        layout: &renderer.compose.texture_layout,
+        sampler: &renderer.compose.sampler,
+        dmabuf: renderer.dmabuf.as_ref(),
+        retirement: &renderer.retirement,
+        uploaded: &renderer.uploaded,
+        scratch: &renderer.upload_scratch,
+    };
+    let prepared = prepare_surface(
+        &importer,
+        &scene,
+        SurfaceKey::Cursor(0),
+        None,
+        &FrameView::plain(1.0),
+        [0.0, 0.0],
+        false,
+    )?;
+    Some(crate::cursor::CursorDraw {
+        bind_group: prepared.bind_group,
+        dst: scene.dst,
+        contents: prepared.drawn.contents,
+        uv: prepared.drawn.uv,
+    })
 }
 
 #[cfg(test)]

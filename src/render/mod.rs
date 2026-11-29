@@ -114,7 +114,12 @@ impl Renderer {
     /// where the device could do it.
     pub fn new(gpu: Arc<GpuDevice>, dmabuf: bool) -> Self {
         let compose = ComposePass::new(&gpu.device);
-        let present = PresentPass::new(&gpu.device);
+        let present = PresentPass::new(
+            &gpu.device,
+            &gpu.queue,
+            &compose.texture_layout,
+            &compose.sampler,
+        );
         let backdrop = BackdropPass::new(&gpu.device);
         let material = MaterialPass::new(&gpu.device);
         let dmabuf = if dmabuf {

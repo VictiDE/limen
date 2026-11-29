@@ -25,6 +25,28 @@ struct Params {
 }
 @group(0) @binding(1) var<uniform> params: Params;
 
+// The cursor, laid over the working image as this pass reads it
+// (`PresentCursor`): its texture (a client buffer or a theme image,
+// sRGB-encoded, premultiplied), where it is in the working image and which
+// texture coordinates its corners show. Nothing where `enabled` is 0.
+@group(1) @binding(0) var cursor_texture: texture_2d<f32>;
+@group(1) @binding(1) var cursor_sampler: sampler;
+struct Cursor {
+    // x0, y0, x1, y1 in working-image pixels.
+    rect: vec4<f32>,
+    origin: vec2<f32>,
+    across: vec2<f32>,
+    down: vec2<f32>,
+    enabled: u32,
+}
+@group(2) @binding(0) var<uniform> cursor: Cursor;
+
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    let low = c / 12.92;
+    let high = pow((c + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
+    return select(high, low, c <= vec3<f32>(0.04045));
+}
+
 @vertex
 fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
     // One triangle that covers the whole target.
@@ -64,7 +86,23 @@ fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let target_size = select(size, size.yx, rotated);
     let at = upright(position.xy, target_size);
     let pixel = vec2<i32>(floor(at)) + vec2<i32>(params.offset);
-    let texel = textureLoad(working, pixel, 0);
+    var texel = textureLoad(working, pixel, 0);
+    // The cursor over everything, in linear light, as the compose pass
+    // would blend one more quad (sampled the same way at the pixel's
+    // centre, decoded the same way).
+    let centre = vec2<f32>(pixel) + vec2<f32>(0.5);
+    let sample_uv = cursor.origin
+        + (centre.x - cursor.rect.x) / (cursor.rect.z - cursor.rect.x) * cursor.across
+        + (centre.y - cursor.rect.y) / (cursor.rect.w - cursor.rect.y) * cursor.down;
+    // Sampled outside any branch (uniform control flow), used inside it.
+    let s = textureSampleLevel(cursor_texture, cursor_sampler, sample_uv, 0.0);
+    if cursor.enabled != 0u && all(centre >= cursor.rect.xy) && all(centre < cursor.rect.zw) {
+        var rgb = vec3<f32>(0.0);
+        if s.a > 0.0 {
+            rgb = srgb_to_linear(clamp(s.rgb / s.a, vec3<f32>(0.0), vec3<f32>(1.0))) * s.a;
+        }
+        texel = vec4<f32>(rgb, s.a) + texel * (1.0 - s.a);
+    }
     var rgb = clamp(texel.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
     var alpha = 1.0;
     if KEEP_ALPHA {
