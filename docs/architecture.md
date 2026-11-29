@@ -29,6 +29,7 @@ limen/
   src/
   · main.rs            arguments, backend choice
   · lib.rs             start-up order and the run loop; a library so tests run limen in-process
+  · debug.rs           the debug socket (--debug-socket): scene as JSON, screenshots, input
   · state.rs           the one state struct the event loop owns; the window-policy hook
     config.rs          reads its part of the settings, applies changes live
     backend/
@@ -138,7 +139,8 @@ What wgpu 30 offers for it (read from the wgpu-hal source):
 - Scenario tests run `limen` headless inside the test process (each with its own runtime directory and sockets under `/tmp/victi-test-limen-*`, so they run in parallel) and start the stub client, and later `metator`, as child processes. A test window manager (`tests/support/wm.rs`) runs on the test thread and is pumped after every turn of the compositor's loop, so a test decides when it answers. Tests check geometry from the scene, what clients and the window manager were told, and pictures, against references with a tolerance. Pictures go to `target/scenarios/`.
 - The headless backend has a manual clock (`Options::manual_clock`): motion time moves only with `Limen::advance_clock`, so a test steps an animation frame by frame and gets the same positions every run. `Options::record_frames` keeps every rendered frame's node boxes. Input is injected with `backend::TestInput` (keys and buttons by Linux code, pointer positions).
 - Rendering uses a software Vulkan adapter (lavapipe) by default; `LIMEN_TEST_GPU=hardware` runs on the GPU. `LIMEN_UPDATE_REFERENCES=1` rewrites `tests/references/`.
-- One test drives the `limen` binary itself (arguments, SIGTERM, the screenshot on exit).
+- Tests drive the `limen` binary itself (arguments, SIGTERM, the screenshot on exit, the debug socket).
+- The debug socket (`src/debug.rs`, `--debug-socket NAME`) is how scenarios outside the process look at limen: `state` returns the scene as JSON (node boxes as drawn, targets, focus, layers, usable area, whether everything has settled), `screenshot` and `dump` write the last frame as PNG, `key`, `pointer` and `button` inject input through the same path as a device. `victi-session/tests/scenarios` runs the whole session on it.
 - Lock scenarios: the lock client dying, an output removed while locked.
 - Hardware-only checks (direct scanout, VRR, sleep, hot-plug) are run by hand on a test machine.
 

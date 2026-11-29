@@ -7,6 +7,8 @@ use limen::{Options, RunExtras, state::parse_size};
 const USAGE: &str = "\
 usage: limen [--backend headless|drm|nested] [--socket NAME] [--wm-socket NAME]
              [--size WxH] [--fallback-placement] [--screenshot-on-exit FILE.png]
+             [--debug-socket NAME]
+       limen debug NAME REQUEST...
 
   --backend             output backend (default: headless; drm and nested are not implemented yet)
   --socket              Wayland socket name in $XDG_RUNTIME_DIR, or an absolute path
@@ -15,7 +17,13 @@ usage: limen [--backend headless|drm|nested] [--socket NAME] [--wm-socket NAME]
                         limen_window_manager_v1 (default: the socket's name with -wm appended)
   --size                headless output size in pixels (default: 1280x720)
   --fallback-placement  show windows no window manager has placed, in equal columns
-  --screenshot-on-exit  save the last frame as PNG when stopped by SIGINT/SIGTERM";
+  --screenshot-on-exit  save the last frame as PNG when stopped by SIGINT/SIGTERM
+  --debug-socket        serve the debug socket (state as JSON, screenshots, injected input)
+                        under this name in $XDG_RUNTIME_DIR, or at this absolute path
+
+  limen debug NAME REQUEST...  send one request to a debug socket and print the reply:
+                        state | screenshot PATH | dump DIR | key CODE press|release |
+                        pointer X Y | button CODE press|release";
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<(Options, RunExtras), String> {
     let mut options = Options {
@@ -31,6 +39,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<(Options, RunExt
             "--socket" => options.socket = Some(value("--socket")?),
             "--wm-socket" => options.wm_socket = Some(value("--wm-socket")?),
             "--fallback-placement" => options.fallback_placement = true,
+            "--debug-socket" => extras.debug_socket = Some(value("--debug-socket")?),
             "--size" => options.size = parse_size(&value("--size")?)?,
             "--screenshot-on-exit" => {
                 extras.screenshot_on_exit = Some(PathBuf::from(value("--screenshot-on-exit")?))
@@ -50,7 +59,22 @@ fn main() -> ExitCode {
         .with_writer(std::io::stderr)
         .init();
 
-    let (options, extras) = match parse_args(std::env::args().skip(1)) {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("debug") {
+        let [_, name, request @ ..] = args.as_slice() else {
+            eprintln!("usage: limen debug NAME REQUEST...");
+            return ExitCode::from(2);
+        };
+        return match limen::debug::call(name, &request.join(" ")) {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::FAILURE,
+            Err(err) => {
+                eprintln!("limen: {err:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    let (options, extras) = match parse_args(args) {
         Ok(parsed) => parsed,
         Err(message) => {
             eprintln!("{message}");
@@ -89,6 +113,8 @@ mod tests {
             "--wm-socket",
             "limen-test-wm",
             "--fallback-placement",
+            "--debug-socket",
+            "limen-test-debug",
         ])
         .unwrap();
         assert_eq!(options.backend, BackendKind::Headless);
@@ -97,6 +123,7 @@ mod tests {
         assert!(options.fallback_placement);
         assert_eq!(options.size, (800, 600));
         assert_eq!(extras.screenshot_on_exit, Some(PathBuf::from("/tmp/x.png")));
+        assert_eq!(extras.debug_socket.as_deref(), Some("limen-test-debug"));
     }
 
     #[test]

@@ -27,6 +27,7 @@ wgpu = { version = "30.0.2", default-features = false, features = ["std", "parki
 pollster = "0.4"
 bytemuck = { version = "1", features = ["derive"] }
 png = "0.18"
+serde_json = "1"
 anyhow = "1"
 thiserror = "2"
 tracing = "0.1"
