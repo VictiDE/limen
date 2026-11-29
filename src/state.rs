@@ -164,6 +164,9 @@ pub struct ClientState {
     /// Connected through a `wp_security_context_v1` listener (a sandbox):
     /// sees no privileged globals (`protocol::security::is_restricted`).
     pub security_context: Option<smithay::wayland::security_context::SecurityContext>,
+    /// The compositor's flag for a client gone
+    /// (`SelectionGlobals::client_gone`).
+    pub gone: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl ClientData for ClientState {
@@ -173,7 +176,9 @@ impl ClientData for ClientState {
 
     fn disconnected(&self, client_id: ClientId, reason: DisconnectReason) {
         tracing::debug!(?client_id, ?reason, "client disconnected");
-        crate::protocol::selection::note_disconnect();
+        if let Some(gone) = &self.gone {
+            gone.store(true, std::sync::atomic::Ordering::Release);
+        }
     }
 }
 
@@ -331,6 +336,7 @@ impl Limen {
                         while let Some(stream) = socket.accept()? {
                             let data = ClientState {
                                 privileged,
+                                gone: Some(Arc::clone(&state.clients.selection.client_gone)),
                                 ..ClientState::default()
                             };
                             if let Err(err) =
