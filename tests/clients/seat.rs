@@ -470,12 +470,19 @@ fn gestures_pass_through() {
         .pointer_to(f64::from(g.loc.x + 100), f64::from(g.loc.y + 100));
     for gesture in [
         Gesture::SwipeBegin { fingers: 3 },
-        Gesture::SwipeUpdate { dx: 12.0, dy: 0.0 },
+        Gesture::SwipeUpdate {
+            dx: 12.0,
+            dy: 0.0,
+            dx_unaccel: 8.0,
+            dy_unaccel: 0.0,
+        },
         Gesture::SwipeEnd { cancelled: false },
         Gesture::PinchBegin { fingers: 2 },
         Gesture::PinchUpdate {
             dx: 0.0,
             dy: 0.0,
+            dx_unaccel: 0.0,
+            dy_unaccel: 0.0,
             scale: 1.5,
             rotation: 10.0,
         },
