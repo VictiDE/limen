@@ -204,6 +204,9 @@ pub struct FrameStats {
     pub rendered: u64,
     /// Times an output was due a frame but nothing had changed.
     pub unchanged: u64,
+    /// Frames the GPU rejected every attempt at (`render::errors`): not
+    /// shown, tried again with the next frame.
+    pub failed: u64,
     /// CPU time of every `output_due` so far (building, encoding and
     /// submitting frames, frame callbacks), rendered or not.
     pub cpu_time: Duration,
@@ -794,8 +797,10 @@ impl Limen {
                 &cursors,
             )
         };
-        // Captures that are due, while this frame's working image is current.
-        crate::capture::frame_rendered(
+        // Captures that are due, while this frame's working image is current
+        // (a failed frame has none: they wait for the next).
+        if outcome != FrameOutcome::Failed {
+            crate::capture::frame_rendered(
             &mut self.capture,
             &mut self.renderer,
             render_state,
@@ -810,7 +815,8 @@ impl Limen {
                 policy: capture_policy,
                 windows: &capture_windows,
             },
-        );
+            );
+        }
         let refresh = output
             .current_mode()
             .map(|m| {
@@ -837,6 +843,15 @@ impl Limen {
                 self.backend
                     .frame_submitted(output, feedback, frame_time, refresh);
                 self.lock_record_frame(output, locked);
+            }
+            FrameOutcome::Failed => {
+                // Nothing was drawn: nothing is shown or committed, and the
+                // next frame (in full, without what made the GPU refuse
+                // this one) is asked for at once. Frame callbacks still go
+                // out below, so clients keep drawing.
+                self.stats.failed += 1;
+                feedback.discarded();
+                self.mark_changed();
             }
             FrameOutcome::Unchanged if direct => {
                 // Shown on the primary plane; its feedback went with it.

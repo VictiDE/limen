@@ -22,7 +22,9 @@ fn limen_command(runtime_dir: &RuntimeDir) -> Command {
         .env("XDG_RUNTIME_DIR", runtime_dir.path())
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("LIMEN_SOCKET")
-        .env("RUST_LOG", "warn");
+        .env("RUST_LOG", "warn")
+        // Any GPU error ends the process (`render::errors`).
+        .env("LIMEN_GPU_ERRORS_FATAL", "1");
     if software_gpu() {
         command.env("VK_ICD_FILENAMES", LAVAPIPE_ICD);
     }

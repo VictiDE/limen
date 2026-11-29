@@ -37,7 +37,10 @@
 
 use std::{
     ffi::CStr,
-    sync::{Mutex, MutexGuard},
+    sync::{
+        Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -67,6 +70,8 @@ pub struct GpuDevice {
     pub foreign_queue_family: bool,
     /// Held around every submission limen makes on this device.
     submission: Mutex<()>,
+    /// GPU errors that no error scope caught (see `render::errors`).
+    uncaptured: std::sync::Arc<AtomicU64>,
 }
 
 /// `major:minor` numbers of a GPU's DRM nodes.
@@ -153,8 +158,23 @@ impl GpuDevice {
         };
         let (device, queue, extras) = open_device(&adapter, &descriptor)?;
 
-        device.on_uncaptured_error(std::sync::Arc::new(|error| {
-            tracing::error!("GPU error: {error}");
+        // Errors outside every error scope (limen catches its frames in
+        // scopes of their own, `render::errors`): counted, the first logged
+        // loudly, later ones once per power of two. Tests that start limen
+        // as a process make them fatal.
+        let uncaptured = std::sync::Arc::new(AtomicU64::new(0));
+        let counter = std::sync::Arc::clone(&uncaptured);
+        let fatal = super::errors::fatal_from_env();
+        device.on_uncaptured_error(std::sync::Arc::new(move |error| {
+            let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
+            if fatal {
+                panic!("uncaptured GPU error (LIMEN_GPU_ERRORS_FATAL): {error}");
+            }
+            if n == 1 {
+                tracing::error!("GPU ERROR (uncaptured, the first): {error}");
+            } else if n.is_power_of_two() {
+                tracing::error!(total = n, "uncaptured GPU error: {error}");
+            }
         }));
         device.set_device_lost_callback(|reason, message| {
             tracing::error!(?reason, "GPU device lost: {message}");
@@ -170,6 +190,7 @@ impl GpuDevice {
             drm: extras.drm,
             foreign_queue_family: extras.foreign,
             submission: Mutex::new(()),
+            uncaptured,
         })
     }
 
@@ -197,6 +218,11 @@ impl GpuDevice {
     ) -> wgpu::SubmissionIndex {
         let _submitting = self.submission_lock();
         self.queue.submit(buffers)
+    }
+
+    /// How many GPU errors no error scope caught so far (tests require none).
+    pub fn uncaptured_errors(&self) -> u64 {
+        self.uncaptured.load(Ordering::Relaxed)
     }
 
     /// Held while limen submits to the queue, or calls something that may
