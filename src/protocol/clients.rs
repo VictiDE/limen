@@ -243,5 +243,29 @@ impl Limen {
             self.keyboard_focus_changed_ext(&seat, None);
         }
         self.clients.focus_seen = self.input.keyboard_focus.is_some();
+        self.restore_keyboard_focus_after_grab();
+    }
+
+    /// A popup grab gives the keyboard to its popups and, when it ends, to
+    /// the popup's root surface. For a client's popup that is the focused
+    /// window; for a popup of the window manager's decoration or shell
+    /// surface it is not what has focus, so once no grab holds the
+    /// keyboard, it goes back to what the window manager focused.
+    fn restore_keyboard_focus_after_grab(&mut self) {
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        if keyboard.is_grabbed() {
+            return;
+        }
+        let wanted = self
+            .input
+            .keyboard_focus
+            .clone()
+            .filter(|s| smithay::reexports::wayland_server::Resource::is_alive(s));
+        if keyboard.current_focus() != wanted {
+            let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+            keyboard.set_focus(self, wanted, serial);
+        }
     }
 }
