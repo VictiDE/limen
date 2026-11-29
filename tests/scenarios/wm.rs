@@ -1148,6 +1148,49 @@ fn a_held_buffer_waits_for_its_update_also_after_a_busy_one() {
     c.run_until("the new size", |c| committed(c) == (600, 200).into());
 }
 
+/// The same for a new window's initial configure: it is
+/// held for the configure hold time from the update that announces the
+/// window, not from the window's initial commit, so a window manager busy
+/// in an earlier update still places it before its first configure.
+#[test]
+fn an_initial_configure_waits_for_its_update_also_after_a_busy_one() {
+    let mut c = Compositor::start_with("wm-configure-busy", |o| {
+        o.hold_timeouts.configure = Duration::from_millis(300);
+    });
+    let wm = c.connect_wm();
+    c.wm(wm).state.policy = Some(Box::new(|wm, qh| {
+        wm.place("red", qh, (0, 0, 640, 360));
+    }));
+    // Busy in an update when the window appears.
+    c.wm(wm).state.auto_finish = false;
+    c.wm(wm).request_update();
+    c.run_until("a busy update", |c| c.wm(wm).state.in_update);
+    let client = c.spawn_client(&["--window", "red=ff0000"]);
+    c.run_until("the window, its configure held", |c| {
+        c.state.scene.toplevels().count() == 1
+    });
+    let created = std::time::Instant::now();
+    c.run_for(Duration::from_millis(250));
+    c.wm(wm).finish_update();
+    // The update that announces the window; the window manager takes 200 ms.
+    c.run_until("the window announced", |c| {
+        c.wm(wm).state.window_index("red").is_some() && c.wm(wm).state.in_update
+    });
+    c.run_for(Duration::from_millis(200));
+    assert!(created.elapsed() > Duration::from_millis(400));
+    assert!(
+        !c.client(client)
+            .lines()
+            .iter()
+            .any(|l| l.starts_with("configure red")),
+        "configured before its update was finished: {:?}",
+        c.client(client).lines()
+    );
+    c.wm(wm).finish_update();
+    c.wm(wm).state.auto_finish = true;
+    wait_for_line(&mut c, client, "configure red 640 360");
+}
+
 /// A held buffer is shown after the hold timeout even if the window manager
 /// never finishes the update that reported it.
 #[test]
