@@ -30,9 +30,24 @@ pub enum Motion {
 }
 
 impl Default for Motion {
+    /// The motion new properties get: [`Spring::DEFAULT`] unless the
+    /// settings changed it ([`set_default_motion`]).
     fn default() -> Self {
-        Motion::Spring(Spring::DEFAULT)
+        DEFAULT_MOTION.with(|m| m.get())
     }
+}
+
+thread_local! {
+    /// Per thread: the compositor runs on one thread (tests run one
+    /// compositor per test thread).
+    static DEFAULT_MOTION: std::cell::Cell<Motion> =
+        const { std::cell::Cell::new(Motion::Spring(Spring::DEFAULT)) };
+}
+
+/// Sets the motion that properties get from now on (`[motion]` of the
+/// settings).
+pub fn set_default_motion(motion: Motion) {
+    DEFAULT_MOTION.with(|m| m.set(motion));
 }
 
 /// The animated properties of a node, as a bitfield (the values of

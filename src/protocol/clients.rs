@@ -1,0 +1,247 @@
+//! The client-facing protocols that real applications need beyond the core
+//! (surface extras, cursor, seat extensions, shell extras), kept together so
+//! that `Limen` holds them in one field, and the per-frame work they need.
+
+use smithay::{
+    output::Output,
+    reexports::wayland_server::{DisplayHandle, protocol::wl_surface::WlSurface},
+    utils::{Monotonic, Time},
+    wayland::cursor_shape::CursorShapeManagerState,
+};
+
+use super::{
+    keyboard_ext::KeyboardGlobals, pointer_ext::PointerGlobals, selection::SelectionGlobals,
+    shell_ext::ShellGlobals, surface::SurfaceGlobals,
+};
+use crate::{
+    Limen,
+    cursor::{CursorDraw, CursorState},
+    scene::{Owner, SceneSurface, tree::plain_surface_tree},
+};
+
+/// Options of the client protocols.
+#[derive(Debug, Clone)]
+pub struct ClientOptions {
+    /// The headless output's scale, fractional values allowed.
+    pub scale: f64,
+    /// Draw the cursor into headless frames (the DRM backend always does).
+    pub draw_cursor: bool,
+    /// The cursor theme and size when `XCURSOR_THEME` and `XCURSOR_SIZE`
+    /// do not say.
+    pub cursor_theme: Option<String>,
+    pub cursor_size: Option<u32>,
+    /// Start `xwayland-satellite` (`crate::xwayland`).
+    pub xwayland: Option<crate::xwayland::XwaylandOptions>,
+    /// Where the settings come from (`crate::config`).
+    pub config: crate::config::ConfigOptions,
+}
+
+impl Default for ClientOptions {
+    fn default() -> Self {
+        Self {
+            scale: 1.0,
+            draw_cursor: false,
+            cursor_theme: None,
+            cursor_size: None,
+            xwayland: None,
+            config: Default::default(),
+        }
+    }
+}
+
+/// The state of the client protocols.
+#[derive(Debug)]
+pub struct ClientProtocols {
+    pub surface: SurfaceGlobals,
+    pub cursor_shape: CursorShapeManagerState,
+    pub cursor: CursorState,
+    pub selection: SelectionGlobals,
+    pub pointer: PointerGlobals,
+    pub keyboard: KeyboardGlobals,
+    pub security: smithay::wayland::security_context::SecurityContextState,
+    pub shell: ShellGlobals,
+    /// The running `xwayland-satellite`, if limen started one.
+    pub xwayland: Option<crate::xwayland::Satellite>,
+    /// Settings the command line gave, which the file does not change.
+    pub config_pinned: crate::config::Pinned,
+    pub config_watch: Option<crate::config::ConfigWatch>,
+    /// The client hooks last heard of a keyboard focus.
+    pub focus_seen: bool,
+    /// The serials of the latest presses (buttons and keys), which popup
+    /// grabs and other requests "in response to user input" must name.
+    pub press_serials: std::collections::VecDeque<smithay::utils::Serial>,
+}
+
+impl ClientProtocols {
+    /// Records the serial of a button or key press.
+    pub fn note_press(&mut self, serial: smithay::utils::Serial) {
+        if self.press_serials.len() >= 16 {
+            self.press_serials.pop_front();
+        }
+        self.press_serials.push_back(serial);
+    }
+
+    /// Whether `serial` is one of the latest presses.
+    pub fn is_press(&self, serial: smithay::utils::Serial) -> bool {
+        self.press_serials.contains(&serial)
+    }
+}
+
+impl ClientProtocols {
+    pub fn new(dh: &DisplayHandle, options: &ClientOptions, draw_cursor: bool) -> Self {
+        Self {
+            surface: SurfaceGlobals::new(dh),
+            cursor_shape: super::cursor::new_global(dh),
+            cursor: CursorState::new(
+                options.cursor_theme.as_deref(),
+                options.cursor_size,
+                draw_cursor || options.draw_cursor,
+            ),
+            press_serials: Default::default(),
+            focus_seen: false,
+            selection: SelectionGlobals::new(dh),
+            pointer: PointerGlobals::new(dh),
+            keyboard: KeyboardGlobals::new(dh),
+            security: super::security::new_global(dh),
+            shell: ShellGlobals::new(dh),
+            xwayland: None,
+            config_pinned: options.config.pinned,
+            config_watch: None,
+        }
+    }
+}
+
+/// Sets an output's scale (fractional values become `Scale::Fractional`).
+pub fn set_output_scale(output: &Output, scale: f64) {
+    use smithay::output::Scale;
+    let scale = if scale.fract() == 0.0 && scale >= 1.0 {
+        Scale::Integer(scale as i32)
+    } else {
+        Scale::Fractional(scale)
+    };
+    output.change_current_state(None, None, Some(scale), None);
+}
+
+impl Limen {
+    /// Every root surface of the scene: windows (with their decorations and
+    /// popups), shell surfaces, layer surfaces (with their popups).
+    pub fn scene_roots(&self) -> Vec<WlSurface> {
+        use smithay::desktop::PopupManager;
+        let mut roots = Vec::new();
+        let with_popups = |roots: &mut Vec<WlSurface>, surface: &WlSurface| {
+            roots.push(surface.clone());
+            for (popup, _) in PopupManager::popups_for_surface(surface) {
+                roots.push(popup.wl_surface().clone());
+            }
+        };
+        for node in self.scene.toplevels() {
+            with_popups(&mut roots, node.wl_surface());
+            roots.extend(node.decorations.iter().map(|d| d.surface.clone()));
+        }
+        roots.extend(self.scene.shells().map(|s| s.surface.clone()));
+        for layer in self.scene.layers() {
+            with_popups(&mut roots, layer.surface.wl_surface());
+        }
+        roots
+    }
+
+    /// Adds what the frame draws over the scene (the cursor's surface) to
+    /// `surfaces`, and returns the named cursor's quad, if the cursor is
+    /// drawn.
+    pub(crate) fn frame_overlays(
+        &mut self,
+        surfaces: &mut Vec<SceneSurface>,
+        scale: f64,
+    ) -> Option<CursorDraw> {
+        // The drag icon, drawn with or without a cursor.
+        if let Some((icon, origin)) = self.dnd_icon() {
+            surfaces.extend(plain_surface_tree(&icon, origin, Owner::Cursor));
+        }
+        if !self.clients.cursor.draw {
+            return None;
+        }
+        let pointer = self.input.pointer;
+        // While locked a cursor surface is drawn only if it is the lock
+        // client's (the one with pointer focus), never a session client's:
+        // the default arrow instead.
+        let surface = self.clients.cursor.surface(pointer);
+        let allowed = surface.as_ref().is_some_and(|(surface, _)| {
+            use smithay::reexports::wayland_server::Resource;
+            !self.scene.lock.is_locked()
+                || self
+                    .input
+                    .pointer_focus
+                    .as_ref()
+                    .is_some_and(|f| f.id().same_client_as(&surface.id()))
+        });
+        if let Some((surface, origin)) = surface.filter(|_| allowed) {
+            surfaces.extend(plain_surface_tree(&surface, origin, Owner::Cursor));
+            return None;
+        }
+        self.clients.cursor.draw_named(&self.renderer, pointer, scale)
+    }
+
+    /// After a frame: tells every surface which output it is on and at what
+    /// scale, and answers the frame callbacks of the cursor surface.
+    pub(crate) fn frame_done_clients(&mut self, output: &Output, time: Time<Monotonic>) {
+        for root in self.scene_roots() {
+            super::surface::enter_output_tree(&root, output);
+        }
+        // Popups of layer surfaces (windows' popups get theirs with the
+        // window).
+        let layer_popups: Vec<WlSurface> = self
+            .scene
+            .layers()
+            .flat_map(|l| {
+                smithay::desktop::PopupManager::popups_for_surface(l.surface.wl_surface())
+                    .map(|(p, _)| p.wl_surface().clone())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let dnd_icon = self.dnd_icon().map(|(icon, _)| icon);
+        for popup in layer_popups.into_iter().chain(dnd_icon) {
+            smithay::desktop::utils::send_frames_surface_tree(
+                &popup,
+                output,
+                time,
+                None,
+                |_, _| Some(output.clone()),
+            );
+        }
+        if let Some((surface, _)) = self.clients.cursor.surface(self.input.pointer) {
+            super::surface::enter_output_tree(&surface, output);
+            smithay::desktop::utils::send_frames_surface_tree(
+                &surface,
+                output,
+                time,
+                None,
+                |_, _| Some(output.clone()),
+            );
+        }
+    }
+
+    /// The pointer moved: a drawn cursor or a drag icon needs a new frame.
+    pub(crate) fn cursor_moved(&mut self) {
+        if self.clients.cursor.draw || self.clients.selection.dnd_icon.is_some() {
+            self.mark_changed();
+        }
+    }
+
+    /// Call after every dispatch: client disconnections may have taken the
+    /// source of a selection with them.
+    pub(crate) fn after_dispatch_clients(&mut self) {
+        if super::selection::take_disconnects() {
+            self.refresh_selections();
+        }
+        self.clear_selections_set_while_locked();
+        // smithay calls `SeatHandler::focus_changed` only for a new focus,
+        // not when the keyboard focus is unset (a window closing, the lock
+        // before its surface is drawn): the hooks hear of that here.
+        if self.input.keyboard_focus.is_none() && self.clients.focus_seen {
+            let seat = self.seat.clone();
+            self.selection_focus_changed(&seat, None);
+            self.keyboard_focus_changed_ext(&seat, None);
+        }
+        self.clients.focus_seen = self.input.keyboard_focus.is_some();
+    }
+}

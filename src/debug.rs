@@ -17,6 +17,8 @@
 //! | `key CODE press\|release` | a key event by Linux code, as from a keyboard |
 //! | `pointer X Y` | moves the pointer to a global position |
 //! | `button CODE press\|release` | a pointer button by Linux code (`BTN_LEFT` = 272) |
+//! | `motion DX DY` | moves the pointer by a delta, as a mouse does (relative motion, constraints) |
+//! | `scroll DX DY` | scrolls by DX, DY logical pixels (a finger on a touchpad) |
 //! | `record-frames` | from now on every rendered frame is read back and kept (slow; tests) |
 //! | `recorded-frames DIR` | writes the kept frames as `DIR/frame-N.png` and forgets them; the reply lists each with `number`, `locked` and `confirmed` |
 //!
@@ -235,6 +237,26 @@ impl Limen {
                 });
                 Ok(json!({}))
             }
+            ["motion", dx, dy] => {
+                let (dx, dy) = (number(dx)?, number(dy)?);
+                self.inject(InputEvent::PointerRelative {
+                    dx,
+                    dy,
+                    dx_unaccel: dx,
+                    dy_unaccel: dy,
+                });
+                Ok(json!({}))
+            }
+            ["scroll", dx, dy] => {
+                self.inject(InputEvent::PointerAxis {
+                    source: smithay::backend::input::AxisSource::Finger,
+                    horizontal: number(dx)?,
+                    vertical: number(dy)?,
+                    v120: (None, None),
+                    stop: false,
+                });
+                Ok(json!({}))
+            }
             ["record-frames"] => {
                 self.record_lock_frames();
                 Ok(json!({}))
@@ -265,6 +287,7 @@ impl Limen {
             _ => anyhow::bail!(
                 "unknown request {line:?} (state, screenshot PATH, dump DIR, \
                  key CODE press|release, pointer X Y, button CODE press|release, \
+                 motion DX DY, scroll DX DY,
                  record-frames, recorded-frames DIR)"
             ),
         }
@@ -314,6 +337,14 @@ impl Limen {
                     "moving": node.props.is_moving(),
                     "stack": stack_index(node.id),
                     "focused": has_focus(node.wl_surface()),
+                    "content_type": crate::protocol::surface::content_type_name(
+                        crate::protocol::surface::presentation_hints(node.wl_surface()).content_type,
+                    ),
+                    "allow_tearing": crate::protocol::surface::presentation_hints(node.wl_surface())
+                        .allow_tearing,
+                    "modal": crate::protocol::shell_ext::window_extras(node.wl_surface()).modal,
+                    "icon": crate::protocol::shell_ext::window_extras(node.wl_surface()).icon_name,
+                    "parent": node.toplevel().parent().and_then(|p| self.scene.node_for_surface(&p)).map(|id| id.0),
                     "glass": glass_json(node.wl_surface()),
                     "decorations": node.decorations.iter().map(|d| json!({
                         "offset": [d.offset.x, d.offset.y],
@@ -401,6 +432,12 @@ impl Limen {
                 "focus": wm_focus,
             },
             "pointer": self.input.pointer,
+            "cursor": self.clients.cursor.describe(),
+            "bells": self.clients.shell.bells,
+            "xwayland": self.clients.xwayland.as_ref().map(|s| json!({
+                "display": format!(":{}", s.display()),
+                "pid": s.pid(),
+            })),
             "stacking": stacking.iter().map(|id| id.0).collect::<Vec<_>>(),
             "windows": windows,
             "shells": shells,

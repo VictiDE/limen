@@ -27,7 +27,6 @@ wgpu presents to window systems, not to KMS. limen therefore allocates the image
 | `session.rs` | when an output may draw and commit: session, connector, power, flip in flight, failures (pure) |
 | `hotplug.rs` | connector readings compared, which connector to drive (pure) |
 | `input.rs` | libinput events into `InputEvent`, the backend's own keys, device settings |
-| `cursor.rs` | the software cursor drawn over each frame |
 | `edid.rs` | make, model and serial number from a monitor's EDID |
 | `probe.rs` | `limen --drm-probe` |
 | `readback.rs` | scan-out images back to RGBA (tests, `--screenshot-on-exit`) |
@@ -47,7 +46,7 @@ wgpu presents to window systems, not to KMS. limen therefore allocates the image
 1. A change asks for a frame. If no flip is pending, an idle callback draws at once; otherwise the flip's completion does.
 2. A free buffer is acquired; if KMS had it (released earlier), an acquire barrier moves it from `VK_QUEUE_FAMILY_FOREIGN_EXT` in `GENERAL` back to wgpu's queue in `COLOR_ATTACHMENT_OPTIMAL`.
 3. `Limen::output_due` renders into it with `render_frame`, as headless. Unchanged: the buffer goes back.
-4. The software cursor (an arrow, white with a black outline) is drawn into the buffer, then a release barrier hands it to the foreign queue family in `GENERAL`; both in one submission, with the exportable semaphore added to its signal list (`hal::vulkan::Queue::add_signal_semaphore`). After the submit the semaphore is exported as a sync file (`vkGetSemaphoreFdKHR`, `SYNC_FD`). Staging and submitting happen under the device's submission lock (`GpuDevice::submission_lock`, held by every submission limen makes): wgpu-hal gives a staged semaphore to the next submission on the queue, whichever thread makes it (`SyncFdExporter::submit`).
+4. A release barrier hands it to the foreign queue family in `GENERAL`; both in one submission, with the exportable semaphore added to its signal list (`hal::vulkan::Queue::add_signal_semaphore`). After the submit the semaphore is exported as a sync file (`vkGetSemaphoreFdKHR`, `SYNC_FD`). Staging and submitting happen under the device's submission lock (`GpuDevice::submission_lock`, held by every submission limen makes): wgpu-hal gives a staged semaphore to the next submission on the queue, whichever thread makes it (`SyncFdExporter::submit`).
 5. The commit: a full modeset (`ALLOW_MODESET | PAGE_FLIP_EVENT`, blocking) when one is needed, else a flip (`NONBLOCK | PAGE_FLIP_EVENT`): the plane's `FB_ID`, `SRC_*`, `CRTC_*` and `IN_FENCE_FD`. Without a sync file (`--drm-no-fence`, no `VK_KHR_external_semaphore_fd`, no `IN_FENCE_FD` property, or the driver refused a fence once) limen waits for the GPU on the CPU first.
 6. The page-flip event (`CLOCK_MONOTONIC`, vblank sequence) moves the buffer on screen, frees the previous one, feeds the frame clock and answers presentation feedback (`Vsync | HwClock | HwCompletion`, the measured refresh interval). If no event comes within a second, a watchdog goes on without it and logs it.
 
@@ -72,7 +71,7 @@ libinput through smithay (`LibinputInputBackend`, devices opened through the ses
 - HDR: `render::Transfer` has only sRGB; PQ goes there, with `HDR_OUTPUT_METADATA` and `Colorspace` (already reset by every modeset).
 - Cursor plane, overlay planes, direct scanout of client buffers: not used; the cursor is drawn into each frame, so moving the pointer repaints.
 - One output: the scene knows one output; other connectors are turned off.
-- Client cursor surfaces are not drawn; the arrow is always shown.
+- The cursor is the frame's last quad (`src/cursor.rs`): the client's cursor surface or shape, from the xcursor theme (a built-in arrow without one).
 - `FrameClock::render_deadline` (draw later, closer to the vblank) is not used: frames are drawn as soon as they may be.
 
 ## wgpu 30 and wgpu-hal facts this rests on
@@ -144,7 +143,7 @@ It opens `card0` without a seat. niri is master, so the probe is not; it reads K
    ```
    /tmp/limen-drm/drm-first-run.sh ~/limen-run-1 --drm-format xrgb8888
    ```
-   The script writes the probe, starts limen on DRM for 30 s (`LIMEN_SECONDS`) with a test pattern window and a glass window over it (`--fallback-placement`), then limen stops by itself and the console comes back. Move the mouse: an arrow follows. The first run uses 8 bits, the most common scan-out path.
+   The script writes the probe, starts limen on DRM for 30 s (`LIMEN_SECONDS`) with a test pattern window and a glass window over it (`--fallback-placement`), then limen stops by itself and the console comes back. Move the mouse: the cursor follows. The first run uses 8 bits, the most common scan-out path.
 3. Back to niri: Ctrl+Alt+F2. This works at any time while limen runs (limen switches the VT); afterwards from the console as usual.
 4. If everything worked, run once more with the defaults (10 bits, fences): `/tmp/limen-drm/drm-first-run.sh ~/limen-run-2`.
 

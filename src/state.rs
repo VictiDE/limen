@@ -57,7 +57,7 @@ use crate::{
         GpuDevice, Renderer,
         capture::RgbaImage,
         color::Srgb8,
-        frame::{FrameOutcome, render_frame},
+        frame::{FrameOutcome, render_frame_with_cursor},
     },
     scene::{NodeBox, NodeId, Placement, Scene, placement},
 };
@@ -111,6 +111,8 @@ pub struct Options {
     pub dmabuf: bool,
     /// Offer `wp_linux_drm_syncobj_manager_v1` (explicit sync) with dmabufs.
     pub explicit_sync: bool,
+    /// The client protocols: output scale, cursor.
+    pub clients: crate::protocol::clients::ClientOptions,
 }
 
 impl Default for Options {
@@ -134,6 +136,7 @@ impl Default for Options {
             nested: NestedOptions::default(),
             dmabuf: true,
             explicit_sync: true,
+            clients: Default::default(),
         }
     }
 }
@@ -158,6 +161,9 @@ pub struct ClientState {
     /// Connected through the window manager's socket: may see and bind
     /// `limen_window_manager_v1`.
     pub privileged: bool,
+    /// Connected through a `wp_security_context_v1` listener (a sandbox):
+    /// sees no privileged globals (`protocol::security::is_restricted`).
+    pub security_context: Option<smithay::wayland::security_context::SecurityContext>,
 }
 
 impl ClientData for ClientState {
@@ -167,6 +173,7 @@ impl ClientData for ClientState {
 
     fn disconnected(&self, client_id: ClientId, reason: DisconnectReason) {
         tracing::debug!(?client_id, ?reason, "client disconnected");
+        crate::protocol::selection::note_disconnect();
     }
 }
 
@@ -229,6 +236,8 @@ pub struct Limen {
     /// Polls the GPU while client buffers wait for it (see
     /// `render::import::Retirement`).
     retire_timer: Option<RegistrationToken>,
+    /// The client-facing protocols beyond the core (`protocol::clients`).
+    pub clients: crate::protocol::clients::ClientProtocols,
 
     pub scene: Scene,
     pub renderer: Renderer,
@@ -293,6 +302,9 @@ impl Limen {
                 (gpu, Backend::Nested(backend))
             }
         };
+        if options.backend == BackendKind::Headless {
+            crate::protocol::clients::set_output_scale(backend.output(), options.clients.scale);
+        }
         let mut renderer = Renderer::new(gpu, options.dmabuf);
         renderer.material.high_contrast = options.high_contrast;
 
@@ -350,7 +362,9 @@ impl Limen {
             .map_err(|e| anyhow::anyhow!("inserting the display source: {e}"))?;
 
         let clock = Clock::<Monotonic>::new();
-        let compositor_state = CompositorState::new::<Self>(&dh);
+        // Version 6: the preferred buffer scale and transform are sent
+        // (`protocol::surface`).
+        let compositor_state = CompositorState::new_v6::<Self>(&dh);
         let shm_state = ShmState::new::<Self>(&dh, Vec::new());
         let xdg_shell_state = XdgShellState::new::<Self>(&dh);
         let xdg_decoration_state = XdgDecorationState::new::<Self>(&dh);
@@ -365,10 +379,16 @@ impl Limen {
         seat.add_keyboard(XkbConfig::default(), 600, 25)
             .context("creating the keyboard (xkb keymap)")?;
         seat.add_pointer();
+        seat.add_touch();
         let materials = MaterialsState::new(&dh, options.high_contrast);
         let session_lock = SessionLock::new(&dh);
         let idle = Idle::new(&dh, loop_handle.clone());
         let capture = crate::capture::CaptureState::new(&dh, &renderer);
+        let clients = crate::protocol::clients::ClientProtocols::new(
+            &dh,
+            &options.clients,
+            matches!(backend, Backend::Drm(_)),
+        );
 
         let output_area = output_area(backend.output());
         let scene = Scene::new(backend.output().clone(), output_area);
@@ -395,6 +415,7 @@ impl Limen {
             dmabuf: DmabufGlobals::default(),
             capture,
             retire_timer: None,
+            clients,
             layer_shell_state,
             activation_state,
             wm,
@@ -412,6 +433,16 @@ impl Limen {
             evaluated_generation: 0,
         };
         state.create_dmabuf_globals(options.explicit_sync);
+        if let Some(dir) = options.clients.config.dir.clone() {
+            let config = crate::config::load(&dir);
+            state.apply_config_at_start(&config);
+            state.watch_config(dir);
+        }
+        if let Some(xwayland) = options.clients.xwayland.clone()
+            && let Err(err) = state.start_xwayland(xwayland)
+        {
+            tracing::error!("X11 programs cannot run: {err:#}");
+        }
         // The first frame shows the empty background.
         state.schedule_frame();
         Ok(state)
@@ -431,6 +462,7 @@ impl Limen {
     pub fn after_dispatch(&mut self) {
         self.popups.cleanup();
         self.lock_after_dispatch();
+        self.after_dispatch_clients();
         self.wm_maybe_start_update();
         self.release_retired_buffers();
         self.capture_after_dispatch();
@@ -512,6 +544,7 @@ impl Limen {
         for (id, geometry) in placement::arrange(&self.scene) {
             self.set_window_geometry(id, geometry);
         }
+        self.fallback_focus(None);
     }
 
     /// Puts a window at `geometry` (output coordinates of its window
@@ -550,7 +583,8 @@ impl Limen {
         self.evaluated_generation = self.generation;
         let output = self.backend.output().clone();
         let scale = output.current_scale().fractional_scale();
-        let surfaces = self.scene.visible_surfaces();
+        let mut surfaces = self.scene.visible_surfaces();
+        let cursor = self.frame_overlays(&mut surfaces, scale);
         let locked = self.scene.lock.is_locked();
         let background = if locked {
             crate::scene::lock::LOCKED_BACKGROUND.to_linear()
@@ -569,13 +603,14 @@ impl Limen {
 
         let capture_policy = self.capture_policy();
         let (target, render_state) = self.backend.frame_parts();
-        let outcome = render_frame(
+        let outcome = render_frame_with_cursor(
             &mut self.renderer,
             render_state,
             target,
             scale,
             background,
             &surfaces,
+            cursor.as_ref(),
         );
         // Captures that are due, while this frame's working image is current.
         crate::capture::frame_rendered(
@@ -660,6 +695,7 @@ impl Limen {
         for surface in others {
             send_frames_for_tree(&surface, &output, frame_time, throttle);
         }
+        self.frame_done_clients(&output, frame_time);
 
         self.idle_refresh_inhibit();
 
