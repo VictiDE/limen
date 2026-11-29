@@ -1,0 +1,94 @@
+# Performance
+
+What limen's frames cost, how that is measured, and what makes them cheap without costing quality: every frame is still byte for byte what a full repaint gives (the one stated exception is the DRM cursor plane, below).
+
+## The benchmark
+
+`tests/perf` builds desktop scenes with the test window manager (shell surfaces as wallpaper, windows, a terminal, a glass bar and glass frames; real stub-client windows shown again through views for the overview) and makes one change per frame:
+
+| Scene | Output | What changes every frame |
+|---|---|---|
+| `idle-1440` | 2560x1440 | nothing; the output is asked for a frame and finds nothing to do |
+| `blink-1080-bar` | 1920x1080 | a cursor cell blinking in a terminal right under a glass bar (σ 22, full width), within reach of its blur |
+| `blink-1440`, `blink-2160` | 2560x1440, 3840x2160 | the same without the bar |
+| `blink-1440-bar`, `blink-2160-bar` | 2560x1440, 3840x2160 | the same with the bar |
+| `clock-1440-bar` | 2560x1440 | a clock redrawn on the glass bar's own surface |
+| `spring-1440-bar` | 2560x1440 | a window moving under the default spring (retargeted every 12 frames), the bar above |
+| `video-1440` | 2560x1440 | a full-screen opaque surface with a new shm buffer every frame (three in turn) |
+| `glass-frames-20` | 2560x1440 | twenty overlapping windows, each over a glass frame (σ 16, rounded, tinted, rim); the top one and its frame move under the spring |
+| `overview-12` | 2560x1440 | twelve windows under a dimming layer, twelve views of them at half size with rounded clips moving under the spring |
+| `two-outputs` | 2560x1440 + 1920x1080 | the blinking cursor on the first output, a glass bar on each |
+
+Per frame it records the GPU time (timestamps written before and after the frame's commands, `render::profile::GpuTimer`), the CPU time of `Limen::output_due` (building, encoding and submitting the frame, frame callbacks), render passes and copies, draw calls, pixels drawn (each draw's area inside its target and scissor; copies count their texels) and shm bytes uploaded. It reports medians over the frames (counters as means).
+
+Run it on the GPU, in release mode:
+
+```sh
+LIMEN_TEST_GPU=hardware cargo test --release --test perf -- --ignored --nocapture bench
+```
+
+- `LIMEN_BENCH_FRAMES` (300) frames per scene after 30 to warm up; `LIMEN_BENCH_ONLY=blink-1440,video-1440` some scenes; `LIMEN_BENCH_FULL=1` resets the damage tracker before every frame (a full repaint each time, for comparison); `LIMEN_BENCH_LABEL` names the results file `target/perf/bench-LABEL.json`.
+- `LIMEN_BENCH_HZ` (1000): the outputs' refresh rate. Frames follow each other as fast as the outputs take them. At 60 Hz the RTX 4060 drops to a low clock between frames (700 to 2460 MHz were seen within one run, and the same scene's median varied tenfold between runs); at 1000 Hz the GPU stays busy enough that runs agree within a few per cent.
+- The host is someone's desktop with a live session on the same GPU: compare before and after in the same session, alternating. The table below comes from three rounds of "build at the commit before the work, run; build now, run", and gives the median of the three runs' medians. To redo it, build the benchmark at `a5efab4` (the instrumentation and the benchmark, nothing else; copy the current `tests/perf/bench.rs` and `scenes.rs` over it, without `damage.rs`) into one checkout and the current tree into another, and run the two binaries in turn.
+
+## Before and after
+
+RTX 4060 (NVIDIA 620.73.04), release build, `LIMEN_BENCH_HZ=1000`, 300 frames per scene, three alternating rounds, median of the runs' medians. Before: `a5efab4` (whole-frame repaints, as on `main`). After: this branch. GPU and CPU are milliseconds per frame; counters per frame (before → after).
+
+| Scene | GPU ms before | GPU ms after | CPU ms before | CPU ms after | Passes | Draws | Mpx drawn | Upload MB |
+|---|---|---|---|---|---|---|---|---|
+| idle-1440 | 0 | 0 | 0.009 | 0.011 | 0 → 0 | 0 → 0 | 0 → 0 | 0 → 0 |
+| blink-1080-bar | 0.215 | 0.046 | 0.733 | 0.304 | 15 → 15 | 18 → 16 | 9.34 → 0.08 | 2.80 → 0.00 |
+| blink-1440 | 0.229 | 0.005 | 0.957 | 0.163 | 2 → 2 | 6 → 2 | 14.37 → 0.00 | 4.98 → 0.00 |
+| blink-1440-bar | 0.357 | 0.047 | 1.303 | 0.279 | 15 → 15 | 18 → 16 | 16.05 → 0.09 | 4.98 → 0.00 |
+| blink-2160 | 0.559 | 0.007 | 2.652 | 0.172 | 2 → 2 | 6 → 2 | 32.33 → 0.00 | 11.20 → 0.00 |
+| blink-2160-bar | 0.821 | 0.069 | 3.102 | 0.329 | 15 → 15 | 18 → 16 | 34.85 → 0.10 | 11.20 → 0.00 |
+| clock-1440-bar | 0.365 | 0.019 | 0.516 | 0.222 | 15 → 4 | 18 → 4 | 16.05 → 0.01 | 0.47 → 0.01 |
+| spring-1440-bar | 0.321 | 0.048 | 0.346 | 0.148 | 15 → 2 | 16 → 8 | 14.36 → 1.78 | 0 → 0 |
+| video-1440 | 0.173 | 0.170 | 3.189 | 2.537 | 2 → 2 | 2 → 2 | 11.06 → 7.37 | 14.75 → 14.75 |
+| glass-frames-20 | 1.509 | 1.324 | 1.211 | 1.675 | 78 → 78 | 94 → 233 | 41.94 → 30.27 | 0 → 0 |
+| overview-12 | 0.591 | 0.266 | 0.209 | 0.288 | 2 → 2 | 27 → 51 | 28.53 → 5.34 | 0 → 0 |
+| two-outputs | 0.357 | 0.187 | 1.536 | 0.603 | 28 → 28 | 29 → 28 | 15.41 → 3.74 | 4.98 → 0.00 |
+
+CPU is the CPU time of the test thread for the step (the compositor's loop with `output_due`, the window manager, the change; `thread_ms` in the results), which a busy host does not inflate; the wall time of `output_due` alone (`cpu_ms`) was close to it in this run but swung by a factor of two between runs while the host's load average was 17 to 35. GPU medians of the three runs agreed within 10 % for most scenes (the per-run medians are in the results files). Passes still count the ladder's passes when a kept capture is brought up to date (each over a few hundred pixels around the change).
+
+What the numbers say:
+
+- A blinking cursor no longer costs a frame: 0.23 ms of GPU at 2560x1440 (0.5 ms at 3840x2160) becomes a few microseconds (two passes over a cell), and the CPU no longer copies and uploads the whole terminal buffer (5 to 11 MB a frame) but the cell.
+- Near a glass bar, the bar's capture is not taken again: the ladder is brought up to date around the cell and the glass redrawn where it reads it.
+- A clock on the bar's own surface draws from the kept capture: no capture at all.
+- A window moving under a spring repaints where it was and is; the bar does not take a capture unless the window comes within reach of its blur.
+- A full-screen video is not much cheaper on the GPU (everything changes), but nothing under it is drawn (no clear, no wallpaper), it is written without blending, and its rows go to the GPU through one kept buffer instead of a new one per frame.
+- Twenty glass frames with the top window moving: captures are taken again only for the regions that read what moved; the GPU work is still large because the windows overlap and the moving one is under or over most frames' reach, and planning the repaint of forty regions and quads costs about half a millisecond more CPU than the full repaint did (see Remaining). The overview pays a little planning too (fifty draws, one per quad and rectangle) for less than half the GPU time.
+- Two outputs: the one that did not change renders nothing (as before); the changing one repaints the cell.
+- Idle: nothing is rendered when nothing changed, as before (0 frames in a second left alone).
+
+## What makes it cheap
+
+All of this is in `docs/architecture.md` (Damage and occlusion; Materials): per-surface damage from clients' buffer damage and from what moved; scissored compose, glass and present passes; buffer age for the output images; glass spreading damage exactly as far as the ladder reads; a kept capture drawn from or updated in place; occlusion culling; opaque quads written without blending; partial shm uploads; damage reported to capture clients and to the nested host; DRM frames drawn late (`docs/drm.md`); direct scan-out and the cursor plane behind flags.
+
+## Exact and approximate
+
+- **Exact, byte for byte** against a full repaint: everything above. `LIMEN_VERIFY_DAMAGE=1` renders every frame of every test a second time in full (no damage, nothing hidden skipped, no capture kept or updated) into images of its own and compares the working image (`Rgba16Float`) and the output image byte for byte; a difference panics with where it is. Every test target passes in that mode on lavapipe and on the RTX 4060, and `tests/perf/damage.rs` runs the benchmark's scenes, small, in that mode in the normal suite. A deliberately broken damage rule was caught by it (one test failed with the differing pixels).
+- **Against `main`'s full repaint**: identical, with one stated difference: the background is now written as the nearest half float (ties to even) of its value, by the clear and by the fill alike, where `main` handed the driver the unrounded value for a clear. Both round to nearest; an 8-bit output can differ only if the driver rounded a clear differently.
+- **Approximate**: the DRM cursor plane (`--drm-cursor-plane`, off by default) blends the cursor in the display engine, on sRGB-encoded premultiplied values, where the composed cursor blends in linear light: the antialiased edge of the arrow differs by a level or two. Direct scan-out shows the client's bytes as they are; composing them decodes to linear half floats and encodes again, which gives back the same 8-bit values (the half floats' error is under a twentieth of an 8-bit level after encoding), so the two show the same picture.
+
+## Memory
+
+Per output: the working image, `Rgba16Float` (8 bytes a pixel: 29.5 MB at 2560x1440, 66 MB at 3840x2160), the output's images (three on DRM), and with glass the ladder, about 4.7 times the working image (base, scratch and two mip chains, padded to multiples of 64 pixels). The damage check's reference images exist only in that mode. Window captures have their own working image (and ladder if the window has glass).
+
+## Remaining
+
+Ranked by what they cost in the scenes above:
+
+1. **Many overlapping glass regions changing together** (`glass-frames-20`: about 1.5 ms of GPU at 2560x1440). Each capture taken again is a full copy and ladder over its dirty regions' areas, and with several captures a frame the pyramid cannot be kept between frames (one set of textures per output). A pyramid per capture (memory: one more ladder each) or updates in place per capture would make these as cheap as the lone bar.
+2. **Full-screen client buffers** (`video-1440`): one composed pass and the present pass of the whole output; with shm, a copy and an upload of 14.7 MB a frame on the CPU (2 to 3 ms). dmabufs cost no copy; direct scan-out (`--drm-direct-scanout`) skips composition altogether once proven on a display.
+3. **The ladder's memory**: chain A's and B's full-resolution levels and the full-size scratch image are made even when every region's blur is large enough to start at half resolution (any σ from 2.83 px); starting the chains at mip 1 then would halve the ladder's memory. Sizing to the largest σ alone saves little (the coarse levels are small).
+4. **Per-frame CPU work of the plan**: with many quads and glass regions (`glass-frames-20`, `overview-12`) the repaint plan (the glass fixpoint, the top-down cover with rectangle subtraction per quad and rectangle) costs up to half a millisecond more than the full repaint's simple loop. The description, a few hash maps and vectors are still allocated every frame; the plan's lists are kept between frames.
+5. **Frame callbacks of hidden windows**: a window covered entirely by an opaque one still gets a frame callback every frame of its output; throttling those (as for hidden windows) would let clients idle.
+
+What would need a protocol or client change:
+
+- Vulkan's Wayland WSI damages the whole surface on present (the nested backend tells the host the real damage only with shm); wgpu would have to offer `VK_KHR_incremental_present`.
+- `wl_shm` clients that redraw a whole buffer while changing a little (no `damage_buffer`) are uploaded in full; nothing limen can do.
+- Direct scan-out needs a client that allocates scan-out capable buffers: a per-surface dmabuf feedback with a scan-out tranche for a full-screen surface (`zwp_linux_dmabuf_feedback_v1`, `DmabufHandler::new_surface_feedback`) would let it.
