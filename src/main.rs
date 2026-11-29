@@ -8,7 +8,7 @@ const USAGE: &str = "\
 usage: limen [--backend headless|drm|nested] [--socket NAME] [--wm-socket NAME]
              [--size WxH] [--fallback-placement] [--screenshot-on-exit FILE.png]
              [--debug-socket NAME] [--high-contrast] [--no-dmabuf] [--no-explicit-sync]
-             [DRM options]
+             [--scale S] [--draw-cursor] [DRM options]
        limen debug NAME REQUEST...
        limen --drm-probe [--drm-device PATH] [--drm-connector NAME] [--drm-mode MODE]
              [--drm-format FORMAT]
@@ -19,6 +19,8 @@ usage: limen [--backend headless|drm|nested] [--socket NAME] [--wm-socket NAME]
   --wm-socket           the window manager's socket; only clients connecting there see
                         limen_window_manager_v1 (default: the socket's name with -wm appended)
   --size                headless output size in pixels (default: 1280x720)
+  --scale               headless output scale, fractions allowed (default: 1)
+  --draw-cursor         draw the cursor into headless frames (the DRM backend always does)
   --fallback-placement  show windows no window manager has placed, in equal columns
   --screenshot-on-exit  save the last frame as PNG when stopped by SIGINT/SIGTERM
   --high-contrast       draw materials (glass) as opaque fills
@@ -70,6 +72,16 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
             "--fallback-placement" => options.fallback_placement = true,
             "--debug-socket" => extras.debug_socket = Some(value("--debug-socket")?),
             "--size" => options.size = parse_size(&value("--size")?)?,
+            "--scale" => {
+                let scale: f64 = value("--scale")?
+                    .parse()
+                    .map_err(|_| "--scale needs a number".to_string())?;
+                if !(0.25..=8.0).contains(&scale) {
+                    return Err(format!("--scale {scale} is out of range (0.25 to 8)"));
+                }
+                options.clients.scale = scale;
+            }
+            "--draw-cursor" => options.clients.draw_cursor = true,
             "--screenshot-on-exit" => {
                 extras.screenshot_on_exit = Some(PathBuf::from(value("--screenshot-on-exit")?))
             }
@@ -189,6 +201,10 @@ mod tests {
         assert!(options.dmabuf && options.explicit_sync);
         assert!(!parse(&["--no-dmabuf"]).unwrap().0.dmabuf);
         assert!(!parse(&["--no-explicit-sync"]).unwrap().0.explicit_sync);
+        let (options, _) = parse(&["--scale", "1.5", "--draw-cursor"]).unwrap();
+        assert_eq!(options.clients.scale, 1.5);
+        assert!(options.clients.draw_cursor);
+        assert!(parse(&["--scale", "0"]).is_err());
     }
 
     #[test]

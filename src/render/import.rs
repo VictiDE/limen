@@ -234,7 +234,12 @@ impl Importer<'_> {
                 }
                 self.import_dmabuf(buffer, source)
             }
-            Some(BufferType::SinglePixel) => Err(ImportError::Unsupported("single-pixel")),
+            Some(BufferType::SinglePixel) => {
+                if let Some(p) = previous {
+                    self.retirement.retire(p);
+                }
+                self.import_single_pixel(buffer, source)
+            }
             _ => Err(ImportError::Unknown),
         }
     }
@@ -260,29 +265,31 @@ impl Importer<'_> {
         })
     }
 
-    fn import_shm(
+    /// `wp_single_pixel_buffer_v1`: a 1x1 texture of the buffer's colour
+    /// (premultiplied, like every client pixel).
+    fn import_single_pixel(
         &self,
         buffer: &WlBuffer,
         source: ImportedFrom,
-        previous: Option<SurfaceTexture>,
     ) -> Result<SurfaceTexture, ImportError> {
-        let (pixels, data) = with_buffer_contents(buffer, |ptr, len, data| {
-            copy_shm_pixels(ptr, len, data).map(|pixels| (pixels, data))
-        })??;
-        let opaque = match data.format {
-            wl_shm::Format::Argb8888 => false,
-            wl_shm::Format::Xrgb8888 => true,
-            other => return Err(ImportError::ShmFormat(other)),
-        };
-        let size = (data.width as u32, data.height as u32);
+        let pixel = smithay::wayland::single_pixel_buffer::get_single_pixel_buffer(buffer)
+            .map_err(|_| ImportError::Unknown)?;
+        let [r, g, b, a] = pixel.rgba8888();
+        let opaque = !pixel.has_alpha();
+        let texture = self.upload(&[b, g, r, a], (1, 1), 4, None);
+        Ok(self.shm_texture(texture, (1, 1), opaque, source))
+    }
 
-        let texture = match previous {
-            Some(SurfaceTexture {
-                kind: TextureKind::Shm(texture),
-                size: previous_size,
-                ..
-            }) if previous_size == size => texture,
-            _ => self.gpu.device.create_texture(&wgpu::TextureDescriptor {
+    /// Copies BGRA rows into a texture, reusing `previous` if it is given.
+    fn upload(
+        &self,
+        pixels: &[u8],
+        size: (u32, u32),
+        stride: u32,
+        previous: Option<wgpu::Texture>,
+    ) -> wgpu::Texture {
+        let texture = previous.unwrap_or_else(|| {
+            self.gpu.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("shm surface"),
                 size: wgpu::Extent3d {
                     width: size.0,
@@ -295,9 +302,8 @@ impl Importer<'_> {
                 format: wgpu::TextureFormat::Bgra8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
-            }),
-        };
-        // Damage tracking per region comes later; the whole buffer is uploaded.
+            })
+        });
         self.gpu.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &texture,
@@ -305,10 +311,10 @@ impl Importer<'_> {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            &pixels,
+            pixels,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(data.stride as u32),
+                bytes_per_row: Some(stride),
                 rows_per_image: Some(size.1),
             },
             wgpu::Extent3d {
@@ -317,7 +323,18 @@ impl Importer<'_> {
                 depth_or_array_layers: 1,
             },
         );
+        texture
+    }
 
+    /// Wraps a texture limen owns (shm copy, single pixel) for the compose
+    /// pass.
+    fn shm_texture(
+        &self,
+        texture: wgpu::Texture,
+        size: (u32, u32),
+        opaque: bool,
+        source: ImportedFrom,
+    ) -> SurfaceTexture {
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group = self
             .gpu
@@ -336,14 +353,43 @@ impl Importer<'_> {
                     },
                 ],
             });
-        Ok(SurfaceTexture {
+        SurfaceTexture {
             kind: TextureKind::Shm(texture),
             bind_group,
             size,
             opaque,
             y_inverted: false,
             source,
-        })
+        }
+    }
+
+    fn import_shm(
+        &self,
+        buffer: &WlBuffer,
+        source: ImportedFrom,
+        previous: Option<SurfaceTexture>,
+    ) -> Result<SurfaceTexture, ImportError> {
+        let (pixels, data) = with_buffer_contents(buffer, |ptr, len, data| {
+            copy_shm_pixels(ptr, len, data).map(|pixels| (pixels, data))
+        })??;
+        let opaque = match data.format {
+            wl_shm::Format::Argb8888 => false,
+            wl_shm::Format::Xrgb8888 => true,
+            other => return Err(ImportError::ShmFormat(other)),
+        };
+        let size = (data.width as u32, data.height as u32);
+
+        let previous = match previous {
+            Some(SurfaceTexture {
+                kind: TextureKind::Shm(texture),
+                size: previous_size,
+                ..
+            }) if previous_size == size => Some(texture),
+            _ => None,
+        };
+        // Damage tracking per region comes later; the whole buffer is uploaded.
+        let texture = self.upload(&pixels, size, data.stride as u32, previous);
+        Ok(self.shm_texture(texture, size, opaque, source))
     }
 }
 

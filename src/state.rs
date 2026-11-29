@@ -52,7 +52,7 @@ use crate::{
         GpuDevice, Renderer,
         capture::RgbaImage,
         color::Srgb8,
-        frame::{FrameOutcome, render_frame},
+        frame::{FrameOutcome, render_frame_scaled},
     },
     scene::{NodeBox, NodeId, Placement, Scene, placement},
 };
@@ -98,6 +98,8 @@ pub struct Options {
     pub dmabuf: bool,
     /// Offer `wp_linux_drm_syncobj_manager_v1` (explicit sync) with dmabufs.
     pub explicit_sync: bool,
+    /// The client protocols: output scale, cursor.
+    pub clients: crate::protocol::clients::ClientOptions,
 }
 
 impl Default for Options {
@@ -119,6 +121,7 @@ impl Default for Options {
             drm: DrmOptions::default(),
             dmabuf: true,
             explicit_sync: true,
+            clients: Default::default(),
         }
     }
 }
@@ -206,6 +209,8 @@ pub struct Limen {
     /// Polls the GPU while client buffers wait for it (see
     /// `render::import::Retirement`).
     retire_timer: Option<RegistrationToken>,
+    /// The client-facing protocols beyond the core (`protocol::clients`).
+    pub clients: crate::protocol::clients::ClientProtocols,
 
     pub scene: Scene,
     pub renderer: Renderer,
@@ -260,6 +265,9 @@ impl Limen {
                 anyhow::bail!("the {kind} backend is not implemented yet")
             }
         };
+        if options.backend == BackendKind::Headless {
+            crate::protocol::clients::set_output_scale(backend.output(), options.clients.scale);
+        }
         let mut renderer = Renderer::new(gpu, options.dmabuf);
         renderer.material.high_contrast = options.high_contrast;
 
@@ -317,7 +325,9 @@ impl Limen {
             .map_err(|e| anyhow::anyhow!("inserting the display source: {e}"))?;
 
         let clock = Clock::<Monotonic>::new();
-        let compositor_state = CompositorState::new::<Self>(&dh);
+        // Version 6: the preferred buffer scale and transform are sent
+        // (`protocol::surface`).
+        let compositor_state = CompositorState::new_v6::<Self>(&dh);
         let shm_state = ShmState::new::<Self>(&dh, Vec::new());
         let xdg_shell_state = XdgShellState::new::<Self>(&dh);
         let xdg_decoration_state = XdgDecorationState::new::<Self>(&dh);
@@ -332,6 +342,11 @@ impl Limen {
             .context("creating the keyboard (xkb keymap)")?;
         seat.add_pointer();
         let materials = MaterialsState::new(&dh, options.high_contrast);
+        let clients = crate::protocol::clients::ClientProtocols::new(
+            &dh,
+            &options.clients,
+            matches!(backend, Backend::Drm(_)),
+        );
 
         let output_area = output_area(backend.output());
         let scene = Scene::new(backend.output().clone(), output_area);
@@ -357,6 +372,7 @@ impl Limen {
             dmabuf_state: DmabufState::new(),
             dmabuf: DmabufGlobals::default(),
             retire_timer: None,
+            clients,
             layer_shell_state,
             wm,
             input: InputState::default(),
@@ -506,8 +522,9 @@ impl Limen {
         let moving = self.scene.advance(motion_time);
         self.evaluated_generation = self.generation;
         let output = self.backend.output().clone();
-        let scale = output.current_scale().integer_scale();
-        let surfaces = self.scene.visible_surfaces();
+        let scale = output.current_scale().fractional_scale();
+        let mut surfaces = self.scene.visible_surfaces();
+        let cursor = self.frame_overlays(&mut surfaces, scale);
         let background = self.background.to_linear();
 
         let mut feedback = OutputPresentationFeedback::new(&output);
@@ -520,13 +537,14 @@ impl Limen {
         }
 
         let (target, render_state) = self.backend.frame_parts();
-        let outcome = render_frame(
+        let outcome = render_frame_scaled(
             &mut self.renderer,
             render_state,
             target,
             scale,
             background,
             &surfaces,
+            cursor.as_ref(),
         );
         let refresh = output
             .current_mode()
@@ -584,6 +602,7 @@ impl Limen {
         for surface in others {
             send_frames_for_tree(&surface, &output, frame_time, throttle);
         }
+        self.frame_done_clients(&output, frame_time);
 
         // Keep frames coming while anything moves. With the manual clock,
         // time stands still between steps, so the next step asks instead.
@@ -632,7 +651,12 @@ fn socket_display_name(option: &Option<String>, path: &Path) -> String {
 fn output_area(output: &smithay::output::Output) -> Rectangle<i32, Logical> {
     let size = output
         .current_mode()
-        .map(|m| m.size.to_logical(output.current_scale().integer_scale()))
+        .map(|m| {
+            m.size
+                .to_f64()
+                .to_logical(output.current_scale().fractional_scale())
+                .to_i32_round()
+        })
         .unwrap_or_default();
     Rectangle::new(output.current_location(), size)
 }
