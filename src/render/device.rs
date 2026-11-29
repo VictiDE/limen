@@ -307,6 +307,12 @@ impl GpuDevice {
     /// from the staging to its own `Queue::submit`, and no other thread's
     /// submission can take the semaphore. Not reentrant: do not call
     /// [`Self::submit`] while holding it.
+    ///
+    /// `Queue::submit` runs completed-work callbacks (`on_submitted_work_done`,
+    /// `map_async`) before it returns, so they run under this lock:
+    /// a callback must never submit or take this lock (it would
+    /// deadlock); limen's only store atomics, mutexes of their own, or send
+    /// on channels.
     pub fn submission_lock(&self) -> MutexGuard<'_, ()> {
         // The guarded data is `()`: a thread that panicked while holding
         // the lock left nothing half-done.
