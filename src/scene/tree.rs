@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use smithay::{
     backend::renderer::utils::RendererSurfaceStateUserData,
-    desktop::{LayerSurface, PopupManager, Window, layer_map_for_output},
+    desktop::{LayerSurface, PopupManager, Window},
     output::Output,
     reexports::wayland_server::{DisplayHandle, protocol::wl_surface::WlSurface},
     utils::{Logical, Point, Rectangle, Size},
@@ -193,6 +193,9 @@ pub struct Scene {
     /// own presentation time (`Limen::output_due`). Hit testing and
     /// everything else use the current values.
     pub sample_time: Option<Duration>,
+    /// The part of each output the layer surfaces' exclusive zones leave,
+    /// in output coordinates, as last arranged (`protocol::layer`).
+    pub(crate) layer_zones: Vec<(Output, Rectangle<i32, Logical>)>,
     /// The session lock: while locked, only lock surfaces are drawn.
     pub lock: super::lock::SceneLock,
 }
@@ -215,6 +218,7 @@ impl Scene {
             next_decoration: 1,
             outputs: Vec::new(),
             sample_time: None,
+            layer_zones: Vec::new(),
             lock: super::lock::SceneLock::default(),
         }
     }
@@ -492,6 +496,7 @@ impl Scene {
             id,
             surface,
             output,
+            arranged: Point::default(),
             position_override: None,
             hidden: false,
             configured: false,
@@ -528,15 +533,9 @@ impl Scene {
     /// the window manager's override, and the size it was given (or its
     /// buffer's, once it has one).
     pub fn layer_geometry(&self, layer: &LayerNode) -> Rectangle<i32, Logical> {
-        let map = layer_map_for_output(&layer.output);
-        let arranged = map
-            .layer_geometry(&layer.surface)
-            .map(|g| g.loc - layer.surface.bbox().loc)
-            .unwrap_or_default();
-        drop(map);
         let location = layer
             .position_override
-            .unwrap_or(crate::output::logical_area(&layer.output).loc + arranged);
+            .unwrap_or(crate::output::logical_area(&layer.output).loc + layer.arranged);
         let mut size = layer
             .surface
             .layer_surface()
@@ -560,9 +559,15 @@ impl Scene {
     }
 
     /// The part of `output` not reserved by exclusive zones of its layer
-    /// surfaces, in global coordinates.
+    /// surfaces, in global coordinates (the whole output before its layers
+    /// were arranged).
     pub fn usable_area_of(&self, output: &Output) -> Rectangle<i32, Logical> {
-        let mut zone = layer_map_for_output(output).non_exclusive_zone();
+        let mut zone = self
+            .layer_zones
+            .iter()
+            .find(|(o, _)| o == output)
+            .map(|(_, z)| *z)
+            .unwrap_or_else(|| Rectangle::from_size(crate::output::logical_size(output)));
         zone.loc += output.current_location();
         zone
     }

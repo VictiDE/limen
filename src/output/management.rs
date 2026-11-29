@@ -299,7 +299,6 @@ impl Limen {
             .collect();
         for id in layers {
             if let Some(layer) = self.scene.remove_layer(id) {
-                smithay::desktop::layer_map_for_output(output).unmap_layer(&layer.surface);
                 layer.surface.layer_surface().send_close();
             }
         }
@@ -313,9 +312,7 @@ impl Limen {
     /// After outputs moved, came, went or changed size: the layer maps,
     /// what surfaces are told, the fallback placement, the pointer.
     fn output_geometry_changed(&mut self) {
-        for output in self.scene.outputs().to_vec() {
-            smithay::desktop::layer_map_for_output(&output).arrange();
-        }
+        self.arrange_layers();
         self.send_output_state_to_surfaces();
         let pointer = self.input.pointer;
         let inside = self

@@ -102,23 +102,9 @@ pub fn apply_to_options(options: &mut Options, config: &LimenConfig) {
     if !pinned.software_gpu && config.render.software() {
         options.software_gpu = true;
     }
-    if !pinned.drm_mode
-        && options.drm.mode.is_none()
-        && let Some(mode) = config
-            .outputs
-            .iter()
-            .find(|o| o.name.as_deref() == options.drm.connector.as_deref() || o.name.is_none())
-            .and_then(|o| o.mode)
-    {
-        let text = match mode.refresh {
-            Some(hz) => format!("{}x{}@{hz}", mode.width, mode.height),
-            None => format!("{}x{}", mode.width, mode.height),
-        };
-        match text.parse() {
-            Ok(mode) => options.drm.mode = Some(mode),
-            Err(err) => tracing::warn!("output mode {text}: {err}"),
-        }
-    }
+    // `[[output]] mode` is applied per output (`output::management`), not
+    // here: `--drm-mode` pins every output's mode, the file only its own.
+    let _ = pinned.drm_mode;
     match &mut options.clients.xwayland {
         Some(_) if !config.xwayland.enabled => {
             tracing::info!("[xwayland] enabled = false: not starting xwayland-satellite");
@@ -260,7 +246,7 @@ mod tests {
         options.drm.connector = Some("DP-1".into());
         apply_to_options(&mut options, &config);
         assert!(options.software_gpu);
-        assert_eq!(options.drm.mode.unwrap().size, (2560, 1440));
+        assert_eq!(options.drm.mode, None, "the file's mode is per output");
         assert_eq!(options.clients.xwayland.unwrap().command, "/opt/satellite");
         assert_eq!(options.clients.cursor_theme.as_deref(), Some("Adwaita"));
         assert_eq!(options.clients.cursor_size, Some(32));
