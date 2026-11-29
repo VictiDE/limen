@@ -32,7 +32,7 @@ fn grim(c: &mut harness::Compositor, args: &[&str], label: &str) -> Option<RgbaI
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let _ = std::fs::remove_file(&path);
     let socket = c.socket_path();
-    let mut child = Command::new(grim)
+    let child = Command::new(grim)
         .args(args)
         .arg(&path)
         .env("WAYLAND_DISPLAY", &socket)
@@ -42,12 +42,23 @@ fn grim(c: &mut harness::Compositor, args: &[&str], label: &str) -> Option<RgbaI
         .stderr(Stdio::piped())
         .spawn()
         .expect("starting grim");
+    let mut child = KillOnDrop(Some(child));
     let mut status = None;
     c.run_until("grim to finish", |_| {
-        status = child.try_wait().expect("waiting for grim");
+        status = child
+            .0
+            .as_mut()
+            .unwrap()
+            .try_wait()
+            .expect("waiting for grim");
         status.is_some()
     });
-    let output = child.wait_with_output().expect("grim's output");
+    let output = child
+        .0
+        .take()
+        .unwrap()
+        .wait_with_output()
+        .expect("grim's output");
     assert!(
         status.unwrap().success(),
         "grim failed: {}",
@@ -99,4 +110,117 @@ fn grim_captures_a_window() {
             .all(|p| p[..3] == [0, 255, 0]),
         "the window alone is all green"
     );
+}
+
+/// wf-recorder (wlr-screencopy only, `copy_with_damage`) records raw
+/// frames: the first is the screen when it started, a later one the
+/// screen after a change.
+#[test]
+fn wf_recorder_records_the_output() {
+    let Some(recorder) = tool("wf-recorder") else {
+        eprintln!("skipping: wf-recorder is not installed");
+        return;
+    };
+    let mut c = start("capture-wf-recorder");
+    two_windows(&mut c);
+    // wf-recorder asks for the cursor painted in: keep it in a corner and
+    // compare everything else.
+    use limen::backend::TestInput;
+    c.state.pointer_to(300.0, 220.0);
+    c.settle();
+    let first = c.frame();
+    let path = harness::artifacts_dir().join("capture-wf-recorder.raw");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let socket = c.socket_path();
+    let child = Command::new(recorder)
+        .args(["-c", "rawvideo", "-x", "bgr0", "-m", "rawvideo", "-f"])
+        .arg(&path)
+        .env("WAYLAND_DISPLAY", &socket)
+        .env("XDG_RUNTIME_DIR", socket.parent().unwrap())
+        .env_remove("WAYLAND_SOCKET")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("starting wf-recorder");
+    let mut child = KillOnDrop(Some(child));
+    let frame_bytes = (crate::SIZE.0 * crate::SIZE.1 * 4) as u64;
+    // ffmpeg writes through a buffer: the file's size lags behind. Let it
+    // start and take the first frame, change the scene, let it take that.
+    c.run_until("wf-recorder to start writing", |_| path.exists());
+    c.run_for(std::time::Duration::from_millis(1500));
+    let id = c.window_id("green");
+    c.state
+        .set_window_geometry(id, crate::rect(100, 40, 160, 160));
+    c.settle();
+    let second = c.frame();
+    c.run_for(std::time::Duration::from_millis(1500));
+    let child = child.0.take().unwrap();
+    let _ = rustix::process::kill_process(
+        rustix::process::Pid::from_child(&child),
+        rustix::process::Signal::INT,
+    );
+    let child = KillOnDrop(Some(child));
+    // It sees the signal only when an event wakes it: one more change.
+    c.state
+        .set_window_geometry(id, crate::rect(160, 0, 160, 240));
+    let mut child = child;
+    let mut status = None;
+    c.run_until("wf-recorder to finish", |_| {
+        status = child
+            .0
+            .as_mut()
+            .unwrap()
+            .try_wait()
+            .expect("waiting for wf-recorder");
+        status.is_some()
+    });
+    let child = child.0.take().unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        status.unwrap().success(),
+        "wf-recorder failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(bytes.len() as u64 % frame_bytes, 0, "whole frames");
+    let frames: Vec<RgbaImage> = bytes
+        .chunks_exact(frame_bytes as usize)
+        .map(|f| RgbaImage {
+            width: crate::SIZE.0,
+            height: crate::SIZE.1,
+            pixels: f
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|p| [p[2], p[1], p[0], 255])
+                .collect(),
+        })
+        .collect();
+    let outside = |image: &RgbaImage| crate::crop(image, 0, 0, 300, 220);
+    let (d, at) = max_difference(&outside(&frames[0]), &outside(&first));
+    assert_eq!(d, 0, "the first recorded frame differs by {d} at {at:?}");
+    assert_eq!(frames[0].pixel(303, 228), [255, 255, 255, 255], "the arrow");
+    assert!(
+        frames
+            .iter()
+            .any(|f| max_difference(&outside(f), &outside(&second)).0 == 0),
+        "no recorded frame shows the scene after the change ({} frames)",
+        frames.len()
+    );
+    c.save(&frames[0], "wf-recorder-first");
+    c.save(&second, "wf-recorder-second");
+}
+
+/// Kills a tool that is still running when a test fails.
+struct KillOnDrop(Option<std::process::Child>);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
