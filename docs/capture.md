@@ -83,9 +83,13 @@ When client cursor surfaces are drawn, both take them from the same place. The D
 `Limen::capture_policy()` is the one place that says what a capture may see:
 
 - `Everything`: outputs and windows;
-- `LockSurfacesOnly`, while the session is locked: output captures go on, since the composed frame of a locked output holds only lock surfaces (the scene's rule, see `architecture.md`); window captures get no frames and window cursor sessions no positions until the lock ends, when the waiting frame comes.
+- `LockSurfacesOnly`, while the session is locked. No pixel of the session may leave limen:
+  - output captures go on: they are the composed frames, which while locked hold only lock surfaces (the scene's rule);
+  - a window's capture is black: it is drawn from no surfaces over black, and the painted cursor is left out; window cursor sessions get no positions;
+  - when the lock starts, every capture already on the GPU is cancelled before anything more is handed out (`capture_poll` checks first): a shm result is never written into the client's buffer, and a dmabuf is overwritten with black by a pass queued after its copy; those frames fail (`unknown`) and the next frame of every session is due at once;
+  - on lock and unlock every window capture drops its render state (working and glass images), and wlr `copy_with_damage` histories are cleared.
 
-The lock does not exist yet; `capture_policy` returns `Everything`, and tests force the policy with `Limen::force_capture_policy`. The lock's branch makes `capture_policy` return `LockSurfacesOnly` while a lock is held; nothing else in capture needs to change.
+The session lock is not connected to the seam on this branch: `capture_policy` returns `Everything` unless a test forces the policy (`Limen::force_capture_policy`). When the lock is in `main`, `capture_policy` returns `LockSurfacesOnly` while the scene is locked; nothing else in capture changes.
 
 Being captured is visible inside limen: `Limen::capture_counts()` counts live sessions per output (by name) and per window, cursor sessions included, and wlr-screencopy clients that copied within the last second. The debug socket's `state` has it as `capture`: `{"outputs": {"HEADLESS-1": 2}, "windows": {"3": 1}, "in_flight": 0, "dmabuf": true}`. The shell's indicator can read it through the window-manager protocol later.
 
@@ -101,7 +105,7 @@ Being captured is visible inside limen: `Limen::capture_counts()` counts live se
 - clients that go away with frames waiting or in flight, a captured window that goes away (`stopped`, the toplevel closed), and capture going on after;
 - 16 sessions from two clients on the output and on windows at once, every frame right, the counts and the debug state;
 - buffers that do not fit (`buffer_constraints`), new constraints when a window resizes, `duplicate_frame`;
-- the locked policy holds window frames and lets output frames through;
+- the locked policy (forced): a capture on the GPU when the lock comes fails and never touches its buffer, the window's capture is black (no session pixel), output captures go on, a window that changes while locked gives no new frame, and after the unlock the window is back;
 - the toplevel list follows the scene;
 - grim (if installed): its picture of the output is the screenshot, and of a window (`-T` with the toplevel's identifier) the window alone;
 - wf-recorder (if installed; wlr-screencopy with `copy_with_damage` and the cursor painted in) records raw `bgr0` frames: the first is the screen when it started, a later one the screen after a change, the arrow where the pointer is;

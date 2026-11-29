@@ -1047,6 +1047,45 @@ impl<T> CaptureGpu<T> {
         self.jobs.push(job);
     }
 
+    /// Cancels every capture in flight and returns their tags: nothing of
+    /// them reaches a client. A shm result is dropped unread; a dmabuf
+    /// target is cleared to black by a pass queued after its copy, so the
+    /// client's buffer ends black whatever the copy wrote.
+    pub fn cancel_all(&mut self, renderer: &mut Renderer) -> Vec<T> {
+        let device = &renderer.gpu.device;
+        let mut buffers = Vec::new();
+        for job in &self.jobs {
+            let (Some(target), Some(importer)) = (&job._target, &self.targets) else {
+                continue;
+            };
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("capture cancelled"),
+            });
+            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("capture cancelled"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            buffers.push(importer.ownership_barrier(device, target, true));
+            buffers.push(encoder.finish());
+            buffers.push(importer.ownership_barrier(device, target, false));
+        }
+        if !buffers.is_empty() {
+            renderer.gpu.queue.submit(buffers);
+        }
+        // Readback buffers go with their jobs (not back to the pool: a
+        // mapping may be pending).
+        self.jobs.drain(..).map(|job| job.tag).collect()
+    }
+
     /// Takes the jobs the GPU has finished (writing shm buffers on the way)
     /// and those past their deadline. Never waits.
     pub fn poll(&mut self, device: &wgpu::Device) -> Vec<(T, JobResult)> {

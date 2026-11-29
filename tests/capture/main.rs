@@ -681,33 +681,95 @@ fn buffer_constraints() {
 }
 
 /// While the session is locked (here: the policy forced, until the lock
-/// exists), window captures get no frames; output captures go on. After
-/// the lock the waiting window frame comes.
+/// is connected to the seam) a window capture gives no session pixel: it is
+/// black; a capture already on the GPU when the lock comes never reaches
+/// its client; output captures go on (with the real lock they show only
+/// the lock, which the scene guarantees). After the unlock the window is
+/// there again.
 #[test]
-fn locked_session_holds_window_captures() {
+fn capture_while_locked_gives_no_session_pixels() {
     let mut c = start("capture-locked");
     two_windows(&mut c);
     let mut client = CaptureClient::connect(&mut c);
     let window = client.toplevel_source(&mut c, "red");
-    let window_session = client.session(&mut c, &window, false);
+    let window_session = client.session(&mut c, &window, true);
     let output = client.output_source(&mut c);
     let output_session = client.session(&mut c, &output, false);
+    let (_, events) = client.capture_shm(&mut c, &window_session, wl_shm::Format::Xrgb8888);
+    assert!(events.ready);
+    let size = client.session_events(&window_session).size.unwrap();
 
+    // A capture on the GPU when the lock comes: its frame was served
+    // (submitted) but not handed out yet.
+    let in_flight_session = client.session(&mut c, &output, false);
+    let marker = client.shm_buffer(SIZE, wl_shm::Format::Xrgb8888);
+    marker.fill([0x11, 0x22, 0x33, 0xff]);
+    let in_flight = client.capture(&in_flight_session, &marker.buffer, SIZE);
+    client.conn.flush().unwrap();
+    let deadline = std::time::Instant::now() + harness::TIMEOUT;
+    // The loop alone (no `after_dispatch`, which polls the GPU): the frame
+    // is served and stays in flight.
+    while c.state.capture.in_flight() == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the frame was never served"
+        );
+        c.event_loop
+            .dispatch(Some(Duration::from_millis(5)), &mut c.state)
+            .unwrap();
+    }
     c.state
         .force_capture_policy(Some(CapturePolicy::LockSurfacesOnly));
-    let size = client.session_events(&window_session).size.unwrap();
+    let events = client.wait_frame(&mut c, &in_flight);
+    assert_eq!(
+        events.failed,
+        Some(0),
+        "the frame from before the lock: {events:?}"
+    );
+    assert!(
+        marker
+            .read_raw()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| *p == [0x11, 0x22, 0x33, 0xff]),
+        "pixels from before the lock reached the client's buffer"
+    );
+
+    // The window: black, cursor and all.
+    c.state.pointer_to(20.0, 20.0);
     let buffer = client.shm_buffer(size, wl_shm::Format::Xrgb8888);
     let frame = client.capture(&window_session, &buffer.buffer, size);
+    assert!(client.wait_frame(&mut c, &frame).ready);
+    let image = buffer.read_rgba();
+    c.save(&image, "locked-window");
+    assert!(
+        image
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| p[..3] == [0, 0, 0]),
+        "the window capture while locked is not black"
+    );
+    frame.destroy();
+    // The output capture goes on.
     let (_, events) = client.capture_shm(&mut c, &output_session, wl_shm::Format::Xrgb8888);
     assert!(events.ready, "the output capture goes on");
-    client.pump_for(&mut c, Duration::from_millis(300));
+    // The window changes while locked: still nothing of it.
+    let buffer = client.shm_buffer(size, wl_shm::Format::Xrgb8888);
+    let frame = client.capture(&window_session, &buffer.buffer, size);
+    move_window(&mut c, "green", rect(100, 0, 160, 240));
+    client.pump_for(&mut c, Duration::from_millis(200));
     assert!(
         !client.frame_events(&frame).finished(),
-        "a window frame while locked"
+        "a black frame again"
     );
+
+    // Unlocked: the window is back.
     c.state.force_capture_policy(None);
     assert!(client.wait_frame(&mut c, &frame).ready);
-    harness::assert_pixel(&buffer.read_rgba(), 10, 10, [255, 0, 0], 0);
+    harness::assert_pixel(&buffer.read_rgba(), 100, 100, [255, 0, 0], 0);
 }
 
 /// The toplevel list follows the scene: app ids and titles as the client
