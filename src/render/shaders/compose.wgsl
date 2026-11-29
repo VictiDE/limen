@@ -9,6 +9,8 @@ struct Globals {
     // Output size in physical pixels.
     output_size: vec2<f32>,
     _pad: vec2<f32>,
+    // The background, written by the fill (linear, premultiplied).
+    fill: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -95,4 +97,17 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         weight *= rounded_rect_coverage(in.position.xy, in.clip_rect, in.clip_radii);
     }
     return vec4<f32>(rgb, texel.a) * weight;
+}
+
+// The fill: one triangle over the whole target, cut by the scissor, that
+// writes the background (no blending).
+@vertex
+fn vs_fill(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+    let uv = vec2<f32>(f32((index << 1u) & 2u), f32(index & 2u));
+    return vec4<f32>(uv * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0), 0.0, 1.0);
+}
+
+@fragment
+fn fs_fill() -> @location(0) vec4<f32> {
+    return globals.fill;
 }

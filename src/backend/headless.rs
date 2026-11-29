@@ -332,9 +332,12 @@ impl HeadlessBackend {
         Some((
             RenderTarget {
                 view: &o.target_view,
+                texture: Some(&o.target),
                 format: HEADLESS_FORMAT,
                 size: o.size,
                 encoding: OutputEncoding::default(),
+                // One image, which holds the last frame.
+                age: 1,
             },
             &mut o.render_state,
         ))

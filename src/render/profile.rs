@@ -51,18 +51,6 @@ impl FrameStats {
     }
 }
 
-/// The area of `rect` (x, y, width, height) inside a target of `size`.
-pub(crate) fn clipped_area(rect: [f32; 4], size: (u32, u32)) -> u64 {
-    let x0 = rect[0].max(0.0);
-    let y0 = rect[1].max(0.0);
-    let x1 = (rect[0] + rect[2]).min(size.0 as f32);
-    let y1 = (rect[1] + rect[3]).min(size.1 as f32);
-    if x1 <= x0 || y1 <= y0 {
-        return 0;
-    }
-    ((x1 - x0).ceil() as u64) * ((y1 - y0).ceil() as u64)
-}
-
 /// Slots of the timer: frames recorded before they are read.
 const SLOTS: u32 = 32;
 

@@ -10,9 +10,7 @@
 use bytemuck::{Pod, Zeroable};
 
 use crate::render::{
-    GpuDevice, WORKING_FORMAT,
-    color::LinearRgba,
-    profile::{FrameStats, clipped_area},
+    GpuDevice, WORKING_FORMAT, color::LinearRgba, damage::Rect, profile::FrameStats,
 };
 
 /// One textured rectangle.
@@ -78,11 +76,32 @@ struct QuadInstance {
 struct Globals {
     output_size: [f32; 2],
     _pad: [f32; 2],
+    /// The background the fill writes, linear light premultiplied, each
+    /// channel exactly representable in the working image's half floats.
+    fill: [f32; 4],
 }
 
+/// A value rounded to the nearest half float (ties to even), as a float:
+/// the background is written exactly, whether by a clear or by the fill.
+pub fn to_half_precision(x: f32) -> f32 {
+    if !x.is_finite() || x == 0.0 {
+        return x;
+    }
+    if x.abs() < 6.103_515_6e-5 {
+        // Below the smallest normal half: steps of 2^-24.
+        return (x * 16_777_216.0).round_ties_even() / 16_777_216.0;
+    }
+    let bits = x.to_bits();
+    let lsb = (bits >> 13) & 1;
+    f32::from_bits((bits + 0x0fff + lsb) & !0x1fff)
+}
+
+/// Pipelines and buffers of the compose pass; one per renderer.
 #[derive(Debug)]
 pub struct ComposePass {
     pipeline: wgpu::RenderPipeline,
+    /// Writes the background over whatever is there, no blending.
+    fill_pipeline: wgpu::RenderPipeline,
     globals: wgpu::Buffer,
     globals_group: wgpu::BindGroup,
     /// Layout of a surface texture's bind group: texture and sampler.
@@ -98,7 +117,7 @@ impl ComposePass {
             label: Some("compose globals"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -172,6 +191,36 @@ impl ComposePass {
             multiview_mask: None,
             cache: None,
         });
+        let fill_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("compose fill"),
+            bind_group_layouts: &[Some(&globals_layout)],
+            immediate_size: 0,
+        });
+        let fill_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("compose fill"),
+            layout: Some(&fill_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_fill"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_fill"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: WORKING_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
         let globals = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("compose globals"),
             size: std::mem::size_of::<Globals>() as u64,
@@ -196,6 +245,7 @@ impl ComposePass {
         });
         Self {
             pipeline,
+            fill_pipeline,
             globals,
             globals_group,
             texture_layout,
@@ -204,38 +254,21 @@ impl ComposePass {
         }
     }
 
-    /// Records the pass: clear `target` to `background`, then draw `quads`
-    /// in order.
-    #[allow(clippy::too_many_arguments)]
-    pub fn encode(
+    /// Uploads the frame's quads and background; [`Self::draw`] then draws
+    /// ranges of them. The material pass uses the two to put glass between
+    /// surfaces.
+    pub fn upload(
         &mut self,
         gpu: &GpuDevice,
-        encoder: &mut wgpu::CommandEncoder,
-        target: &wgpu::TextureView,
         size: (u32, u32),
         background: LinearRgba,
         quads: &[Quad<'_>],
-        stats: &mut FrameStats,
     ) {
-        self.upload(gpu, size, quads);
-        self.draw(
-            encoder,
-            target,
-            size,
-            Some(background),
-            0..quads.len(),
-            quads,
-            stats,
-        );
-    }
-
-    /// Uploads the frame's quads; [`Self::draw`] then draws ranges of them.
-    /// The material pass uses the two to put glass between surfaces.
-    pub fn upload(&mut self, gpu: &GpuDevice, size: (u32, u32), quads: &[Quad<'_>]) {
         let (device, queue) = (&gpu.device, &gpu.queue);
         let globals = Globals {
             output_size: [size.0 as f32, size.1 as f32],
             _pad: [0.0; 2],
+            fill: [background.r, background.g, background.b, background.a].map(to_half_precision),
         };
         queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
 
@@ -273,28 +306,27 @@ impl ComposePass {
         }
     }
 
-    /// Records drawing `quads[range]` (as uploaded) into `target` (of
-    /// `size` pixels), after clearing it to `clear` if given.
+    /// Records one pass into `target` (of `size` pixels): first the
+    /// background into each rectangle of `fill`, then `quads[range]` (as
+    /// uploaded), each inside its scissor rectangles `scissors[i]` only
+    /// (nothing where it has none). Pixels outside every rectangle keep
+    /// what they hold. Records nothing if there is nothing to draw.
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
         size: (u32, u32),
-        clear: Option<LinearRgba>,
+        fill: &[Rect],
         range: std::ops::Range<usize>,
         quads: &[Quad<'_>],
+        scissors: &Scissors,
         stats: &mut FrameStats,
     ) {
-        stats.pass();
-        if clear.is_some() {
-            // The clear writes every pixel.
-            stats.pixels += u64::from(size.0) * u64::from(size.1);
+        let any = !fill.is_empty() || range.clone().any(|i| !scissors.of(i).is_empty());
+        if !any {
+            return;
         }
-        let load = match clear {
-            Some(background) => wgpu::LoadOp::Clear(background.to_wgpu()),
-            None => wgpu::LoadOp::Load,
-        };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("compose"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -302,23 +334,112 @@ impl ComposePass {
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load,
+                    load: wgpu::LoadOp::Load,
                     store: wgpu::StoreOp::Store,
                 },
             })],
             ..Default::default()
         });
-        if range.is_empty() {
+        stats.pass();
+        pass.set_bind_group(0, &self.globals_group, &[]);
+        if !fill.is_empty() {
+            pass.set_pipeline(&self.fill_pipeline);
+            for r in fill {
+                pass.set_scissor_rect(r.x0 as u32, r.y0 as u32, r.width(), r.height());
+                pass.draw(0..3, 0..1);
+                stats.draw(r.area());
+            }
+        }
+        if range.is_empty() || self.instances.is_none() {
             return;
         }
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.globals_group, &[]);
         pass.set_vertex_buffer(0, self.instances.as_ref().unwrap().slice(..));
+        let whole = Rect::of_size(size);
         for (i, quad) in quads.iter().enumerate().take(range.end).skip(range.start) {
-            let i = i as u32;
+            let rects = scissors.of(i);
+            if rects.is_empty() {
+                continue;
+            }
+            let dst = Rect::around(quad.dst);
             pass.set_bind_group(1, quad.bind_group, &[]);
-            pass.draw(0..4, i..i + 1);
-            stats.draw(clipped_area(quad.dst, size));
+            for r in rects {
+                pass.set_scissor_rect(r.x0 as u32, r.y0 as u32, r.width(), r.height());
+                pass.draw(0..4, i as u32..i as u32 + 1);
+                let drawn = dst.intersect(r).and_then(|d| d.intersect(&whole));
+                stats.draw(drawn.map_or(0, |d| d.area()));
+            }
         }
+    }
+}
+
+/// Scissor rectangles of many draws in one list: draw `i` has
+/// `rects[ranges[i]]`. Kept between frames so that a frame allocates
+/// nothing once the lists have grown.
+#[derive(Debug, Default, Clone)]
+pub struct Scissors {
+    rects: Vec<Rect>,
+    ranges: Vec<std::ops::Range<u32>>,
+}
+
+impl Scissors {
+    /// Empties the list for `n` draws, none with rectangles yet.
+    pub fn reset(&mut self, n: usize) {
+        self.rects.clear();
+        self.ranges.clear();
+        self.ranges.resize(n, 0..0);
+    }
+
+    /// Sets the rectangles of draw `i` (once per draw).
+    pub fn set(&mut self, i: usize, rects: impl IntoIterator<Item = Rect>) {
+        let start = self.rects.len() as u32;
+        self.rects.extend(rects);
+        self.ranges[i] = start..self.rects.len() as u32;
+    }
+
+    pub fn of(&self, i: usize) -> &[Rect] {
+        match self.ranges.get(i) {
+            Some(r) => &self.rects[r.start as usize..r.end as usize],
+            None => &[],
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.ranges.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn half_precision_rounds_to_nearest_even() {
+        for x in [0.0f32, 1.0, 0.5, 0.25, 2.0, 65504.0] {
+            assert_eq!(to_half_precision(x), x);
+        }
+        // 1 + 2^-11 lies halfway between 1 and 1 + 2^-10: to even, 1.
+        assert_eq!(to_half_precision(1.0 + 2f32.powi(-11)), 1.0);
+        // 1 + 3 * 2^-11: halfway between 1 + 2^-10 and 1 + 2^-9: to even.
+        assert_eq!(
+            to_half_precision(1.0 + 3.0 * 2f32.powi(-11)),
+            1.0 + 2f32.powi(-9)
+        );
+        assert_eq!(
+            to_half_precision(1.0 + 0.6 * 2f32.powi(-10)),
+            1.0 + 2f32.powi(-10)
+        );
+        // Below the normals, steps of 2^-24.
+        assert_eq!(
+            to_half_precision(3.4 * 2f32.powi(-24)),
+            3.0 * 2f32.powi(-24)
+        );
+        let v = to_half_precision(0.012_345);
+        assert!((v - 0.012_345).abs() < 0.012_345 / 1024.0);
+        assert_eq!(to_half_precision(v), v);
     }
 }

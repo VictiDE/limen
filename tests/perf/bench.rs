@@ -160,7 +160,9 @@ fn all_scenes() -> Vec<(&'static str, Build)> {
         ("video-1440", |n| scenes::video(n, "2560x1440")),
         ("glass-frames-20", |n| scenes::glass_frames(n, "2560x1440")),
         ("overview-12", |n| scenes::overview(n, "2560x1440")),
-        ("two-outputs", scenes::two_outputs),
+        ("two-outputs", |n| {
+            scenes::two_outputs(n, (2560, 1440), (1920, 1080))
+        }),
     ]
 }
 

@@ -61,7 +61,7 @@ use std::f32::consts::SQRT_2;
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::render::{WORKING_FORMAT, profile::FrameStats};
+use crate::render::{WORKING_FORMAT, damage::Rect, profile::FrameStats};
 
 /// Mips in each chain: σ up to 128 output pixels.
 pub const LEVELS: u32 = 7;
@@ -316,6 +316,16 @@ impl Capture {
     /// The highest ladder step it computes.
     pub fn top(&self) -> u32 {
         highest_step(self.steps)
+    }
+
+    /// What the capture copies out of the working image (of `size`): its
+    /// area grown by [`capture_margin`], in whole pixels, inside the
+    /// image. Every pixel there must hold what is behind its glass.
+    pub fn copy_rect(&self, size: (u32, u32)) -> Rect {
+        let margin = capture_margin(self.steps);
+        let [x0, y0, x1, y1] = self.area;
+        let grown = Rect::around_bounds([x0 - margin, y0 - margin, x1 + margin, y1 + margin]);
+        grown.intersect(&Rect::of_size(size)).unwrap_or_default()
     }
 }
 
@@ -689,14 +699,16 @@ impl BackdropPass {
         let grown = [x0 - margin, y0 - margin, x1 + margin, y1 + margin];
 
         // The base: only the part of the output inside the grown area.
-        let (w, h) = pyramid.size;
-        let bx0 = (grown[0].floor().max(0.0) as u32).min(w);
-        let by0 = (grown[1].floor().max(0.0) as u32).min(h);
-        let bx1 = (grown[2].ceil().max(0.0) as u32).min(w);
-        let by1 = (grown[3].ceil().max(0.0) as u32).min(h);
-        if bx1 <= bx0 || by1 <= by0 {
+        let copy = capture.copy_rect(pyramid.size);
+        if copy.is_empty() {
             return 0;
         }
+        let (bx0, by0, bx1, by1) = (
+            copy.x0 as u32,
+            copy.y0 as u32,
+            copy.x1 as u32,
+            copy.y1 as u32,
+        );
         encoder.copy_texture_to_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: working,

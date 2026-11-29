@@ -1,19 +1,25 @@
 //! Builds and submits one frame for one output.
 
+use std::collections::{HashMap, VecDeque};
+
 use smithay::{
-    backend::renderer::utils::RendererSurfaceStateUserData, reexports::wayland_server::Resource,
+    backend::renderer::utils::RendererSurfaceStateUserData,
+    reexports::wayland_server::{Resource, backend::ObjectId},
     wayland::compositor::with_states,
 };
 
 use super::{
     RenderTarget, Renderer, WORKING_FORMAT,
     color::LinearRgba,
-    damage::{Damage, DamageTracker, DrawnSurface, FrameDescription},
+    damage::{
+        Damage, DamageTracker, DrawnSurface, FrameDescription, Rect, Region, SurfaceKey,
+        buffer_damage_to_frame,
+    },
     dmabuf::{DmabufTexture, Ownership},
     import::{ImportedFrom, Importer, SurfaceTextureSlot},
     passes::{
         compose::{Quad, QuadClip, UvMap},
-        material::{self, GlassOutputState, SurfaceMapping, Working},
+        material::{self, Cover, GlassOutputState, Repaint, Repainting, SurfaceMapping, Working},
         present::PresentParams,
     },
 };
@@ -57,12 +63,29 @@ impl FrameView {
     }
 }
 
+/// How many frames of damage are kept for targets that are older than the
+/// last frame (buffer age): the DRM backend's three scan-out images need
+/// two.
+const HISTORY: usize = 4;
+
 /// What the renderer keeps per output between frames.
 #[derive(Debug, Default)]
 pub struct OutputRenderState {
     working: Option<WorkingImage>,
     damage: DamageTracker,
     glass: GlassOutputState,
+    /// What the last frames repainted, in the target's orientation, newest
+    /// first: a target that holds an older frame gets these repainted too.
+    history: VecDeque<Region>,
+    /// What the last rendered frame repainted, in the target's orientation.
+    last_damage: Region,
+    /// The repaint plan, kept so that its lists are not allocated anew
+    /// every frame.
+    repaint: Repaint,
+    /// The reference render of the damage check (`render::verify`): its
+    /// state and its target.
+    shadow: Option<Box<OutputRenderState>>,
+    shadow_target: Option<(wgpu::Texture, wgpu::TextureView)>,
 }
 
 impl OutputRenderState {
@@ -77,6 +100,7 @@ impl OutputRenderState {
     pub fn forget(&mut self) {
         self.damage.reset();
         self.glass = GlassOutputState::default();
+        self.history.clear();
     }
 
     /// The working image of the last rendered frame (linear light) and the
@@ -88,6 +112,13 @@ impl OutputRenderState {
             size: w.params.target_size(),
             present_input: &w.present_input,
         })
+    }
+
+    /// What the last rendered frame changed, in the frame's pixels in the
+    /// mode's orientation (all of it for a frame painted in full): what
+    /// captures and the nested host are told.
+    pub fn last_damage(&self) -> &Region {
+        &self.last_damage
     }
 }
 
@@ -120,9 +151,12 @@ pub enum FrameOutcome {
 /// One surface ready to draw.
 struct Prepared {
     bind_group: wgpu::BindGroup,
-    opaque: bool,
-    uv: UvMap,
     drawn: DrawnSurface,
+    /// What its client damaged since this output last drew it, in working
+    /// image pixels, when only its contents changed.
+    content_damage: Option<Region>,
+    /// Where it is fully opaque.
+    cover: Cover,
     /// The client dmabuf it samples, which needs ownership barriers.
     dmabuf: Option<std::sync::Arc<DmabufTexture>>,
 }
@@ -227,10 +261,34 @@ fn render(
     };
     let size = view.working_size(upright);
     let offset = [f64::from(view.pad[0]), f64::from(view.pad[1])];
+    // What this output drew of each surface last time: the commit its
+    // contents came from, for the client's damage since then.
+    let last: HashMap<&SurfaceKey, &ImportedFrom> = state
+        .damage
+        .last()
+        .map(|d| d.surfaces.iter().map(|s| (&s.key, &s.contents)).collect())
+        .unwrap_or_default();
+    let mut drawn_before: HashMap<ObjectId, u32> = HashMap::new();
     let mut prepared: Vec<Prepared> = surfaces
         .iter()
-        .filter_map(|surface| prepare_surface(&importer, surface, &view, offset, high_contrast))
+        .filter_map(|surface| {
+            let id = surface.surface.id();
+            let n = drawn_before.entry(id.clone()).or_insert(0);
+            let key = SurfaceKey::Surface(id, *n);
+            *n += 1;
+            let previous = last.get(&key).copied();
+            prepare_surface(
+                &importer,
+                surface,
+                key,
+                previous,
+                &view,
+                offset,
+                high_contrast,
+            )
+        })
         .collect();
+    drop(last);
     // Surfaces entirely in the margins matter only to glass that reads
     // them: without glass on the output, they are left out, so changes on
     // the neighbour's side do not repaint this output.
@@ -251,8 +309,8 @@ fn render(
             glass.sigma = glass.sigma.min(max * glass.scale);
         }
     }
-    for cursor in cursors {
-        prepared.push(cursor_quad(cursor, &view, offset));
+    for (i, cursor) in cursors.iter().enumerate() {
+        prepared.push(cursor_quad(cursor, i as u32, &view, offset));
     }
     let params = PresentParams {
         transform: view.transform,
@@ -266,7 +324,16 @@ fn render(
         background: [background.r, background.g, background.b, background.a],
         surfaces: prepared.iter().map(|p| p.drawn.clone()).collect(),
     };
-    if state.damage.damage(description) == Damage::None {
+    let contents: Vec<Option<Region>> = prepared.iter().map(|p| p.content_damage.clone()).collect();
+    let previous_keys: Option<HashMap<SurfaceKey, usize>> = state.damage.last().map(|d| {
+        d.surfaces
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.key.clone(), i))
+            .collect()
+    });
+    let mut damage = state.damage.damage(description, &contents);
+    if damage == Damage::None {
         return FrameOutcome::Unchanged;
     }
 
@@ -276,6 +343,7 @@ fn render(
         .is_none_or(|w| w.size != size || w.params != params)
     {
         state.working = Some(create_working_image(renderer, size, params));
+        damage = Damage::Full;
     }
     let working = state.working.as_ref().unwrap();
     let quads: Vec<Quad<'_>> = prepared
@@ -283,9 +351,9 @@ fn render(
         .map(|p| Quad {
             bind_group: &p.bind_group,
             dst: p.drawn.dst,
-            src: p.uv,
+            src: p.drawn.uv,
             opacity: p.drawn.opacity,
-            opaque: p.opaque,
+            opaque: p.drawn.opaque,
             clip: p.drawn.clip,
         })
         .collect();
@@ -303,6 +371,40 @@ fn render(
     renderer.frame_stats.frames += 1;
     let glass: Vec<&[material::GlassRegion]> =
         prepared.iter().map(|p| p.drawn.glass.as_slice()).collect();
+    let dsts: Vec<[f32; 4]> = prepared.iter().map(|p| p.drawn.dst).collect();
+    let covers: Vec<Cover> = prepared.iter().map(|p| p.cover).collect();
+    let keys: Vec<&SurfaceKey> = prepared.iter().map(|p| &p.drawn.key).collect();
+    let plan = material::plan_layers(&dsts, &glass, size, high_contrast);
+    // Surfaces in both frames: (this frame, last frame).
+    let matched: Vec<(usize, usize)> = match &previous_keys {
+        Some(previous) => keys
+            .iter()
+            .enumerate()
+            .filter_map(|(i, k)| previous.get(*k).map(|&o| (i, o)))
+            .collect(),
+        None => Vec::new(),
+    };
+    let repainting = match &damage {
+        Damage::Partial(changes) => Repainting::Partial {
+            changes,
+            matched: &matched,
+        },
+        _ => Repainting::Full,
+    };
+    let mut repaint = std::mem::take(&mut state.repaint);
+    let reference = renderer.reference;
+    let no_covers = vec![Cover::default(); covers.len()];
+    material::plan_repaint(
+        &mut repaint,
+        &plan,
+        &dsts,
+        &no_covers,
+        &keys,
+        size,
+        repainting,
+        None,
+    );
+    let _ = (reference, &covers);
     material::encode_layers(
         renderer,
         &mut state.glass,
@@ -314,9 +416,48 @@ fn render(
         },
         background,
         &quads,
-        &glass,
+        &plan,
+        &repaint,
     );
+
+    // What this frame changed in the target's orientation, and what the
+    // target needs: that, and what it missed since it was drawn.
+    let whole = Rect::of_size(target_size);
+    let mut frame_damage = Region::new();
+    if matches!(damage, Damage::Full) {
+        frame_damage.add(whole);
+    } else {
+        let frame = Rect::new(
+            view.pad[0] as i32,
+            view.pad[1] as i32,
+            (view.pad[0] + upright.0) as i32,
+            (view.pad[1] + upright.1) as i32,
+        );
+        for r in repaint.region.rects() {
+            if let Some(r) = r.intersect(&frame) {
+                let local = Rect::new(
+                    r.x0 - frame.x0,
+                    r.y0 - frame.y0,
+                    r.x1 - frame.x0,
+                    r.y1 - frame.y0,
+                );
+                frame_damage.add(crate::output::frame_rect(view.transform, local, upright));
+            }
+        }
+    }
+    state.repaint = repaint;
     if let Some(target) = target {
+        let age = target.age as usize;
+        let mut present = frame_damage.clone();
+        if age == 0 || age > state.history.len() + 1 {
+            present = Region::from_rect(whole);
+        } else {
+            for older in state.history.iter().take(age - 1) {
+                present.add_region(older);
+            }
+        }
+        let present = present.clipped(&whole);
+        let full = present.covers(&whole);
         renderer.present.encode(
             &renderer.gpu.device,
             &mut encoder,
@@ -324,12 +465,17 @@ fn render(
             target.view,
             target.format,
             target.encoding,
+            (!full).then_some(present.rects()),
         );
         renderer.frame_stats.pass();
-        renderer
-            .frame_stats
-            .draw(u64::from(target.size.0) * u64::from(target.size.1));
+        let drawn = [whole];
+        for r in if full { &drawn[..] } else { present.rects() } {
+            renderer.frame_stats.draw(r.area());
+        }
     }
+    state.history.push_front(frame_damage.clone());
+    state.history.truncate(HISTORY);
+    state.last_damage = frame_damage;
     if timed && let Some(timer) = renderer.gpu_timer.as_mut() {
         timer.end(&mut encoder);
     }
@@ -353,7 +499,77 @@ fn render(
     }
     renderer.gpu.submit(buffers);
     renderer.retirement.frame_submitted(&renderer.gpu);
+    drop(quads);
+    drop(prepared);
+
+    if renderer.verify_damage && !renderer.reference {
+        check_against_full_repaint(
+            renderer,
+            state,
+            target,
+            target_size,
+            view,
+            background,
+            surfaces,
+            cursors,
+        );
+    }
     FrameOutcome::Rendered
+}
+
+/// The damage check (`render::verify`): renders the frame again in full
+/// into the reference images and compares. Panics on a difference.
+#[allow(clippy::too_many_arguments)]
+fn check_against_full_repaint(
+    renderer: &mut Renderer,
+    state: &mut OutputRenderState,
+    target: Option<RenderTarget<'_>>,
+    target_size: (u32, u32),
+    view: FrameView,
+    background: LinearRgba,
+    surfaces: &[SceneSurface],
+    cursors: &[crate::cursor::CursorDraw],
+) {
+    let mut shadow = state.shadow.take().unwrap_or_default();
+    shadow.reset_damage();
+    let saved = (renderer.frame_stats, renderer.material.stats);
+    renderer.reference = true;
+    let device = renderer.gpu.device.clone();
+    let reference_target = target
+        .as_ref()
+        .map(|t| super::verify::reference_target(&device, &mut state.shadow_target, t));
+    render(
+        renderer,
+        &mut shadow,
+        reference_target,
+        target_size,
+        view,
+        background,
+        surfaces,
+        cursors,
+    );
+    renderer.reference = false;
+    (renderer.frame_stats, renderer.material.stats) = saved;
+    renderer.verified_frames += 1;
+    let mut errors = Vec::new();
+    if let (Some(a), Some(b)) = (state.working.as_ref(), shadow.working.as_ref())
+        && let Err(e) = super::verify::compare(renderer, "working image", &a.texture, &b.texture)
+    {
+        errors.push(e);
+    }
+    if let (Some(a), Some((b, _))) = (
+        super::verify::readable(target.as_ref().and_then(|t| t.texture)),
+        state.shadow_target.as_ref(),
+    ) && let Err(e) = super::verify::compare(renderer, "output image", a, b)
+    {
+        errors.push(e);
+    }
+    state.shadow = Some(shadow);
+    assert!(
+        errors.is_empty(),
+        "damage-tracked frame differs from the full repaint: {}",
+        errors.join("; ")
+    );
 }
 
 fn create_working_image(
@@ -393,10 +609,13 @@ fn create_working_image(
 }
 
 /// Imports the surface's current buffer if it is not on the GPU yet, and
-/// works out where it lands.
+/// works out where it lands. `previous` is the contents this output drew
+/// of it last time, if it drew it.
 fn prepare_surface(
     importer: &Importer<'_>,
     surface: &SceneSurface,
+    key: SurfaceKey,
+    previous: Option<&ImportedFrom>,
     frame_view: &FrameView,
     offset: [f64; 2],
     high_contrast: bool,
@@ -451,22 +670,43 @@ fn prepare_surface(
             },
             radii: c.radii.map(|v| (v * scale) as f32),
         });
-        let uv = surface_uv(
-            view.src,
-            buffer_size,
-            renderer_state.buffer_transform(),
-            texture.y_inverted,
-        );
+        let transform = renderer_state.buffer_transform();
+        let uv = surface_uv(view.src, buffer_size, transform, texture.y_inverted);
         let opacity = surface.opacity * crate::protocol::surface::alpha_multiplier(states);
+        // The client's damage since the contents this output drew, when
+        // only the contents changed (the damage tracker decides that).
+        let content_damage = previous.filter(|p| **p != wanted).and_then(|p| {
+            let rects = renderer_state.damage_since(Some(p.commit));
+            let buffer_uv = surface_uv(view.src, buffer_size, transform, false);
+            buffer_damage_to_frame(
+                rects.iter().map(|r| [r.loc.x, r.loc.y, r.size.w, r.size.h]),
+                texture.size,
+                &buffer_uv,
+                dst,
+            )
+        });
+        let cover = surface_cover(
+            dst,
+            clip,
+            opacity,
+            texture.opaque,
+            renderer_state.opaque_regions(),
+            view.dst,
+            texture.size,
+            &uv,
+        );
         Some(Prepared {
             bind_group: texture.bind_group.clone(),
-            opaque: texture.opaque,
             dmabuf: texture.dmabuf().cloned(),
-            uv,
+            content_damage,
+            cover,
             drawn: DrawnSurface {
+                key,
                 contents: texture.source.clone(),
                 dst,
                 src: view.src,
+                uv,
+                opaque: texture.opaque,
                 opacity,
                 clip,
                 glass: material::surface_glass(
@@ -482,6 +722,93 @@ fn prepare_surface(
             },
         })
     })
+}
+
+/// Where a surface drawn at `dst` hides what is below it: nowhere unless
+/// its opacity is 1; then the whole quad for a buffer without alpha, else
+/// the client's opaque region (in surface coordinates of the view's size
+/// `view_size`), shrunk by a texel and a pixel where the buffer is scaled
+/// (filtering mixes in the neighbours); inside the node's clip, without its
+/// rounded corners. At most two rectangles.
+#[allow(clippy::too_many_arguments)]
+fn surface_cover(
+    dst: [f32; 4],
+    clip: Option<QuadClip>,
+    opacity: f32,
+    opaque: bool,
+    opaque_regions: Option<&[smithay::utils::Rectangle<i32, smithay::utils::Logical>]>,
+    view_size: smithay::utils::Size<i32, smithay::utils::Logical>,
+    texture: (u32, u32),
+    uv: &UvMap,
+) -> Cover {
+    let mut cover = Cover::default();
+    if opacity < 1.0 || dst[2] <= 0.0 || dst[3] <= 0.0 {
+        return cover;
+    }
+    let quad = [dst[0], dst[1], dst[0] + dst[2], dst[1] + dst[3]];
+    let mut rects: Vec<[f32; 4]> = Vec::new();
+    if opaque {
+        rects.push(quad);
+    } else if let Some(regions) = opaque_regions {
+        let (sx, sy) = (
+            dst[2] / view_size.w.max(1) as f32,
+            dst[3] / view_size.h.max(1) as f32,
+        );
+        // Filtering reaches a texel's footprint, plus a pixel.
+        let texels_x = (uv.x[0] * texture.0 as f32)
+            .abs()
+            .max((uv.x[1] * texture.1 as f32).abs());
+        let texels_y = (uv.y[0] * texture.0 as f32)
+            .abs()
+            .max((uv.y[1] * texture.1 as f32).abs());
+        let shrink_x = (dst[2] / texels_x.max(1.0)).max(1.0) + 1.0;
+        let shrink_y = (dst[3] / texels_y.max(1.0)).max(1.0) + 1.0;
+        let mut largest: Vec<_> = regions.iter().collect();
+        largest.sort_by_key(|r| std::cmp::Reverse(i64::from(r.size.w) * i64::from(r.size.h)));
+        for r in largest.into_iter().take(2) {
+            let x0 = dst[0] + r.loc.x as f32 * sx + shrink_x;
+            let y0 = dst[1] + r.loc.y as f32 * sy + shrink_y;
+            let x1 = dst[0] + (r.loc.x + r.size.w) as f32 * sx - shrink_x;
+            let y1 = dst[1] + (r.loc.y + r.size.h) as f32 * sy - shrink_y;
+            rects.push([
+                x0.max(quad[0]),
+                y0.max(quad[1]),
+                x1.min(quad[2]),
+                y1.min(quad[3]),
+            ]);
+        }
+    }
+    let clip_rects: Vec<[f32; 4]> = match clip {
+        None => vec![quad],
+        Some(c) => {
+            let [x, y, w, h] = c.rect;
+            let r = c.radii.iter().copied().fold(0.0f32, f32::max).max(0.0);
+            if r == 0.0 {
+                vec![[x, y, x + w, y + h]]
+            } else {
+                vec![[x + r, y, x + w - r, y + h], [x, y + r, x + w, y + h - r]]
+            }
+        }
+    };
+    let mut out = Vec::new();
+    for a in &rects {
+        for b in &clip_rects {
+            let r = Rect::inside_bounds([
+                a[0].max(b[0]),
+                a[1].max(b[1]),
+                a[2].min(b[2]),
+                a[3].min(b[3]),
+            ]);
+            if !r.is_empty() {
+                out.push(r);
+            }
+        }
+    }
+    out.sort_by_key(|r| std::cmp::Reverse(r.area()));
+    for (slot, r) in cover.rects.iter_mut().zip(out) {
+        *slot = r;
+    }
+    cover
 }
 
 /// A rectangle in global logical coordinates to pixels of the working
@@ -534,17 +861,25 @@ fn surface_uv(
 }
 
 /// The cursor as the frame's last quad.
-fn cursor_quad(cursor: &crate::cursor::CursorDraw, view: &FrameView, offset: [f64; 2]) -> Prepared {
+fn cursor_quad(
+    cursor: &crate::cursor::CursorDraw,
+    index: u32,
+    view: &FrameView,
+    offset: [f64; 2],
+) -> Prepared {
     let dst = working_rect(cursor.dst, view, offset);
     Prepared {
         bind_group: cursor.bind_group.clone(),
-        opaque: false,
-        uv: UvMap::rect([0.0, 0.0, 1.0, 1.0]),
         dmabuf: None,
+        content_damage: None,
+        cover: Cover::default(),
         drawn: DrawnSurface {
+            key: SurfaceKey::Cursor(index),
             contents: cursor.contents.clone(),
             dst,
             src: smithay::utils::Rectangle::default(),
+            uv: UvMap::rect([0.0, 0.0, 1.0, 1.0]),
+            opaque: false,
             opacity: 1.0,
             clip: None,
             glass: Vec::new(),

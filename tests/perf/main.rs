@@ -5,7 +5,9 @@
 //!   and the change each makes per frame (a blinking cursor, a window under
 //!   a spring, a video-like surface, ...);
 //! - `bench.rs`: the ignored benchmark over those scenes (see
-//!   `docs/performance.md`).
+//!   `docs/performance.md`);
+//! - `damage.rs`: the same scenes, small, with every frame checked against
+//!   a full repaint, and what damage tracking saves.
 
 // The harness is shared with the scenario tests; not every helper is used
 // here.
@@ -20,4 +22,5 @@ mod support;
 mod watchdog;
 
 mod bench;
+mod damage;
 mod scenes;

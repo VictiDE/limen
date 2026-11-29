@@ -927,6 +927,7 @@ impl<T> CaptureGpu<T> {
                     &target.view,
                     target.format,
                     target.encoding,
+                    None,
                 );
                 if let Some((cursor, pass)) = cursor {
                     pass.encode(
@@ -983,6 +984,7 @@ impl<T> CaptureGpu<T> {
                     &view,
                     SHM_STAGING,
                     OutputEncoding::default(),
+                    None,
                 );
                 if let Some((cursor, pass)) = cursor {
                     pass.encode(

@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use smithay::utils::Transform;
 use wgpu::util::DeviceExt;
 
-use crate::render::{OutputEncoding, Transfer};
+use crate::render::{OutputEncoding, Transfer, damage::Rect};
 
 /// Where the output's frame is in a working image, and how it is turned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,7 +184,10 @@ impl PresentPass {
         })
     }
 
-    /// Records the pass from `input` (see [`Self::input`]) into `target`.
+    /// Records the pass from `input` (see [`Self::input`]) into `target`:
+    /// all of it, or only inside `only` (rectangles inside the target),
+    /// keeping the rest of what the target holds.
+    #[allow(clippy::too_many_arguments)]
     pub fn encode(
         &mut self,
         device: &wgpu::Device,
@@ -193,8 +196,16 @@ impl PresentPass {
         target: &wgpu::TextureView,
         format: wgpu::TextureFormat,
         encoding: OutputEncoding,
+        only: Option<&[Rect]>,
     ) {
+        if only.is_some_and(|r| r.is_empty()) {
+            return;
+        }
         let pipeline = self.pipeline(device, format, encoding);
+        let load = match only {
+            None => wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+            Some(_) => wgpu::LoadOp::Load,
+        };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("present"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -202,7 +213,7 @@ impl PresentPass {
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    load,
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -210,6 +221,14 @@ impl PresentPass {
         });
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, input, &[]);
-        pass.draw(0..3, 0..1);
+        match only {
+            None => pass.draw(0..3, 0..1),
+            Some(rects) => {
+                for r in rects {
+                    pass.set_scissor_rect(r.x0 as u32, r.y0 as u32, r.width(), r.height());
+                    pass.draw(0..3, 0..1);
+                }
+            }
+        }
     }
 }

@@ -13,6 +13,7 @@ pub mod frame;
 pub mod import;
 pub mod passes;
 pub mod profile;
+pub mod verify;
 
 use std::sync::Arc;
 
@@ -32,9 +33,16 @@ pub const WORKING_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float
 #[derive(Debug, Clone, Copy)]
 pub struct RenderTarget<'a> {
     pub view: &'a wgpu::TextureView,
+    /// The image itself, where the backend has it: the damage check
+    /// ([`verify`]) reads it back.
+    pub texture: Option<&'a wgpu::Texture>,
     pub format: wgpu::TextureFormat,
     pub size: (u32, u32),
     pub encoding: OutputEncoding,
+    /// What the image holds (buffer age): 1, the output's last rendered
+    /// frame; 2, the one before; ...; 0, nothing known (it is presented in
+    /// full).
+    pub age: u32,
 }
 
 /// How the present pass encodes the linear working image for an output,
@@ -84,6 +92,14 @@ pub struct Renderer {
     pub(crate) uploaded: std::sync::atomic::AtomicU64,
     /// GPU time per frame, when a benchmark asked for it.
     pub gpu_timer: Option<GpuTimer>,
+    /// Render every frame a second time in full and compare
+    /// (`LIMEN_VERIFY_DAMAGE`, see [`verify`]).
+    pub verify_damage: bool,
+    /// Set while the reference render of [`verify`] runs: everything is
+    /// drawn, nothing skipped or reused.
+    pub(crate) reference: bool,
+    /// Frames the damage check compared.
+    pub verified_frames: u64,
 }
 
 impl Renderer {
@@ -129,6 +145,9 @@ impl Renderer {
             frame_stats: FrameStats::default(),
             uploaded: std::sync::atomic::AtomicU64::new(0),
             gpu_timer: None,
+            verify_damage: verify::enabled_from_env(),
+            reference: false,
+            verified_frames: 0,
         }
     }
 

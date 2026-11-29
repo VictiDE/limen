@@ -184,6 +184,30 @@ pub fn upright_pixel(
     (q.x.floor() as u32, q.y.floor() as u32)
 }
 
+/// The rectangle of the frame in the mode's orientation that shows the
+/// upright rectangle `rect` (of an upright frame of `upright_size`).
+pub fn frame_rect(
+    transform: Transform,
+    rect: crate::render::damage::Rect,
+    upright_size: (u32, u32),
+) -> crate::render::damage::Rect {
+    let area: Size<f64, Logical> = (f64::from(upright_size.0), f64::from(upright_size.1)).into();
+    let a = transform.transform_point_in(
+        Point::<f64, Logical>::from((f64::from(rect.x0), f64::from(rect.y0))),
+        &area,
+    );
+    let b = transform.transform_point_in(
+        Point::<f64, Logical>::from((f64::from(rect.x1), f64::from(rect.y1))),
+        &area,
+    );
+    crate::render::damage::Rect::new(
+        a.x.min(b.x).round() as i32,
+        a.y.min(b.y).round() as i32,
+        a.x.max(b.x).round() as i32,
+        a.y.max(b.y).round() as i32,
+    )
+}
+
 /// Where the upright pixel `upright` (of an upright frame of
 /// `upright_size`) is in the frame in the mode's orientation: the output
 /// transform applied, as the present pass applies it.
@@ -275,6 +299,38 @@ mod tests {
                     assert_eq!(back, (tx, ty), "{t:?}");
                 }
             }
+        }
+    }
+
+    /// A rectangle of the upright frame lands where the present pass puts
+    /// its pixels.
+    #[test]
+    fn frame_rectangles_follow_the_present_pass() {
+        use crate::render::damage::Rect;
+        let upright = (5u32, 3u32);
+        for t in ALL_TRANSFORMS {
+            let target_size = {
+                let s = t.transform_size(Size::<u32, Logical>::from(upright));
+                (s.w, s.h)
+            };
+            for y in 0..upright.1 {
+                for x in 0..upright.0 {
+                    let (tx, ty) = frame_pixel(t, (x, y), upright);
+                    assert_eq!(upright_pixel(t, (tx, ty), target_size), (x, y), "{t:?}");
+                    let r = frame_rect(
+                        t,
+                        Rect::new(x as i32, y as i32, x as i32 + 1, y as i32 + 1),
+                        upright,
+                    );
+                    assert_eq!(
+                        r,
+                        Rect::new(tx as i32, ty as i32, tx as i32 + 1, ty as i32 + 1),
+                        "{t:?}"
+                    );
+                }
+            }
+            let whole = frame_rect(t, Rect::of_size(upright), upright);
+            assert_eq!(whole, Rect::of_size(target_size), "{t:?}");
         }
     }
 
