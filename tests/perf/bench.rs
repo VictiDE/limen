@@ -144,6 +144,9 @@ fn all_scenes() -> Vec<(&'static str, Build)> {
         ("idle-1440", |n| {
             scenes::desktop(n, "2560x1440", true, false)
         }),
+        ("blink-1080-bar", |n| {
+            scenes::desktop(n, "1920x1080", true, true)
+        }),
         ("blink-1440", |n| {
             scenes::desktop(n, "2560x1440", false, true)
         }),
