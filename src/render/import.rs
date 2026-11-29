@@ -100,6 +100,8 @@ pub struct Retirement {
     /// Highest serial whose GPU work is known to be done.
     completed: Arc<AtomicU64>,
     pending: Mutex<Vec<(u64, SurfaceTexture)>>,
+    /// Test hook: the GPU is taken for busy, nothing is released.
+    held: std::sync::atomic::AtomicBool,
 }
 
 impl Retirement {
@@ -107,7 +109,10 @@ impl Retirement {
     /// texture holds nothing of the client's and goes at once.
     pub fn retire(&self, texture: SurfaceTexture) {
         let submitted = self.submitted.load(Ordering::Relaxed);
-        if texture.held_buffer().is_none() || self.completed.load(Ordering::Relaxed) >= submitted {
+        let held = self.held.load(Ordering::Relaxed);
+        if texture.held_buffer().is_none()
+            || (!held && self.completed.load(Ordering::Relaxed) >= submitted)
+        {
             return;
         }
         self.pending.lock().unwrap().push((submitted, texture));
@@ -137,6 +142,9 @@ impl Retirement {
             pending.clear();
             return false;
         }
+        if self.held.load(Ordering::Relaxed) {
+            return true;
+        }
         let done = self.completed.load(Ordering::Relaxed);
         pending.retain(|(serial, _)| *serial > done);
         !pending.is_empty()
@@ -145,6 +153,29 @@ impl Retirement {
     /// How many buffers are waiting.
     pub fn waiting(&self) -> usize {
         self.pending.lock().unwrap().len()
+    }
+
+    /// Test hook: while set, the GPU counts as busy with every frame, so a
+    /// test can see what waits for it.
+    pub fn hold_for_test(&self, held: bool) {
+        self.held.store(held, Ordering::Relaxed);
+    }
+}
+
+/// Called when `surface` is destroyed: the client buffer its texture holds
+/// is retired like a replaced one, released when the GPU is done with the
+/// frames that read it (it went with the surface's data, at
+/// once, while a submitted frame might still sample it, and the client may
+/// reuse a released buffer at once).
+pub fn surface_destroyed(surface: &WlSurface, retirement: &Retirement) {
+    let texture = with_states(surface, |states| {
+        states
+            .data_map
+            .get::<SurfaceTextureSlot>()
+            .and_then(|slot| slot.lock().unwrap().take())
+    });
+    if let Some(texture) = texture {
+        retirement.retire(texture);
     }
 }
 

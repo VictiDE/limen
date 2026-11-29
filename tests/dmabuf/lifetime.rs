@@ -266,6 +266,41 @@ fn buffer_destroyed_while_shown() {
     assert_eq!(importer(&compositor).cached(), 1);
 }
 
+/// A client destroys a surface right after a frame that drew
+/// its dmabuf was submitted (a popup or tooltip closing). The buffer used
+/// to go with the surface at once, released while the GPU might still
+/// sample it; now it waits like a replaced buffer until the GPU is done.
+/// The GPU is held busy by the retirement's test hook, so the wait is seen.
+#[test]
+fn a_destroyed_surface_keeps_its_buffer_until_the_gpu_is_done() {
+    let _turn = gpu_turn();
+    let Some((mut compositor, mut client, dmabuf, allocator)) = setup("dmabuf-surface-gone") else {
+        return;
+    };
+    let window = client.toplevel(&mut compositor, "gone");
+    let red = solid(&client, &allocator, window.size, RED);
+    let red_buffer = client.create_immed(&dmabuf, &red);
+    window.show(&red_buffer, &client.qh);
+    client.roundtrip(&mut compositor).unwrap();
+    compositor.wait_for_windows(&["gone"]);
+    let retirement = &compositor.state.renderer.retirement;
+    assert_eq!(retirement.waiting(), 0);
+    retirement.hold_for_test(true);
+    window.destroy();
+    client.roundtrip(&mut compositor).unwrap();
+    compositor.run_for(std::time::Duration::from_millis(50));
+    assert_eq!(
+        compositor.state.renderer.retirement.waiting(),
+        1,
+        "the destroyed surface's buffer went without waiting for the GPU"
+    );
+    assert!(!client.state.released.contains(&red_buffer.id()));
+    // The GPU is done: the buffer goes back.
+    compositor.state.renderer.retirement.hold_for_test(false);
+    client.wait_for_release(&mut compositor, &red_buffer);
+    assert_eq!(compositor.state.renderer.retirement.waiting(), 0);
+}
+
 /// A swapchain: two buffers, redrawn and attached in turn a hundred times,
 /// each one only after the compositor released it. Each is imported once,
 /// every commit shows its new contents, every replaced buffer comes back,

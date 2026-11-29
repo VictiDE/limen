@@ -270,6 +270,14 @@ pub struct Window {
 }
 
 impl Window {
+    /// Destroys the toplevel, its xdg_surface and the surface, in that
+    /// order.
+    pub fn destroy(self) {
+        self._toplevel.destroy();
+        self._xdg.destroy();
+        self.surface.destroy();
+    }
+
     /// Attaches `buffer`, damages all of it and commits, asking for a frame
     /// callback.
     pub fn show(&self, buffer: &WlBuffer, qh: &QueueHandle<ClientState>) {
