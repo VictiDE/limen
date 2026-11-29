@@ -76,23 +76,39 @@ pub struct ClientProtocols {
     pub motion: victi_config::MotionConfig,
     /// The client hooks last heard of a keyboard focus.
     pub focus_seen: bool,
-    /// The serials of the latest presses (buttons and keys), which popup
-    /// grabs and other requests "in response to user input" must name.
-    pub press_serials: std::collections::VecDeque<smithay::utils::Serial>,
+    /// The serials of the latest presses (buttons and keys), with the
+    /// client that got each, which popup grabs and other requests "in
+    /// response to user input" must name.
+    pub press_serials: std::collections::VecDeque<(
+        smithay::utils::Serial,
+        Option<smithay::reexports::wayland_server::backend::ClientId>,
+    )>,
 }
 
 impl ClientProtocols {
-    /// Records the serial of a button or key press.
-    pub fn note_press(&mut self, serial: smithay::utils::Serial) {
+    /// Records the serial of a button or key press sent to `surface`'s
+    /// client (the one with focus; none when no client got it).
+    pub fn note_press(&mut self, serial: smithay::utils::Serial, surface: Option<&WlSurface>) {
         if self.press_serials.len() >= 16 {
             self.press_serials.pop_front();
         }
-        self.press_serials.push_back(serial);
+        use smithay::reexports::wayland_server::Resource;
+        let client = surface.and_then(|s| s.client()).map(|c| c.id());
+        self.press_serials.push_back((serial, client));
     }
 
-    /// Whether `serial` is one of the latest presses.
-    pub fn is_press(&self, serial: smithay::utils::Serial) -> bool {
-        self.press_serials.contains(&serial)
+    /// Whether `serial` is one of the latest presses, and `client` got it:
+    /// serials count up for everyone, so another client's press is easy
+    /// to guess, and a popup grab with it would take the keyboard from the
+    /// client that has it.
+    pub fn is_press_of(
+        &self,
+        serial: smithay::utils::Serial,
+        client: &smithay::reexports::wayland_server::backend::ClientId,
+    ) -> bool {
+        self.press_serials
+            .iter()
+            .any(|(s, c)| *s == serial && c.as_ref() == Some(client))
     }
 }
 

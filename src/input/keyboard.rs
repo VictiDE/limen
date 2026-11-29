@@ -84,7 +84,8 @@ impl Limen {
         };
         let serial = SERIAL_COUNTER.next_serial();
         if pressed {
-            self.clients.note_press(serial);
+            let focus = keyboard.current_focus();
+            self.clients.note_press(serial, focus.as_ref());
         }
         let time = self.input.time_ms();
         // No binding triggers while the session is locked; a client that

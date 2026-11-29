@@ -492,3 +492,55 @@ fn input_method_keyboard_grab_while_locked() {
         "the lock got the keys"
     );
 }
+
+/// A popup of a background client grabbing with the serial of a press
+/// another client got (serials count up for everyone, so the latest is
+/// easy to guess): limen took any recent press, so the background client's
+/// popup got the keyboard, and kept it under a session lock too.
+#[test]
+fn popup_grab_with_another_clients_press() {
+    use limen::backend::TestInput;
+    let (mut c, mut b) = start("regress-popup-steal");
+    let runtime = c.runtime_dir().to_path_buf();
+    let (_, b_xdg, _) = mapped_toplevel(&mut c, &mut b, 100, 100);
+    let b_seat = b.global("wl_seat").unwrap();
+    b.req(b_seat, "get_keyboard", vec![new()]);
+    let mut a = Fuzzer::connect(&c.state.socket_path, 3, "a", &runtime);
+    a.get_registry();
+    sync(&mut c, &mut a);
+    let (_, a_xdg, _) = mapped_toplevel(&mut c, &mut a, 100, 100);
+    let a_seat = a.global("wl_seat").unwrap();
+    a.req(a_seat, "get_keyboard", vec![new()]);
+    sync(&mut c, &mut a);
+    sync(&mut c, &mut b);
+    // The newest window has the keyboard: a press for A.
+    c.state.key(30, true);
+    c.state.key(30, false);
+    sync(&mut c, &mut a);
+    let serial = u32::from(c.state.clients.press_serials.back().unwrap().0);
+    let popup = |f: &mut Fuzzer, parent: u32| {
+        let wm = f.global("xdg_wm_base").unwrap();
+        let s = f.surface().unwrap();
+        let x = f.req(wm, "get_xdg_surface", vec![new(), O(s)]).unwrap();
+        let p = positioner(f);
+        let popup = f.req(x, "get_popup", vec![new(), O(parent), O(p)]).unwrap();
+        (s, popup)
+    };
+    let (_, b_popup) = popup(&mut b, b_xdg);
+    b.req(b_popup, "grab", vec![O(b_seat), U(serial)]);
+    sync(&mut c, &mut b);
+    assert!(
+        b.seen.contains_key(&("xdg_popup", "popup_done")),
+        "a popup grabbed with another client's press"
+    );
+    c.state.key(31, true);
+    c.state.key(31, false);
+    sync(&mut c, &mut b);
+    assert_eq!(b.seen.get(&("wl_keyboard", "key")), None, "B got keys");
+    // The client that got the press may grab with it.
+    let (_, a_popup) = popup(&mut a, a_xdg);
+    a.req(a_popup, "grab", vec![O(a_seat), U(serial)]);
+    sync(&mut c, &mut a);
+    assert!(!a.seen.contains_key(&("xdg_popup", "popup_done")));
+    assert!(a.error.is_none() && b.error.is_none());
+}

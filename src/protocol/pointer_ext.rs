@@ -376,7 +376,7 @@ impl Limen {
                 };
                 let origin = point - local;
                 let serial = SERIAL_COUNTER.next_serial();
-                self.clients.note_press(serial);
+                self.clients.note_press(serial, Some(&surface.surface));
                 self.clients
                     .pointer
                     .touch_focus
