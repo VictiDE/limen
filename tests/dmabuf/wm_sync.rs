@@ -53,9 +53,13 @@ fn drawn_sizes(c: &Compositor) -> Option<((i32, i32), (i32, i32))> {
     drawn(c).map(|(window, decoration, _)| (window, decoration))
 }
 
+/// The window's content size, its decoration's buffer size and its left
+/// edge.
+type Drawn = ((i32, i32), (i32, i32), i32);
+
 /// [`drawn_sizes`] and the left edge the window manager set for the window
 /// (its node's target).
-fn drawn(c: &Compositor) -> Option<((i32, i32), (i32, i32), i32)> {
+fn drawn(c: &Compositor) -> Option<Drawn> {
     let id = c.state.scene.toplevels().next()?.id;
     let node = c.state.scene.node(id)?;
     let window = node.committed_size();
