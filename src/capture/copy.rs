@@ -97,6 +97,7 @@ impl Dispatch<ExtImageCopyCaptureManagerV1, ()> for Limen {
                     last: None,
                     stopped: false,
                     window: None,
+                    window_damage: Default::default(),
                 };
                 match state.capture_source_size(&session.source) {
                     Some(size) => {
@@ -357,6 +358,7 @@ impl Dispatch<ExtImageCopyCaptureCursorSessionV1, u64> for Limen {
                     last: None,
                     stopped: false,
                     window: None,
+                    window_damage: Default::default(),
                 };
                 if matches!(session.source, SourceKind::Gone) {
                     session.stopped = true;
@@ -484,7 +486,9 @@ pub fn update_cursor_session(
 /// Sends a finished frame's metadata and `ready`.
 pub fn send_ready(frame: &ExtImageCopyCaptureFrameV1, meta: FrameMeta) {
     frame.transform(wl_output::Transform::from(meta.transform));
-    frame.damage(0, 0, meta.size.0 as i32, meta.size.1 as i32);
+    for [x, y, w, h] in &meta.damage {
+        frame.damage(*x, *y, *w, *h);
+    }
     let secs = meta.time.as_secs();
     frame.presentation_time((secs >> 32) as u32, secs as u32, meta.time.subsec_nanos());
     frame.ready();
