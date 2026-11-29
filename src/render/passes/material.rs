@@ -1082,6 +1082,11 @@ pub fn plan_repaint(
             steps: c.steps,
         }));
     let mut dirty = vec![false; plan.regions.len()];
+    let margins: Vec<f32> = plan
+        .captures
+        .iter()
+        .map(|c| capture_margin(c.steps))
+        .collect();
     loop {
         let mut grew = false;
         for g in 0..plan.regions.len() {
@@ -1096,8 +1101,7 @@ pub fn plan_repaint(
             {
                 continue;
             }
-            let margin = capture_margin(plan.captures[c].steps);
-            let reach = Rect::around_bounds(grow(plan.regions[g].sample_area(), margin));
+            let reach = Rect::around_bounds(grow(plan.regions[g].sample_area(), margins[c]));
             if !repaint.region.intersects(&reach) {
                 continue;
             }
