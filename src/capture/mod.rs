@@ -353,7 +353,7 @@ pub struct FrameInfo<'a> {
     pub time: Duration,
     /// The pointer, in global logical coordinates.
     pub pointer: [f64; 2],
-    pub scale: i32,
+    pub scale: f64,
     pub background: LinearRgba,
     pub policy: CapturePolicy,
 }
@@ -377,7 +377,7 @@ pub fn frame_rendered(
     if !capture.any_waiting() {
         return;
     }
-    let scale = f64::from(info.scale);
+    let scale = info.scale;
     let output_pointer = output_cursor(info.output, info.pointer, scale);
 
     let waiting: Vec<u64> = capture
@@ -826,7 +826,7 @@ impl Limen {
     /// Resends constraints of window sessions whose window changed size,
     /// and stops sessions whose source went away.
     fn capture_refresh_sessions(&mut self) {
-        let scale = f64::from(self.backend.output().current_scale().integer_scale());
+        let scale = self.backend.output().current_scale().fractional_scale();
         let dmabuf = self.capture.dmabuf_targets();
         let mut stop = Vec::new();
         for (id, session) in &mut self.capture.sessions {
@@ -861,7 +861,7 @@ impl Limen {
         // Positions are worked out after every dispatch while cursor
         // sessions exist (a window may move under a still pointer); events
         // go out only when something changed.
-        let scale = f64::from(self.backend.output().current_scale().integer_scale());
+        let scale = self.backend.output().current_scale().fractional_scale();
         let paused = self.capture_policy() == CapturePolicy::LockSurfacesOnly;
         let image = cursor::image_size(scale);
         for cursor in self.capture.cursor_sessions.values_mut() {

@@ -62,7 +62,10 @@
 //! `frame APP`, `popup-configure X Y W H`, `closed APP`,
 //! `layer-configure NAMESPACE W H`, `keyboard-enter NAME`,
 //! `keyboard-leave NAME`, `key NAME CODE pressed|released` with the Linux
-//! key code, where NAME is the app id or layer namespace, `materials NAME N`
+//! key code, `pointer-enter NAME X Y`, `pointer-motion NAME X Y` (surface
+//! coordinates), `pointer-leave NAME`, `button NAME CODE pressed|released`,
+//! `axis NAME vertical|horizontal VALUE [v120 N]` (one line per axis and
+//! pointer frame), where NAME is the app id or layer namespace, `materials NAME N`
 //! once N regions are committed, `contrast normal|high`, and with
 //! `--dmabuf`, `dmabuf FOURCC MODIFIER` the first time a buffer with that
 //! format and modifier is attached, e.g. `dmabuf XR24 0x300000000606015`)
@@ -102,6 +105,7 @@ use wayland_client::{
         wl_callback::{self, WlCallback},
         wl_compositor::WlCompositor,
         wl_keyboard::{self, WlKeyboard},
+        wl_pointer::{self, WlPointer},
         wl_registry::WlRegistry,
         wl_seat::{self, WlSeat},
         wl_shm::{self, WlShm},
@@ -574,6 +578,11 @@ struct App {
     _keyboard: Option<WlKeyboard>,
     /// Name (app id or namespace) of the surface with keyboard focus.
     keyboard_focus: Option<String>,
+    _pointer: Option<WlPointer>,
+    /// Name of the surface under the pointer.
+    pointer_focus: Option<String>,
+    /// Axis values and wheel steps of the pointer frame being read.
+    axis: [(f64, Option<i32>); 2],
     failed: Option<String>,
     /// With `--dmabuf`: where buffers come from.
     gpu: Option<GpuBuffers>,
@@ -657,7 +666,7 @@ fn run(args: Args) -> Result<(), String> {
     if args.windows.iter().any(|w| w.background_effect.is_some()) && effect_manager.is_none() {
         return Err("the compositor has no ext_background_effect_manager_v1".to_string());
     }
-    let seat: Option<WlSeat> = globals.bind(&qh, 1..=7, ()).ok();
+    let seat: Option<WlSeat> = globals.bind(&qh, 1..=8, ()).ok();
     let layer_shell: Option<ZwlrLayerShellV1> = if args.layers.is_empty() {
         None
     } else {
@@ -740,6 +749,7 @@ fn run(args: Args) -> Result<(), String> {
         .collect();
 
     let keyboard = seat.as_ref().map(|seat| seat.get_keyboard(&qh, ()));
+    let pointer = seat.as_ref().map(|seat| seat.get_pointer(&qh, ()));
     let gpu = match args.dmabuf {
         Some(format) => Some(open_gpu(&conn, &globals, &qh, format)?),
         None => None,
@@ -761,6 +771,9 @@ fn run(args: Args) -> Result<(), String> {
         layers,
         _keyboard: keyboard,
         keyboard_focus: None,
+        _pointer: pointer,
+        pointer_focus: None,
+        axis: [(0.0, None); 2],
         failed: None,
         gpu,
     };
@@ -1674,6 +1687,80 @@ impl Dispatch<WlKeyboard, ()> for App {
                 say(format_args!("key {name} {key} {state}"));
             }
             // The keymap's file descriptor is closed when the event drops.
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlPointer, ()> for App {
+    fn event(
+        app: &mut Self,
+        _: &WlPointer,
+        event: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let axis_index = |axis: WEnum<wl_pointer::Axis>| match axis {
+            WEnum::Value(wl_pointer::Axis::HorizontalScroll) => 1,
+            _ => 0,
+        };
+        match event {
+            wl_pointer::Event::Enter {
+                surface,
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                let name = app.surface_name(&surface);
+                say(format_args!("pointer-enter {name} {surface_x} {surface_y}"));
+                app.pointer_focus = Some(name);
+            }
+            wl_pointer::Event::Leave { surface, .. } => {
+                let name = app.surface_name(&surface);
+                say(format_args!("pointer-leave {name}"));
+                app.pointer_focus = None;
+            }
+            wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                let name = app.pointer_focus.as_deref().unwrap_or("none");
+                say(format_args!(
+                    "pointer-motion {name} {surface_x} {surface_y}"
+                ));
+            }
+            wl_pointer::Event::Button { button, state, .. } => {
+                let state = match state {
+                    WEnum::Value(wl_pointer::ButtonState::Pressed) => "pressed",
+                    _ => "released",
+                };
+                let name = app.pointer_focus.as_deref().unwrap_or("none");
+                say(format_args!("button {name} {button} {state}"));
+            }
+            wl_pointer::Event::Axis { axis, value, .. } => {
+                app.axis[axis_index(axis)].0 += value;
+            }
+            wl_pointer::Event::AxisValue120 { axis, value120 } => {
+                let steps = &mut app.axis[axis_index(axis)].1;
+                *steps = Some(steps.unwrap_or(0) + value120);
+            }
+            wl_pointer::Event::Frame => {
+                let name = app.pointer_focus.clone().unwrap_or_else(|| "none".into());
+                for (axis, (value, steps)) in ["vertical", "horizontal"]
+                    .into_iter()
+                    .zip(std::mem::take(&mut app.axis))
+                {
+                    if value == 0.0 && steps.is_none() {
+                        continue;
+                    }
+                    match steps {
+                        Some(n) => say(format_args!("axis {name} {axis} {value} v120 {n}")),
+                        None => say(format_args!("axis {name} {axis} {value}")),
+                    }
+                }
+            }
             _ => {}
         }
     }

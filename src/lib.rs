@@ -75,5 +75,8 @@ pub fn run(options: Options, extras: RunExtras) -> anyhow::Result<()> {
         image.save_png(&path)?;
         tracing::info!(path = %path.display(), "saved the last frame");
     }
+    if let Some(error) = state.backend.exit_error() {
+        anyhow::bail!("{error}");
+    }
     Ok(())
 }
