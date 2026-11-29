@@ -374,7 +374,14 @@ struct Hold {
     /// synced decoration's) still waits for its buffer: released together
     /// with it, so both appear in the same frame.
     deferred: bool,
+    /// When it was added (the commit).
+    added: Instant,
 }
+
+/// A window's new buffer is held for the buffer hold time from the update
+/// that reports it, and at most this many buffer hold times from its
+/// commit (for a window manager stuck in an earlier update).
+const HOLD_CAP: u32 = 4;
 
 impl Hold {
     fn is_ready(&self) -> bool {
@@ -753,18 +760,7 @@ impl Limen {
     ) {
         let id = self.wm.next_hold;
         self.wm.next_hold += 1;
-        let timer = timeout.and_then(|timeout| {
-            self.loop_handle
-                .insert_source(Timer::from_duration(timeout), move |_, _, state| {
-                    tracing::debug!(hold = id, "hold timed out");
-                    if let Some(hold) = state.wm.holds.iter_mut().find(|h| h.id == id) {
-                        hold.timer = None;
-                    }
-                    state.release_hold(id);
-                    TimeoutAction::Drop
-                })
-                .ok()
-        });
+        let timer = timeout.and_then(|timeout| self.hold_timer(id, timeout));
         self.wm.holds.push(Hold {
             id,
             kind,
@@ -775,7 +771,43 @@ impl Limen {
             window,
             ready: super::dmabuf::commit_readiness(surface),
             deferred: false,
+            added: Instant::now(),
         });
+    }
+
+    fn hold_timer(&mut self, id: u64, timeout: Duration) -> Option<RegistrationToken> {
+        self.loop_handle
+            .insert_source(Timer::from_duration(timeout), move |_, _, state| {
+                tracing::debug!(hold = id, "hold timed out");
+                if let Some(hold) = state.wm.holds.iter_mut().find(|h| h.id == id) {
+                    hold.timer = None;
+                }
+                state.release_hold(id);
+                TimeoutAction::Drop
+            })
+            .ok()
+    }
+
+    /// A buffer hold reached the window manager in the update that starts
+    /// now: from here it has the buffer hold time to answer, however long
+    /// the commit waited for this update (the window manager was busy with
+    /// the one before, a redraw of its own maybe), but no longer than
+    /// [`HOLD_CAP`] buffer hold times since the commit.
+    fn hold_reported(&mut self, id: u64) {
+        let buffer = self.wm.timeouts.buffer;
+        let Some(hold) = self.wm.holds.iter_mut().find(|h| h.id == id) else {
+            return;
+        };
+        let Some(old) = hold.timer.take() else {
+            return;
+        };
+        let left = (buffer * HOLD_CAP).saturating_sub(hold.added.elapsed());
+        let timeout = buffer.min(left);
+        self.loop_handle.remove(old);
+        let timer = self.hold_timer(id, timeout);
+        if let Some(hold) = self.wm.holds.iter_mut().find(|h| h.id == id) {
+            hold.timer = timer;
+        }
     }
 
     fn release_hold(&mut self, id: u64) {
@@ -844,7 +876,9 @@ impl Limen {
         };
         let barrier = Barrier::new(false);
         add_blocker(surface, barrier.clone());
-        let timeout = self.wm.timeouts.buffer;
+        // Until the update that reports it starts, the cap; then the hold
+        // time from there (`hold_reported`).
+        let timeout = self.wm.timeouts.buffer * HOLD_CAP;
         self.add_hold(
             HoldKind::Buffer,
             barrier,
@@ -1082,10 +1116,15 @@ impl Limen {
         session.manager.update_start();
         let session_id = session.id;
 
+        let mut reported = Vec::new();
         for hold in &mut self.wm.holds {
             if matches!(hold.kind, HoldKind::Buffer) && hold.update.is_none() {
                 hold.update = Some(update);
+                reported.push(hold.id);
             }
+        }
+        for id in reported {
+            self.hold_reported(id);
         }
         for hold in &mut self.wm.configure_holds {
             if hold.update.is_none() {
