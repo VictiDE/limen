@@ -22,31 +22,32 @@
 //!   client may destroy icon and buffers right away.
 
 use smithay::{
-    delegate_xdg_dialog, delegate_xdg_system_bell,
+    delegate_xdg_system_bell,
     reexports::{
         wayland_protocols::xdg::{
+            dialog::v1::server::{
+                xdg_dialog_v1::{self, XdgDialogV1},
+                xdg_wm_dialog_v1::{self, XdgWmDialogV1},
+            },
             foreign::zv2::server::{
                 zxdg_exported_v2::ZxdgExportedV2,
                 zxdg_exporter_v2::{self, ZxdgExporterV2},
                 zxdg_imported_v2::ZxdgImportedV2,
                 zxdg_importer_v2::ZxdgImporterV2,
             },
+            shell::server::xdg_toplevel::XdgToplevel,
             toplevel_icon::v1::server::{
                 xdg_toplevel_icon_manager_v1::{self, XdgToplevelIconManagerV1},
                 xdg_toplevel_icon_v1::{self, XdgToplevelIconV1},
             },
         },
         wayland_server::{
-            Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
+            Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, Weak,
             backend::GlobalId, protocol::wl_surface::WlSurface,
         },
     },
     wayland::{
         compositor::{Cacheable, with_states},
-        shell::xdg::{
-            ToplevelSurface,
-            dialog::{XdgDialogHandler, XdgDialogState},
-        },
         shm::with_buffer_contents,
         xdg_foreign::{
             XdgExportedUserData, XdgForeignHandler, XdgForeignState, XdgImportedUserData,
@@ -60,7 +61,7 @@ use crate::Limen;
 /// The globals of this module.
 #[derive(Debug)]
 pub struct ShellGlobals {
-    pub dialog: XdgDialogState,
+    pub dialog: GlobalId,
     pub icon: GlobalId,
     pub foreign: XdgForeignState,
     pub bell: XdgSystemBellState,
@@ -72,7 +73,7 @@ pub struct ShellGlobals {
 impl ShellGlobals {
     pub fn new(dh: &DisplayHandle) -> Self {
         Self {
-            dialog: XdgDialogState::new::<Limen>(dh),
+            dialog: dh.create_global::<Limen, XdgWmDialogV1, ()>(1, ()),
             icon: dh.create_global::<Limen, XdgToplevelIconManagerV1, ()>(1, ()),
             foreign: XdgForeignState::new::<Limen>(dh),
             bell: XdgSystemBellState::new::<Limen>(dh),
@@ -131,18 +132,143 @@ pub fn icon_image_fd(image: &IconImage) -> std::io::Result<std::os::fd::OwnedFd>
     Ok(std::os::fd::OwnedFd::from(file))
 }
 
-impl XdgDialogHandler for Limen {
-    fn modal_changed(&mut self, toplevel: ToplevelSurface, is_modal: bool) {
-        with_states(toplevel.wl_surface(), |states| {
+/// `xdg_wm_dialog_v1` is served here, not by smithay: smithay's
+/// `xdg_dialog_v1` holds its toplevel and the toplevel's data holds the
+/// dialog, a reference cycle that only the dialog's `destroy` request
+/// breaks. A client that went without destroying it (one killed by a
+/// protocol error, say) left its toplevel's state, surface and last buffer
+/// (with the shm pool's fd and mapping) behind for good. Here a dialog
+/// holds its toplevel weakly.
+#[derive(Debug)]
+pub struct DialogData {
+    toplevel: Weak<XdgToplevel>,
+}
+
+/// Marks a toplevel that has an `xdg_dialog_v1`.
+#[derive(Debug, Default)]
+struct HasDialog(std::sync::atomic::AtomicBool);
+
+impl Limen {
+    fn modal_changed(&mut self, surface: &WlSurface, is_modal: bool) {
+        let changed = with_states(surface, |states| {
             states.data_map.insert_if_missing_threadsafe(Modal::default);
             states
                 .data_map
                 .get::<Modal>()
                 .unwrap()
                 .0
-                .store(is_modal, std::sync::atomic::Ordering::Release);
+                .swap(is_modal, std::sync::atomic::Ordering::AcqRel)
+                != is_modal
         });
-        self.mark_changed();
+        if changed {
+            self.mark_changed();
+        }
+    }
+
+    /// The wl_surface of a dialog's toplevel, while both are alive.
+    fn dialog_surface(&self, data: &DialogData) -> Option<WlSurface> {
+        let toplevel = data.toplevel.upgrade().ok()?;
+        self.xdg_shell_state
+            .get_toplevel(&toplevel)
+            .map(|t| t.wl_surface().clone())
+    }
+}
+
+impl GlobalDispatch<XdgWmDialogV1, ()> for Limen {
+    fn bind(
+        _state: &mut Self,
+        _handle: &DisplayHandle,
+        _client: &Client,
+        resource: New<XdgWmDialogV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl Dispatch<XdgWmDialogV1, ()> for Limen {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &XdgWmDialogV1,
+        request: xdg_wm_dialog_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let xdg_wm_dialog_v1::Request::GetXdgDialog { id, toplevel } = request {
+            let surface = state
+                .xdg_shell_state
+                .get_toplevel(&toplevel)
+                .map(|t| t.wl_surface().clone());
+            let used = surface.as_ref().is_some_and(|surface| {
+                with_states(surface, |states| {
+                    states
+                        .data_map
+                        .insert_if_missing_threadsafe(HasDialog::default);
+                    states
+                        .data_map
+                        .get::<HasDialog>()
+                        .unwrap()
+                        .0
+                        .swap(true, std::sync::atomic::Ordering::AcqRel)
+                })
+            });
+            if used {
+                resource.post_error(
+                    xdg_wm_dialog_v1::Error::AlreadyUsed,
+                    "the toplevel already has a dialog object",
+                );
+                return;
+            }
+            data_init.init(
+                id,
+                DialogData {
+                    toplevel: toplevel.downgrade(),
+                },
+            );
+        }
+    }
+}
+
+impl Dispatch<XdgDialogV1, DialogData> for Limen {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        _resource: &XdgDialogV1,
+        request: xdg_dialog_v1::Request,
+        data: &DialogData,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        let Some(surface) = state.dialog_surface(data) else {
+            return;
+        };
+        match request {
+            xdg_dialog_v1::Request::SetModal => state.modal_changed(&surface, true),
+            xdg_dialog_v1::Request::UnsetModal => state.modal_changed(&surface, false),
+            _ => {}
+        }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        _client: smithay::reexports::wayland_server::backend::ClientId,
+        _resource: &XdgDialogV1,
+        data: &DialogData,
+    ) {
+        // The window is no modal dialog any more, and may get a new
+        // dialog object.
+        let Some(surface) = state.dialog_surface(data) else {
+            return;
+        };
+        state.modal_changed(&surface, false);
+        with_states(&surface, |states| {
+            if let Some(flag) = states.data_map.get::<HasDialog>() {
+                flag.0.store(false, std::sync::atomic::Ordering::Release);
+            }
+        });
     }
 }
 
@@ -360,7 +486,6 @@ impl Dispatch<ZxdgExporterV2, ()> for Limen {
     }
 }
 
-delegate_xdg_dialog!(Limen);
 // smithay's `delegate_xdg_foreign!`, with the exporter above.
 smithay::reexports::wayland_server::delegate_global_dispatch!(Limen: [ZxdgExporterV2: ()] => XdgForeignState);
 smithay::reexports::wayland_server::delegate_global_dispatch!(Limen: [ZxdgImporterV2: ()] => XdgForeignState);
