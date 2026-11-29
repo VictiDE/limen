@@ -190,6 +190,8 @@ pub struct Scene {
     /// The outputs of the layout, in the backend's order; the first is the
     /// primary one (see `scene::outputs`).
     pub(super) outputs: Vec<Output>,
+    /// The primary output, once chosen (`scene::outputs`).
+    pub(super) primary: Option<Output>,
     /// When set, nodes are drawn as their motion has them at this time
     /// instead of as they are now: an output's frame samples motion at its
     /// own presentation time (`Limen::output_due`). Hit testing and
@@ -220,6 +222,7 @@ impl Scene {
             next_id: 1,
             next_decoration: 1,
             outputs: Vec::new(),
+            primary: None,
             sample_time: None,
             layer_zones: Vec::new(),
             lock: super::lock::SceneLock::default(),

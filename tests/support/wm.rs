@@ -99,6 +99,8 @@ pub struct WmOutput {
     pub geometry: Option<(i32, i32, i32, i32)>,
     pub usable_area: Option<(i32, i32, i32, i32)>,
     pub scale: Option<f64>,
+    /// The last `primary`.
+    pub primary: Option<u32>,
     /// `removed` came.
     pub removed: bool,
 }
@@ -647,6 +649,7 @@ impl Dispatch<LimenWindowManagerV1, ()> for WmState {
                     geometry: None,
                     usable_area: None,
                     scale: None,
+                    primary: None,
                     removed: false,
                 });
             }
@@ -793,6 +796,7 @@ impl Dispatch<LimenOutputV1, ()> for WmState {
                 height,
             } => output.usable_area = Some((x, y, width, height)),
             Event::Scale { scale } => output.scale = Some(scale),
+            Event::Primary { primary } => output.primary = Some(primary),
             Event::Removed => output.removed = true,
             _ => {}
         }

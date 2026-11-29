@@ -63,6 +63,9 @@ pub struct OutputsState {
     pub config: Vec<OutputConfig>,
     /// `wlr-output-management` changes, by output name.
     pub overrides: HashMap<String, OutputOverride>,
+    /// The `[[output]]` entry marked `primary = true`, by index into
+    /// `config` (`config::Extras`).
+    pub primary_entry: Option<usize>,
     /// The generation of changes each output's last frame looked at, by
     /// output (see `Limen::frame_done`).
     pub(crate) evaluated: Vec<(Output, u64)>,
@@ -232,6 +235,7 @@ impl Limen {
         for output in &joined {
             self.output_joined(output);
         }
+        changed |= self.choose_primary();
         let laid_out: Vec<_> = self
             .scene
             .outputs()
@@ -246,6 +250,24 @@ impl Limen {
             })
             .collect();
         if laid_out != self.outputs.laid_out {
+            // One line per output, so that a log shows a new position
+            // (or mode, scale) took effect.
+            for (output, area, scale, transform) in &laid_out {
+                let before = self.outputs.laid_out.iter().find(|(o, ..)| o == output);
+                if before.is_none_or(|(_, a, s, t)| (a, s, t) != (area, scale, transform)) {
+                    tracing::info!(
+                        output = output.name(),
+                        x = area.loc.x,
+                        y = area.loc.y,
+                        width = area.size.w,
+                        height = area.size.h,
+                        scale,
+                        transform = super::transform_name(*transform),
+                        primary = self.scene.primary_output() == Some(output),
+                        "output laid out"
+                    );
+                }
+            }
             self.outputs.laid_out = laid_out;
             changed = true;
         }
@@ -253,6 +275,41 @@ impl Limen {
             self.outputs.serial += 1;
             self.output_geometry_changed();
         }
+    }
+
+    /// Chooses the primary output (`scene::outputs::choose_primary`): the
+    /// one `limen.toml` marks, else the one at the layout's origin, else
+    /// the first in the backend's order. Returns whether it changed.
+    /// Nothing moves: it only decides where what belongs to no output goes
+    /// from now on.
+    pub(crate) fn choose_primary(&mut self) -> bool {
+        let marked = self
+            .outputs
+            .primary_entry
+            .and_then(|i| self.outputs.config.get(i));
+        let candidates: Vec<crate::scene::outputs::PrimaryCandidate> = self
+            .scene
+            .outputs()
+            .iter()
+            .map(|o| {
+                let identity = self.backend.output_identity(o);
+                let entry = config_for(&self.outputs.config, &o.name(), &identity);
+                crate::scene::outputs::PrimaryCandidate {
+                    marked: marked.is_some_and(|m| entry.is_some_and(|e| std::ptr::eq(e, m))),
+                    at_origin: super::logical_area(o).loc == (0, 0).into(),
+                }
+            })
+            .collect();
+        let chosen = crate::scene::outputs::choose_primary(&candidates)
+            .map(|i| self.scene.outputs()[i].clone());
+        if chosen.as_ref() == self.scene.primary_output() && self.scene.primary_is_set() {
+            return false;
+        }
+        if let Some(output) = &chosen {
+            tracing::info!(output = output.name(), "primary output");
+        }
+        self.scene.set_primary(chosen);
+        true
     }
 
     /// Puts the scene's outputs where the layout says. Returns whether any

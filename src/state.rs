@@ -513,7 +513,8 @@ impl Limen {
             let shared = crate::config::load_shared(&dir);
             state.apply_shared_config(&shared);
             state.watch_shared_config(&dir);
-            let config = crate::config::load(&dir);
+            let (config, extras) = crate::config::load_with_extras(&dir);
+            state.outputs.primary_entry = extras.primary;
             state.apply_config_at_start(&config);
             state.watch_config(dir);
         }
