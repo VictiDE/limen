@@ -124,7 +124,7 @@ pub fn track_surface_offset(surface: &WlSurface) {
 /// Maps a node's local coordinates (relative to its content's top-left
 /// corner, unscaled) to the screen.
 #[derive(Debug, Clone, Copy)]
-struct NodeTransform {
+pub(super) struct NodeTransform {
     origin: [f64; 2],
     /// Box fitting times scale, per axis.
     factor: [f64; 2],
@@ -132,7 +132,7 @@ struct NodeTransform {
 }
 
 impl NodeTransform {
-    fn identity(origin: Point<i32, Logical>) -> Self {
+    pub(super) fn identity(origin: Point<i32, Logical>) -> Self {
         Self {
             origin: [f64::from(origin.x), f64::from(origin.y)],
             factor: [1.0, 1.0],
@@ -746,7 +746,7 @@ pub fn surface_size(surface: &WlSurface) -> Size<i32, Logical> {
 
 /// Appends `root` and its subsurfaces in drawing order. Surfaces without a
 /// buffer are skipped together with their children.
-fn push_surface_tree(
+pub(super) fn push_surface_tree(
     out: &mut Vec<SceneSurface>,
     root: &WlSurface,
     origin: Point<i32, Logical>,

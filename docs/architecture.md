@@ -18,6 +18,7 @@
 | Vulkan calls wgpu does not make (dmabuf import, ownership barriers) | ash, the version wgpu-hal uses, through wgpu-hal's escape hatches |
 | Event loop | calloop |
 | `limen_*` protocol bindings | `limen-protocols` (server side) |
+| Screen capture protocols | `wayland-protocols` (`ext-image-copy-capture-v1`, `ext-image-capture-source-v1`), `wayland-protocols-wlr` (screencopy), smithay's `ext-foreign-toplevel-list-v1` |
 | Settings | `victi-config` |
 
 ## Layout
@@ -32,6 +33,7 @@ limen/
   · lib.rs             start-up order and the run loop; a library so tests run limen in-process
   · debug.rs           the debug socket (--debug-socket): scene as JSON, screenshots, input
   · state.rs           the one state struct the event loop owns; the window-policy hook
+  · capture/           screen capture: ext-image-copy-capture, capture sources, the toplevel list, wlr-screencopy (docs/capture.md)
     config.rs          reads its part of the settings, applies changes live
     backend/
   · mod.rs             the backend enum: output, frame scheduling, frame targets
@@ -46,7 +48,7 @@ limen/
   · damage.rs          what changed since the last frame (all or nothing for now)
   · frame.rs           builds and submits one frame for one output
   · color.rs           transfer functions; linear blending
-  · capture.rs         reading frames back; frames for the portal and screencopy later
+  · capture.rs         reading frames back (screenshots); screen capture itself is in capture/
       passes/
   ·     compose.rs     surfaces into the linear working image
   ·     backdrop.rs    the blurred copy of what is behind (a Gaussian ladder), per capture
@@ -59,6 +61,7 @@ limen/
   · transaction.rs     window-manager changes that apply together with one frame
   · placement.rs       fallback column placement (--fallback-placement)
   · lock.rs            the session lock in the scene: only lock surfaces while locked
+  · capture.rs         a window's surfaces drawn alone, for window capture
     motion/
   · spring.rs          damped springs of unit mass, solved exactly, with velocity
   · timed.rs           duration along a CSS cubic Bézier
@@ -74,8 +77,6 @@ limen/
   · materials.rs       limen_materials_v1 and ext-background-effect-v1
   · lock.rs            ext-session-lock-v1: who may lock and unlock, `locked`, input taken away
   · idle.rs            ext-idle-notify-v1, zwp_idle_inhibit_manager_v1
-      screencopy.rs ...
-      capture.rs       limen_capture_v1
     input/
   · mod.rs             events from the backend, keyboard focus, the input hold
   · seat.rs            wl_seat with keyboard and pointer
@@ -90,6 +91,7 @@ limen/
   · materials/         the materials protocol and the glass: protocol, pictures, glass with a window manager, glass on dmabufs, showcase, bench
   · dmabuf/            dmabuf import: the global, formats, failures, lifetimes, explicit sync, scaena
   · lock/              the session lock and idle notification, with a lock client inside the test
+  · capture/           screen capture: outputs and windows into shm and dmabufs, damage, cursors, grim
   · support/           an in-test window manager on limen-protocols (client side)
   · references/        reference pictures
   tools/
@@ -284,6 +286,8 @@ A frame submitted before the lock may still be shown before `locked`; none after
 
 **Who may lock and unlock.** smithay's handler calls `SessionLockHandler::unlock` even after posting `invalid_unlock`, and does not say which lock asked, so limen dispatches `ext_session_lock_v1` itself: `unlock_and_destroy` is passed on only from the current lock after `locked` was sent; any other is `invalid_unlock` and changes nothing. A lock asked for while the current lock's client is alive is refused (`finished`), and its lock surfaces are never configured or shown. The lock client going away, or destroying its lock without unlocking (smithay posts `invalid_destroy` after `locked`), leaves the session locked and black; a new lock then takes over and is told `locked` as soon as the outputs are covered (at once if they already are).
 
+**Captures.** `Limen::capture_policy` (`capture/mod.rs`) is `LockSurfacesOnly` while locked: output captures are the composed frames, so they show only the lock; window captures are black; captures already on the GPU when the lock starts are cancelled before anything is handed out (`capture_poll` runs as the lock starts). See [capture.md](capture.md#privacy-and-the-session-lock).
+
 **Input.** On lock: pointer and keyboard grabs end, a pointer operation ends, keyboard focus goes to the output's lock surface once it shows a buffer (nowhere before), pointer focus to whatever lock surface is under the pointer. Key and pointer bindings do not match while locked; the window manager hears neither the pointer position nor the window under the pointer (pointer tracking pauses) and cannot start a pointer operation. The DRM backend's VT switch keys (Ctrl+Alt+Fn) still work; Ctrl+Alt+Backspace does not stop limen while locked (from a console login it would hand the VT to the user's shell). Focus set by the window manager while locked is kept and comes back on unlock.
 
 **Outputs.** Lock surfaces are configured to their output's logical size, and again whenever it changes (a new mode, another monitor on the connector). A lock surface for an output whose global is gone is not shown. limen drives one output today; the rules are per output so more outputs need no new ones.
@@ -293,6 +297,12 @@ A frame submitted before the lock may still be shown before `locked`; none after
 **The debug socket** shows the lock in `state` (`lock`: `locked`, `confirmed`, `client`, the lock surfaces with their output, configured size and buffer size, `takeovers`).
 
 Not done: lock before sleep is the lock program's (logind's `PrepareForSleep` delay inhibitor, a follow-up in `victi-lock`); an output powered off by DPMS while a lock starts delays `locked` until it is on again; which clients may take over an abandoned lock is not restricted (any client of the session may, as with other compositors).
+
+Screen capture asks `Limen::capture_policy()` what it may see: while a lock is held it must return `LockSurfacesOnly`, which makes window captures black and cancels captures still on the GPU; output captures go on, since they are the composed frames (see [capture.md](capture.md)).
+
+## Screen capture
+
+`ext-image-copy-capture-v1` (with `ext-image-capture-source-v1` and `ext-foreign-toplevel-list-v1`) and `wlr-screencopy-unstable-v1`, for outputs and single windows, into shm buffers (one readback) or dmabufs (drawn in place), converted from the working image by the present pass, so a capture equals what the output shows. `victi-portal` turns them into PipeWire streams. Details in [capture.md](capture.md).
 
 ## Output to DRM with wgpu
 
@@ -319,13 +329,14 @@ wgpu's swapchain targets a window system, not DRM. limen allocates the output im
 - The debug socket (`src/debug.rs`, `--debug-socket NAME`) is how scenarios outside the process look at limen: `state` returns the scene as JSON (node boxes as drawn, targets, focus, layers, usable area, whether everything has settled), `screenshot` and `dump` write the last frame as PNG, `key`, `pointer` and `button` inject input through the same path as a device. `victi-session/tests/scenarios` runs the whole session on it.
 - The `scanout` scenarios prove the DRM backend's GPU side without a display: the headless scene drawn again into exported scan-out images (8 and 10 bits, red/blue swapped too) and into GBM images, read back by importing the dmabuf into a second Vulkan device, equals the headless frame; frames round a swapchain with ownership transfers; a sync file from a wgpu submission signals; the dmabuf imports into the DRM driver, and becomes a framebuffer where the card node may be opened. `--backend drm` itself is never started by a test (from a console login it would take the screen).
 - The `lock` test target drives `ext-session-lock-v1` from a lock client inside the test (`tests/lock/client.rs`) over a session of stub-client surfaces: a red window with a yellow popup, a green glass bar on the top layer, a magenta panel on the overlay layer, all colours with red or green in them, while the lock's are black and blue. Every frame rendered during a test is read back (`Limen::record_lock_frames`) and every frame made while locked is checked for session pixels. Scenarios: black before the lock surface has a buffer, `locked` only after a locked frame, the lock surface (translucent, with glass) over black, hit testing and unlock; input to the lock only (keys, a window manager's binding, the pointer, the pointer position and the window under the pointer the window manager hears) and `session_locked`/`session_unlocked`; the lock client dying (black, keys go nowhere, a new client takes over and unlocks); a second lock refused, its unlock and an unlock before `locked` refused; the output unplugged and a bigger one plugged in while locked (headless `headless_unplug`/`headless_plug`); a lock with no output confirmed at once; idle notification and inhibitors. `victi-shell/lock/tests/e2e.rs` runs the real lock program under the `limen` binary.
+- The `capture` target: outputs and windows captured into shm (and into dmabufs on a GPU) against the screenshot, damage, cursor modes, clients going away, many sessions, constraints, the locked policy, and grim (see [capture.md](capture.md)).
 - Hardware-only checks (direct scanout, VRR, sleep, hot-plug) are run by hand on a test machine.
 
 ## First milestone
 
 DRM backend on NVIDIA, shm and dmabuf import, the compose and present passes, one output, keyboard and pointer, `xdg-shell`, `layer-shell`, a minimal `limen_window_management_v1`, one material (blur with rounding and tint), the headless backend and one scenario test.
 
-Done so far: the headless backend, shm and dmabuf import (with explicit sync), compose and present, `xdg-shell`, `layer-shell`, `limen_window_management_v1` with motion, input from tests, materials (`limen_materials_v1`, `ext-background-effect-v1`, the backdrop and material passes), the DRM backend with libinput (its GPU side proven on NVIDIA without a display, see [drm.md](drm.md)), the nested backend (limen as a window in another Wayland compositor, see [nested.md](nested.md)). Left: the first run on the display.
+Done so far: the headless backend, shm and dmabuf import (with explicit sync), compose and present, `xdg-shell`, `layer-shell`, `limen_window_management_v1` with motion, input from tests, materials (`limen_materials_v1`, `ext-background-effect-v1`, the backdrop and material passes), the DRM backend with libinput (its GPU side proven on NVIDIA without a display, see [drm.md](drm.md)), screen capture (not part of the milestone, see [capture.md](capture.md)), the nested backend (limen as a window in another Wayland compositor, see [nested.md](nested.md)). Left: the first run on the display.
 
 ## Open
 

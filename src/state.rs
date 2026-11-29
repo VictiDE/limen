@@ -218,6 +218,8 @@ pub struct Limen {
     /// The dmabuf and explicit-sync globals; empty when the GPU cannot
     /// import dmabufs.
     pub dmabuf: DmabufGlobals,
+    /// Screen capture: its globals, sessions and copies (`crate::capture`).
+    pub capture: crate::capture::CaptureState,
     /// Polls the GPU while client buffers wait for it (see
     /// `render::import::Retirement`).
     retire_timer: Option<RegistrationToken>,
@@ -357,6 +359,7 @@ impl Limen {
         let materials = MaterialsState::new(&dh, options.high_contrast);
         let session_lock = SessionLock::new(&dh);
         let idle = Idle::new(&dh, loop_handle.clone());
+        let capture = crate::capture::CaptureState::new(&dh, &renderer);
 
         let output_area = output_area(backend.output());
         let scene = Scene::new(backend.output().clone(), output_area);
@@ -381,6 +384,7 @@ impl Limen {
             materials,
             dmabuf_state: DmabufState::new(),
             dmabuf: DmabufGlobals::default(),
+            capture,
             retire_timer: None,
             layer_shell_state,
             activation_state,
@@ -420,6 +424,7 @@ impl Limen {
         self.lock_after_dispatch();
         self.wm_maybe_start_update();
         self.release_retired_buffers();
+        self.capture_after_dispatch();
         if let Err(err) = self.display_handle.flush_clients() {
             tracing::warn!("flushing clients: {err}");
         }
@@ -553,6 +558,7 @@ impl Limen {
             );
         }
 
+        let capture_policy = self.capture_policy();
         let (target, render_state) = self.backend.frame_parts();
         let outcome = render_frame(
             &mut self.renderer,
@@ -561,6 +567,22 @@ impl Limen {
             scale,
             background,
             &surfaces,
+        );
+        // Captures that are due, while this frame's working image is current.
+        crate::capture::frame_rendered(
+            &mut self.capture,
+            &mut self.renderer,
+            render_state,
+            &self.scene,
+            crate::capture::FrameInfo {
+                output: &output,
+                outcome,
+                time: frame_time.into(),
+                pointer: self.input.pointer,
+                scale,
+                background,
+                policy: capture_policy,
+            },
         );
         let refresh = output
             .current_mode()
@@ -596,10 +618,11 @@ impl Limen {
         }
 
         // Frame callbacks: visible windows every frame, hidden ones (not
-        // mapped or not placed yet, or behind the lock) at most about once a
-        // second.
+        // mapped or not placed yet, or behind the lock) at most about once
+        // a second, unless a capture shows them (not while locked: a
+        // window's capture is black then).
         for node in self.scene.toplevels() {
-            let visible = node.is_visible() && !locked;
+            let visible = (node.is_visible() || self.capture.is_captured(node.id)) && !locked;
             node.window.send_frame(
                 &output,
                 frame_time,
