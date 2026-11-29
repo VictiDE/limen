@@ -91,6 +91,14 @@ pub struct SessionLock {
     held_for: Option<ExtSessionLockV1>,
     /// How many locks were taken over from a client that went away.
     pub takeovers: u64,
+    /// Only the launcher's lock program may lock (`--launcher-fd` without
+    /// `--allow-any-lock-client`).
+    trusted_only: bool,
+    /// The current lock took over from a client that went away: it may
+    /// unlock only after one of its lock surfaces got a key.
+    taken_over: bool,
+    /// A key was delivered to a lock surface of the current lock.
+    key_delivered: bool,
     /// Tests: every rendered frame, read back, and whether it was made while
     /// locked ([`Limen::record_lock_frames`]).
     pub frames: Option<Vec<RecordedFrame>>,
@@ -109,11 +117,26 @@ pub struct RecordedFrame {
     pub image: crate::render::capture::RgbaImage,
 }
 
+/// Whether `client` may see the lock manager and lock.
+/// Never a sandboxed client: a lock screen is the one place the
+/// password is typed, and a lock that holds the session decides when it
+/// ends. With the launcher's lock program trusted (`trusted_only`), only
+/// that program; otherwise (standalone use) any unsandboxed client.
+pub fn may_lock(client: &Client, trusted_only: bool) -> bool {
+    let Some(data) = client.get_data::<crate::state::ClientState>() else {
+        return false;
+    };
+    if data.security_context.is_some() {
+        return false;
+    }
+    data.locker || !trusted_only
+}
+
 impl SessionLock {
-    pub fn new(display: &DisplayHandle) -> Self {
-        // Any client may lock, as with every ext-session-lock compositor: a
-        // lock only keeps others out, it lets nobody in.
-        let manager = SessionLockManagerState::new::<Limen, _>(display, |_| true);
+    pub fn new(display: &DisplayHandle, trusted_only: bool) -> Self {
+        let manager = SessionLockManagerState::new::<Limen, _>(display, move |client| {
+            may_lock(client, trusted_only)
+        });
         Self {
             manager,
             current: None,
@@ -127,6 +150,9 @@ impl SessionLock {
             held_down: std::collections::HashSet::new(),
             held_for: None,
             takeovers: 0,
+            trusted_only,
+            taken_over: false,
+            key_delivered: false,
             frames: None,
         }
     }
@@ -134,6 +160,11 @@ impl SessionLock {
     /// Whether the current lock's client is still there.
     pub fn client_alive(&self) -> bool {
         self.current.as_ref().is_some_and(|l| l.is_alive())
+    }
+
+    /// A key reached a surface of the current lock (`input::focus`).
+    pub(crate) fn key_delivered(&mut self) {
+        self.key_delivered = true;
     }
 
     /// Whether `locked` has been sent to the current lock.
@@ -453,6 +484,8 @@ impl Limen {
         lock.current = None;
         lock.pending = None;
         lock.confirmed = false;
+        lock.taken_over = false;
+        lock.key_delivered = false;
         lock.first_lock_frames.clear();
         lock.focus = None;
         self.lock_forget_keys();
@@ -530,6 +563,17 @@ impl SessionLockHandler for Limen {
     }
 
     fn lock(&mut self, confirmation: SessionLocker) {
+        let lock_client = confirmation.ext_session_lock().client();
+        if !lock_client
+            .as_ref()
+            .is_some_and(|c| may_lock(c, self.session_lock.trusted_only))
+        {
+            // The global is not shown to such a client; refused all the
+            // same, also for a take-over.
+            tracing::warn!("a lock from a client that may not lock was refused");
+            drop(confirmation);
+            return;
+        }
         if self.session_lock.client_alive() {
             // Another lock holds the session; dropping the confirmation
             // sends `finished`.
@@ -542,6 +586,8 @@ impl SessionLockHandler for Limen {
         lock.current = Some(confirmation.ext_session_lock().clone());
         lock.pending = Some(confirmation);
         lock.confirmed = false;
+        lock.taken_over = was_locked;
+        lock.key_delivered = false;
         if was_locked {
             // Taking over a lock whose client went away: the outputs are
             // already black, so it is confirmed as soon as they are covered.
@@ -615,6 +661,17 @@ impl Dispatch<ExtSessionLockV1, SessionLockState> for Limen {
                     lock.post_error(
                         ext_session_lock_v1::Error::InvalidUnlock,
                         "this lock does not hold a locked session",
+                    );
+                    return;
+                }
+                if state.session_lock.taken_over && !state.session_lock.key_delivered {
+                    // A take-over unlocks only after someone typed at its
+                    // surface: a client waiting for
+                    // the lock program to die cannot unlock at once.
+                    tracing::warn!("an unlock from a lock that took over and got no key yet");
+                    lock.post_error(
+                        ext_session_lock_v1::Error::InvalidUnlock,
+                        "a lock that took over may unlock only after a key reached its surface",
                     );
                     return;
                 }

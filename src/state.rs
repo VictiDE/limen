@@ -116,6 +116,17 @@ pub struct Options {
     pub dmabuf: bool,
     /// Offer `wp_linux_drm_syncobj_manager_v1` (explicit sync) with dmabufs.
     pub explicit_sync: bool,
+    /// The launcher channel (`--launcher-fd`, `protocol::launcher`): an
+    /// inherited Unix socket over which the session launcher hands in the
+    /// window manager's and the lock program's connections. limen takes
+    /// ownership of the descriptor. With it no window-manager socket is
+    /// bound, and only the lock program may lock (unless
+    /// `allow_any_lock_client`).
+    pub launcher_fd: Option<i32>,
+    /// With a launcher channel, still let any unsandboxed client lock
+    /// (`--allow-any-lock-client`). Without a channel any unsandboxed
+    /// client may lock anyway (standalone use, as other compositors).
+    pub allow_any_lock_client: bool,
     /// The client protocols: output scale, cursor.
     pub clients: crate::protocol::clients::ClientOptions,
 }
@@ -142,6 +153,8 @@ impl Default for Options {
             nested: NestedOptions::default(),
             dmabuf: true,
             explicit_sync: true,
+            launcher_fd: None,
+            allow_any_lock_client: false,
             clients: Default::default(),
         }
     }
@@ -164,9 +177,16 @@ pub fn parse_size(s: &str) -> Result<(u32, u32), String> {
 #[derive(Debug, Default)]
 pub struct ClientState {
     pub compositor_state: CompositorClientState,
-    /// Connected through the window manager's socket: may see and bind
+    /// Connected through the window manager's socket, or handed in by the
+    /// launcher as the window manager: may see and bind
     /// `limen_window_manager_v1`.
     pub privileged: bool,
+    /// Handed in by the launcher as the lock program (`protocol::launcher`):
+    /// may lock and take over a lock (`protocol::lock`).
+    pub locker: bool,
+    /// Handed in by the launcher (either role): not counted against the
+    /// connection limits.
+    pub trusted: bool,
     /// Connected through a `wp_security_context_v1` listener (a sandbox):
     /// sees no privileged globals (`protocol::security::is_restricted`).
     pub security_context: Option<smithay::wayland::security_context::SecurityContext>,
@@ -436,7 +456,10 @@ impl Limen {
         seat.add_pointer();
         seat.add_touch();
         let materials = MaterialsState::new(&dh, options.high_contrast);
-        let session_lock = SessionLock::new(&dh);
+        let session_lock = SessionLock::new(
+            &dh,
+            options.launcher_fd.is_some() && !options.allow_any_lock_client,
+        );
         let idle = Idle::new(&dh, loop_handle.clone());
         let capture = crate::capture::CaptureState::new(&dh, &renderer);
         let clients = crate::protocol::clients::ClientProtocols::new(
@@ -491,6 +514,12 @@ impl Limen {
             keep_until_display_gone,
         };
         state.create_dmabuf_globals(options.explicit_sync);
+        if let Some(fd) = options.launcher_fd {
+            // SAFETY: the caller hands limen this descriptor (`--launcher-fd`,
+            // or a test's socket pair end) and does not use it again.
+            let fd = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+            state.listen_launcher(fd)?;
+        }
         state.clients.config_pinned.high_contrast |= options.high_contrast;
         if let Some(dir) = options.clients.config.dir.clone() {
             let shared = crate::config::load_shared(&dir);

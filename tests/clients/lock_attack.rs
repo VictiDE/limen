@@ -59,7 +59,17 @@ pub struct Locker {
 /// A connection for a lock program: the way the session launcher gives
 /// one to victi-lock.
 pub fn connect_locker(c: &mut Compositor) -> TestClient {
+    if c.launched() {
+        let stream = c.launch(limen::protocol::launcher::ROLE_LOCK);
+        return TestClient::from_stream(c, stream);
+    }
     TestClient::connect(c)
+}
+
+/// A compositor as the session runs it: with a launcher channel, the lock
+/// program handed in over it; windows in columns, the newest focused.
+fn start(name: &str) -> Compositor {
+    Compositor::start_launched(name, |o| o.fallback_placement = true)
 }
 
 impl Locker {
@@ -203,7 +213,7 @@ fn grabbing_popup(
 /// lock, and no grab survives the lock's start.
 #[test]
 fn a_popup_grab_held_when_the_lock_starts_gets_no_keys() {
-    let mut c = Compositor::start_fallback("attack-held-grab");
+    let mut c = start("attack-held-grab");
     let mut attacker = TestClient::connect(&mut c);
     let (seat, _pointer, _keyboard) = attacker.seat();
     let window = attacker.window(&mut c, "attacker", 0x202020);
@@ -245,7 +255,7 @@ fn a_popup_grab_held_when_the_lock_starts_gets_no_keys() {
 /// granted; no key reaches the attacker.
 #[test]
 fn a_popup_grab_with_a_stale_serial_while_locked_gets_no_keys() {
-    let mut c = Compositor::start_fallback("attack-stale-grab");
+    let mut c = start("attack-stale-grab");
     let mut attacker = TestClient::connect(&mut c);
     let (seat, _pointer, _keyboard) = attacker.seat();
     let window = attacker.window(&mut c, "attacker", 0x202020);
@@ -272,7 +282,7 @@ fn a_popup_grab_with_a_stale_serial_while_locked_gets_no_keys() {
 /// grabs asked for between the keys.
 #[test]
 fn popup_grabs_with_guessed_serials_while_locked_get_no_keys() {
-    let mut c = Compositor::start_fallback("attack-guessed-grab");
+    let mut c = start("attack-guessed-grab");
     let mut attacker = TestClient::connect(&mut c);
     let (seat, _pointer, _keyboard) = attacker.seat();
     let window = attacker.window(&mut c, "attacker", 0x202020);
@@ -321,7 +331,7 @@ fn popup_grabs_with_guessed_serials_while_locked_get_no_keys() {
 /// lock's key presses).
 #[test]
 fn a_serial_of_another_clients_press_grabs_nothing() {
-    let mut c = Compositor::start_fallback("attack-foreign-serial");
+    let mut c = start("attack-foreign-serial");
     let mut attacker = TestClient::connect(&mut c);
     let (seat, _pointer, _keyboard) = attacker.seat();
     let window = attacker.window(&mut c, "attacker", 0x202020);
@@ -393,7 +403,7 @@ fn a_serial_of_another_clients_press_grabs_nothing() {
 /// no drag: the lock keeps its pointer, and gets the release.
 #[test]
 fn a_drag_needs_a_press_of_its_own_client() {
-    let mut c = Compositor::start_fallback("attack-drag");
+    let mut c = start("attack-drag");
     let mut attacker = TestClient::connect(&mut c);
     let (seat, _pointer, _keyboard) = attacker.seat();
     let window = attacker.window(&mut c, "attacker", 0x202020);
@@ -434,7 +444,7 @@ fn a_drag_needs_a_press_of_its_own_client() {
 /// what is typed once its own surface has the keyboard.
 #[test]
 fn keys_typed_after_the_lock_program_died_reach_no_one() {
-    let mut c = Compositor::start_fallback("attack-takeover-keys");
+    let mut c = start("attack-takeover-keys");
     let mut session = TestClient::connect(&mut c);
     let (_seat, _pointer, _keyboard) = session.seat();
     session.window(&mut c, "session", 0x202020);
@@ -463,7 +473,7 @@ fn keys_typed_after_the_lock_program_died_reach_no_one() {
 /// for while locked, hears no key typed into the lock.
 #[test]
 fn an_input_method_hears_no_key_while_locked() {
-    let mut c = Compositor::start_fallback("attack-input-method");
+    let mut c = start("attack-input-method");
     let mut ime = TestClient::connect(&mut c);
     let ime_seat: WlSeat = ime.bind(9);
     let manager: ZwpInputMethodManagerV2 = ime.bind(1);
@@ -510,4 +520,74 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for ClientState {
             ));
         }
     }
+}
+
+const LOCK_MANAGER: &str = "ext_session_lock_manager_v1";
+
+/// With a launcher channel only the lock program the launcher handed
+/// in sees the lock manager and may lock. An ordinary client, connected
+/// before and waiting for the lock program to die, still cannot lock (it
+/// never sees the global); the launcher's next lock program takes over.
+/// With `--allow-any-lock-client` an ordinary client may lock again.
+#[test]
+fn only_the_launchers_lock_program_may_lock() {
+    let mut c = start("attack-lock-trust");
+    let mut waiting = TestClient::connect(&mut c);
+    assert!(
+        !waiting.has_global(LOCK_MANAGER),
+        "an ordinary client sees the lock manager"
+    );
+    let first = Locker::lock(&mut c);
+    first.client.die();
+    c.run_until("the lock program gone", |c| {
+        !c.state.session_lock.client_alive()
+    });
+    waiting.roundtrip(&mut c).unwrap();
+    assert!(!waiting.has_global(LOCK_MANAGER));
+    let late = TestClient::connect(&mut c);
+    assert!(!late.has_global(LOCK_MANAGER));
+    assert!(c.state.scene.lock.is_locked());
+    let mut second = Locker::lock(&mut c);
+    let mark = waiting.state.log.len();
+    type_at_the_lock(&mut c, &mut second, &mut [(&mut waiting, mark)], &PASSWORD);
+    second.unlock(&mut c);
+    assert!(!c.state.scene.lock.is_locked());
+    assert_eq!(c.state.session_lock.takeovers, 1);
+
+    let mut any = Compositor::start_launched("attack-lock-any", |o| {
+        o.fallback_placement = true;
+        o.allow_any_lock_client = true;
+    });
+    let ordinary = TestClient::connect(&mut any);
+    assert!(ordinary.has_global(LOCK_MANAGER));
+}
+
+/// A client that takes over a lock whose program died may unlock only
+/// once a key was typed into its surface: one that was waiting for the
+/// lock program to die cannot lock and unlock at once. (Standalone, where
+/// any unsandboxed client may lock.)
+#[test]
+fn a_takeover_may_unlock_only_after_a_key() {
+    let mut c = Compositor::start_fallback("attack-takeover-unlock");
+    let first = Locker::lock(&mut c);
+    first.client.die();
+    c.run_until("the lock program gone", |c| {
+        !c.state.session_lock.client_alive()
+    });
+    let mut intruder = Locker::lock(&mut c);
+    intruder.lock.unlock_and_destroy();
+    assert!(
+        intruder.client.roundtrip(&mut c).is_err(),
+        "a lock that took over unlocked without a key"
+    );
+    c.settle();
+    assert!(
+        c.state.scene.lock.is_locked(),
+        "the take-over unlocked the session"
+    );
+    // A take-over the user typed into unlocks.
+    let mut rescue = Locker::lock(&mut c);
+    type_at_the_lock(&mut c, &mut rescue, &mut [], &PASSWORD);
+    rescue.unlock(&mut c);
+    assert!(!c.state.scene.lock.is_locked());
 }
