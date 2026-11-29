@@ -2,6 +2,7 @@
 //! generated `limen-protocols` bindings.
 //!
 //! - `compositor`: wl_compositor, wl_subcompositor, wl_shm, wl_buffer
+//! - [`dmabuf`]: zwp_linux_dmabuf_v1, wp_linux_drm_syncobj_manager_v1
 //! - `xdg`: xdg_wm_base (toplevels, popups), xdg-decoration
 //! - `output`: wl_output with xdg-output, wp_presentation
 //! - `layer`: wlr-layer-shell
@@ -11,6 +12,7 @@
 //! The seat lives in `input::seat`.
 
 mod compositor;
+pub mod dmabuf;
 mod layer;
 pub mod materials;
 mod output;

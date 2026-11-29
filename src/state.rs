@@ -8,7 +8,9 @@ use std::{
 
 use anyhow::Context;
 use calloop::{
-    EventLoop, Interest, LoopHandle, LoopSignal, Mode as PollMode, PostAction, generic::Generic,
+    EventLoop, Interest, LoopHandle, LoopSignal, Mode as PollMode, PostAction, RegistrationToken,
+    generic::Generic,
+    timer::{TimeoutAction, Timer},
 };
 use smithay::{
     desktop::{PopupManager, utils::OutputPresentationFeedback},
@@ -26,6 +28,7 @@ use smithay::{
     utils::{Clock, Logical, Monotonic, Rectangle},
     wayland::{
         compositor::{CompositorClientState, CompositorState},
+        dmabuf::DmabufState,
         output::OutputManagerState,
         presentation::{PresentationState, Refresh},
         shell::{
@@ -41,6 +44,7 @@ use crate::{
     input::InputState,
     motion::{Motion, property},
     protocol::{
+        dmabuf::DmabufGlobals,
         materials::MaterialsState,
         wm::{HoldTimeouts, WmState},
     },
@@ -88,6 +92,10 @@ pub struct Options {
     pub record_frames: bool,
     /// High-contrast mode: materials are opaque fills.
     pub high_contrast: bool,
+    /// Offer `zwp_linux_dmabuf_v1` where the GPU can import dmabufs.
+    pub dmabuf: bool,
+    /// Offer `wp_linux_drm_syncobj_manager_v1` (explicit sync) with dmabufs.
+    pub explicit_sync: bool,
 }
 
 impl Default for Options {
@@ -106,6 +114,8 @@ impl Default for Options {
             manual_clock: false,
             record_frames: false,
             high_contrast: false,
+            dmabuf: true,
+            explicit_sync: true,
         }
     }
 }
@@ -186,6 +196,13 @@ pub struct Limen {
     pub input: InputState,
     pub fallback_placement: bool,
     pub materials: MaterialsState,
+    pub dmabuf_state: DmabufState,
+    /// The dmabuf and explicit-sync globals; empty when the GPU cannot
+    /// import dmabufs.
+    pub dmabuf: DmabufGlobals,
+    /// Polls the GPU while client buffers wait for it (see
+    /// `render::import::Retirement`).
+    retire_timer: Option<RegistrationToken>,
 
     pub scene: Scene,
     pub renderer: Renderer,
@@ -236,7 +253,7 @@ impl Limen {
                 anyhow::bail!("the {kind} backend is not implemented yet")
             }
         };
-        let mut renderer = Renderer::new(gpu);
+        let mut renderer = Renderer::new(gpu, options.dmabuf);
         renderer.material.high_contrast = options.high_contrast;
 
         let (socket, socket_path) = bind_socket(&options)?;
@@ -330,6 +347,9 @@ impl Limen {
             seat,
             popups: PopupManager::default(),
             materials,
+            dmabuf_state: DmabufState::new(),
+            dmabuf: DmabufGlobals::default(),
+            retire_timer: None,
             layer_shell_state,
             wm,
             input: InputState::default(),
@@ -343,17 +363,55 @@ impl Limen {
             generation: 1,
             evaluated_generation: 0,
         };
+        state.create_dmabuf_globals(options.explicit_sync);
         // The first frame shows the empty background.
         state.schedule_frame();
         Ok(state)
+    }
+
+    /// Whether clients are offered `zwp_linux_dmabuf_v1`.
+    pub fn dmabuf_available(&self) -> bool {
+        self.dmabuf.dmabuf.is_some()
+    }
+
+    /// Whether clients are offered `wp_linux_drm_syncobj_manager_v1`.
+    pub fn explicit_sync_available(&self) -> bool {
+        self.dmabuf.syncobj.is_some()
     }
 
     /// Call after every dispatch of the event loop.
     pub fn after_dispatch(&mut self) {
         self.popups.cleanup();
         self.wm_maybe_start_update();
+        self.release_retired_buffers();
         if let Err(err) = self.display_handle.flush_clients() {
             tracing::warn!("flushing clients: {err}");
+        }
+    }
+
+    /// Gives clients back the buffers the GPU is done with; while some are
+    /// still waiting, polls again shortly.
+    fn release_retired_buffers(&mut self) {
+        let waiting = self.renderer.retirement.collect(&self.renderer.gpu.device);
+        if !waiting || self.retire_timer.is_some() {
+            return;
+        }
+        let timer = Timer::from_duration(Duration::from_millis(1));
+        let token = self.loop_handle.insert_source(timer, |_, _, state| {
+            if state
+                .renderer
+                .retirement
+                .collect(&state.renderer.gpu.device)
+            {
+                TimeoutAction::ToDuration(Duration::from_millis(1))
+            } else {
+                state.retire_timer = None;
+                TimeoutAction::Drop
+            }
+        });
+        match token {
+            Ok(token) => self.retire_timer = Some(token),
+            Err(err) => tracing::error!("cannot insert the buffer release timer: {err}"),
         }
     }
 
