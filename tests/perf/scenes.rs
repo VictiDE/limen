@@ -332,7 +332,8 @@ impl Scene {
         change: Change,
     ) -> Self {
         let mut c = Compositor::start_with(name, |o| {
-            o.outputs = limen::output::spec::parse_list(&with_refresh(outputs)).expect("output specs");
+            o.outputs =
+                limen::output::spec::parse_list(&with_refresh(outputs)).expect("output specs");
             o.manual_clock = true;
             configure(o);
         });
@@ -488,6 +489,30 @@ fn size_of(spec: &str) -> (i32, i32) {
 /// line within reach of the bar's blur) and, with `bar`, a glass bar over
 /// the top edge. The terminal's cursor blinks.
 pub fn desktop(name: &str, outputs: &str, with_bar: bool, change_cursor: bool) -> Scene {
+    let what = if change_cursor {
+        Blinking::Cursor
+    } else {
+        Blinking::Nothing
+    };
+    desktop_with(name, outputs, with_bar, what)
+}
+
+/// What blinks on the desktop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Blinking {
+    Nothing,
+    /// The terminal's cursor.
+    Cursor,
+    /// The clock on the glass bar (its own surface, over its glass).
+    Clock,
+}
+
+/// The desktop with the bar, whose clock changes every frame.
+pub fn clock(name: &str, outputs: &str) -> Scene {
+    desktop_with(name, outputs, true, Blinking::Clock)
+}
+
+fn desktop_with(name: &str, outputs: &str, with_bar: bool, what: Blinking) -> Scene {
     let size = size_of(outputs);
     let (w, h) = size;
     let term = (
@@ -544,6 +569,29 @@ pub fn desktop(name: &str, outputs: &str, with_bar: bool, change_cursor: bool) -
         );
         if with_bar {
             let bar = wm.buffer(qh, (w, BAR), [0, 0, 0, 0]);
+            // The clock: light digits at the right end of the bar, two
+            // readings.
+            let digits = |seed: u32| {
+                move |x: i32, y: i32| {
+                    let (cx, cy) = (x - (w - 120), y - 12);
+                    let on = (0..96).contains(&cx)
+                        && (0..22).contains(&cy)
+                        && cx % 16 < 12
+                        && !hash(cx / 4, cy / 4, seed).is_multiple_of(3);
+                    if on {
+                        [240, 240, 240, 255]
+                    } else {
+                        [0, 0, 0, 0]
+                    }
+                }
+            };
+            let other = buffer(wm, qh, (w, BAR), false, digits(1));
+            let first = buffer(wm, qh, (w, BAR), false, digits(2));
+            let buffers = if what == Blinking::Clock {
+                vec![first, other]
+            } else {
+                vec![bar]
+            };
             panel(
                 wm,
                 qh,
@@ -551,20 +599,23 @@ pub fn desktop(name: &str, outputs: &str, with_bar: bool, change_cursor: bool) -
                 "bar",
                 (0, 0),
                 (w, BAR),
-                vec![bar],
+                buffers,
                 &[bar_glass(w)],
                 true,
             );
         }
         true
     });
-    let change = if change_cursor {
-        Change::Blink {
+    let change = match what {
+        Blinking::Nothing => Change::None,
+        Blinking::Cursor => Change::Blink {
             panel: "terminal".into(),
             rect,
-        }
-    } else {
-        Change::None
+        },
+        Blinking::Clock => Change::Blink {
+            panel: "bar".into(),
+            rect: (w - 120, 12, 96, 22),
+        },
     };
     Scene::start(
         name,
