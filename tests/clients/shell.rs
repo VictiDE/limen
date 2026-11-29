@@ -223,11 +223,30 @@ fn the_window_manager_hears_modality_icons_and_the_bell() {
     assert!(log.iter().any(|l| l.contains("window Icon {")), "{log:?}");
 }
 
+/// A client of a security context (as Flatpak makes one) that `ordinary`
+/// creates; the returned stream keeps the context open.
+pub fn sandboxed_client(c: &mut Compositor, ordinary: &mut TestClient) -> (TestClient, UnixStream) {
+    let manager: WpSecurityContextManagerV1 = ordinary.bind(1);
+    let path = c.state.socket_path.with_file_name("flatpak-app");
+    let listener = UnixListener::bind(&path).expect("binding the app's socket");
+    let (close_ours, close_theirs) = UnixStream::pair().unwrap();
+    let context = manager.create_listener(listener.as_fd(), close_theirs.as_fd(), &ordinary.qh, ());
+    context.set_sandbox_engine("org.flatpak".into());
+    context.set_app_id("org.example.App".into());
+    context.set_instance_id("1".into());
+    context.commit();
+    ordinary.roundtrip(c).unwrap();
+    drop(OwnedFd::from(close_theirs));
+    (TestClient::connect_to(c, &path), close_ours)
+}
+
 #[test]
 fn security_contexts_hide_privileged_globals() {
-    const PRIVILEGED: [&str; 12] = [
+    const PRIVILEGED: [&str; 13] = [
         // Sandboxed clients cannot lock.
         "ext_session_lock_manager_v1",
+        // Nor cover everything, take the keyboard or imitate dialogs.
+        "zwlr_layer_shell_v1",
         "zwlr_output_manager_v1",
         "zwlr_data_control_manager_v1",
         "ext_data_control_manager_v1",
@@ -248,19 +267,7 @@ fn security_contexts_hide_privileged_globals() {
             "an ordinary client lacks {global}"
         );
     }
-    let manager: WpSecurityContextManagerV1 = sandbox.bind(1);
-    let path = c.state.socket_path.with_file_name("flatpak-app");
-    let listener = UnixListener::bind(&path).expect("binding the app's socket");
-    let (close_ours, close_theirs) = UnixStream::pair().unwrap();
-    let context = manager.create_listener(listener.as_fd(), close_theirs.as_fd(), &sandbox.qh, ());
-    context.set_sandbox_engine("org.flatpak".into());
-    context.set_app_id("org.example.App".into());
-    context.set_instance_id("1".into());
-    context.commit();
-    sandbox.roundtrip(&mut c).unwrap();
-    drop(OwnedFd::from(close_theirs));
-
-    let mut app = TestClient::connect_to(&mut c, &path);
+    let (mut app, close_ours) = sandboxed_client(&mut c, &mut sandbox);
     for global in PRIVILEGED {
         assert!(!app.has_global(global), "a sandboxed client sees {global}");
     }

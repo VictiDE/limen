@@ -5,7 +5,8 @@
 //! [`is_restricted`] is the one predicate for privileged globals: a global
 //! that a sandboxed client must not see filters on it (`GlobalDispatch::can_view`,
 //! or the filter closure smithay's constructors take). Restricted from them
-//! today: the session lock manager (`protocol::lock::may_lock`), data control (`zwlr_data_control_manager_v1`,
+//! today: the session lock manager (`protocol::lock::may_lock`),
+//! layer-shell (covering everything, exclusive keyboard), data control (`zwlr_data_control_manager_v1`,
 //! `ext_data_control_manager_v1`: reading every clipboard), the input method
 //! and virtual keyboard (reading and typing into every window), and the
 //! security-context manager itself (no nesting), and screen capture

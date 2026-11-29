@@ -390,7 +390,7 @@ Everything a program talks to besides the window manager. smithay implements mos
 | `wl_seat` (keyboard, pointer, touch) | 9 | keymap and repeat from the settings |
 | `xdg_wm_base` | 6 | popups: constraints against the usable area, grabs, nested popups, reposition |
 | `zxdg_decoration_manager_v1` | 1 | the window manager decides |
-| `zwlr_layer_shell_v1` | 4 | popups of layer surfaces |
+| `zwlr_layer_shell_v1` | 4 | popups of layer surfaces; not for sandboxed clients |
 | `xdg_activation_v1` | 1 | reported to the window manager |
 | `wp_viewporter` | 1 | crop and scale |
 | `wp_fractional_scale_manager_v1` | 1 | `preferred_scale` = output scale × 120 |
@@ -421,7 +421,34 @@ Everything a program talks to besides the window manager. smithay implements mos
 - **Selections** (`protocol/selection.rs`). The selections follow keyboard focus. smithay notices a dead source only when it sends the selection again, so after any client disconnects limen moves the selection focus away and back: the focused client and clipboard managers hear at once that the selection is gone. The drag icon is drawn at the pointer (moved by its `wl_surface.offset`) until the drop. smithay sends no `target` event to a drag source on `accept`.
 - **Pointer** (`protocol/pointer_ext.rs`). Mice and touchpads send relative motion (`InputEvent::PointerRelative`; the DRM backend passes libinput's accelerated and raw deltas): the client under the pointer gets `relative_motion`, then the pointer moves unless a lock holds it still or a confinement keeps it in its region. A constraint activates when its surface has the pointer inside the region; a lock's position hint moves the pointer when the lock ends. Gestures and touch go through smithay's pointer and touch handles.
 - **Input methods** (`protocol/keyboard_ext.rs`). smithay connects the focused client's text input with the input method (fcitx5 works: activation, keyboard grab, keys forwarded through its virtual keyboard, commit strings); candidate popups are tracked as popups of the focused window. A shortcut inhibitor makes the window manager's bindings reach the client while it has focus.
-- **Privilege** (`protocol/security.rs`). `is_restricted(client)` is true for clients that connected through a `wp_security_context_v1` listener (Flatpak). The session lock manager, data control, the input method, the virtual keyboard, output management (`zwlr_output_manager_v1`), the security-context manager and screen capture (image-copy-capture, both capture source managers, wlr-screencopy, the foreign toplevel list) filter on it: a sandboxed client does not see those globals at all. A client with no client data (one limen did not accept itself) counts as restricted. The window manager's global is visible only on its own socket.
+- **Privilege** (`protocol/security.rs`). `is_restricted(client)` is true for clients that connected through a `wp_security_context_v1` listener (Flatpak). The session lock manager, layer-shell, data control, the input method, the virtual keyboard, output management (`zwlr_output_manager_v1`), the security-context manager and screen capture (image-copy-capture, both capture source managers, wlr-screencopy, the foreign toplevel list) filter on it: a sandboxed client does not see those globals at all. A client with no client data (one limen did not accept itself) counts as restricted. The window manager's global is visible only on its own socket.
+- **What a sandboxed client sees.** Every global, and whether a client of a security context sees it:
+
+  | Global | Sandboxed? | Why |
+  |---|---|---|
+  | `wl_compositor`, `wl_subcompositor`, `wl_shm`, `zwp_linux_dmabuf_v1`, `wp_linux_drm_syncobj_manager_v1`, `wp_viewporter`, `wp_fractional_scale_manager_v1`, `wp_single_pixel_buffer_manager_v1`, `wp_alpha_modifier_v1`, `wp_content_type_manager_v1`, `wp_tearing_control_manager_v1`, `wp_presentation` | yes | drawing its own surfaces; nothing of other clients |
+  | `wl_output`, `zxdg_output_manager_v1` | yes | the layout, which every client needs to place itself |
+  | `wl_seat` | yes | input goes to the focused surface only; grabs need a press delivered to the client itself |
+  | `xdg_wm_base`, `zxdg_decoration_manager_v1`, `xdg_wm_dialog_v1`, `xdg_toplevel_icon_manager_v1`, `zxdg_exporter_v2`/`zxdg_importer_v2`, `xdg_system_bell_v1` | yes | windows; their stacking is the window manager's, below top and overlay layers |
+  | `xdg_activation_v1` | yes | a token is accepted only from the client with keyboard focus; the window manager decides |
+  | `wp_cursor_shape_manager_v1` | yes | its own cursor, only over its own surfaces |
+  | `wl_data_device_manager`, `zwp_primary_selection_device_manager_v1` | yes | selections follow keyboard focus; drags need its own press |
+  | `zwp_pointer_constraints_v1`, `zwp_relative_pointer_manager_v1`, `zwp_pointer_gestures_v1` | yes | only while its surface has the pointer (games) |
+  | `zwp_text_input_manager_v3` | yes | text input into its own surfaces |
+  | `zwp_keyboard_shortcuts_inhibit_manager_v1` | seen, never active | an inhibitor of a sandboxed client is never activated: it could take every binding of the window manager away; the global stays so that programs asking for it do not fail |
+  | `zwp_idle_inhibit_manager_v1` | yes | counts only while its surface is drawn |
+  | `ext_idle_notifier_v1` | yes | a presence signal only; chat programs use it for "away" |
+  | `limen_material_manager_v1`, `ext_background_effect_manager_v1` | yes | glass under its own surfaces |
+  | `zwlr_layer_shell_v1` | **no** | top and overlay surfaces cover every window and can take the keyboard (exclusive interactivity): keystroke capture and fake system dialogs |
+  | `ext_session_lock_manager_v1` | **no** | see The session lock |
+  | `zwlr_data_control_manager_v1`, `ext_data_control_manager_v1` | **no** | every clipboard |
+  | `zwp_input_method_manager_v2`, `zwp_virtual_keyboard_manager_v1` | **no** | read and type into every window |
+  | `ext_image_copy_capture_manager_v1`, both capture source managers, `zwlr_screencopy_manager_v1`, `ext_foreign_toplevel_list_v1` | **no** | screen capture and the list of every window |
+  | `zwlr_output_manager_v1` | **no** | changes the outputs |
+  | `wp_security_context_manager_v1` | **no** | no nesting |
+  | `limen_window_manager_v1` | **no** | the window manager only (see Window management) |
+
+  Nothing a sandboxed client can make is drawn or hit above a top or overlay layer surface: windows (also full screen) and their popups are below those layers in every frame, and while locked only lock surfaces are drawn.
 - **While locked.** Only the lock gets input or is drawn (`scene::lock`); the client protocols add: no selection is offered to the lock client (selection focus is nobody), a selection set during the lock (only the lock client can) is cleared at once, no drag icon is drawn, shortcut inhibitors are inactive and pointer constraints released (smithay on pointer leave; none activates while locked), the lock surface's text inputs get no focus (no input method is activated for it, nothing committed into it; conservatively, also an on-screen keyboard), an input method's keyboard grab is not granted (and one held from before is ended, as every grab is), keys of virtual keyboards are dropped, and a cursor surface is drawn only if it belongs to the client with pointer focus (the lock), else the default arrow. smithay calls `focus_changed` only for a new keyboard focus, so an unset focus reaches these hooks after the dispatch.
 - **Fallback focus.** Under `--fallback-placement` without a window manager, the newest window has keyboard focus and a press focuses a window, so programs can be typed into.
 - **X11** (`src/xwayland.rs`). `--xwayland` (unless `limen.toml` says `[xwayland] enabled = false`) starts `xwayland-satellite` (`[xwayland] command`) on the first free display (no `/tmp/.X11-unix/XN` socket, no `/tmp/.XN-lock`) with `WAYLAND_DISPLAY` set to limen's socket, and prints `DISPLAY=:N` after its other start-up lines. If it exits it is started again on the same display, up to five times in a row within ten seconds each, with growing delays; it stops with limen, and dies with it through `PR_SET_PDEATHSIG` if limen is killed. X windows reach limen as ordinary Wayland toplevels of the satellite, so they are managed, drawn, captured and restricted like any other client's; limen has no `xwayland_shell` and no X window manager. The session launcher (`victi-session`) passes `--xwayland` and hands limen's `DISPLAY` to the session's parts; it starts no satellite of its own.
