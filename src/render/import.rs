@@ -108,11 +108,13 @@ impl Retirement {
         self.pending.lock().unwrap().push((submitted, texture));
     }
 
-    /// Call right after a frame's `Queue::submit`.
-    pub fn frame_submitted(&self, queue: &wgpu::Queue) {
+    /// Call right after a frame's submission.
+    pub fn frame_submitted(&self, gpu: &GpuDevice) {
         let serial = self.submitted.fetch_add(1, Ordering::Relaxed) + 1;
         let completed = Arc::clone(&self.completed);
-        queue.on_submitted_work_done(move || {
+        // `on_submitted_work_done` submits pending writes first.
+        let _submitting = gpu.submission_lock();
+        gpu.queue.on_submitted_work_done(move || {
             completed.fetch_max(serial, Ordering::Relaxed);
         });
     }

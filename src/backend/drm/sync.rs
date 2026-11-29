@@ -4,11 +4,18 @@
 //! The fence comes from a binary `VkSemaphore` created exportable as a
 //! sync file (`VK_KHR_external_semaphore_fd`, `SYNC_FD`). wgpu-hal can add a
 //! semaphore to the signal list of its next submission
-//! (`hal::vulkan::Queue::add_signal_semaphore`); after the frame's last
-//! `queue.submit` limen exports it with `vkGetSemaphoreFdKHR`. A semaphore
+//! (`hal::vulkan::Queue::add_signal_semaphore`); limen stages it right
+//! before the frame's last `Queue::submit` and exports it with
+//! `vkGetSemaphoreFdKHR` after ([`SyncFdExporter::submit`]). A semaphore
 //! signal covers all work submitted to the queue before it, so the fence
 //! signals when the whole frame is drawn. Exporting a sync file resets the
 //! semaphore (copy transference), so one semaphore serves every frame.
+//!
+//! wgpu-hal hands a staged semaphore to the next submission on the queue,
+//! made by whichever thread: staging and submitting happen under the
+//! device's submission lock (`GpuDevice::submission_lock`), which every
+//! submission limen makes holds, so the semaphore lands in the frame's own
+//! submission even when other threads use the device (tests do).
 //!
 //! When the driver cannot export sync files, limen waits on the CPU for
 //! the submission before committing.
@@ -23,6 +30,10 @@ use ash::vk;
 use wgpu::hal::api::Vulkan;
 
 use super::gpu::VulkanCtx;
+use crate::render::{
+    GpuDevice,
+    device::{GPU_WAIT, wait_for_gpu},
+};
 
 /// Whether the device can export a binary semaphore as a sync file.
 pub fn can_export_sync_fd(ctx: &VulkanCtx) -> bool {
@@ -46,15 +57,16 @@ pub fn can_export_sync_fd(ctx: &VulkanCtx) -> bool {
 pub struct SyncFdExporter {
     ctx: VulkanCtx,
     semaphore: vk::Semaphore,
-    staged: bool,
+    /// The last submission that signals the semaphore: it must be done
+    /// before the semaphore is destroyed.
+    last_signal: Option<wgpu::SubmissionIndex>,
 }
 
 impl std::fmt::Debug for SyncFdExporter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SyncFdExporter")
             .field("semaphore", &self.semaphore)
-            .field("staged", &self.staged)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -73,42 +85,58 @@ impl SyncFdExporter {
         Ok(Self {
             ctx: ctx.clone(),
             semaphore,
-            staged: false,
+            last_signal: None,
         })
     }
 
-    /// Makes the next `queue.submit` signal the semaphore.
-    pub fn stage(&mut self, queue: &wgpu::Queue) {
-        if self.staged {
-            return;
+    /// Submits `buffers` with the semaphore in the submission's signal list
+    /// and returns the submission and its sync file: a fence that signals
+    /// when this submission and everything submitted before it is done.
+    /// The sync file is `Ok(None)` when there is none to wait for (the
+    /// submission did not take the semaphore, or the driver says it is
+    /// signalled already). `gpu` must be the device the exporter was made
+    /// for.
+    pub fn submit<I: IntoIterator<Item = wgpu::CommandBuffer>>(
+        &mut self,
+        gpu: &GpuDevice,
+        buffers: I,
+    ) -> (wgpu::SubmissionIndex, anyhow::Result<Option<OwnedFd>>) {
+        debug_assert!(
+            &gpu.device == self.ctx.wgpu_device(),
+            "a sync file exporter used with another device"
+        );
+        let (index, taken) = {
+            // No other submission of limen's between staging and our own:
+            // it would take the semaphore (see the module documentation).
+            let _submitting = gpu.submission_lock();
+            // SAFETY: the guard is used only here; the semaphore lives as
+            // long as `self` and is unsignalled (it was exported after its
+            // last signal, or never used).
+            let hal = unsafe { gpu.queue.as_hal::<Vulkan>() };
+            if let Some(hal) = &hal {
+                hal.add_signal_semaphore(self.semaphore, None);
+            }
+            let index = gpu.queue.submit(buffers);
+            // Still staged if the submission failed: take it off the list.
+            let taken = hal.is_some_and(|hal| !hal.remove_signal_semaphore(self.semaphore));
+            (index, taken)
+        };
+        if !taken {
+            return (index, Ok(None));
         }
-        // SAFETY: the guard is used only here; the semaphore lives as long
-        // as `self` and is unsignaled (it was exported after its last use).
-        if let Some(hal) = unsafe { queue.as_hal::<Vulkan>() } {
-            hal.add_signal_semaphore(self.semaphore, None);
-            self.staged = true;
-        }
+        self.last_signal = Some(index.clone());
+        (index, self.export())
     }
 
-    /// After the submit: the sync file of the semaphore's signal. `Ok(None)`
-    /// if no submit took the semaphore (it is taken off the list again).
-    pub fn export(&mut self, queue: &wgpu::Queue) -> anyhow::Result<Option<OwnedFd>> {
-        if !std::mem::replace(&mut self.staged, false) {
-            return Ok(None);
-        }
-        // SAFETY: the guard is used only here.
-        let still_pending = unsafe { queue.as_hal::<Vulkan>() }
-            .map(|hal| hal.remove_signal_semaphore(self.semaphore))
-            .unwrap_or(true);
-        if still_pending {
-            return Ok(None);
-        }
+    /// The sync file of the semaphore's pending signal.
+    fn export(&self) -> anyhow::Result<Option<OwnedFd>> {
         let fns = self.ctx.semaphore_fd.as_ref().expect("checked in new");
         let info = vk::SemaphoreGetFdInfoKHR::default()
             .semaphore(self.semaphore)
             .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
-        // SAFETY: the semaphore has a pending signal operation (the submit
-        // that consumed it), as SYNC_FD export requires.
+        // SAFETY: the semaphore has a pending signal operation (the
+        // submission that took it), as SYNC_FD export requires; only this
+        // exporter uses it.
         let fd = unsafe { fns.get_semaphore_fd(&info) }.context("vkGetSemaphoreFdKHR")?;
         if fd < 0 {
             // -1 means "already signalled" for sync files.
@@ -120,12 +148,19 @@ impl SyncFdExporter {
 }
 
 impl Drop for SyncFdExporter {
+    /// Destroys the semaphore once the last submission that signals it is
+    /// done, waiting at most `GPU_WAIT`; leaks it if the GPU does not
+    /// finish. (Not `vkDeviceWaitIdle`: that has no bound, and needs every
+    /// queue of the device to be left alone by other threads meanwhile.)
     fn drop(&mut self) {
-        // SAFETY: wait until no submission uses the semaphore.
-        unsafe {
-            let _ = self.ctx.device.device_wait_idle();
-            self.ctx.device.destroy_semaphore(self.semaphore, None);
+        if let Some(index) = self.last_signal.take()
+            && let Err(e) = wait_for_gpu(self.ctx.wgpu_device(), Some(index), GPU_WAIT)
+        {
+            tracing::error!("{e:#}; leaking the sync file semaphore instead of destroying it");
+            return;
         }
+        // SAFETY: no submission that uses the semaphore is pending.
+        unsafe { self.ctx.device.destroy_semaphore(self.semaphore, None) };
     }
 }
 

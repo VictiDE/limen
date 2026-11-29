@@ -13,13 +13,33 @@
 //!
 //! No wait for the GPU is unbounded, so that a stuck GPU or driver cannot
 //! freeze the compositor forever: device creation
-//! ([`GpuDevice::new_headless_bounded`]), the frame readback in `capture`
+//! ([`GpuDevice::new_headless_bounded`], [`create_bounded`]), the frame
+//! readbacks (`capture`, `backend::drm::readback`), the DRM backend's
+//! waits before a commit and at exit, the sync-file semaphore's teardown
 //! and the wait for the GPU's last work when the device is dropped each
-//! have a timeout and an error path.
+//! have a timeout and an error path ([`wait_for_gpu`]).
+//!
+//! # Threads
+//!
+//! A device may be used from several threads at once (tests share one
+//! among all compositors of a process, see `crate::Options::gpu`). wgpu
+//! keeps Vulkan's external-synchronisation rules for what it does itself;
+//! limen's own Vulkan calls through wgpu-hal only create, bind and destroy
+//! objects they made themselves (images, memory, semaphores), query the
+//! physical device, or record into command encoders wgpu hands out one at
+//! a time, none of which needs a lock. The exception is the queue:
+//! wgpu-hal keeps semaphores staged for signalling on the queue and adds
+//! them to the next submission, whichever thread makes it, so every
+//! submission limen makes holds [`GpuDevice::submission_lock`] (see
+//! [`GpuDevice::submit`]) and a semaphore is staged only under it
+//! (`backend::drm::sync`). limen never calls `vkQueueSubmit`,
+//! `vkQueueWaitIdle` or `vkDeviceWaitIdle` itself.
 
-use std::time::Duration;
-
-use std::ffi::CStr;
+use std::{
+    ffi::CStr,
+    sync::{Mutex, MutexGuard},
+    time::Duration,
+};
 
 use anyhow::Context;
 use ash::vk;
@@ -45,6 +65,8 @@ pub struct GpuDevice {
     /// images moves to and from `VK_QUEUE_FAMILY_FOREIGN_EXT`; otherwise
     /// `VK_QUEUE_FAMILY_EXTERNAL` is used.
     pub foreign_queue_family: bool,
+    /// Held around every submission limen makes on this device.
+    submission: Mutex<()>,
 }
 
 /// `major:minor` numbers of a GPU's DRM nodes.
@@ -144,6 +166,7 @@ impl GpuDevice {
             info,
             drm: extras.drm,
             foreign_queue_family: extras.foreign,
+            submission: Mutex::new(()),
         })
     }
 
@@ -152,13 +175,38 @@ impl GpuDevice {
     /// # Safety
     ///
     /// The caller must not destroy anything wgpu owns through it, and must
-    /// keep Vulkan's external synchronisation rules (limen calls Vulkan from
-    /// one thread only).
+    /// keep Vulkan's external synchronisation rules: other threads may use
+    /// the device at the same time (see the module documentation), so only
+    /// objects the caller made itself may be used without a lock, and
+    /// nothing may touch the queue but [`Self::submit`].
     pub unsafe fn hal_device(&self) -> impl std::ops::Deref<Target = hal_vk::Device> + '_ {
         // SAFETY: the device was created on the Vulkan backend (the only
         // backend limen enables), so the downcast succeeds; the caller keeps
         // the rules above.
         unsafe { self.device.as_hal::<Vulkan>() }.expect("the device runs on Vulkan")
+    }
+
+    /// Submits `buffers` to the queue, holding [`Self::submission_lock`].
+    /// Every submission limen makes goes through here.
+    pub fn submit<I: IntoIterator<Item = wgpu::CommandBuffer>>(
+        &self,
+        buffers: I,
+    ) -> wgpu::SubmissionIndex {
+        let _submitting = self.submission_lock();
+        self.queue.submit(buffers)
+    }
+
+    /// Held while limen submits to the queue, or calls something that may
+    /// (`Queue::on_submitted_work_done` flushes pending writes). wgpu-hal
+    /// adds the semaphores staged on its queue to the next submission
+    /// whichever thread makes it, so a caller that stages one holds this
+    /// from the staging to its own `Queue::submit`, and no other thread's
+    /// submission can take the semaphore. Not reentrant: do not call
+    /// [`Self::submit`] while holding it.
+    pub fn submission_lock(&self) -> MutexGuard<'_, ()> {
+        // The guarded data is `()`: a thread that panicked while holding
+        // the lock left nothing half-done.
+        self.submission.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -251,29 +299,62 @@ fn drm_nodes(adapter: &hal_vk::Adapter) -> Option<DrmNodes> {
     (nodes.primary.is_some() || nodes.render.is_some()).then_some(nodes)
 }
 
-impl GpuDevice {
-    /// [`Self::new_headless`] on a helper thread; the caller waits at most
-    /// [`DEVICE_CREATION`]. Driver calls cannot be interrupted, but the
-    /// caller gets an error instead of blocking forever; a device that
-    /// comes later is dropped by the helper.
-    pub fn new_headless_bounded(software: bool) -> anyhow::Result<Self> {
-        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-        std::thread::Builder::new()
-            .name("gpu device creation".into())
-            .spawn(move || {
-                let _ = sender.send(Self::new_headless(software));
-            })
-            .context("starting the GPU device creation thread")?;
-        match receiver.recv_timeout(DEVICE_CREATION) {
-            Ok(result) => result,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => anyhow::bail!(
-                "creating the GPU device did not finish within {}s (the driver is stuck)",
-                DEVICE_CREATION.as_secs()
-            ),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                anyhow::bail!("creating the GPU device panicked")
-            }
+/// Runs `create` (which opens a device) on a helper thread and waits at
+/// most [`DEVICE_CREATION`] for it. Driver calls cannot be interrupted, but
+/// the caller gets an error instead of blocking forever; a device that
+/// comes later is dropped by the helper.
+pub fn create_bounded(
+    create: impl FnOnce() -> anyhow::Result<GpuDevice> + Send + 'static,
+) -> anyhow::Result<GpuDevice> {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("gpu device creation".into())
+        .spawn(move || {
+            let _ = sender.send(create());
+        })
+        .context("starting the GPU device creation thread")?;
+    match receiver.recv_timeout(DEVICE_CREATION) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => anyhow::bail!(
+            "creating the GPU device did not finish within {}s (the driver is stuck)",
+            DEVICE_CREATION.as_secs()
+        ),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            anyhow::bail!("creating the GPU device panicked")
         }
+    }
+}
+
+/// Waits at most `timeout` for `submission` on `device` (all submitted
+/// work if `None`) to finish. A lost device is an error, not a panic.
+pub fn wait_for_gpu(
+    device: &wgpu::Device,
+    submission: Option<wgpu::SubmissionIndex>,
+    timeout: Duration,
+) -> anyhow::Result<()> {
+    // wgpu panics on a device error in `poll` (a lost device); make it an
+    // error.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        device.poll(wgpu::PollType::Wait {
+            submission_index: submission,
+            timeout: Some(timeout),
+        })
+    }));
+    match result {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(wgpu::PollError::Timeout)) => anyhow::bail!(
+            "the GPU did not finish its work within {:.1}s",
+            timeout.as_secs_f32()
+        ),
+        Ok(Err(err)) => Err(err).context("waiting for the GPU"),
+        Err(_) => anyhow::bail!("waiting for the GPU failed (the device is lost)"),
+    }
+}
+
+impl GpuDevice {
+    /// [`Self::new_headless`], bounded by [`create_bounded`].
+    pub fn new_headless_bounded(software: bool) -> anyhow::Result<Self> {
+        create_bounded(move || Self::new_headless(software))
     }
 
     /// Waits at most `timeout` for all submitted work to finish.
@@ -288,23 +369,7 @@ impl GpuDevice {
         submission: Option<wgpu::SubmissionIndex>,
         timeout: Duration,
     ) -> anyhow::Result<()> {
-        // wgpu panics on a device error in `poll` (a lost device); make it
-        // an error.
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.device.poll(wgpu::PollType::Wait {
-                submission_index: submission,
-                timeout: Some(timeout),
-            })
-        }));
-        match result {
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(wgpu::PollError::Timeout)) => anyhow::bail!(
-                "the GPU did not finish its work within {:.1}s",
-                timeout.as_secs_f32()
-            ),
-            Ok(Err(err)) => Err(err).context("waiting for the GPU"),
-            Err(_) => anyhow::bail!("waiting for the GPU failed (the device is lost)"),
-        }
+        wait_for_gpu(&self.device, submission, timeout)
     }
 }
 

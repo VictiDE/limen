@@ -21,7 +21,7 @@ use wgpu::hal::api::Vulkan;
 
 use crate::render::{
     GpuDevice,
-    device::{DrmNodes, adapter_drm_nodes},
+    device::{DrmNodes, adapter_drm_nodes, create_bounded},
 };
 
 /// Which adapter to take.
@@ -38,8 +38,13 @@ pub enum AdapterChoice {
 
 /// Creates the GPU device for the DRM backend (and for the scan-out tests):
 /// Vulkan only, opened like the headless device (`GpuDevice::from_adapter`)
-/// on the adapter `choice` names.
+/// on the adapter `choice` names. Gives up after `DEVICE_CREATION`
+/// (`render::device::create_bounded`).
 pub fn create_gpu(choice: AdapterChoice) -> anyhow::Result<GpuDevice> {
+    create_bounded(move || open_gpu(choice))
+}
+
+fn open_gpu(choice: AdapterChoice) -> anyhow::Result<GpuDevice> {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
     descriptor.backends = wgpu::Backends::VULKAN;
     let instance = wgpu::Instance::new(descriptor);
