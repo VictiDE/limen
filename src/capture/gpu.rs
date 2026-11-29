@@ -672,7 +672,13 @@ impl TargetImporter {
             .push_next(&mut import)
             .push_next(&mut dedicated);
         // SAFETY: the chain describes a dedicated import of `owned`.
-        let memory = unsafe { self.device.allocate_memory(&allocate, None) }.map_err(vulkan)?;
+        let memory = match unsafe { self.device.allocate_memory(&allocate, None) } {
+            Ok(memory) => memory,
+            Err(err) => {
+                crate::render::dmabuf::drop_unless_closed(owned);
+                return Err(vulkan(err));
+            }
+        };
         // The memory owns the fd now.
         std::mem::forget(owned);
         // SAFETY: the memory was allocated for this image, at offset 0.

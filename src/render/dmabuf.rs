@@ -308,6 +308,18 @@ pub enum DmabufError {
 /// an image of the client's layout needs before Vulkan imports it: a driver
 /// that does not check would read (or, for capture targets, write) past
 /// its end.
+/// Drops a descriptor handed to a failed Vulkan import, unless the driver
+/// closed it already. The spec says the import owns it only on success; a
+/// driver that closes it on failure too (seen on the RTX 4060 with a
+/// dmabuf smaller than its image) made the drop a second close, which
+/// aborts a debug build and in a release build may close another
+/// descriptor that took the number.
+pub fn drop_unless_closed(fd: std::os::fd::OwnedFd) {
+    if rustix::io::fcntl_getfd(&fd).is_err() {
+        std::mem::forget(fd);
+    }
+}
+
 pub fn dmabuf_size(fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<u64> {
     Ok(rustix::fs::seek(fd, rustix::fs::SeekFrom::End(0))?)
 }
@@ -655,8 +667,13 @@ impl DmabufImporter {
             .push_next(&mut dedicated);
         // SAFETY: the chain describes a dedicated import of `owned` for
         // `image`.
-        let memory =
-            unsafe { self.device.allocate_memory(&allocate, None) }.map_err(DmabufError::Vulkan)?;
+        let memory = match unsafe { self.device.allocate_memory(&allocate, None) } {
+            Ok(memory) => memory,
+            Err(err) => {
+                drop_unless_closed(owned);
+                return Err(DmabufError::Vulkan(err));
+            }
+        };
         // The memory owns the fd now.
         std::mem::forget(owned);
         // SAFETY: the memory was allocated for this image, at offset 0.
