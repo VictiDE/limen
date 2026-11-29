@@ -2833,7 +2833,7 @@ fn input_event(state: &mut Limen, event: RawInput<LibinputInputBackend>) {
         }
         _ => 1.0,
     };
-    match input::translate(&event) {
+    match input::translate_libinput(&event) {
         Translated::Key { code, pressed } => {
             let verdict =
                 with_drm(state, |b| b.keys.key(code, pressed)).unwrap_or(KeyVerdict::Forward);

@@ -523,3 +523,80 @@ impl Dispatch<WlKeyboard, WmInput> for WmState {
         }
     }
 }
+
+/// A touchpad gesture the window manager has bound reaches no client (not
+/// even through `zwp_pointer_gestures_v1`), while one it has not bound still
+/// does.
+#[test]
+fn a_bound_gesture_reaches_no_client() {
+    use limen::{input::InputEvent, protocol::pointer_ext::Gesture};
+    use limen_protocols::window_management::client::limen_seat_v1;
+    use wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::ZwpPointerGesturesV1;
+
+    let mut c = Compositor::start("wm-gesture-clients");
+    let wm = c.connect_wm();
+    c.wm(wm).state.policy = Some(Box::new(|wm, qh| {
+        wm.place("touchpad", qh, (100, 100, 400, 300));
+        if wm.gesture_bindings.is_empty() {
+            let object = wm.seats[0].object.get_gesture_binding(
+                limen_seat_v1::GestureKind::Swipe,
+                3,
+                limen_seat_v1::Modifiers::None,
+                qh,
+                Tag,
+            );
+            object.enable();
+            wm.gesture_bindings
+                .push(crate::support::wm::WmGestureBinding {
+                    object,
+                    begins: Vec::new(),
+                    updates: Vec::new(),
+                    ends: Vec::new(),
+                });
+        }
+    }));
+    let mut client = TestClient::connect(&mut c);
+    let (_seat, pointer, _keyboard) = client.seat();
+    let gestures: ZwpPointerGesturesV1 = client.bind(3);
+    let _swipe = gestures.get_swipe_gesture(&pointer, &client.qh, ());
+    let _pinch = gestures.get_pinch_gesture(&pointer, &client.qh, ());
+    client.window(&mut c, "touchpad", 0x102030);
+    c.run_until("the binding", |c| {
+        !c.wm(wm).state.gesture_bindings.is_empty()
+    });
+    c.settle();
+    c.state.pointer_to(200.0, 200.0);
+    for gesture in [
+        Gesture::SwipeBegin { fingers: 3 },
+        Gesture::SwipeUpdate {
+            dx: 12.0,
+            dy: 0.0,
+            dx_unaccel: 12.0,
+            dy_unaccel: 0.0,
+        },
+        Gesture::SwipeEnd { cancelled: false },
+        Gesture::PinchBegin { fingers: 2 },
+        Gesture::PinchEnd { cancelled: false },
+        Gesture::SwipeBegin { fingers: 4 },
+        Gesture::SwipeEnd { cancelled: false },
+    ] {
+        c.state.inject(InputEvent::Gesture(gesture));
+    }
+    client.roundtrip(&mut c).unwrap();
+    c.run_until("the end of the bound swipe", |c| {
+        !c.wm(wm).state.gesture_bindings[0].ends.is_empty()
+    });
+    client.roundtrip(&mut c).unwrap();
+    assert_eq!(
+        client.state.with_prefix("gesture"),
+        [
+            "gesture pinch-begin 2",
+            "gesture pinch-end 0",
+            "gesture swipe-begin 4",
+            "gesture swipe-end 0",
+        ]
+    );
+    let binding = &c.wm(wm).state.gesture_bindings[0];
+    assert_eq!(binding.begins.len(), 1);
+    assert_eq!(binding.updates.last().map(|u| u[0]), Some(12.0));
+}

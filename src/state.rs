@@ -491,6 +491,7 @@ impl Limen {
             keep_until_display_gone,
         };
         state.create_dmabuf_globals(options.explicit_sync);
+        state.refresh_keyboard_layouts();
         state.clients.config_pinned.high_contrast |= options.high_contrast;
         if let Some(dir) = options.clients.config.dir.clone() {
             let shared = crate::config::load_shared(&dir);
@@ -684,7 +685,10 @@ impl Limen {
 
         let mut feedback = OutputPresentationFeedback::new(output);
         for node in self.scene.toplevels().filter(|n| n.is_visible()) {
-            let primary = self.scene.output_for_rect(node_rect(node)).cloned();
+            let primary = self
+                .scene
+                .output_for_rect(node_rect(&self.scene, node))
+                .cloned();
             node.window.take_presentation_feedback(
                 &mut feedback,
                 |_, _| primary.clone(),
@@ -872,7 +876,9 @@ impl Limen {
                 || self.scene.has_visible_view(node.id))
                 && !locked;
             let on = if node.is_visible() {
-                self.scene.output_for_rect(node_rect(node)).cloned()
+                self.scene
+                    .output_for_rect(node_rect(&self.scene, node))
+                    .cloned()
             } else {
                 // Captured or viewed only: the primary output's frames.
                 primary_output.clone()
@@ -897,7 +903,10 @@ impl Limen {
                 .map(|l| (l.surface.wl_surface().clone(), Some(l.output.clone()))),
         );
         others.extend(self.scene.toplevels().flat_map(|n| {
-            let on = self.scene.output_for_rect(node_rect(n)).cloned();
+            let on = self
+                .scene
+                .output_for_rect(node_rect(&self.scene, n))
+                .cloned();
             n.decorations
                 .iter()
                 .map(move |d| (d.surface.clone(), on.clone()))
@@ -1058,17 +1067,16 @@ fn frame_reach(output: &Output, view: &FrameView) -> Rectangle<i32, Logical> {
 }
 
 /// A window's box as drawn now, for choosing its output.
-pub(crate) fn node_rect(node: &crate::scene::ToplevelNode) -> [f64; 4] {
-    let (position, size) = node.props.current_box(node.committed_size());
+pub(crate) fn node_rect(scene: &Scene, node: &crate::scene::ToplevelNode) -> [f64; 4] {
+    let (position, size) = scene.drawn_box(&node.props, node.committed_size());
     let scale = node.props.scale.value()[0];
     [position[0], position[1], size[0] * scale, size[1] * scale]
 }
 
 /// A shell surface's box as drawn now.
 pub(crate) fn shell_rect(scene: &Scene, shell: &crate::scene::node::ShellNode) -> [f64; 4] {
-    let _ = scene;
     let content = crate::scene::tree::surface_size(&shell.surface);
-    let (position, size) = shell.props.current_box(content);
+    let (position, size) = scene.drawn_box(&shell.props, content);
     let scale = shell.props.scale.value()[0];
     [position[0], position[1], size[0] * scale, size[1] * scale]
 }

@@ -880,7 +880,7 @@ fn window_local(scene: &Scene, node: NodeId, pointer: [f64; 2]) -> Option<[f64; 
         return None;
     }
     let content = node.committed_size();
-    let (position, size) = node.props.current_box(content);
+    let (position, size) = scene.drawn_box(&node.props, content);
     let s = node.props.scale.value()[0];
     let factor = |b: f64, c: i32| if c > 0 { b / f64::from(c) * s } else { s };
     let (fx, fy) = (factor(size[0], content.w), factor(size[1], content.h));
@@ -1078,7 +1078,10 @@ impl Limen {
                     .scene
                     .node(*node)
                     .filter(|n| n.is_visible())
-                    .and_then(|n| self.scene.output_for_rect(crate::state::node_rect(n)))
+                    .and_then(|n| {
+                        self.scene
+                            .output_for_rect(crate::state::node_rect(&self.scene, n))
+                    })
                     .or(primary);
                 on == Some(output)
             })
@@ -1094,7 +1097,10 @@ impl Limen {
             .scene
             .node(node)
             .filter(|n| n.is_visible())
-            .map(|n| self.scene.outputs_for_rect(crate::state::node_rect(n)))
+            .map(|n| {
+                self.scene
+                    .outputs_for_rect(crate::state::node_rect(&self.scene, n))
+            })
             .unwrap_or_default();
         on.iter()
             .map(|o| o.current_scale().fractional_scale())

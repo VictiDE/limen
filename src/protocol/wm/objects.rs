@@ -9,6 +9,7 @@ use std::sync::Mutex;
 
 use limen_protocols::window_management::server::{
     limen_decoration_v1::{self, LimenDecorationV1},
+    limen_gesture_binding_v1::{self, LimenGestureBindingV1},
     limen_key_binding_v1::{self, LimenKeyBindingV1},
     limen_layer_v1::{self, LimenLayerV1},
     limen_node_v1::{self, LimenNodeV1},
@@ -33,7 +34,9 @@ use smithay::{
     },
 };
 
-use super::{KeyBinding, PointerBinding, ShellEntry, SyncObject, SyncRequest, ViewEntry};
+use super::{
+    GestureBinding, KeyBinding, PointerBinding, ShellEntry, SyncObject, SyncRequest, ViewEntry,
+};
 use crate::{
     Limen,
     input::FocusTarget,
@@ -158,6 +161,7 @@ impl Limen {
         };
         s.window(id).is_some_and(|w| !w.closed)
             || s.shells.iter().any(|e| e.id == id)
+            || s.groups.iter().any(|g| g.id == id)
             || s.views
                 .iter()
                 .any(|v| v.id == id && s.window(v.window).is_some_and(|w| !w.closed))
@@ -392,8 +396,44 @@ impl Dispatch<LimenNodeV1, ObjectData> for Limen {
         if !state.wm_check_update(session) {
             return;
         }
+        // Of a group only the position counts; the rest is accepted and
+        // changes nothing.
+        let group = state.scene.is_group(id);
+        if group
+            && !matches!(
+                request,
+                Request::SetPosition { .. }
+                    | Request::SetMotionSpring { .. }
+                    | Request::SetMotionTimed { .. }
+                    | Request::SetMotionInstant { .. }
+                    | Request::BeginDirect
+                    | Request::SetDirectPosition { .. }
+                    | Request::EndDirect { .. }
+                    | Request::SetGroup { .. }
+            )
+        {
+            return;
+        }
         let op = match request {
             Request::SetPosition { x, y } => Op::Position(id, [f64::from(x), f64::from(y)]),
+            Request::SetGroup { group: target } => {
+                let target = match target.as_ref().map(|t| t.data::<ObjectData>()) {
+                    None => None,
+                    Some(Some(d)) if d.session == session && state.scene.is_group(d.id) => {
+                        Some(d.id)
+                    }
+                    Some(Some(d)) if d.session != session => return,
+                    _ => {
+                        node.post_error(Error::InvalidGroup, "the node is not a group");
+                        return;
+                    }
+                };
+                if group {
+                    node.post_error(Error::InvalidGroup, "a group cannot be in a group");
+                    return;
+                }
+                Op::Group(id, target)
+            }
             Request::SetSize { width, height } => {
                 if width < 0 || height < 0 {
                     node.post_error(Error::InvalidSize, "negative size");
@@ -580,6 +620,15 @@ impl Dispatch<LimenNodeV1, ObjectData> for Limen {
                 && entry.node.as_ref() == Some(resource)
             {
                 entry.node = None;
+            }
+            // A group goes with its object; its members stay where they
+            // are drawn.
+            let group = s.groups.iter().any(|g| &g.node == resource);
+            s.groups.retain(|g| &g.node != resource);
+            if group {
+                let now = state.backend.now();
+                state.scene.remove_group(data.id, now);
+                state.mark_changed();
             }
         }
     }
@@ -938,6 +987,43 @@ impl Dispatch<LimenSeatV1, ObjectData> for Limen {
                     });
                 }
             }
+            Request::GetGestureBinding {
+                id,
+                kind,
+                fingers,
+                modifiers,
+            } => {
+                let binding = state
+                    .wm
+                    .current_mut(session)
+                    .map(|s| {
+                        let id = s.next_binding;
+                        s.next_binding += 1;
+                        id
+                    })
+                    .unwrap_or(0);
+                let object = data_init.init(
+                    id,
+                    BindingData {
+                        session: if live { session } else { 0 },
+                        id: binding,
+                    },
+                );
+                let kind = match kind {
+                    WEnum::Value(k) => u32::from(k),
+                    WEnum::Unknown(k) => k,
+                };
+                if let Some(s) = state.wm.current_mut(session) {
+                    s.gesture_bindings.push(GestureBinding {
+                        id: binding,
+                        object,
+                        kind: crate::input::gesture::GestureKind::from_wire(kind),
+                        fingers,
+                        modifiers: bits(modifiers, crate::input::keyboard::BINDING_MODIFIERS),
+                        enabled: false,
+                    });
+                }
+            }
             Request::Destroy => {}
             request => {
                 if !live || !state.wm_check_update(session) {
@@ -967,6 +1053,7 @@ impl Dispatch<LimenSeatV1, ObjectData> for Limen {
                         WEnum::Value(limen_seat_v1::PointerTracking::Windows)
                     )),
                     Request::EndPointerOp => Op::EndPointerOp,
+                    Request::SetKeyboardLayout { index } => Op::KeyboardLayout(index),
                     _ => return,
                 };
                 state.wm_push(session, op);
@@ -1055,6 +1142,45 @@ impl Dispatch<LimenPointerBindingV1, BindingData> for Limen {
             if *binding == Some(data.id) {
                 *binding = None;
             }
+        }
+    }
+}
+
+impl Dispatch<LimenGestureBindingV1, BindingData> for Limen {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        _binding: &LimenGestureBindingV1,
+        request: limen_gesture_binding_v1::Request,
+        data: &BindingData,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        use limen_gesture_binding_v1::Request;
+        let enabled = match request {
+            Request::Enable => true,
+            Request::Disable => false,
+            _ => return,
+        };
+        if state.wm.current(data.session).is_some() && state.wm_check_update(data.session) {
+            state.wm_push(data.session, Op::GestureBindingEnabled(data.id, enabled));
+        }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        _client: ClientId,
+        _resource: &LimenGestureBindingV1,
+        data: &BindingData,
+    ) {
+        if let Some(s) = state.wm.current_mut(data.session) {
+            s.gesture_bindings.retain(|b| b.id != data.id);
+        }
+        // A gesture it holds stays withheld until it ends, without events.
+        if let Some(held) = &mut state.input.gesture
+            && held.binding == Some(data.id)
+        {
+            held.binding = None;
         }
     }
 }

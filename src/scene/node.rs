@@ -46,6 +46,9 @@ pub struct NodeProps {
     pub hidden: bool,
     /// The position is in direct mode (a drag).
     pub direct: bool,
+    /// The group it is in (`limen_node_v1.set_group`): drawn at its own
+    /// position plus the group's.
+    pub group: Option<NodeId>,
 }
 
 impl Default for NodeProps {
@@ -68,6 +71,7 @@ impl NodeProps {
             clip_enabled: false,
             hidden: false,
             direct: false,
+            group: None,
         }
     }
 
@@ -270,8 +274,9 @@ impl ToplevelNode {
         self.window.geometry().size
     }
 
-    /// Where the window's content is drawn now, before scaling, rounded to
-    /// whole logical pixels.
+    /// Where the window's content is placed now by its own position (a
+    /// group's offset is not counted: `Scene::drawn_geometry`), before
+    /// scaling, rounded to whole logical pixels.
     pub fn geometry(&self) -> Rectangle<i32, Logical> {
         let (position, size) = self.props.current_box(self.committed_size());
         Rectangle::new(
@@ -324,6 +329,16 @@ pub struct ViewNode {
     pub props: NodeProps,
     /// The window manager has made its node.
     pub placed: bool,
+}
+
+/// A group of nodes (`limen_window_manager_v1.get_group`): a position
+/// that is added to its members' own, with its own motion and direct
+/// mode. Nothing is drawn of it and it is not in the stacking order.
+#[derive(Debug)]
+pub struct GroupNode {
+    pub id: NodeId,
+    /// Only the position counts.
+    pub props: NodeProps,
 }
 
 /// A layer-shell surface.

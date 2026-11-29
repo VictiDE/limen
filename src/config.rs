@@ -186,6 +186,7 @@ impl Limen {
             }
             keyboard.change_repeat_info(k.repeat_rate as i32, k.repeat_delay as i32);
         }
+        self.refresh_keyboard_layouts();
         // Libinput devices; the outputs that come later.
         if let crate::backend::Backend::Drm(drm) = &mut self.backend {
             drm.apply_input_settings(&config.input);

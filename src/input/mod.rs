@@ -10,6 +10,7 @@
 //! timeout passes), so that the window manager can change focus or bindings
 //! without racing later input.
 
+pub mod gesture;
 pub mod keyboard;
 pub mod pointer;
 pub mod seat;
@@ -114,6 +115,10 @@ pub struct InputState {
     /// Recent pointer positions with their time in seconds, for the release
     /// velocity of a pointer operation.
     pub pointer_trail: VecDeque<(f64, [f64; 2])>,
+    /// The touchpad gesture a gesture binding holds (`input::gesture`).
+    pub gesture: Option<gesture::HeldGesture>,
+    /// The keymap's layout names, as last read (`Limen::refresh_keyboard_layouts`).
+    pub layout_names: Vec<String>,
     /// Milliseconds for input event timestamps.
     start: Option<std::time::Instant>,
 }
