@@ -42,9 +42,12 @@ use smithay::{
                 set_data_device_focus,
             },
             ext_data_control::{
-                DataControlHandler as ExtDataControlHandler, DataControlState as ExtDataControlState,
+                DataControlHandler as ExtDataControlHandler,
+                DataControlState as ExtDataControlState,
             },
-            primary_selection::{PrimarySelectionHandler, PrimarySelectionState, set_primary_focus},
+            primary_selection::{
+                PrimarySelectionHandler, PrimarySelectionState, set_primary_focus,
+            },
             wlr_data_control::{DataControlHandler, DataControlState},
         },
     },
@@ -117,7 +120,11 @@ impl Limen {
     }
 
     /// Keyboard focus moved: the newly focused client gets the selections.
-    pub(crate) fn selection_focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
+    pub(crate) fn selection_focus_changed(
+        &mut self,
+        seat: &Seat<Self>,
+        focused: Option<&WlSurface>,
+    ) {
         let client = focused
             .filter(|_| !self.scene.lock.is_locked())
             .and_then(|s| self.display_handle.get_client(s.id()).ok());
@@ -183,7 +190,12 @@ impl DataDeviceHandler for Limen {
 }
 
 impl ClientDndGrabHandler for Limen {
-    fn started(&mut self, _source: Option<WlDataSource>, icon: Option<WlSurface>, _seat: Seat<Self>) {
+    fn started(
+        &mut self,
+        _source: Option<WlDataSource>,
+        icon: Option<WlSurface>,
+        _seat: Seat<Self>,
+    ) {
         self.clients.selection.dnd_icon = icon;
         self.mark_changed();
     }

@@ -186,7 +186,11 @@ impl Limen {
             return TimeoutAction::Drop;
         }
         let delay = Duration::from_millis(500 << (satellite.failures - 1).min(6));
-        tracing::warn!(?exited, ?delay, "xwayland-satellite exited; starting it again");
+        tracing::warn!(
+            ?exited,
+            ?delay,
+            "xwayland-satellite exited; starting it again"
+        );
         if let Err(err) = satellite.spawn() {
             tracing::error!("cannot start xwayland-satellite again: {err}");
         }

@@ -72,7 +72,10 @@ impl Limen {
             .and_then(|id| self.scene.shell(id))
         {
             let [x, y] = shell.props.position.value();
-            (self.scene.output_area, (x.round() as i32, y.round() as i32).into())
+            (
+                self.scene.output_area,
+                (x.round() as i32, y.round() as i32).into(),
+            )
         } else {
             let layer = self
                 .scene

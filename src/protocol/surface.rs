@@ -47,7 +47,9 @@ use smithay::{
             with_surface_tree_downward,
         },
         content_type::{ContentTypeState, ContentTypeSurfaceCachedState},
-        fractional_scale::{FractionalScaleHandler, FractionalScaleManagerState, with_fractional_scale},
+        fractional_scale::{
+            FractionalScaleHandler, FractionalScaleManagerState, with_fractional_scale,
+        },
         single_pixel_buffer::SinglePixelBufferState,
         viewporter::ViewporterState,
     },
@@ -183,7 +185,9 @@ pub fn content_type_name(content_type: wp_content_type_v1::Type) -> &'static str
 impl FractionalScaleHandler for Limen {
     fn new_fractional_scale(&mut self, surface: WlSurface) {
         let output = self.backend.output().clone();
-        with_states(&surface, |states| send_output_state(&surface, states, &output));
+        with_states(&surface, |states| {
+            send_output_state(&surface, states, &output)
+        });
     }
 }
 
@@ -334,10 +338,22 @@ mod tests {
     fn buffer_transforms_map_the_corners() {
         // As smithay maps surface to buffer coordinates (`to_buffer`): with
         // transform 90 the surface's top-left shows the buffer's top-right.
-        assert_eq!(surface_to_buffer_uv(Transform::Normal, [0.0, 0.0]), [0.0, 0.0]);
+        assert_eq!(
+            surface_to_buffer_uv(Transform::Normal, [0.0, 0.0]),
+            [0.0, 0.0]
+        );
         assert_eq!(surface_to_buffer_uv(Transform::_90, [0.0, 0.0]), [1.0, 0.0]);
-        assert_eq!(surface_to_buffer_uv(Transform::_180, [0.0, 0.0]), [1.0, 1.0]);
-        assert_eq!(surface_to_buffer_uv(Transform::Flipped, [0.0, 0.0]), [1.0, 0.0]);
-        assert_eq!(surface_to_buffer_uv(Transform::Flipped90, [1.0, 0.0]), [0.0, 1.0]);
+        assert_eq!(
+            surface_to_buffer_uv(Transform::_180, [0.0, 0.0]),
+            [1.0, 1.0]
+        );
+        assert_eq!(
+            surface_to_buffer_uv(Transform::Flipped, [0.0, 0.0]),
+            [1.0, 0.0]
+        );
+        assert_eq!(
+            surface_to_buffer_uv(Transform::Flipped90, [1.0, 0.0]),
+            [0.0, 1.0]
+        );
     }
 }

@@ -178,7 +178,9 @@ impl Limen {
             surfaces.extend(plain_surface_tree(&surface, origin, Owner::Cursor));
             return None;
         }
-        self.clients.cursor.draw_named(&self.renderer, pointer, scale)
+        self.clients
+            .cursor
+            .draw_named(&self.renderer, pointer, scale)
     }
 
     /// After a frame: tells every surface which output it is on and at what

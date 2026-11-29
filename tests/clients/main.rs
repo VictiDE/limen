@@ -18,8 +18,8 @@ mod support;
 
 mod client;
 mod config;
-mod lock;
 mod cursor;
+mod lock;
 mod popup;
 mod seat;
 mod shell;

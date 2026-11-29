@@ -50,8 +50,7 @@ use smithay::{
         },
         text_input::{TextInputManagerState, TextInputSeat},
         virtual_keyboard::{
-            VirtualKeyboardManagerGlobalData, VirtualKeyboardManagerState,
-            VirtualKeyboardUserData,
+            VirtualKeyboardManagerGlobalData, VirtualKeyboardManagerState, VirtualKeyboardUserData,
         },
     },
 };
@@ -103,7 +102,9 @@ impl Limen {
         let wanted = focused.filter(|_| !locked).cloned();
         let previous = self.clients.keyboard.inhibiting.take();
         if previous != wanted
-            && let Some(old) = previous.as_ref().and_then(|s| seat.keyboard_shortcuts_inhibitor_for_surface(s))
+            && let Some(old) = previous
+                .as_ref()
+                .and_then(|s| seat.keyboard_shortcuts_inhibitor_for_surface(s))
         {
             old.inactivate();
         }
