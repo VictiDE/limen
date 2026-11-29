@@ -3,10 +3,13 @@
 //! - headless: an offscreen texture and a timer (tests);
 //! - drm: a real session; scan-out images that wgpu renders into, page
 //!   flips drive [`Limen::output_due`](crate::Limen::output_due). See
-//!   `drm/mod.rs` and `docs/drm.md`.
+//!   `drm/mod.rs` and `docs/drm.md`;
+//! - nested: a window inside another Wayland compositor; the host's frame
+//!   callbacks drive frames. See `nested/mod.rs` and `docs/nested.md`.
 
 pub mod drm;
 pub mod headless;
+pub mod nested;
 
 use std::{fmt, str::FromStr};
 
@@ -28,6 +31,7 @@ use crate::{
 
 pub use drm::{DrmBackend, DrmOptions};
 pub use headless::{HeadlessBackend, HeadlessClock, TestInput};
+pub use nested::{NestedBackend, NestedOptions};
 
 /// The backend chosen on the command line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -37,8 +41,20 @@ pub enum BackendKind {
     Headless,
     /// A real session on DRM/KMS.
     Drm,
-    /// A window inside another compositor. Not implemented yet.
+    /// A window inside another Wayland compositor.
     Nested,
+}
+
+impl BackendKind {
+    /// The backend when none is named: inside a Wayland session
+    /// (`WAYLAND_DISPLAY` set and not empty) a window there, else the
+    /// console. Tests and the session launcher always name one.
+    pub fn automatic(wayland_display: Option<&str>) -> Self {
+        match wayland_display {
+            Some(d) if !d.is_empty() => Self::Nested,
+            _ => Self::Drm,
+        }
+    }
 }
 
 impl FromStr for BackendKind {
@@ -72,6 +88,7 @@ impl fmt::Display for BackendKind {
 pub enum Backend {
     Headless(HeadlessBackend),
     Drm(DrmBackend),
+    Nested(NestedBackend),
 }
 
 impl Backend {
@@ -80,6 +97,7 @@ impl Backend {
         match self {
             Self::Headless(b) => b.output(),
             Self::Drm(b) => b.output(),
+            Self::Nested(b) => b.output(),
         }
     }
 
@@ -88,6 +106,7 @@ impl Backend {
         match self {
             Self::Headless(b) => Some(b.output_global()),
             Self::Drm(b) => Some(b.output_global()),
+            Self::Nested(b) => Some(b.output_global()),
         }
     }
 
@@ -96,6 +115,7 @@ impl Backend {
         match self {
             Self::Headless(b) => b.now(),
             Self::Drm(b) => b.now(),
+            Self::Nested(b) => b.now(),
         }
     }
 
@@ -103,7 +123,7 @@ impl Backend {
     pub fn clock_is_manual(&self) -> bool {
         match self {
             Self::Headless(b) => b.clock_is_manual(),
-            Self::Drm(_) => false,
+            Self::Drm(_) | Self::Nested(_) => false,
         }
     }
 
@@ -111,7 +131,7 @@ impl Backend {
     pub fn advance_clock(&mut self, by: Duration) {
         match self {
             Self::Headless(b) => b.advance_clock(by),
-            Self::Drm(_) => {}
+            Self::Drm(_) | Self::Nested(_) => {}
         }
     }
 
@@ -120,6 +140,7 @@ impl Backend {
         match self {
             Self::Headless(b) => b.schedule_frame(handle),
             Self::Drm(b) => b.schedule_frame(handle),
+            Self::Nested(b) => b.schedule_frame(handle),
         }
     }
 
@@ -128,6 +149,7 @@ impl Backend {
         match self {
             Self::Headless(b) => b.frame_pending(),
             Self::Drm(b) => b.frame_pending(),
+            Self::Nested(b) => b.frame_pending(),
         }
     }
 
@@ -136,6 +158,7 @@ impl Backend {
         match self {
             Self::Headless(b) => b.frame_parts(),
             Self::Drm(b) => b.frame_parts(),
+            Self::Nested(b) => b.frame_parts(),
         }
     }
 
@@ -152,6 +175,7 @@ impl Backend {
         match self {
             Self::Headless(b) => b.frame_submitted(feedback, time, refresh),
             Self::Drm(b) => b.frame_submitted(feedback, time, refresh),
+            Self::Nested(b) => b.frame_submitted(feedback, time, refresh),
         }
     }
 
@@ -160,6 +184,25 @@ impl Backend {
         match self {
             Self::Headless(b) => b.read_last_frame(gpu),
             Self::Drm(b) => b.read_last_frame(),
+            Self::Nested(b) => b.read_last_frame(),
+        }
+    }
+
+    /// Why the compositor has to stop with an error, if the backend lost
+    /// what it runs on (nested: the host compositor).
+    pub fn exit_error(&self) -> Option<&str> {
+        match self {
+            Self::Nested(b) => b.exit_error(),
+            Self::Headless(_) | Self::Drm(_) => None,
+        }
+    }
+
+    /// The backend and how it presents, for the debug socket.
+    pub fn describe(&self) -> serde_json::Value {
+        match self {
+            Self::Headless(_) => serde_json::json!({ "kind": "headless" }),
+            Self::Drm(_) => serde_json::json!({ "kind": "drm" }),
+            Self::Nested(b) => b.describe(),
         }
     }
 
@@ -167,7 +210,7 @@ impl Backend {
     pub fn as_headless(&self) -> Option<&HeadlessBackend> {
         match self {
             Self::Headless(b) => Some(b),
-            Self::Drm(_) => None,
+            Self::Drm(_) | Self::Nested(_) => None,
         }
     }
 }
