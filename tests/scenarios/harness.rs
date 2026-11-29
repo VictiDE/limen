@@ -262,6 +262,9 @@ pub struct Compositor {
     pub event_loop: EventLoop<'static, Limen>,
     runtime_dir: RuntimeDir,
     name: String,
+    /// GPU errors are expected (a test that injects them): they are not
+    /// fatal, the test looks at them itself.
+    pub allow_gpu_errors: bool,
     // Dropped last, after the compositor is gone.
     watch: Watch,
 }
@@ -307,6 +310,7 @@ impl Compositor {
             event_loop,
             runtime_dir,
             name: name.to_string(),
+            allow_gpu_errors: false,
             watch,
         }
     }
@@ -378,8 +382,16 @@ impl Compositor {
     }
 
     /// One turn of the event loop, then the window managers read and answer.
+    ///
+    /// Inside a GPU error scope of this thread: any wgpu validation,
+    /// out-of-memory or internal error the turn causes fails the test with
+    /// its message, and so does one the renderer caught and handled itself
+    /// (a rejected frame, a refused import), unless the test expects them
+    /// ([`Self::allow_gpu_errors`]).
     pub fn dispatch(&mut self, timeout: Duration) {
         self.watch.beat();
+        let device = self.state.renderer.gpu.device.clone();
+        let scope = limen::render::errors::Scope::push(&device);
         self.event_loop
             .dispatch(Some(timeout), &mut self.state)
             .expect("dispatching the event loop");
@@ -393,6 +405,34 @@ impl Compositor {
             .dispatch(Some(Duration::ZERO), &mut self.state)
             .expect("dispatching the event loop");
         self.state.after_dispatch();
+        self.check_gpu_errors(scope.pop());
+    }
+
+    /// Fails the test on GPU errors (see [`Self::dispatch`]).
+    #[track_caller]
+    pub fn check_gpu_errors(&mut self, caught: Vec<wgpu::Error>) {
+        assert!(
+            caught.is_empty(),
+            "GPU error in the compositor: {}",
+            caught
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ")
+        );
+        let uncaptured = self.state.renderer.gpu.uncaptured_errors();
+        assert_eq!(
+            uncaptured, 0,
+            "GPU errors outside every error scope (see the log)"
+        );
+        if !self.allow_gpu_errors {
+            let handled = self.state.renderer.gpu_errors.take_new();
+            assert!(
+                handled.is_empty(),
+                "GPU errors the renderer caught: {}",
+                handled.join("; ")
+            );
+        }
     }
 
     /// Advances the manual clock by `by` and waits for the frame at that

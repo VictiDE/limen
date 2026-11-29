@@ -7,7 +7,9 @@
 //! - `bench.rs`: the ignored benchmark over those scenes (see
 //!   `docs/performance.md`);
 //! - `damage.rs`: the same scenes, small, with every frame checked against
-//!   a full repaint, and what damage tracking saves.
+//!   a full repaint, and what damage tracking saves;
+//! - `errors.rs`: frames the GPU rejects (`render::errors`): drawn again
+//!   without what caused it, never left on the screen stale.
 
 // The harness is shared with the scenario tests; not every helper is used
 // here.
@@ -23,4 +25,5 @@ mod watchdog;
 
 mod bench;
 mod damage;
+mod errors;
 mod scenes;

@@ -9,6 +9,7 @@ pub mod color;
 pub mod damage;
 pub mod device;
 pub mod dmabuf;
+pub mod errors;
 pub mod frame;
 pub mod import;
 pub mod passes;
@@ -107,6 +108,38 @@ pub struct Renderer {
     pub(crate) reference: bool,
     /// Frames the damage check compared.
     pub verified_frames: u64,
+    /// The GPU errors met so far (see [`errors`]).
+    pub gpu_errors: errors::GpuErrors,
+    /// Surface commits that made the GPU reject what drew them: not drawn
+    /// until the surface commits again (`docs/gpu-errors.md`).
+    pub(crate) quarantine: std::sync::Mutex<Vec<Quarantined>>,
+    /// Imports that raised a GPU error in this frame (collected by the
+    /// importer, recorded by the frame).
+    pub(crate) import_errors: std::sync::Mutex<Vec<(Quarantined, String)>>,
+    /// Test hook: a draw the GPU must reject ([`Renderer::inject_invalid_draw`]).
+    pub(crate) invalid_draw: std::sync::Mutex<Option<InvalidDraw>>,
+}
+
+/// One surface commit kept from being drawn: the surface and the commit.
+pub(crate) type Quarantined = (
+    smithay::reexports::wayland_server::backend::ObjectId,
+    smithay::backend::renderer::utils::CommitCounter,
+);
+
+/// A deliberately invalid draw, for tests of what a rejected frame does
+/// ([`Renderer::inject_invalid_draw`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InvalidDraw {
+    /// The next import of this surface's buffer makes a texture wgpu
+    /// refuses (larger than the device allows), as a client's oversized
+    /// buffer would.
+    Import(smithay::reexports::wayland_server::backend::ObjectId),
+    /// The next frame records one scissor outside its target: an error of
+    /// limen's own that no surface caused.
+    Scissor,
+    /// Every frame draws this surface with a bind group wgpu refuses, until
+    /// the surface commits again: a broken texture that passed its import.
+    Draw(smithay::reexports::wayland_server::backend::ObjectId),
 }
 
 impl Renderer {
@@ -156,7 +189,32 @@ impl Renderer {
             verify_damage: verify::enabled_from_env(),
             reference: false,
             verified_frames: 0,
+            gpu_errors: errors::GpuErrors::from_env(),
+            quarantine: std::sync::Mutex::new(Vec::new()),
+            import_errors: std::sync::Mutex::new(Vec::new()),
+            invalid_draw: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Whether a commit of `surface` is kept from being drawn because the
+    /// GPU rejected it (see [`Self::quarantine`]).
+    pub fn is_quarantined(
+        &self,
+        surface: &smithay::reexports::wayland_server::backend::ObjectId,
+    ) -> bool {
+        self.quarantine
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(q, _)| q == surface)
+    }
+
+    /// Test hook: makes the GPU reject a draw (see [`InvalidDraw`]), so a
+    /// test can show that one bad surface or one bad frame never freezes an
+    /// output. The errors it causes are recorded like any other
+    /// ([`Self::gpu_errors`]).
+    pub fn inject_invalid_draw(&self, draw: InvalidDraw) {
+        *self.invalid_draw.lock().unwrap() = Some(draw);
     }
 
     /// Times every frame on the GPU from now on (benchmarks). Returns

@@ -456,6 +456,32 @@ impl Scene {
         self.change();
         self.advance();
     }
+
+    /// The compositor's side of the panel's surface: the visible surface of
+    /// the window manager's connection with the same protocol id and the
+    /// panel's size.
+    pub fn server_surface(
+        &self,
+        panel: &str,
+    ) -> smithay::reexports::wayland_server::protocol::wl_surface::WlSurface {
+        use smithay::reexports::wayland_server::Resource as _;
+        use wayland_client::Proxy as _;
+        let objects = self.objects.borrow();
+        let p = &objects.panels[panel];
+        let id = p.surface.id().protocol_id();
+        self.c
+            .state
+            .scene
+            .visible_surfaces()
+            .into_iter()
+            .find(|s| {
+                s.surface.id().protocol_id() == id
+                    && s.dst[2] == f64::from(p.size.0)
+                    && s.dst[3] == f64::from(p.size.1)
+            })
+            .unwrap_or_else(|| panic!("panel {panel} is not shown"))
+            .surface
+    }
 }
 
 /// The outputs' refresh rate, `LIMEN_BENCH_HZ` (1000 by default): how often a

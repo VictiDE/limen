@@ -580,6 +580,10 @@ pub fn frame_rendered(
                     },
                     &surfaces,
                 );
+                if outcome == FrameOutcome::Failed {
+                    // Not drawn: the window's image is not to be copied.
+                    continue;
+                }
                 let cursor = (session.paint_cursors && !locked)
                     .then(|| window_cursor(scene, node, info.pointer, scale))
                     .flatten();

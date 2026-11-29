@@ -207,6 +207,12 @@ pub struct Importer<'a> {
     pub uploaded: &'a AtomicU64,
     /// Memory the shm pixels are copied through, kept between uploads.
     pub scratch: &'a Mutex<Vec<u8>>,
+    /// Surface commits not to draw (their draw made the GPU reject a frame,
+    /// see `render::errors`), and imports that raised a GPU error now.
+    pub quarantine: &'a Mutex<Vec<super::Quarantined>>,
+    pub import_errors: &'a Mutex<Vec<(super::Quarantined, String)>>,
+    /// The test hook `Renderer::inject_invalid_draw`.
+    pub invalid_draw: &'a Mutex<Option<super::InvalidDraw>>,
 }
 
 impl Importer<'_> {
