@@ -320,10 +320,13 @@ impl Limen {
                     Generic::new(socket, Interest::READ, PollMode::Level),
                     move |_, socket, state| {
                         while let Some(stream) = socket.accept()? {
-                            let data = ClientState {
-                                privileged,
-                                ..ClientState::default()
-                            };
+                            if privileged {
+                                // One client at a time on the window
+                                // manager's socket (`protocol::wm`).
+                                state.wm_socket_accepted(stream);
+                                continue;
+                            }
+                            let data = ClientState::default();
                             if let Err(err) =
                                 state.display_handle.insert_client(stream, Arc::new(data))
                             {
