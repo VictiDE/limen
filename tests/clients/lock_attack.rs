@@ -1,11 +1,13 @@
 //! Attacks on the lock's keyboard, from a security review:
-//! Ordinary clients that try to get the keys typed into the
+//! ordinary clients that try to get the keys typed into the
 //! lock screen, the password.
 //!
 //! - An `xdg_popup` grab takes the keyboard. Held when the lock starts;
 //!   asked for while locked with a stale serial or with serials guessed
 //!   from the global counter; with the serial of another client's press.
 //!   And the other requests that name a press: `wl_data_device.start_drag`.
+//! - Keys typed at the black screen after the lock program died are not
+//!   handed to whoever takes the lock over.
 //! - An input method's keyboard grab hears nothing while locked.
 //!
 //! Every test types a password while locked and checks every key: the lock
@@ -425,6 +427,36 @@ fn a_drag_needs_a_press_of_its_own_client() {
     let mark = attacker.state.log.len();
     type_at_the_lock(&mut c, &mut locker, &mut [(&mut attacker, mark)], &PASSWORD);
     locker.unlock(&mut c);
+}
+
+/// The lock program dies, the user types the password again at the
+/// black screen; whoever takes the lock over gets none of those keys, only
+/// what is typed once its own surface has the keyboard.
+#[test]
+fn keys_typed_after_the_lock_program_died_reach_no_one() {
+    let mut c = Compositor::start_fallback("attack-takeover-keys");
+    let mut session = TestClient::connect(&mut c);
+    let (_seat, _pointer, _keyboard) = session.seat();
+    session.window(&mut c, "session", 0x202020);
+    let first = Locker::lock(&mut c);
+    first.client.die();
+    c.run_until("the lock program gone", |c| {
+        !c.state.session_lock.client_alive()
+    });
+    let mark = session.state.log.len();
+    for &key in &PASSWORD {
+        c.state.tap(key);
+    }
+    c.run_for(std::time::Duration::from_millis(50));
+    let mut second = Locker::lock(&mut c);
+    second.client.roundtrip(&mut c).unwrap();
+    assert!(
+        keys_since(&second.client.state, 0).is_empty(),
+        "keys typed before this lock existed reached it: {:?}",
+        keys_since(&second.client.state, 0)
+    );
+    type_at_the_lock(&mut c, &mut second, &mut [(&mut session, mark)], &[KEY_Z]);
+    second.unlock(&mut c);
 }
 
 /// An input method's keyboard grab, taken before the lock or asked

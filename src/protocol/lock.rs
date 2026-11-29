@@ -87,6 +87,8 @@ pub struct SessionLock {
     held_keys: std::collections::VecDeque<(u32, bool)>,
     /// Keys whose press is in `held_keys`.
     held_down: std::collections::HashSet<u32>,
+    /// The lock `held_keys` were typed for: they go to its surface only.
+    held_for: Option<ExtSessionLockV1>,
     /// How many locks were taken over from a client that went away.
     pub takeovers: u64,
     /// Tests: every rendered frame, read back, and whether it was made while
@@ -123,6 +125,7 @@ impl SessionLock {
             focus: None,
             held_keys: std::collections::VecDeque::new(),
             held_down: std::collections::HashSet::new(),
+            held_for: None,
             takeovers: 0,
             frames: None,
         }
@@ -161,6 +164,8 @@ impl Limen {
             // Its confirmation goes to an object that no longer exists.
             lock.pending = None;
             lock.confirmed = false;
+            // Keys kept for its surface die with it.
+            self.lock_forget_keys();
         }
         if !self.scene.lock.is_locked() {
             return;
@@ -265,11 +270,25 @@ impl Limen {
     /// [`HELD_KEYS`]); true if the key was kept (or dropped as one too
     /// many). The release of a key pressed before the lock is not kept: it
     /// goes through, to nobody.
+    ///
+    /// Keys are kept only for the lock that holds the session while they
+    /// are typed: with no live lock client (it died,
+    /// and the screen is black) a key goes to nobody and is not kept, and
+    /// what was kept is forgotten when that client goes or another lock
+    /// takes over, so it is never given to a different client.
     pub(crate) fn lock_holds_key(&mut self, code: u32, pressed: bool) -> bool {
-        if !self.scene.lock.is_locked() || self.session_lock.focus.is_some() {
+        if !self.scene.lock.is_locked()
+            || self.session_lock.focus.is_some()
+            || !self.session_lock.client_alive()
+        {
             return false;
         }
         let lock = &mut self.session_lock;
+        if lock.held_for != lock.current {
+            lock.held_keys.clear();
+            lock.held_down.clear();
+            lock.held_for = lock.current.clone();
+        }
         if pressed {
             if lock.held_keys.len() < HELD_KEYS {
                 lock.held_keys.push_back((code, true));
@@ -289,6 +308,10 @@ impl Limen {
     fn lock_replay_keys(&mut self) {
         let keys = std::mem::take(&mut self.session_lock.held_keys);
         self.session_lock.held_down.clear();
+        let held_for = self.session_lock.held_for.take();
+        if held_for.is_none() || held_for != self.session_lock.current {
+            return;
+        }
         for (code, pressed) in keys {
             self.handle_key(code, pressed);
         }
@@ -297,6 +320,7 @@ impl Limen {
     fn lock_forget_keys(&mut self) {
         self.session_lock.held_keys.clear();
         self.session_lock.held_down.clear();
+        self.session_lock.held_for = None;
     }
 
     /// Tests: from now on every rendered frame is read back and kept in
@@ -521,6 +545,10 @@ impl SessionLockHandler for Limen {
         if was_locked {
             // Taking over a lock whose client went away: the outputs are
             // already black, so it is confirmed as soon as they are covered.
+            // Nothing typed before it existed is its.
+            lock.held_keys.clear();
+            lock.held_down.clear();
+            lock.held_for = None;
             lock.takeovers += 1;
             tracing::info!("a new lock client takes over the locked session");
             self.mark_changed();
