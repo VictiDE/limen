@@ -145,7 +145,16 @@ fn wm_episode(
             "an error the protocol does not define: {e:?}\n{trace}"
         );
     }
-    assert_eq!(c.state.guard.caught, 0, "{:?}\n{trace}", c.state.guard.last);
+    // A panic the guard caught: only wayland-rs's on a null string where
+    // none may be, which ended this window manager.
+    if c.state.guard.caught > totals.guarded {
+        assert!(
+            wm.sent_null_string && wm.error.as_ref().is_some_and(|e| e.code == 3),
+            "the compositor panicked while handling the window manager: {:?}\n{trace}",
+            c.state.guard.last
+        );
+        totals.guarded = c.state.guard.caught;
+    }
     totals.add(&wm);
     totals.episodes += 1;
     // Gone in the middle of whatever it did: the applications go on, and
