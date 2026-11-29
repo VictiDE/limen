@@ -33,6 +33,11 @@
 //! `DRM_IOCTL_SYNCOBJ_EVENTFD`; see `docs/architecture.md` for what is
 //! left of explicit sync (GPU-side waits instead of CPU-side ones).
 
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+
 use smithay::{
     backend::{
         allocator::{Buffer as _, dmabuf::Dmabuf},
@@ -151,10 +156,47 @@ impl DrmSyncobjHandler for Limen {
     }
 }
 
+/// Whether the latest commit of a surface that waits for its buffer has
+/// become ready: set when its acquire point or fences signal. Kept in the
+/// surface's data map by the dmabuf pre-commit hook, which runs before the
+/// window manager's hooks (it is added when the surface is created), so
+/// those see the flag of the same commit.
+#[derive(Debug, Default)]
+struct PendingReadiness(Mutex<Option<Arc<AtomicBool>>>);
+
+/// The readiness of the commit being made on `surface`, if it waits for its
+/// buffer; `None` if it does not wait (no dmabuf, or already signalled).
+pub(crate) fn commit_readiness(surface: &WlSurface) -> Option<Arc<AtomicBool>> {
+    with_states(surface, |states| {
+        states
+            .data_map
+            .get::<PendingReadiness>()
+            .and_then(|r| r.0.lock().unwrap().clone())
+    })
+}
+
+fn set_commit_readiness(surface: &WlSurface, ready: Option<Arc<AtomicBool>>) {
+    with_states(surface, |states| {
+        states
+            .data_map
+            .insert_if_missing_threadsafe(PendingReadiness::default);
+        *states
+            .data_map
+            .get::<PendingReadiness>()
+            .unwrap()
+            .0
+            .lock()
+            .unwrap() = ready;
+    });
+}
+
 /// Holds a commit that attaches a dmabuf until the buffer is ready to be
 /// read: its acquire point, or its implicit fences (see the module docs).
+/// When the wait ends, the window manager's holds that wait for this commit
+/// are looked at again (`Limen::wm_commit_ready`).
 pub(crate) fn add_dmabuf_pre_commit_hook(surface: &WlSurface) {
     add_pre_commit_hook::<Limen, _>(surface, |state, _dh, surface| {
+        set_commit_readiness(surface, None);
         let (dmabuf, acquire) = with_states(surface, |states| {
             let acquire = states
                 .cached_state
@@ -180,11 +222,15 @@ pub(crate) fn add_dmabuf_pre_commit_hook(surface: &WlSurface) {
         let Some(client) = surface.client() else {
             return;
         };
+        let ready = Arc::new(AtomicBool::new(false));
+        let flag = ready.clone();
         let cleared = move |state: &mut Limen| {
+            flag.store(true, Ordering::Release);
             let dh = state.display_handle.clone();
             if let Some(data) = client.get_data::<ClientState>() {
                 data.compositor_state.blocker_cleared(state, &dh);
             }
+            state.wm_commit_ready();
         };
         if let Some(acquire) = acquire {
             match acquire.generate_blocker() {
@@ -194,7 +240,10 @@ pub(crate) fn add_dmabuf_pre_commit_hook(surface: &WlSurface) {
                         Ok(())
                     });
                     match inserted {
-                        Ok(_) => add_blocker(surface, blocker),
+                        Ok(_) => {
+                            add_blocker(surface, blocker);
+                            set_commit_readiness(surface, Some(ready));
+                        }
                         Err(err) => tracing::warn!("cannot wait for an acquire point: {err}"),
                     }
                 }
@@ -209,7 +258,10 @@ pub(crate) fn add_dmabuf_pre_commit_hook(surface: &WlSurface) {
                 Ok(())
             });
             match inserted {
-                Ok(_) => add_blocker(surface, blocker),
+                Ok(_) => {
+                    add_blocker(surface, blocker);
+                    set_commit_readiness(surface, Some(ready));
+                }
                 Err(err) => tracing::warn!("cannot wait for a dmabuf's fences: {err}"),
             }
         }

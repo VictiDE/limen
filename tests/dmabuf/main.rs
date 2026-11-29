@@ -27,6 +27,7 @@ mod scaena;
 #[path = "../support/mod.rs"]
 mod support;
 mod sync;
+mod wm_sync;
 
 use harness::Compositor;
 use limen::render::capture::RgbaImage;
