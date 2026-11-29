@@ -57,10 +57,11 @@ use crate::{
         GpuDevice, Renderer,
         capture::RgbaImage,
         color::Srgb8,
-        frame::{FrameOutcome, render_frame_with_cursor},
+        frame::{FrameOutcome, FrameView, render_frame_with_cursor},
     },
-    scene::{NodeBox, NodeId, Placement, Scene, placement},
+    scene::{NodeBox, NodeId, Placement, Scene, SceneSurface, placement},
 };
+use smithay::{output::Output, reexports::wayland_server::protocol::wl_surface::WlSurface};
 
 /// The default background: a dark blue-grey, as 8-bit sRGB.
 pub const DEFAULT_BACKGROUND: Srgb8 = Srgb8::new(0x20, 0x28, 0x38);
@@ -74,11 +75,15 @@ pub struct Options {
     pub socket: Option<String>,
     /// Where sockets go; `None` means `$XDG_RUNTIME_DIR`.
     pub runtime_dir: Option<PathBuf>,
-    /// Size of the headless output in pixels; the nested window's size
-    /// when the host leaves it to limen.
+    /// Size of the headless output in pixels (when `outputs` is empty);
+    /// the nested windows' size when the host leaves it to limen.
     pub size: (u32, u32),
-    /// Refresh rate of the headless output in millihertz.
+    /// Refresh rate of the headless output in millihertz (when `outputs`
+    /// is empty).
     pub refresh_mhz: u32,
+    /// The headless outputs (`--outputs`, `--output`); empty: one of `size`
+    /// at `refresh_mhz`.
+    pub outputs: Vec<crate::output::OutputSpec>,
     pub background: Srgb8,
     /// Render on a software (CPU) Vulkan adapter such as lavapipe, even if a
     /// GPU is present. Tests use this for reproducible pictures.
@@ -123,6 +128,7 @@ impl Default for Options {
             runtime_dir: None,
             size: (1280, 720),
             refresh_mhz: 60_000,
+            outputs: Vec::new(),
             background: DEFAULT_BACKGROUND,
             software_gpu: false,
             wm_socket: None,
@@ -182,10 +188,11 @@ impl ClientData for ClientState {
     }
 }
 
-/// What one rendered frame showed, for tests: the motion time it was made
-/// at and the box of every visible node.
+/// What one rendered frame showed, for tests: the output, the motion time
+/// it was sampled at and the box of every visible node.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FrameRecord {
+    pub output: String,
     pub time: Duration,
     pub nodes: Vec<NodeBox>,
 }
@@ -245,6 +252,9 @@ pub struct Limen {
     pub clients: crate::protocol::clients::ClientProtocols,
 
     pub scene: Scene,
+    /// Outputs beyond the scene's list: their settings and layout
+    /// (`crate::output::management`).
+    pub outputs: crate::output::management::OutputsState,
     pub renderer: Renderer,
     pub backend: Backend,
     pub background: Srgb8,
@@ -252,10 +262,10 @@ pub struct Limen {
     /// Every rendered frame, when `Options::record_frames` is set.
     pub frame_log: Option<Vec<FrameRecord>>,
 
-    /// Bumped by every change that can alter the picture.
+    /// Bumped by every change that can alter the picture; each output
+    /// records the generation its last frame looked at
+    /// (`OutputsState::evaluated`).
     generation: u64,
-    /// `generation` as of the last time an output was due a frame.
-    evaluated_generation: u64,
 }
 
 impl std::fmt::Debug for Limen {
@@ -283,13 +293,21 @@ impl Limen {
                     Some(gpu) => Arc::clone(gpu),
                     None => Arc::new(GpuDevice::new_headless_bounded(options.software_gpu)?),
                 };
-                let backend = HeadlessBackend::new(
-                    &gpu,
-                    &dh,
-                    options.size,
-                    options.refresh_mhz,
-                    options.manual_clock,
-                )?;
+                let specs = if options.outputs.is_empty() {
+                    vec![crate::output::OutputSpec {
+                        refresh_mhz: Some(options.refresh_mhz),
+                        ..crate::output::OutputSpec::with_size(options.size)
+                    }]
+                } else {
+                    options.outputs.clone()
+                };
+                // `--scale` (or a test's scale) is every output's unless
+                // its spec says otherwise; without it `limen.toml` decides.
+                let default_scale = (options.clients.config.pinned.scale
+                    || options.clients.scale != 1.0)
+                    .then_some(options.clients.scale);
+                let backend =
+                    HeadlessBackend::new(&gpu, &specs, default_scale, options.manual_clock)?;
                 (gpu, Backend::Headless(backend))
             }
             BackendKind::Drm => {
@@ -307,9 +325,6 @@ impl Limen {
                 (gpu, Backend::Nested(backend))
             }
         };
-        if options.backend == BackendKind::Headless {
-            crate::protocol::clients::set_output_scale(backend.output(), options.clients.scale);
-        }
         let mut renderer = Renderer::new(gpu, options.dmabuf);
         renderer.material.high_contrast = options.high_contrast;
 
@@ -401,8 +416,6 @@ impl Limen {
             matches!(backend, Backend::Drm(_)),
         );
 
-        let output_area = output_area(backend.output());
-        let scene = Scene::new(backend.output().clone(), output_area);
         let mut state = Self {
             display_handle: dh,
             loop_handle,
@@ -434,14 +447,14 @@ impl Limen {
             idle,
             input: InputState::default(),
             fallback_placement: options.fallback_placement,
-            scene,
+            scene: Scene::new(),
+            outputs: Default::default(),
             renderer,
             backend,
             background: options.background,
             stats: FrameStats::default(),
             frame_log: options.record_frames.then(Vec::new),
             generation: 1,
-            evaluated_generation: 0,
         };
         state.create_dmabuf_globals(options.explicit_sync);
         if let Some(dir) = options.clients.config.dir.clone() {
@@ -449,6 +462,8 @@ impl Limen {
             state.apply_config_at_start(&config);
             state.watch_config(dir);
         }
+        // The outputs join the layout, with their settings.
+        state.outputs_changed();
         if let Some(xwayland) = options.clients.xwayland.clone()
             && let Err(err) = state.start_xwayland(xwayland)
         {
@@ -525,11 +540,15 @@ impl Limen {
         self.frame_done() && !self.scene.is_moving()
     }
 
-    /// True when every change so far has been looked at by a frame, even if
-    /// something is still moving (with the manual clock, motion only goes on
-    /// when the clock is advanced).
+    /// True when every change so far has been looked at by a frame of
+    /// every output, even if something is still moving (with the manual
+    /// clock, motion only goes on when the clock is advanced).
     pub fn frame_done(&self) -> bool {
-        self.evaluated_generation == self.generation && !self.backend.frame_pending()
+        self.scene
+            .outputs()
+            .iter()
+            .all(|o| self.outputs.evaluated(o) == self.generation)
+            && !self.backend.frame_pending()
     }
 
     /// Advances the headless backend's manual clock (see
@@ -585,17 +604,37 @@ impl Limen {
         self.mark_changed();
     }
 
-    /// The output is due a frame: advance motion, render if anything
-    /// changed, then answer frame callbacks. Called by the backend.
-    pub fn output_due(&mut self) {
+    /// `output` is due a frame: advance motion, render it if anything it
+    /// shows changed, then answer frame callbacks of what is on it. Called
+    /// by the backend, per output.
+    ///
+    /// Motion is advanced to now (the state every output shares) and
+    /// sampled at the output's presentation time, so each output shows
+    /// motion at its own pace: an output at 144 Hz draws a spring at 144
+    /// positions a second, one at 60 Hz at 60, neither driven by the
+    /// other's clock.
+    pub fn output_due(&mut self, output: &Output) {
+        if !self.scene.has_output(output) {
+            return;
+        }
         let frame_time = self.clock.now();
-        let motion_time = self.backend.now();
-        let moving = self.scene.advance(motion_time);
-        self.evaluated_generation = self.generation;
-        let output = self.backend.output().clone();
-        let scale = output.current_scale().fractional_scale();
-        let mut surfaces = self.scene.visible_surfaces();
-        let cursor = self.frame_overlays(&mut surfaces, scale);
+        let now = self.backend.now();
+        let moving = self.scene.advance(now);
+        let sample = self.backend.presentation_time(output);
+        self.outputs.set_evaluated(output, self.generation);
+        let view = self.frame_view(output);
+        let reach = frame_reach(output, &view);
+        self.scene.sample_time = (sample > now).then_some(sample);
+        let mut surfaces: Vec<SceneSurface> = self
+            .scene
+            .visible_surfaces()
+            .into_iter()
+            .filter(|s| crate::output::overlap(s.dst, reach) > 0.0)
+            .collect();
+        let nodes = self.frame_log.is_some().then(|| self.scene.node_boxes());
+        self.scene.sample_time = None;
+        let scale = view.scale;
+        let cursors = self.frame_overlays(&mut surfaces, output, scale);
         let locked = self.scene.lock.is_locked();
         let background = if locked {
             crate::scene::lock::LOCKED_BACKGROUND.to_linear()
@@ -603,25 +642,29 @@ impl Limen {
             self.background.to_linear()
         };
 
-        let mut feedback = OutputPresentationFeedback::new(&output);
+        let mut feedback = OutputPresentationFeedback::new(output);
         for node in self.scene.toplevels().filter(|n| n.is_visible()) {
+            let primary = self.scene.output_for_rect(node_rect(node)).cloned();
             node.window.take_presentation_feedback(
                 &mut feedback,
-                |_, _| Some(output.clone()),
+                |_, _| primary.clone(),
                 |_, _| wp_presentation_feedback::Kind::empty(),
             );
         }
 
         let capture_policy = self.capture_policy();
-        let (target, render_state) = self.backend.frame_parts();
+        let capture_windows = self.capture_windows_for(output);
+        let Some((target, render_state)) = self.backend.frame_parts(output) else {
+            return;
+        };
         let outcome = render_frame_with_cursor(
             &mut self.renderer,
             render_state,
             target,
-            scale,
+            view,
             background,
             &surfaces,
-            cursor.as_ref(),
+            &cursors,
         );
         // Captures that are due, while this frame's working image is current.
         crate::capture::frame_rendered(
@@ -630,13 +673,14 @@ impl Limen {
             render_state,
             &self.scene,
             crate::capture::FrameInfo {
-                output: &output,
+                output,
                 outcome,
                 time: frame_time.into(),
                 pointer: self.input.pointer,
                 scale,
                 background,
                 policy: capture_policy,
+                windows: &capture_windows,
             },
         );
         let refresh = output
@@ -650,15 +694,17 @@ impl Limen {
         match outcome {
             FrameOutcome::Rendered => {
                 self.stats.rendered += 1;
-                if let Some(log) = &mut self.frame_log {
+                if let (Some(log), Some(nodes)) = (&mut self.frame_log, nodes) {
                     log.push(FrameRecord {
-                        time: motion_time,
-                        nodes: self.scene.node_boxes(),
+                        output: output.name(),
+                        time: sample.max(now),
+                        nodes,
                     });
                 }
-                tracing::trace!(surfaces = surfaces.len(), "frame rendered");
-                self.backend.frame_submitted(feedback, frame_time, refresh);
-                self.lock_record_frame(locked);
+                tracing::trace!(output = output.name(), surfaces = surfaces.len(), "frame rendered");
+                self.backend
+                    .frame_submitted(output, feedback, frame_time, refresh);
+                self.lock_record_frame(output, locked);
             }
             FrameOutcome::Unchanged => {
                 self.stats.unchanged += 1;
@@ -672,44 +718,58 @@ impl Limen {
             }
         }
 
-        // Frame callbacks: visible windows every frame, hidden ones (not
-        // mapped or not placed yet, or behind the lock) at most about once
-        // a second, unless a capture or a view (`limen_view_v1`) shows them (not while locked: a
-        // window's capture is black then).
+        // Frame callbacks, from the output that shows most of a surface:
+        // visible windows every frame of it, hidden ones (not mapped or not
+        // placed yet, or behind the lock) at most about once a second,
+        // unless a capture or a view (`limen_view_v1`) shows them (not while
+        // locked: a window's capture is black then).
+        let throttle = Some(Duration::from_millis(995));
+        let primary_output = self.scene.primary_output().cloned();
         for node in self.scene.toplevels() {
-            let visible = (node.is_visible()
+            let shown = (node.is_visible()
                 || self.capture.is_captured(node.id)
                 || self.scene.has_visible_view(node.id))
                 && !locked;
-            node.window.send_frame(
-                &output,
-                frame_time,
-                Some(Duration::from_millis(995)),
-                |_, _| visible.then(|| output.clone()),
-            );
+            let on = if node.is_visible() {
+                self.scene.output_for_rect(node_rect(node)).cloned()
+            } else {
+                // Captured or viewed only: the primary output's frames.
+                primary_output.clone()
+            };
+            let send = shown && on.as_ref() == Some(output);
+            node.window.send_frame(output, frame_time, throttle, |_, _| {
+                send.then(|| output.clone())
+            });
         }
-        let throttle = Some(Duration::from_millis(995));
-        let mut others: Vec<smithay::reexports::wayland_server::protocol::wl_surface::WlSurface> =
-            Vec::new();
-        others.extend(self.scene.shells().map(|s| s.surface.clone()));
-        others.extend(self.scene.layers().map(|l| l.surface.wl_surface().clone()));
+        let mut others: Vec<(WlSurface, Option<Output>)> = Vec::new();
+        others.extend(self.scene.shells().map(|s| {
+            let on = self.scene.output_for_rect(shell_rect(&self.scene, s)).cloned();
+            (s.surface.clone(), on)
+        }));
         others.extend(
             self.scene
-                .toplevels()
-                .flat_map(|n| n.decorations.iter().map(|d| d.surface.clone())),
+                .layers()
+                .map(|l| (l.surface.wl_surface().clone(), Some(l.output.clone()))),
         );
+        others.extend(self.scene.toplevels().flat_map(|n| {
+            let on = self.scene.output_for_rect(node_rect(n)).cloned();
+            n.decorations
+                .iter()
+                .map(move |d| (d.surface.clone(), on.clone()))
+        }));
         others.extend(
             self.scene
                 .lock
                 .entries()
                 .iter()
                 .filter(|e| e.surface.alive())
-                .map(|e| e.surface.wl_surface().clone()),
+                .map(|e| (e.surface.wl_surface().clone(), Some(e.output.clone()))),
         );
-        for surface in others {
-            send_frames_for_tree(&surface, &output, frame_time, throttle);
+        for (surface, on) in others {
+            send_frames_for_tree(&surface, output, frame_time, throttle, on.as_ref());
         }
-        self.frame_done_clients(&output, frame_time);
+        self.frame_done_clients(output, frame_time);
+        self.send_output_state_to_surfaces();
 
         self.idle_refresh_inhibit();
 
@@ -720,9 +780,109 @@ impl Limen {
         }
     }
 
-    /// Reads the last rendered frame back as RGBA pixels.
+    /// Which part of the layout `output`'s frames show: its area at its
+    /// scale and transform, with a margin on every side where another
+    /// output is near (see [`SEAM_MARGIN`]).
+    pub fn frame_view(&self, output: &Output) -> FrameView {
+        let area = crate::output::logical_area(output);
+        let scale = output.current_scale().fractional_scale();
+        let margin = (SEAM_MARGIN * scale).ceil() as u32;
+        let m = SEAM_MARGIN.ceil() as i32;
+        let (x, y, w, h) = (area.loc.x, area.loc.y, area.size.w, area.size.h);
+        let strips = [
+            Rectangle::new((x - m, y).into(), (m, h).into()),
+            Rectangle::new((x, y - m).into(), (w, m).into()),
+            Rectangle::new((x + w, y).into(), (m, h).into()),
+            Rectangle::new((x, y + h).into(), (w, m).into()),
+        ];
+        let others: Vec<Rectangle<i32, Logical>> = self
+            .scene
+            .outputs()
+            .iter()
+            .filter(|o| *o != output)
+            .map(crate::output::logical_area)
+            .collect();
+        let pad = strips.map(|strip| {
+            if others.iter().any(|o| o.overlaps(strip)) {
+                margin
+            } else {
+                0
+            }
+        });
+        FrameView {
+            origin: [f64::from(x), f64::from(y)],
+            scale,
+            transform: output.current_transform(),
+            pad,
+        }
+    }
+
+    /// Reads the primary output's last rendered frame back as RGBA pixels.
     pub fn read_last_frame(&self) -> anyhow::Result<RgbaImage> {
-        self.backend.read_last_frame(&self.renderer.gpu)
+        let output = self
+            .scene
+            .primary_output()
+            .cloned()
+            .or_else(|| self.backend.outputs().into_iter().next())
+            .ok_or_else(|| anyhow::anyhow!("there is no output"))?;
+        self.read_output_frame(&output)
+    }
+
+    /// Reads `output`'s last rendered frame back, in its mode's
+    /// orientation.
+    pub fn read_output_frame(&self, output: &Output) -> anyhow::Result<RgbaImage> {
+        self.backend.read_last_frame(&self.renderer.gpu, output)
+    }
+
+    /// The whole layout as one picture at `scale` pixels per logical pixel:
+    /// every output's last frame, turned upright, resampled (nearest
+    /// pixel) to its logical size times `scale`, at its place; the
+    /// background colour where no output is.
+    pub fn read_layout_frame(&self, scale: f64) -> anyhow::Result<RgbaImage> {
+        let bounds = self.scene.layout_bounds();
+        anyhow::ensure!(bounds.size.w > 0 && bounds.size.h > 0, "there is no output");
+        let width = (f64::from(bounds.size.w) * scale).round().max(1.0) as u32;
+        let height = (f64::from(bounds.size.h) * scale).round().max(1.0) as u32;
+        let fill = self.background.to_array();
+        let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+        for _ in 0..width * height {
+            pixels.extend_from_slice(&[fill[0], fill[1], fill[2], 255]);
+        }
+        let mut image = RgbaImage {
+            width,
+            height,
+            pixels,
+        };
+        for output in self.scene.outputs() {
+            let frame = self.read_output_frame(output)?;
+            let area = crate::output::logical_area(output);
+            let transform = output.current_transform();
+            let upright = crate::output::upright_pixel_size(output);
+            let x0 = (f64::from(area.loc.x - bounds.loc.x) * scale).round() as i64;
+            let y0 = (f64::from(area.loc.y - bounds.loc.y) * scale).round() as i64;
+            let w = (f64::from(area.size.w) * scale).round() as i64;
+            let h = (f64::from(area.size.h) * scale).round() as i64;
+            for dy in 0..h {
+                for dx in 0..w {
+                    // The upright pixel, then where it is in the frame.
+                    let ux = ((dx as f64 + 0.5) * f64::from(upright.0) / w as f64) as u32;
+                    let uy = ((dy as f64 + 0.5) * f64::from(upright.1) / h as f64) as u32;
+                    let (fx, fy) = crate::output::frame_pixel(
+                        transform,
+                        (ux.min(upright.0 - 1), uy.min(upright.1 - 1)),
+                        upright,
+                    );
+                    let (x, y) = (x0 + dx, y0 + dy);
+                    if x < 0 || y < 0 || x >= i64::from(width) || y >= i64::from(height) {
+                        continue;
+                    }
+                    let from = ((fy * frame.width + fx) * 4) as usize;
+                    let to = ((y as u32 * width + x as u32) * 4) as usize;
+                    image.pixels[to..to + 4].copy_from_slice(&frame.pixels[from..from + 4]);
+                }
+            }
+        }
+        Ok(image)
     }
 
     /// Asks a toplevel to close.
@@ -733,15 +893,52 @@ impl Limen {
     }
 }
 
-/// Sends frame callbacks for a surface tree that is not a window.
+/// How far beyond its edges an output composes the layout where another
+/// output is near, in logical pixels: glass within this distance of a seam
+/// sees what is on the other side (blur, refraction and frost reach about
+/// 3.5 σ plus the refraction depth; 128 covers a blur of σ 30 at the seam).
+pub const SEAM_MARGIN: f64 = 128.0;
+
+/// The part of the layout an output's frame composes (its area and the
+/// margins of `view`), in global logical coordinates.
+fn frame_reach(output: &Output, view: &FrameView) -> Rectangle<i32, Logical> {
+    let area = crate::output::logical_area(output);
+    let m = |px: u32| (f64::from(px) / view.scale).ceil() as i32;
+    let [l, t, r, b] = view.pad.map(m);
+    Rectangle::new(
+        (area.loc.x - l, area.loc.y - t).into(),
+        (area.size.w + l + r, area.size.h + t + b).into(),
+    )
+}
+
+/// A window's box as drawn now, for choosing its output.
+pub(crate) fn node_rect(node: &crate::scene::ToplevelNode) -> [f64; 4] {
+    let (position, size) = node.props.current_box(node.committed_size());
+    let scale = node.props.scale.value()[0];
+    [position[0], position[1], size[0] * scale, size[1] * scale]
+}
+
+/// A shell surface's box as drawn now.
+pub(crate) fn shell_rect(scene: &Scene, shell: &crate::scene::node::ShellNode) -> [f64; 4] {
+    let _ = scene;
+    let content = crate::scene::tree::surface_size(&shell.surface);
+    let (position, size) = shell.props.current_box(content);
+    let scale = shell.props.scale.value()[0];
+    [position[0], position[1], size[0] * scale, size[1] * scale]
+}
+
+/// Sends frame callbacks for a surface tree that is not a window, from the
+/// output it is on (`on`); elsewhere at most about once a second.
 fn send_frames_for_tree(
-    surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
-    output: &smithay::output::Output,
+    surface: &WlSurface,
+    output: &Output,
     time: smithay::utils::Time<Monotonic>,
     throttle: Option<Duration>,
+    on: Option<&Output>,
 ) {
+    let here = on == Some(output);
     smithay::desktop::utils::send_frames_surface_tree(surface, output, time, throttle, |_, _| {
-        Some(output.clone())
+        here.then(|| output.clone())
     });
 }
 
@@ -754,20 +951,6 @@ fn socket_display_name(option: &Option<String>, path: &Path) -> String {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default(),
     }
-}
-
-/// The area of `output` in the global space.
-fn output_area(output: &smithay::output::Output) -> Rectangle<i32, Logical> {
-    let size = output
-        .current_mode()
-        .map(|m| {
-            m.size
-                .to_f64()
-                .to_logical(output.current_scale().fractional_scale())
-                .to_i32_round()
-        })
-        .unwrap_or_default();
-    Rectangle::new(output.current_location(), size)
 }
 
 fn bind_socket(options: &Options) -> anyhow::Result<(ListeningSocket, PathBuf)> {

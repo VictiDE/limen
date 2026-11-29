@@ -34,7 +34,11 @@ pub struct DrawnSurface {
 /// Everything a frame depends on.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FrameDescription {
+    /// The working image's size (the output's frame, upright, and its
+    /// margins).
     pub size: (u32, u32),
+    /// The output's transform (`wl_output.transform` order).
+    pub transform: u32,
     pub background: [f32; 4],
     pub surfaces: Vec<DrawnSurface>,
 }
@@ -77,6 +81,7 @@ mod tests {
     fn frame(background: f32) -> FrameDescription {
         FrameDescription {
             size: (100, 100),
+            transform: 0,
             background: [background, 0.0, 0.0, 1.0],
             surfaces: Vec::new(),
         }

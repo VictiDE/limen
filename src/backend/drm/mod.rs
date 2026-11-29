@@ -70,7 +70,7 @@ use smithay::{
         wayland_protocols::wp::presentation_time::server::wp_presentation_feedback,
         wayland_server::{DisplayHandle, backend::GlobalId},
     },
-    utils::{Logical, Monotonic, Rectangle, Time, Transform},
+    utils::{Monotonic, Time, Transform},
     wayland::presentation::Refresh,
 };
 
@@ -447,17 +447,82 @@ impl DrmBackend {
         Ok((gpu, backend))
     }
 
-    pub fn output(&self) -> &Output {
-        &self.output
+    /// The outputs driven now.
+    pub fn outputs(&self) -> Vec<Output> {
+        vec![self.output.clone()]
     }
 
     /// The monitor's make, model and serial number, from its EDID.
-    pub fn identity(&self) -> &edid::Identity {
-        &self.identity
+    pub fn identity(&self, output: &Output) -> Option<&edid::Identity> {
+        (output == &self.output).then_some(&self.identity)
     }
 
-    pub fn output_global(&self) -> &GlobalId {
-        &self.output_global
+    pub fn output_global(&self, output: &Output) -> Option<&GlobalId> {
+        (output == &self.output).then_some(&self.output_global)
+    }
+
+    /// What the command line pins: `--drm-mode`.
+    pub fn pins(&self, _output: &Output) -> crate::backend::OutputPins {
+        crate::backend::OutputPins {
+            mode: self.options.mode.map(|m| crate::backend::ModeRequest::Size {
+                width: u32::from(m.size.0),
+                height: u32::from(m.size.1),
+                refresh_mhz: m.refresh_hz.map(|hz| (hz * 1000.0).round() as u32),
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// The connector's modes.
+    pub fn modes(&self, output: &Output) -> Vec<OutputMode> {
+        if output != &self.output {
+            return Vec::new();
+        }
+        let Some(surface) = &self.surface else {
+            return Vec::new();
+        };
+        self.kms
+            .connector(object_id(surface.connector))
+            .map(|c| c.modes.iter().map(output_mode).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn set_mode(
+        &mut self,
+        _output: &Output,
+        _request: crate::backend::ModeRequest,
+    ) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    pub fn set_enabled(
+        &mut self,
+        _display: &DisplayHandle,
+        _handle: &LoopHandle<'static, Limen>,
+        _output: &Output,
+        _enabled: bool,
+    ) -> bool {
+        false
+    }
+
+    pub fn is_enabled(&self, output: &Output) -> bool {
+        output == &self.output
+    }
+
+    pub fn set_vrr(&mut self, _output: &Output, _on: bool) -> Option<bool> {
+        None
+    }
+
+    pub fn vrr_capable(&self, _output: &Output) -> bool {
+        false
+    }
+
+    pub fn presentation_time(&self, _output: &Output) -> Duration {
+        self.now()
+    }
+
+    pub fn describe(&self) -> serde_json::Value {
+        serde_json::json!({ "kind": "drm" })
     }
 
     pub fn now(&self) -> Duration {
@@ -469,17 +534,17 @@ impl DrmBackend {
     }
 
     /// Frames committed so far (see `Backend::frames_submitted`).
-    pub fn frames_submitted(&self) -> u64 {
+    pub fn frames_submitted(&self, _output: &Output) -> u64 {
         self.commits
     }
 
     /// The last committed frame that is on the screen.
-    pub fn frames_presented(&self) -> u64 {
+    pub fn frames_presented(&self, _output: &Output) -> u64 {
         self.flipped_commit
     }
 
     /// Whether a monitor is connected and driven.
-    pub fn output_visible(&self) -> bool {
+    pub fn output_visible(&self, _output: &Output) -> bool {
         self.surface.is_some() && self.machine.connected
     }
 
@@ -512,13 +577,19 @@ impl DrmBackend {
         self.render_state.reset_damage();
     }
 
-    pub fn frame_parts(&mut self) -> (RenderTarget<'_>, &mut OutputRenderState) {
+    pub fn frame_parts(
+        &mut self,
+        output: &Output,
+    ) -> Option<(RenderTarget<'_>, &mut OutputRenderState)> {
+        if output != &self.output {
+            return None;
+        }
         let drawing = self
             .surface
             .as_ref()
             .and_then(|s| s.drawing.map(|d| &s.swapchain.buffer(d).image));
         if let Some(image) = drawing {
-            return (
+            return Some((
                 RenderTarget {
                     view: &image.view,
                     format: image.format.wgpu,
@@ -529,7 +600,7 @@ impl DrmBackend {
                     },
                 },
                 &mut self.render_state,
-            );
+            ));
         }
         // Not between acquire and submit (a test pokes at it): an image of
         // the output's size that is never shown.
@@ -561,7 +632,7 @@ impl DrmBackend {
             self.fallback = Some((texture, view));
         }
         let (texture, view) = self.fallback.as_ref().unwrap();
-        (
+        Some((
             RenderTarget {
                 view,
                 format: texture.format(),
@@ -569,12 +640,13 @@ impl DrmBackend {
                 encoding: OutputEncoding::default(),
             },
             &mut self.render_state,
-        )
+        ))
     }
 
     /// The frame was drawn into the drawing slot: cursor, fence, commit.
     pub fn frame_submitted(
         &mut self,
+        _output: &Output,
         mut feedback: OutputPresentationFeedback,
         _time: Time<Monotonic>,
         _refresh: Refresh,
@@ -1007,7 +1079,10 @@ impl DrmBackend {
     }
 
     /// Reads back the frame shown last (or about to be), cursor included.
-    pub fn read_last_frame(&self) -> anyhow::Result<crate::render::capture::RgbaImage> {
+    pub fn read_last_frame(
+        &self,
+        _output: &Output,
+    ) -> anyhow::Result<crate::render::capture::RgbaImage> {
         use swapchain::SlotState;
         let surface = self.surface.as_ref().context("no output")?;
         let slot = surface
@@ -1171,7 +1246,8 @@ fn frame(state: &mut Limen) {
         apply_output_change(state);
         return;
     }
-    state.output_due();
+    let output = state.backend.output();
+    state.output_due(&output);
     with_drm(state, |b| {
         // Unchanged: nothing was submitted; the buffer goes back.
         if let Some(surface) = b.surface.as_mut()
@@ -1189,14 +1265,8 @@ fn apply_output_change(state: &mut Limen) {
     if changed != Some(true) {
         return;
     }
-    let output = state.backend.output().clone();
-    let size = output
-        .current_mode()
-        .map(|m| m.size.to_logical(output.current_scale().integer_scale()))
-        .unwrap_or_default();
-    state.scene.output_area = Rectangle::<i32, Logical>::new(output.current_location(), size);
-    smithay::desktop::layer_map_for_output(&output).arrange();
-    let area = state.scene.output_area;
+    state.outputs_changed();
+    let area = state.scene.layout_bounds();
     with_drm(state, |b| {
         b.pointer = input::move_pointer(
             b.pointer,
@@ -1402,7 +1472,7 @@ fn input_event(state: &mut Limen, event: RawInput<LibinputInputBackend>) {
         }
         _ => 1.0,
     };
-    let area = state.scene.output_area;
+    let area = state.scene.output_area();
     let area = (
         f64::from(area.loc.x),
         f64::from(area.loc.y),

@@ -14,9 +14,8 @@
 //! | `[input.pointer]`, `[input.touchpad]` (libinput: speed, profile, natural scrolling, left-handed, tap, tap-and-drag, disable while typing, click and scroll methods; `--no-tap` and `--natural-scroll` win) | live, DRM backend |
 //! | `scroll_factor` | live, DRM backend |
 //! | `[cursor]` theme and size (`XCURSOR_THEME`/`XCURSOR_SIZE` win) | live |
-//! | `[[output]]` scale | live |
-//! | `[[output]]` mode | at start (DRM, unless `--drm-mode`) |
-//! | `[[output]]` position, transform, vrr, enabled | not applied yet (one output, no rotation in the renderer) |
+//! | `[[output]]` mode, scale, position, transform, enabled | live: the outputs are laid out again (`output::management`); `--drm-mode`, `--scale` and a headless spec's values win |
+//! | `[[output]]` vrr | live, DRM backend (`VRR_ENABLED` where the connector is `vrr_capable`); a no-op on the headless and nested backends |
 //! | `[motion]` spring stiffness, damping, enabled (and `reduced_motion` of `victi.toml`, not read yet) | live, for motion that starts afterwards |
 //! | `[render]` `gpu = "software"` | at start (headless) |
 //! | `[render]` `max_blur_radius` (largest blur σ, logical pixels) | live |
@@ -157,7 +156,6 @@ impl Limen {
     /// Applies the settings that can change while limen runs. Called at
     /// start and on every change of the file.
     pub fn apply_config(&mut self, config: &LimenConfig) {
-        let pinned = self.clients.config_pinned;
         // Keyboard: keymap and repeat.
         if let Some(keyboard) = self.seat.get_keyboard() {
             let k = &config.input.keyboard;
@@ -182,45 +180,13 @@ impl Limen {
         crate::motion::set_default_motion(motion(config));
         // Glass.
         self.renderer.max_blur_sigma = config.render.max_blur_radius.map(|r| r as f32);
-        // Output scale.
-        if !pinned.scale {
-            let output = self.backend.output().clone();
-            let scale = output_config(config, &output).map_or(1.0, |o| o.scale);
-            if (output.current_scale().fractional_scale() - scale).abs() > 1e-9 {
-                self.set_output_scale(scale);
-            }
+        // Outputs: settings and layout. Changes a tool made through
+        // wlr-output-management stand until the [[output]] entries change.
+        if self.outputs.config != config.outputs {
+            self.outputs.config = config.outputs.clone();
+            self.outputs.overrides.clear();
         }
-        self.mark_changed();
-    }
-
-    /// Changes the output's scale while running: the scene's area, the
-    /// layer arrangement and what clients are told.
-    pub fn set_output_scale(&mut self, scale: f64) {
-        let output = self.backend.output().clone();
-        crate::protocol::clients::set_output_scale(&output, scale);
-        let size = output
-            .current_mode()
-            .map(|m| {
-                m.size
-                    .to_f64()
-                    .to_logical(output.current_scale().fractional_scale())
-                    .to_i32_round()
-            })
-            .unwrap_or_default();
-        self.scene.output_area = smithay::utils::Rectangle::new(output.current_location(), size);
-        smithay::desktop::layer_map_for_output(&output).arrange();
-        for root in self.scene_roots() {
-            smithay::wayland::compositor::with_surface_tree_downward(
-                &root,
-                (),
-                |_, _, _| smithay::wayland::compositor::TraversalAction::DoChildren(()),
-                |surface, states, _| {
-                    crate::protocol::surface::send_output_state(surface, states, &output)
-                },
-                |_, _, _| true,
-            );
-        }
-        self.windows_changed();
+        self.outputs_changed();
         self.mark_changed();
     }
 

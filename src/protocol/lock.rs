@@ -71,14 +71,15 @@ pub struct SessionLock {
     confirmed: bool,
     /// The lock a `get_lock_surface` request is being handled for.
     handling: Option<ExtSessionLockV1>,
-    /// The first frame submitted after the lock began: once it is presented,
-    /// the outputs are covered.
-    first_lock_frame: Option<u64>,
+    /// The first frame of each output submitted after the lock began (or
+    /// after the output joined, before `locked`): once every output of the
+    /// layout has presented its one, the outputs are covered.
+    first_lock_frames: Vec<(Output, u64)>,
     /// What the window manager was last told: its session and whether the
     /// session was locked.
     reported_to_wm: Option<(u64, bool)>,
     /// The keyboard target last worked out while locked.
-    focus: Option<smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>,
+    pub(crate) focus: Option<smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>,
     /// Keys pressed while locked before the lock surface could take them
     /// (it has no buffer yet), and their releases: given to it once it has
     /// one. Never keys pressed before the lock began.
@@ -95,7 +96,9 @@ pub struct SessionLock {
 /// One rendered frame, kept for tests.
 #[derive(Debug, Clone)]
 pub struct RecordedFrame {
-    /// The number the backend gave it.
+    /// The output it was made for.
+    pub output: String,
+    /// The number the backend gave it (per output).
     pub number: u64,
     pub locked: bool,
     /// `locked` had been sent when it was made.
@@ -114,7 +117,7 @@ impl SessionLock {
             pending: None,
             confirmed: false,
             handling: None,
-            first_lock_frame: None,
+            first_lock_frames: Vec::new(),
             reported_to_wm: None,
             focus: None,
             held_keys: std::collections::VecDeque::new(),
@@ -141,10 +144,7 @@ const HELD_KEYS: usize = 64;
 
 /// The lock surface size for an output: its logical size.
 fn output_size(output: &Output) -> Size<u32, smithay::utils::Logical> {
-    let size = output
-        .current_mode()
-        .map(|m| m.size.to_logical(output.current_scale().integer_scale()))
-        .unwrap_or_default();
+    let size = crate::output::logical_size(output);
     Size::from((size.w.max(1) as u32, size.h.max(1) as u32))
 }
 
@@ -172,7 +172,12 @@ impl Limen {
         let target = self
             .scene
             .lock
-            .keyboard_target(&self.backend.output().clone());
+            .keyboard_target(
+                self.scene.outputs(),
+                self.scene
+                    .output_at((self.input.pointer[0], self.input.pointer[1]).into()),
+                self.session_lock.focus.as_ref(),
+            );
         if target != self.session_lock.focus {
             self.session_lock.focus = target;
             self.refresh_keyboard_focus();
@@ -229,12 +234,12 @@ impl Limen {
         self.session_lock.frames.get_or_insert_with(Vec::new);
     }
 
-    /// After a frame was rendered (`output_due`).
-    pub(crate) fn lock_record_frame(&mut self, locked: bool) {
+    /// After a frame of `output` was rendered (`output_due`).
+    pub(crate) fn lock_record_frame(&mut self, output: &Output, locked: bool) {
         if self.session_lock.frames.is_none() {
             return;
         }
-        let image = match self.read_last_frame() {
+        let image = match self.read_output_frame(output) {
             Ok(image) => image,
             Err(e) => {
                 tracing::error!("reading a frame back for the record: {e:#}");
@@ -242,7 +247,8 @@ impl Limen {
             }
         };
         let frame = RecordedFrame {
-            number: self.backend.frames_submitted(),
+            output: output.name(),
+            number: self.backend.frames_submitted(output),
             locked,
             confirmed: self.session_lock.confirmed(),
             image,
@@ -258,14 +264,32 @@ impl Limen {
         if lock.pending.is_none() || !lock.current.as_ref().is_some_and(|l| l.is_alive()) {
             return;
         }
-        let covered = lock
-            .first_lock_frame
-            .is_some_and(|n| self.backend.frame_shown(n));
+        // Every output of the layout (none: covered at once).
+        let covered = self.scene.outputs().iter().all(|output| {
+            lock.first_lock_frames
+                .iter()
+                .find(|(o, _)| o == output)
+                .is_some_and(|(_, n)| self.backend.frame_shown(output, *n))
+        });
         if covered && let Some(locker) = lock.pending.take() {
             locker.lock();
             lock.confirmed = true;
             tracing::info!("session locked");
         }
+    }
+
+    /// An output joined the layout. While locked it shows black until its
+    /// lock surface has a buffer (the scene's rule); before `locked` was
+    /// sent, the lock also waits for its first frame.
+    pub(crate) fn lock_output_added(&mut self, output: &Output) {
+        if !self.scene.lock.is_locked() {
+            return;
+        }
+        let n = self.backend.frames_submitted(output) + 1;
+        let frames = &mut self.session_lock.first_lock_frames;
+        frames.retain(|(o, _)| o != output);
+        frames.push((output.clone(), n));
+        self.backend.forget_frames();
     }
 
     /// Gives every lock surface its output's size, when it differs from the
@@ -289,7 +313,12 @@ impl Limen {
     fn lock_begin(&mut self) {
         tracing::info!("locking the session");
         self.scene.lock.lock();
-        self.session_lock.first_lock_frame = Some(self.backend.frames_submitted() + 1);
+        self.session_lock.first_lock_frames = self
+            .scene
+            .outputs()
+            .iter()
+            .map(|o| (o.clone(), self.backend.frames_submitted(o) + 1))
+            .collect();
         self.backend.forget_frames();
         self.session_lock.focus = None;
         self.lock_forget_keys();
@@ -324,7 +353,7 @@ impl Limen {
         lock.current = None;
         lock.pending = None;
         lock.confirmed = false;
-        lock.first_lock_frame = None;
+        lock.first_lock_frames.clear();
         lock.focus = None;
         self.lock_forget_keys();
         self.backend.forget_frames();

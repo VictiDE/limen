@@ -190,6 +190,8 @@ pub(crate) struct OutputReport {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct LayerReport {
+    /// The output it is on, by name.
+    output: String,
     layer: u32,
     keyboard_interactivity: u32,
     geometry: Rectangle<i32, Logical>,
@@ -215,6 +217,20 @@ struct CurrentNode {
     opacity: f64,
     shown: bool,
     clip: Option<[f64; 8]>,
+}
+
+/// A `limen_output_v1` of the window manager.
+pub(crate) struct OutputEntry {
+    /// Numbers the object (its `ObjectData` id), never reused.
+    id: u64,
+    output: smithay::output::Output,
+    object: LimenOutputV1,
+    reported: Option<OutputReport>,
+    /// `removed` was sent (the output left the layout), or the window
+    /// manager destroyed the object first: nothing more is sent, and the
+    /// output is not announced again to this window manager until it has
+    /// left the layout.
+    closed: bool,
 }
 
 pub(crate) struct LayerEntry {
@@ -280,7 +296,8 @@ pub enum WindowRequest {
     Resize(u32, [f64; 2]),
     Maximize,
     Unmaximize,
-    Fullscreen,
+    /// On the output the client named, if any (and it is in the layout).
+    Fullscreen(Option<smithay::output::Output>),
     ExitFullscreen,
     Minimize,
     /// With a token limen accepted (xdg-activation).
@@ -316,10 +333,10 @@ pub struct WmSession {
     windows: Vec<WindowEntry>,
     shells: Vec<ShellEntry>,
     views: Vec<ViewEntry>,
-    output: Option<(LimenOutputV1, Option<OutputReport>)>,
+    outputs: Vec<OutputEntry>,
+    next_output: u64,
     seat: Option<LimenSeatV1>,
-    /// The window manager destroyed these; they are not announced again.
-    output_destroyed: bool,
+    /// The window manager destroyed it; it is not announced again.
     seat_destroyed: bool,
     layers: Vec<LayerEntry>,
     key_bindings: Vec<KeyBinding>,
@@ -336,6 +353,21 @@ pub struct WmSession {
 }
 
 impl WmSession {
+    /// The live object of `output`, if the window manager has one.
+    fn output_object(&self, output: &smithay::output::Output) -> Option<&LimenOutputV1> {
+        self.outputs
+            .iter()
+            .find(|e| &e.output == output && !e.closed)
+            .map(|e| &e.object)
+    }
+
+    /// The window manager destroyed output object `id`.
+    pub(crate) fn output_destroyed(&mut self, id: u64) {
+        if let Some(entry) = self.outputs.iter_mut().find(|e| e.id == id) {
+            entry.closed = true;
+        }
+    }
+
     fn window(&self, id: NodeId) -> Option<&WindowEntry> {
         self.windows.iter().find(|w| w.id == id)
     }
@@ -507,9 +539,9 @@ impl GlobalDispatch<LimenWindowManagerV1, ()> for Limen {
             windows: Vec::new(),
             shells: Vec::new(),
             views: Vec::new(),
-            output: None,
+            outputs: Vec::new(),
+            next_output: 1,
             seat: None,
-            output_destroyed: false,
             seat_destroyed: false,
             layers: Vec::new(),
             key_bindings: Vec::new(),
@@ -1324,12 +1356,11 @@ impl Limen {
         })
     }
 
-    fn output_report(&self) -> OutputReport {
-        let output = self.backend.output();
+    fn output_report(&self, output: &smithay::output::Output) -> OutputReport {
         OutputReport {
-            geometry: self.scene.output_area,
+            geometry: crate::output::logical_area(output),
             scale: output.current_scale().fractional_scale(),
-            usable_area: self.scene.usable_area(),
+            usable_area: self.scene.usable_area_of(output),
         }
     }
 
@@ -1337,6 +1368,7 @@ impl Limen {
         let layer = self.scene.layer(id)?;
         let cached = layer.surface.cached_state();
         Some(LayerReport {
+            output: layer.output.name(),
             layer: match layer.surface.layer() {
                 Layer::Background => 0,
                 Layer::Bottom => 1,
@@ -1416,11 +1448,17 @@ impl Limen {
         {
             return true;
         }
-        let output_changed = !session.output_destroyed
-            && session
-                .output
-                .as_ref()
-                .is_none_or(|(_, r)| r.as_ref() != Some(&self.output_report()));
+        // Outputs that came, went or changed.
+        let outputs = self.scene.outputs();
+        let output_changed = outputs.iter().any(|o| {
+            match session.outputs.iter().find(|e| &e.output == o) {
+                None => true,
+                Some(e) => !e.closed && e.reported.as_ref() != Some(&self.output_report(o)),
+            }
+        }) || session
+            .outputs
+            .iter()
+            .any(|e| !e.closed && !outputs.contains(&e.output));
         if output_changed
             || (session.seat.is_none() && !session.seat_destroyed)
             || self.wm_lock_report_due()
@@ -1457,10 +1495,31 @@ impl Limen {
     /// was told, and the queued one-shot events.
     fn wm_send_changes(&mut self) {
         let dh = self.display_handle.clone();
-        let output_report = self.output_report();
-        let output_global = self.backend.output_global().and_then(global_name);
-        let output_name = self.backend.output().name();
-        let [output_make, output_model, output_serial] = self.backend.output_identity();
+        // Each output of the layout: its report, global, name and identity.
+        type OutputFacts = (
+            smithay::output::Output,
+            OutputReport,
+            Option<u32>,
+            String,
+            [Option<String>; 3],
+        );
+        let output_facts: Vec<OutputFacts> = self
+            .scene
+            .outputs()
+            .iter()
+            .map(|o| {
+                (
+                    o.clone(),
+                    self.output_report(o),
+                    self.backend
+                        .output_global(o)
+                        .as_ref()
+                        .and_then(global_name),
+                    o.name(),
+                    self.backend.output_identity(o),
+                )
+            })
+            .collect();
         let seat_global = self.seat.global().as_ref().and_then(global_name);
         let windows = self.announceable_windows();
         type Announced = (
@@ -1528,43 +1587,75 @@ impl Limen {
         let version = manager.version();
         let session_id = session.id;
 
-        // Output.
-        if session.output.is_none()
-            && !session.output_destroyed
-            && let Ok(object) = client.create_resource::<LimenOutputV1, objects::ObjectData, Limen>(
+        // Outputs: removed ones first, then new ones and changes. An entry
+        // stays (closed) while its object lives or its output is in the
+        // layout, so a destroyed one is not announced again.
+        let in_layout = |o: &smithay::output::Output| output_facts.iter().any(|f| &f.0 == o);
+        for entry in session.outputs.iter_mut().filter(|e| !e.closed) {
+            if !in_layout(&entry.output) {
+                entry.object.removed();
+                entry.closed = true;
+            }
+        }
+        session
+            .outputs
+            .retain(|e| !e.closed || e.object.is_alive() || in_layout(&e.output));
+        for (output, report, global, name, identity) in &output_facts {
+            if session.outputs.iter().any(|e| &e.output == output) {
+                continue;
+            }
+            let id = session.next_output;
+            session.next_output += 1;
+            let Ok(object) = client.create_resource::<LimenOutputV1, objects::ObjectData, Limen>(
                 &dh,
                 version,
-                objects::ObjectData::new(session_id, NodeId(0)),
-            )
-        {
+                objects::ObjectData::new(session_id, NodeId(id)),
+            ) else {
+                continue;
+            };
             manager.output(&object);
-            if let Some(name) = output_global {
-                object.wl_output(name);
+            if let Some(name) = global {
+                object.wl_output(*name);
             }
-            object.name(output_name);
-            object.identity(output_make, output_model, output_serial);
-            session.output = Some((object, None));
+            object.name(name.clone());
+            let [make, model, serial] = identity.clone();
+            object.identity(make, model, serial);
+            let _ = report;
+            session.outputs.push(OutputEntry {
+                id,
+                output: output.clone(),
+                object,
+                reported: None,
+                closed: false,
+            });
         }
-        let (output_destroyed, seat_destroyed) = (session.output_destroyed, session.seat_destroyed);
-        if let Some((object, reported)) = session.output.as_mut().filter(|_| !output_destroyed) {
-            let old = reported.clone().unwrap_or(OutputReport {
+        for (output, report, ..) in &output_facts {
+            let Some(entry) = session
+                .outputs
+                .iter_mut()
+                .find(|e| &e.output == output && !e.closed)
+            else {
+                continue;
+            };
+            let old = entry.reported.clone().unwrap_or(OutputReport {
                 scale: -1.0,
                 ..OutputReport::default()
             });
-            let new = &output_report;
-            if old.geometry != new.geometry {
-                let g = new.geometry;
+            let object = &entry.object;
+            if old.geometry != report.geometry {
+                let g = report.geometry;
                 object.geometry(g.loc.x, g.loc.y, g.size.w, g.size.h);
             }
-            if old.scale != new.scale {
-                object.scale(new.scale);
+            if old.scale != report.scale {
+                object.scale(report.scale);
             }
-            if old.usable_area != new.usable_area {
-                let u = new.usable_area;
+            if old.usable_area != report.usable_area {
+                let u = report.usable_area;
                 object.usable_area(u.loc.x, u.loc.y, u.size.w, u.size.h);
             }
-            *reported = Some(output_report);
+            entry.reported = Some(report.clone());
         }
+        let seat_destroyed = session.seat_destroyed;
 
         // Seat. A new one is told the focused window after the windows.
         let mut new_seat = None;
@@ -1762,11 +1853,18 @@ impl Limen {
                 entry.closed = true;
             }
         }
-        let output_object = session
-            .output
-            .as_ref()
-            .filter(|_| !output_destroyed)
-            .map(|(o, _)| o.clone());
+        let output_objects: Vec<(String, LimenOutputV1)> = session
+            .outputs
+            .iter()
+            .filter(|e| !e.closed)
+            .map(|e| (e.output.name(), e.object.clone()))
+            .collect();
+        let output_object_named = |name: &str| {
+            output_objects
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, o)| o.clone())
+        };
         for (id, report, namespace) in &layer_reports {
             let Some(report) = report else { continue };
             if !session.layers.iter().any(|l| l.id == *id) {
@@ -1781,9 +1879,6 @@ impl Limen {
                 };
                 manager.layer(&object);
                 object.namespace(namespace.clone());
-                if let Some(output) = &output_object {
-                    object.output(output);
-                }
                 session.layers.push(LayerEntry {
                     id: *id,
                     object,
@@ -1796,6 +1891,11 @@ impl Limen {
             };
             let old = entry.reported.clone();
             let object = &entry.object;
+            if old.as_ref().is_none_or(|o| o.output != report.output)
+                && let Some(output) = output_object_named(&report.output)
+            {
+                object.output(&output);
+            }
             if old.as_ref().is_none_or(|o| o.layer != report.layer) {
                 use limen_layer_v1::Layer as L;
                 object.layer(match report.layer {
@@ -1895,8 +1995,9 @@ impl Limen {
                         }
                         WindowRequest::Maximize => object.maximize_requested(),
                         WindowRequest::Unmaximize => object.unmaximize_requested(),
-                        WindowRequest::Fullscreen => {
-                            object.fullscreen_requested(output_object.as_ref())
+                        WindowRequest::Fullscreen(output) => {
+                            let output = output.and_then(|o| session.output_object(&o).cloned());
+                            object.fullscreen_requested(output.as_ref())
                         }
                         WindowRequest::ExitFullscreen => object.exit_fullscreen_requested(),
                         WindowRequest::Minimize => object.minimize_requested(),

@@ -803,9 +803,10 @@ impl Dispatch<LimenOutputV1, ObjectData> for Limen {
         _resource: &LimenOutputV1,
         data: &ObjectData,
     ) {
-        // Not announced again to this window manager.
+        // Not announced again to this window manager while the output is
+        // in the layout.
         if let Some(s) = state.wm.current_mut(data.session) {
-            s.output_destroyed = true;
+            s.output_destroyed(data.id.0);
         }
     }
 }

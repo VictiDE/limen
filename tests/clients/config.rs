@@ -42,7 +42,7 @@ fn settings_apply_at_start_and_live() {
         c.state.backend.output().current_scale().fractional_scale(),
         1.5
     );
-    assert_eq!(c.state.scene.output_area.size.w, 853);
+    assert_eq!(c.state.scene.output_area().size.w, 853);
     assert_eq!(c.state.clients.cursor.size(), 32);
     assert_eq!(c.state.renderer.max_blur_sigma, Some(4.0));
     assert_eq!(
@@ -81,7 +81,7 @@ fn settings_apply_at_start_and_live() {
     c.run_until("the new settings", |c| {
         c.state.backend.output().current_scale().fractional_scale() == 2.0
     });
-    assert_eq!(c.state.scene.output_area.size.w, 640);
+    assert_eq!(c.state.scene.output_area().size.w, 640);
     assert_eq!(c.state.clients.cursor.size(), 24);
     assert_eq!(c.state.renderer.max_blur_sigma, None);
     client.pump_until(&mut c, "the new repeat", |s, _| s.has("repeat-info 40 300"));

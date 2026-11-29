@@ -100,9 +100,15 @@ impl XdgShellHandler for Limen {
     fn fullscreen_request(
         &mut self,
         surface: ToplevelSurface,
-        _output: Option<wl_output::WlOutput>,
+        output: Option<wl_output::WlOutput>,
     ) {
-        self.toplevel_request(&surface, WindowRequest::Fullscreen);
+        // The window manager hears which output the client chose, when it
+        // is one of the layout's.
+        let output = output
+            .as_ref()
+            .and_then(smithay::output::Output::from_resource)
+            .filter(|o| self.scene.has_output(o));
+        self.toplevel_request(&surface, WindowRequest::Fullscreen(output));
         if surface.is_initial_configure_sent() {
             surface.send_configure();
         }

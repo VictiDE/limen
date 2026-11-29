@@ -103,7 +103,7 @@ fn draw_into(c: &mut Compositor, image: &ScanoutImage) {
         &mut c.state.renderer,
         &mut state,
         target,
-        1.0,
+        limen::render::frame::FrameView::plain(1.0),
         background,
         &surfaces,
     );

@@ -366,9 +366,14 @@ pub struct FrameInfo<'a> {
     pub time: Duration,
     /// The pointer, in global logical coordinates.
     pub pointer: [f64; 2],
+    /// The output's scale.
     pub scale: f64,
     pub background: LinearRgba,
     pub policy: CapturePolicy,
+    /// The captured windows this output's frames serve, with the scale
+    /// each is captured at: those it shows most of (or, for windows not
+    /// shown, the primary output). See [`Limen::capture_windows_for`].
+    pub windows: &'a [(NodeId, f64)],
 }
 
 /// Serves the frames that are due, after `output` rendered (or found
@@ -454,6 +459,10 @@ pub fn frame_rendered(
             }
             SourceKind::Output(_) => {}
             SourceKind::Toplevel(node) => {
+                let Some(&(_, scale)) = info.windows.iter().find(|(n, _)| *n == node) else {
+                    // Another output serves it.
+                    continue;
+                };
                 let Some((surfaces, logical)) = scene.window_alone(node) else {
                     continue;
                 };
@@ -483,7 +492,7 @@ pub fn frame_rendered(
                     renderer,
                     state,
                     size,
-                    info.scale,
+                    scale,
                     if locked {
                         LOCKED_BLACK
                     } else {
@@ -714,16 +723,37 @@ fn buffer_size(
     )
 }
 
-/// The pointer in `output`'s buffer pixels, if it is on the output.
+/// The pointer in `output`'s buffer pixels (the mode's orientation), if it
+/// is on the output.
 fn output_cursor(output: &Output, pointer: [f64; 2], scale: f64) -> Option<[f64; 2]> {
-    let loc = output.current_location();
     let size = output.current_mode()?.size;
+    let upright = output.current_transform().transform_size(size);
+    let loc = output.current_location();
     let p = [
         (pointer[0] - f64::from(loc.x)) * scale,
         (pointer[1] - f64::from(loc.y)) * scale,
     ];
-    let inside = p[0] >= 0.0 && p[1] >= 0.0 && p[0] < f64::from(size.w) && p[1] < f64::from(size.h);
-    inside.then_some(p)
+    let inside =
+        p[0] >= 0.0 && p[1] >= 0.0 && p[0] < f64::from(upright.w) && p[1] < f64::from(upright.h);
+    inside.then(|| output_buffer_point(output, pointer, scale))
+}
+
+/// A global point in `output`'s buffer pixels (the mode's orientation),
+/// inside the output or not.
+fn output_buffer_point(output: &Output, pointer: [f64; 2], scale: f64) -> [f64; 2] {
+    let size = output.current_mode().map(|m| m.size).unwrap_or_default();
+    let upright = output.current_transform().transform_size(size);
+    let loc = output.current_location();
+    let p = [
+        (pointer[0] - f64::from(loc.x)) * scale,
+        (pointer[1] - f64::from(loc.y)) * scale,
+    ];
+    let area: smithay::utils::Size<f64, smithay::utils::Logical> =
+        (f64::from(upright.w), f64::from(upright.h)).into();
+    let q = output
+        .current_transform()
+        .transform_point_in(smithay::utils::Point::from((p[0], p[1])), &area);
+    [q.x, q.y]
 }
 
 /// The pointer in a captured window's buffer pixels, if the window is
@@ -878,9 +908,17 @@ impl Limen {
     /// Resends constraints of window sessions whose window changed size,
     /// and stops sessions whose source went away.
     fn capture_refresh_sessions(&mut self) {
-        let scale = self.backend.output().current_scale().fractional_scale();
         let dmabuf = self.capture.dmabuf_targets();
         let mut stop = Vec::new();
+        let scales: HashMap<NodeId, f64> = self
+            .capture
+            .sessions
+            .values()
+            .filter_map(|s| match s.source {
+                SourceKind::Toplevel(node) => Some((node, self.window_scale(node))),
+                _ => None,
+            })
+            .collect();
         for (id, session) in &mut self.capture.sessions {
             if session.stopped || session.cursor.is_some() {
                 continue;
@@ -888,6 +926,7 @@ impl Limen {
             match &session.source {
                 SourceKind::Toplevel(node) => match self.scene.window_alone(*node) {
                     Some((_, logical)) => {
+                        let scale = scales.get(node).copied().unwrap_or(1.0);
                         let size = buffer_size(logical, scale);
                         if session.sent.map(|c| c.size) != Some(size) {
                             copy::send_constraints(session, size, dmabuf, &self.capture.gpu);
@@ -896,12 +935,104 @@ impl Limen {
                     None => stop.push(*id),
                 },
                 SourceKind::Gone => stop.push(*id),
-                SourceKind::Output(_) => {}
+                SourceKind::Output(output) => {
+                    if !self.scene.has_output(output) {
+                        stop.push(*id);
+                    } else if let Some(mode) = output.current_mode() {
+                        // A new mode: new constraints.
+                        let size = (mode.size.w.max(1) as u32, mode.size.h.max(1) as u32);
+                        if session.sent.is_some_and(|c| c.size != size) {
+                            copy::send_constraints(session, size, dmabuf, &self.capture.gpu);
+                        }
+                    }
+                }
             }
         }
         for id in stop {
             copy::stop_session(&mut self.capture, id);
         }
+    }
+
+    /// The captured windows whose frames `output` serves, and the scale of
+    /// each (see [`FrameInfo::windows`]).
+    pub(crate) fn capture_windows_for(&self, output: &Output) -> Vec<(NodeId, f64)> {
+        let primary = self.scene.primary_output();
+        let mut nodes: Vec<NodeId> = self
+            .capture
+            .sessions
+            .values()
+            .filter_map(|s| match s.source {
+                SourceKind::Toplevel(node) if !s.stopped => Some(node),
+                _ => None,
+            })
+            .collect();
+        nodes.sort();
+        nodes.dedup();
+        nodes
+            .into_iter()
+            .filter(|node| {
+                let on = self
+                    .scene
+                    .node(*node)
+                    .filter(|n| n.is_visible())
+                    .and_then(|n| self.scene.output_for_rect(crate::state::node_rect(n)))
+                    .or(primary);
+                on == Some(output)
+            })
+            .map(|node| (node, self.window_scale(node)))
+            .collect()
+    }
+
+    /// The scale a window is captured at: the highest of the outputs it is
+    /// on (as it is asked to draw at, `protocol::surface`), else the primary
+    /// output's.
+    pub(crate) fn window_scale(&self, node: NodeId) -> f64 {
+        let on = self
+            .scene
+            .node(node)
+            .filter(|n| n.is_visible())
+            .map(|n| self.scene.outputs_for_rect(crate::state::node_rect(n)))
+            .unwrap_or_default();
+        on.iter()
+            .map(|o| o.current_scale().fractional_scale())
+            .reduce(f64::max)
+            .or_else(|| {
+                self.scene
+                    .primary_output()
+                    .map(|o| o.current_scale().fractional_scale())
+            })
+            .unwrap_or(1.0)
+    }
+
+    /// `output` left the layout: its sessions stop (`stopped`, a waiting
+    /// frame fails with `stopped`), its cursor sessions are told the cursor
+    /// left, and its waiting wlr-screencopy frames fail.
+    pub(crate) fn capture_output_removed(&mut self, output: &Output) {
+        let ids: Vec<u64> = self
+            .capture
+            .sessions
+            .iter()
+            .filter(|(_, s)| matches!(&s.source, SourceKind::Output(o) if o == output))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            copy::stop_session(&mut self.capture, id);
+        }
+        for cursor in self.capture.cursor_sessions.values_mut() {
+            if matches!(&cursor.source, SourceKind::Output(o) if o == output) {
+                copy::update_cursor_session(cursor, None, (0.0, 0.0), (0, 0));
+                cursor.source = SourceKind::Gone;
+            }
+        }
+        for frame in self.capture.wlr_frames.values_mut() {
+            if &frame.output == output
+                && matches!(frame.state, FrameState::Waiting | FrameState::Building)
+            {
+                frame.state = FrameState::Done;
+                frame.resource.failed();
+            }
+        }
+        self.capture.output_serial.remove(&output.name());
     }
 
     /// Sends cursor sessions where the pointer is, and asks for a frame
@@ -913,21 +1044,28 @@ impl Limen {
         // Positions are worked out after every dispatch while cursor
         // sessions exist (a window may move under a still pointer); events
         // go out only when something changed.
-        let scale = self.backend.output().current_scale().fractional_scale();
         let paused = self.capture_policy() == CapturePolicy::LockSurfacesOnly;
-        let image = cursor::image_size(scale);
+        let scales: HashMap<NodeId, f64> = self
+            .capture
+            .cursor_sessions
+            .values()
+            .filter_map(|s| match s.source {
+                SourceKind::Toplevel(node) => Some((node, self.window_scale(node))),
+                _ => None,
+            })
+            .collect();
         for cursor in self.capture.cursor_sessions.values_mut() {
+            let scale = match &cursor.source {
+                SourceKind::Output(output) => output.current_scale().fractional_scale(),
+                SourceKind::Toplevel(node) => scales.get(node).copied().unwrap_or(1.0),
+                SourceKind::Gone => 1.0,
+            };
+            let image = cursor::image_size(scale);
             let (position, area) = match &cursor.source {
                 SourceKind::Output(output) => {
-                    let loc = output.current_location();
                     let size = output.current_mode().map(|m| m.size).unwrap_or_default();
-                    (
-                        Some([
-                            (pointer[0] - f64::from(loc.x)) * scale,
-                            (pointer[1] - f64::from(loc.y)) * scale,
-                        ]),
-                        (f64::from(size.w), f64::from(size.h)),
-                    )
+                    let position = output_buffer_point(output, pointer, scale);
+                    (Some(position), (f64::from(size.w), f64::from(size.h)))
                 }
                 SourceKind::Toplevel(node) if !paused => {
                     let size = self

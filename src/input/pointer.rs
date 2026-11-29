@@ -52,6 +52,9 @@ impl Limen {
     }
 
     pub(crate) fn handle_pointer_motion(&mut self, x: f64, y: f64) {
+        // The pointer is always on an output (`Scene::nearest_in_layout`).
+        let inside = self.scene.nearest_in_layout((x, y).into());
+        let (x, y) = (inside.x, inside.y);
         self.input.pointer = [x, y];
         let now = self.backend.now().as_secs_f64();
         self.input.pointer_trail.push_back((now, [x, y]));

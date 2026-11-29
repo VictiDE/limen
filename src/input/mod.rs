@@ -217,8 +217,12 @@ impl Limen {
         if self.scene.lock.is_locked() {
             // While locked only a lock surface has the keyboard; what the
             // window manager asks for is kept for the unlock.
-            let output = self.backend.output().clone();
-            let surface = self.scene.lock.keyboard_target(&output);
+            let pointer = (self.input.pointer[0], self.input.pointer[1]).into();
+            let surface = self.scene.lock.keyboard_target(
+                self.scene.outputs(),
+                self.scene.output_at(pointer),
+                self.session_lock.focus.as_ref(),
+            );
             if surface != self.input.keyboard_focus {
                 self.input.keyboard_focus = surface.clone();
                 if let Some(keyboard) = self.seat.get_keyboard() {

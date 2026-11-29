@@ -1,9 +1,55 @@
 //! Present: the linear working image into the output's format and transfer
-//! function. One pipeline per output format, made on first use.
+//! function, turned into the mode's orientation by the output's transform.
+//! One pipeline per output format, made on first use.
+//!
+//! The working image is composed upright (the output's logical
+//! orientation) and may be larger than the output: an output with a
+//! neighbour composes a margin of the neighbour's side too, so that glass
+//! near the seam sees what is behind it there (`render::frame`). Where in
+//! the working image the output's frame is, and its transform, are fixed
+//! for each working image and travel with its bind group
+//! ([`PresentParams`]), so captures converted from the same image are
+//! turned the same way.
 
 use std::collections::HashMap;
 
+use smithay::utils::Transform;
+use wgpu::util::DeviceExt;
+
 use crate::render::{OutputEncoding, Transfer};
+
+/// Where the output's frame is in a working image, and how it is turned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PresentParams {
+    /// The output's transform: the frame in the mode's orientation is the
+    /// upright frame turned by it (as a buffer is its surface turned by
+    /// its buffer transform).
+    pub transform: Transform,
+    /// The upright frame's top-left corner in the working image, in pixels.
+    pub offset: (u32, u32),
+    /// The upright frame's size in pixels.
+    pub size: (u32, u32),
+}
+
+impl PresentParams {
+    /// A frame that is the whole working image, upright.
+    pub fn whole(size: (u32, u32)) -> Self {
+        Self {
+            transform: Transform::Normal,
+            offset: (0, 0),
+            size,
+        }
+    }
+
+    /// The size of the frame in the mode's orientation: what the present
+    /// pass writes.
+    pub fn target_size(&self) -> (u32, u32) {
+        let s = self
+            .transform
+            .transform_size(smithay::utils::Size::<u32, smithay::utils::Logical>::from(self.size));
+        (s.w, s.h)
+    }
+}
 
 #[derive(Debug)]
 pub struct PresentPass {
@@ -18,16 +64,28 @@ impl PresentPass {
         let shader = device.create_shader_module(wgpu::include_wgsl!("../shaders/present.wgsl"));
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("present input"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("present"),
@@ -42,15 +100,45 @@ impl PresentPass {
         }
     }
 
-    /// A bind group that reads `working`.
-    pub fn input(&self, device: &wgpu::Device, working: &wgpu::TextureView) -> wgpu::BindGroup {
+    /// A bind group that reads the frame `params` says out of `working`.
+    pub fn input(
+        &self,
+        device: &wgpu::Device,
+        working: &wgpu::TextureView,
+        params: PresentParams,
+    ) -> wgpu::BindGroup {
+        // As `Params` in present.wgsl: the transform index at 0, the
+        // offset at 8 and the size at 16 (a vec2<u32> is aligned to 8),
+        // padded to 32 bytes.
+        let words: [u32; 8] = [
+            crate::output::transform_index(params.transform),
+            0,
+            params.offset.0,
+            params.offset.1,
+            params.size.0,
+            params.size.1,
+            0,
+            0,
+        ];
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_ne_bytes()).collect();
+        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("present params"),
+            contents: &bytes,
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("present input"),
             layout: &self.layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(working),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(working),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: uniform.as_entire_binding(),
+                },
+            ],
         })
     }
 

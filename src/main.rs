@@ -6,7 +6,8 @@ use limen::{BackendKind, Options, RunExtras, state::parse_size};
 
 const USAGE: &str = "\
 usage: limen [--backend headless|drm|nested] [--socket NAME] [--wm-socket NAME]
-             [--size WxH] [--fallback-placement] [--screenshot-on-exit FILE.png]
+             [--size WxH] [--outputs SPEC,... | --output SPEC...] [--nested-outputs N]
+             [--fallback-placement] [--screenshot-on-exit FILE.png]
              [--debug-socket NAME] [--high-contrast] [--no-dmabuf] [--no-explicit-sync]
              [--scale S] [--draw-cursor] [--xwayland [--xwayland-command PATH]]
              [--config-dir DIR | --no-config]
@@ -23,6 +24,12 @@ usage: limen [--backend headless|drm|nested] [--socket NAME] [--wm-socket NAME]
                         limen_window_manager_v1 (default: the socket's name with -wm appended)
   --size                headless output size in pixels, and the nested window's size when the
                         host leaves it to limen (default: 1280x720)
+  --outputs SPEC,...    headless outputs, one per spec: WIDTHxHEIGHT[@SCALE][+X+Y][:key=value]...
+                        with keys hz, transform (normal, 90, 180, 270, flipped, flipped-90, ...),
+                        name, make, model, serial; e.g. 1280x720,1920x1080@1.5+1280+0:hz=144
+                        (default: one of --size)
+  --output SPEC         one headless output; repeat for more
+  --nested-outputs N    nested backend: N windows, one output each (default: 1)
   --scale               headless output scale, fractions allowed (default: 1)
   --draw-cursor         draw the cursor into headless frames (the DRM backend always does)
   --xwayland            start xwayland-satellite on the first free display and print DISPLAY=:N
@@ -89,6 +96,21 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
             "--fallback-placement" => options.fallback_placement = true,
             "--debug-socket" => extras.debug_socket = Some(value("--debug-socket")?),
             "--size" => options.size = parse_size(&value("--size")?)?,
+            "--outputs" => {
+                options
+                    .outputs
+                    .extend(limen::output::spec::parse_list(&value("--outputs")?)?);
+            }
+            "--output" => options.outputs.push(value("--output")?.parse()?),
+            "--nested-outputs" => {
+                let n: usize = value("--nested-outputs")?
+                    .parse()
+                    .map_err(|_| "--nested-outputs needs a number".to_string())?;
+                if !(1..=8).contains(&n) {
+                    return Err(format!("--nested-outputs {n} is out of range (1 to 8)"));
+                }
+                options.nested.outputs = n;
+            }
             "--scale" => {
                 let scale: f64 = value("--scale")?
                     .parse()
@@ -341,6 +363,28 @@ mod tests {
             PresentChoice::Wsi
         );
         assert!(parse(&["--nested-present", "x11"]).is_err());
+    }
+
+    #[test]
+    fn parses_outputs() {
+        let (options, _) = parse(&[
+            "--outputs",
+            "1280x720,1920x1080@1.5+1280+0",
+            "--output",
+            "800x600:transform=90",
+            "--nested-outputs",
+            "3",
+        ])
+        .unwrap();
+        assert_eq!(options.outputs.len(), 3);
+        assert_eq!(options.outputs[1].scale, Some(1.5));
+        assert_eq!(
+            options.outputs[2].transform,
+            Some(smithay::utils::Transform::_90)
+        );
+        assert_eq!(options.nested.outputs, 3);
+        assert!(parse(&["--outputs", "big"]).is_err());
+        assert!(parse(&["--nested-outputs", "0"]).is_err());
     }
 
     #[test]

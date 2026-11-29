@@ -241,17 +241,13 @@ impl Limen {
             return;
         }
         let point: Point<f64, Logical> = (self.input.pointer[0], self.input.pointer[1]).into();
-        let area = self.scene.output_area;
-        let clamp = |v: f64, lo: i32, len: i32| {
-            v.clamp(
-                f64::from(lo),
-                f64::from(lo) + (f64::from(len) - 1.0).max(0.0),
-            )
-        };
-        let mut next = [
-            clamp(point.x + delta[0], area.loc.x, area.size.w),
-            clamp(point.y + delta[1], area.loc.y, area.size.h),
-        ];
+        // Within the layout: into another output where one is, else along
+        // the edge of the nearest (no corner between outputs of different
+        // sizes holds the pointer).
+        let inside = self
+            .scene
+            .nearest_in_layout((point.x + delta[0], point.y + delta[1]).into());
+        let mut next = [inside.x, inside.y];
         match constraint {
             Active::Locked => {
                 pointer.frame(self);

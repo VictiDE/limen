@@ -237,7 +237,7 @@ fn buffer_destroyed_while_shown() {
     );
 
     // Paint the same scene again: it samples the destroyed buffer's import.
-    compositor.state.backend.frame_parts().1.reset_damage();
+    compositor.state.backend.reset_damage();
     let before = compositor.state.stats.rendered;
     compositor.state.schedule_frame();
     compositor.run_until("a repaint", |c| c.state.stats.rendered > before);

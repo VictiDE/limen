@@ -14,9 +14,48 @@ use super::{
     passes::{
         compose::{Quad, QuadClip, UvMap},
         material::{self, GlassOutputState, SurfaceMapping, Working},
+        present::PresentParams,
     },
 };
 use crate::scene::SceneSurface;
+
+/// Which part of the global logical space a frame shows, and how.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameView {
+    /// The global logical point at the output's top-left corner.
+    pub origin: [f64; 2],
+    /// Output pixels per logical pixel.
+    pub scale: f64,
+    /// The output's transform: the frame is composed upright and turned
+    /// into the mode's orientation by the present pass.
+    pub transform: smithay::utils::Transform,
+    /// Pixels composed beyond the output's edges (left, top, right,
+    /// bottom), so that glass near a seam with another output sees what is
+    /// behind it on the other side; zero where the output has no
+    /// neighbour (there the backdrop is mirrored at the edge).
+    pub pad: [u32; 4],
+}
+
+impl FrameView {
+    /// A frame of `scale` whose origin is the global origin, upright, with
+    /// no margin: a window drawn alone, a test's scene.
+    pub fn plain(scale: f64) -> Self {
+        Self {
+            origin: [0.0, 0.0],
+            scale,
+            transform: smithay::utils::Transform::Normal,
+            pad: [0; 4],
+        }
+    }
+
+    /// The working image's size for an upright frame of `upright` pixels.
+    fn working_size(&self, upright: (u32, u32)) -> (u32, u32) {
+        (
+            upright.0 + self.pad[0] + self.pad[2],
+            upright.1 + self.pad[1] + self.pad[3],
+        )
+    }
+}
 
 /// What the renderer keeps per output between frames.
 #[derive(Debug, Default)]
@@ -41,11 +80,12 @@ impl OutputRenderState {
     }
 
     /// The working image of the last rendered frame (linear light) and the
-    /// present pass's bind group that reads it: what screen capture
-    /// converts into clients' buffers (`crate::capture`).
+    /// present pass's bind group that reads the output's frame from it
+    /// (turned by the output's transform): what screen capture converts
+    /// into clients' buffers (`crate::capture`).
     pub fn last_frame(&self) -> Option<LastFrame<'_>> {
         self.working.as_ref().map(|w| LastFrame {
-            size: w.size,
+            size: w.params.target_size(),
             present_input: &w.present_input,
         })
     }
@@ -54,6 +94,8 @@ impl OutputRenderState {
 /// See [`OutputRenderState::last_frame`].
 #[derive(Debug, Clone, Copy)]
 pub struct LastFrame<'a> {
+    /// The frame's size in the mode's orientation: what the present pass
+    /// writes from it.
     pub size: (u32, u32),
     pub present_input: &'a wgpu::BindGroup,
 }
@@ -61,6 +103,7 @@ pub struct LastFrame<'a> {
 #[derive(Debug)]
 struct WorkingImage {
     size: (u32, u32),
+    params: PresentParams,
     texture: wgpu::Texture,
     view: wgpu::TextureView,
     present_input: wgpu::BindGroup,
@@ -85,49 +128,49 @@ struct Prepared {
 }
 
 /// Renders `surfaces` (back to front) over `background` into `target`,
-/// unless the frame would equal the last one. `scale` is the output's
-/// integer scale; see [`render_frame_scaled`] for fractional scales and the
-/// cursor.
+/// unless the frame would equal the last one. `view` says which part of
+/// the global space the frame shows (origin, scale, transform, margins);
+/// see [`render_frame_with_cursor`] for the cursor.
 pub fn render_frame(
     renderer: &mut Renderer,
     state: &mut OutputRenderState,
     target: RenderTarget<'_>,
-    scale: f64,
+    view: FrameView,
     background: LinearRgba,
     surfaces: &[SceneSurface],
 ) -> FrameOutcome {
     render(
         renderer,
         state,
-        target.size,
         Some(target),
-        scale,
+        target.size,
+        view,
         background,
         surfaces,
-        None,
+        &[],
     )
 }
 
-/// [`render_frame`] with the cursor drawn last, over everything
+/// [`render_frame`] with cursors drawn last, over everything
 /// (`crate::cursor`).
 pub fn render_frame_with_cursor(
     renderer: &mut Renderer,
     state: &mut OutputRenderState,
     target: RenderTarget<'_>,
-    scale: f64,
+    view: FrameView,
     background: LinearRgba,
     surfaces: &[SceneSurface],
-    cursor: Option<&crate::cursor::CursorDraw>,
+    cursors: &[crate::cursor::CursorDraw],
 ) -> FrameOutcome {
     render(
         renderer,
         state,
-        target.size,
         Some(target),
-        scale,
+        target.size,
+        view,
         background,
         surfaces,
-        cursor,
+        cursors,
     )
 }
 
@@ -143,20 +186,28 @@ pub fn render_working(
     surfaces: &[SceneSurface],
 ) -> FrameOutcome {
     render(
-        renderer, state, size, None, scale, background, surfaces, None,
+        renderer,
+        state,
+        None,
+        size,
+        FrameView::plain(scale),
+        background,
+        surfaces,
+        &[],
     )
 }
 
+/// `target_size` is the frame's size in the mode's orientation.
 #[allow(clippy::too_many_arguments)]
 fn render(
     renderer: &mut Renderer,
     state: &mut OutputRenderState,
-    size: (u32, u32),
     target: Option<RenderTarget<'_>>,
-    scale: f64,
+    target_size: (u32, u32),
+    view: FrameView,
     background: LinearRgba,
     surfaces: &[SceneSurface],
-    cursor: Option<&crate::cursor::CursorDraw>,
+    cursors: &[crate::cursor::CursorDraw],
 ) -> FrameOutcome {
     let importer = Importer {
         gpu: &renderer.gpu,
@@ -166,21 +217,53 @@ fn render(
         retirement: &renderer.retirement,
     };
     let high_contrast = renderer.material.high_contrast;
+    // The upright frame, and the working image around it.
+    let upright = {
+        let s = view
+            .transform
+            .transform_size(smithay::utils::Size::<u32, smithay::utils::Logical>::from(
+                target_size,
+            ));
+        (s.w, s.h)
+    };
+    let size = view.working_size(upright);
+    let offset = [f64::from(view.pad[0]), f64::from(view.pad[1])];
     let mut prepared: Vec<Prepared> = surfaces
         .iter()
-        .filter_map(|surface| prepare_surface(&importer, surface, scale, high_contrast))
+        .filter_map(|surface| prepare_surface(&importer, surface, &view, offset, high_contrast))
         .collect();
+    // Surfaces entirely in the margins matter only to glass that reads
+    // them: without glass on the output, they are left out, so changes on
+    // the neighbour's side do not repaint this output.
+    let inside = |dst: &[f32; 4]| {
+        let (x0, y0) = (view.pad[0] as f32, view.pad[1] as f32);
+        let (x1, y1) = (x0 + upright.0 as f32, y0 + upright.1 as f32);
+        dst[0] < x1 && dst[1] < y1 && dst[0] + dst[2] > x0 && dst[1] + dst[3] > y0
+    };
+    if view.pad != [0; 4]
+        && !prepared
+            .iter()
+            .any(|p| !p.drawn.glass.is_empty() && inside(&p.drawn.dst))
+    {
+        prepared.retain(|p| inside(&p.drawn.dst));
+    }
     if let Some(max) = renderer.max_blur_sigma {
         for glass in prepared.iter_mut().flat_map(|p| p.drawn.glass.iter_mut()) {
             glass.sigma = glass.sigma.min(max * glass.scale);
         }
     }
-    if let Some(cursor) = cursor {
-        prepared.push(cursor_quad(cursor, scale));
+    for cursor in cursors {
+        prepared.push(cursor_quad(cursor, &view, offset));
     }
+    let params = PresentParams {
+        transform: view.transform,
+        offset: (view.pad[0], view.pad[1]),
+        size: upright,
+    };
 
     let description = FrameDescription {
         size,
+        transform: crate::output::transform_index(view.transform),
         background: [background.r, background.g, background.b, background.a],
         surfaces: prepared.iter().map(|p| p.drawn.clone()).collect(),
     };
@@ -188,11 +271,14 @@ fn render(
         return FrameOutcome::Unchanged;
     }
 
-    if state.working.as_ref().is_none_or(|w| w.size != size) {
-        state.working = Some(create_working_image(renderer, size));
+    if state
+        .working
+        .as_ref()
+        .is_none_or(|w| w.size != size || w.params != params)
+    {
+        state.working = Some(create_working_image(renderer, size, params));
     }
     let working = state.working.as_ref().unwrap();
-
     let quads: Vec<Quad<'_>> = prepared
         .iter()
         .map(|p| Quad {
@@ -259,7 +345,7 @@ fn render(
     FrameOutcome::Rendered
 }
 
-fn create_working_image(renderer: &Renderer, size: (u32, u32)) -> WorkingImage {
+fn create_working_image(renderer: &Renderer, size: (u32, u32), params: PresentParams) -> WorkingImage {
     let texture = renderer
         .gpu
         .device
@@ -281,9 +367,10 @@ fn create_working_image(renderer: &Renderer, size: (u32, u32)) -> WorkingImage {
             view_formats: &[],
         });
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    let present_input = renderer.present.input(&renderer.gpu.device, &view);
+    let present_input = renderer.present.input(&renderer.gpu.device, &view, params);
     WorkingImage {
         size,
+        params,
         texture,
         view,
         present_input,
@@ -295,9 +382,11 @@ fn create_working_image(renderer: &Renderer, size: (u32, u32)) -> WorkingImage {
 fn prepare_surface(
     importer: &Importer<'_>,
     surface: &SceneSurface,
-    scale: f64,
+    frame_view: &FrameView,
+    offset: [f64; 2],
     high_contrast: bool,
 ) -> Option<Prepared> {
+    let scale = frame_view.scale;
     with_states(&surface.surface, |states| {
         let renderer_state = states.data_map.get::<RendererSurfaceStateUserData>()?;
         let renderer_state = renderer_state.lock().unwrap();
@@ -331,11 +420,20 @@ fn prepare_surface(
         }
         let texture = slot.as_ref()?;
 
-        // Logical to physical pixels of the output; edges land on whole
-        // pixels so that fractional scales stay sharp.
-        let dst = physical_rect(surface.dst, scale);
+        // Logical to physical pixels of the output (from its origin, plus
+        // the margin); edges land on whole pixels so that fractional scales
+        // stay sharp.
+        let dst = working_rect(surface.dst, frame_view, offset);
         let clip = surface.clip.map(|c| QuadClip {
-            rect: c.rect.map(|v| (v * scale) as f32),
+            rect: {
+                let [x, y, w, h] = c.rect;
+                [
+                    ((x - frame_view.origin[0]) * scale + offset[0]) as f32,
+                    ((y - frame_view.origin[1]) * scale + offset[1]) as f32,
+                    (w * scale) as f32,
+                    (h * scale) as f32,
+                ]
+            },
             radii: c.radii.map(|v| (v * scale) as f32),
         });
         let uv = surface_uv(
@@ -371,8 +469,18 @@ fn prepare_surface(
     })
 }
 
-/// A rectangle in global logical coordinates to output pixels, with each
-/// edge rounded to the nearest pixel (exact at integer scales).
+/// A rectangle in global logical coordinates to pixels of the working
+/// image: from the output's origin, scaled, edges rounded, then moved by the
+/// margin.
+fn working_rect(r: [f64; 4], view: &FrameView, offset: [f64; 2]) -> [f32; 4] {
+    let local = [r[0] - view.origin[0], r[1] - view.origin[1], r[2], r[3]];
+    let [x, y, w, h] = physical_rect(local, view.scale);
+    [x + offset[0] as f32, y + offset[1] as f32, w, h]
+}
+
+/// A rectangle in logical coordinates (from the output's origin) to output
+/// pixels, with each edge rounded to the nearest pixel (exact at integer
+/// scales).
 fn physical_rect(r: [f64; 4], scale: f64) -> [f32; 4] {
     let x0 = (r[0] * scale).round();
     let y0 = (r[1] * scale).round();
@@ -411,8 +519,8 @@ fn surface_uv(
 }
 
 /// The cursor as the frame's last quad.
-fn cursor_quad(cursor: &crate::cursor::CursorDraw, scale: f64) -> Prepared {
-    let dst = physical_rect(cursor.dst, scale);
+fn cursor_quad(cursor: &crate::cursor::CursorDraw, view: &FrameView, offset: [f64; 2]) -> Prepared {
+    let dst = working_rect(cursor.dst, view, offset);
     Prepared {
         bind_group: cursor.bind_group.clone(),
         opaque: false,

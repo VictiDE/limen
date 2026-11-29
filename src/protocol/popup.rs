@@ -7,7 +7,10 @@
 //!   (the output without the exclusive zones of layer surfaces) for popups
 //!   of windows, the whole output for popups of layer surfaces and of the
 //!   window manager's decorations and shell surfaces (a bar's menu may
-//!   cover other bars, but not leave the screen). Nested popups are
+//!   cover other bars, but not leave the screen). The output is the one
+//!   that shows most of the popup's window, decoration or shell surface (a
+//!   layer surface's own output), so a popup never spills onto another
+//!   monitor. Nested popups are
 //!   placed relative to their parent popup. This happens when the popup is
 //!   created and on `reposition`.
 //! - **Grabs.** `xdg_popup.grab` in reply to a press or key takes smithay's
@@ -50,12 +53,24 @@ impl Limen {
     fn popup_constraint(&self, popup: &PopupSurface) -> Option<Rectangle<i32, Logical>> {
         let kind = PopupKind::Xdg(popup.clone());
         let root = find_popup_root_surface(&kind).ok()?;
+        // The output a popup is kept on: the one that shows most of what
+        // it belongs to (a window, a decoration's window, a shell surface),
+        // a layer surface's own; the primary one for what is on none.
+        let primary = self.scene.primary_output()?.clone();
+        let of_rect = |rect: [f64; 4]| {
+            self.scene
+                .output_for_rect(rect)
+                .cloned()
+                .unwrap_or_else(|| primary.clone())
+        };
+        let area = crate::output::logical_area;
         let (mut target, root_origin) = if let Some(node) = self
             .scene
             .node_for_surface(&root)
             .and_then(|id| self.scene.node(id))
         {
-            (self.scene.usable_area(), node.geometry().loc)
+            let output = of_rect(crate::state::node_rect(node));
+            (self.scene.usable_area_of(&output), node.geometry().loc)
         } else if let Some((window, decoration)) = self.scene.decoration_for_surface(&root) {
             // A decoration of the window manager (`get_popup`): the whole
             // output, from the decoration's origin.
@@ -65,23 +80,22 @@ impl Limen {
                 .iter()
                 .find(|d| d.id == decoration)
                 .map_or_else(Default::default, |d| d.offset);
-            (self.scene.output_area, node.geometry().loc + offset)
+            let output = of_rect(crate::state::node_rect(node));
+            (area(&output), node.geometry().loc + offset)
         } else if let Some(shell) = self
             .scene
             .shell_for_surface(&root)
             .and_then(|id| self.scene.shell(id))
         {
             let [x, y] = shell.props.position.value();
-            (
-                self.scene.output_area,
-                (x.round() as i32, y.round() as i32).into(),
-            )
+            let output = of_rect(crate::state::shell_rect(&self.scene, shell));
+            (area(&output), (x.round() as i32, y.round() as i32).into())
         } else {
             let layer = self
                 .scene
                 .layer_for_surface(&root)
                 .and_then(|id| self.scene.layer(id))?;
-            (self.scene.output_area, self.scene.layer_geometry(layer).loc)
+            (area(&layer.output), self.scene.layer_geometry(layer).loc)
         };
         target.loc -= root_origin;
         target.loc -= get_popup_toplevel_coords(&kind);

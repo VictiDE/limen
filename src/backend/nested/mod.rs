@@ -58,7 +58,7 @@ use smithay::{
         wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind,
         wayland_server::{DisplayHandle, backend::GlobalId},
     },
-    utils::{Logical, Monotonic, Rectangle, Time, Transform},
+    utils::{Monotonic, Time, Transform},
     wayland::presentation::Refresh,
 };
 use wayland_client::{Connection, EventQueue, Proxy};
@@ -94,6 +94,8 @@ use crate::{
 pub struct NestedOptions {
     /// How frames get to the host (`--nested-present`).
     pub present: PresentChoice,
+    /// How many windows, one output each (`--nested-outputs`; 0 is 1).
+    pub outputs: usize,
 }
 
 /// How long to wait for the host's first configure.
@@ -449,12 +451,28 @@ impl NestedBackend {
         Ok((gpu, backend))
     }
 
-    pub fn output(&self) -> &Output {
-        &self.output
+    /// The outputs, one per window.
+    pub fn outputs(&self) -> Vec<Output> {
+        vec![self.output.clone()]
     }
 
-    pub fn output_global(&self) -> &GlobalId {
-        &self.output_global
+    pub fn output_global(&self, output: &Output) -> Option<&GlobalId> {
+        (output == &self.output).then_some(&self.output_global)
+    }
+
+    /// A window cannot be switched off: its output stays enabled.
+    pub fn set_enabled(&mut self, _display: &DisplayHandle, output: &Output, enabled: bool) -> bool {
+        if !enabled && output == &self.output {
+            tracing::warn!(
+                output = output.name(),
+                "a nested output cannot be disabled; close its window instead"
+            );
+        }
+        false
+    }
+
+    pub fn is_enabled(&self, output: &Output) -> bool {
+        output == &self.output
     }
 
     pub fn now(&self) -> Duration {
@@ -488,7 +506,13 @@ impl NestedBackend {
 
     /// What one frame renders into: the frame texture, made at the
     /// window's buffer size.
-    pub fn frame_parts(&mut self) -> (RenderTarget<'_>, &mut OutputRenderState) {
+    pub fn frame_parts(
+        &mut self,
+        output: &Output,
+    ) -> Option<(RenderTarget<'_>, &mut OutputRenderState)> {
+        if output != &self.output {
+            return None;
+        }
         let size = self.geometry.physical();
         let format = self
             .presenter
@@ -518,7 +542,7 @@ impl NestedBackend {
             self.frame = Some((texture, view));
         }
         let (texture, view) = self.frame.as_ref().unwrap();
-        (
+        Some((
             RenderTarget {
                 view,
                 format: texture.format(),
@@ -526,12 +550,13 @@ impl NestedBackend {
                 encoding: OutputEncoding::default(),
             },
             &mut self.render_state,
-        )
+        ))
     }
 
     /// The frame was rendered into the frame texture: present it.
     pub fn frame_submitted(
         &mut self,
+        _output: &Output,
         mut feedback: OutputPresentationFeedback,
         _time: Time<Monotonic>,
         _refresh: Refresh,
@@ -595,19 +620,19 @@ impl NestedBackend {
     }
 
     /// Frames committed to the host so far (`Backend::frames_submitted`).
-    pub fn frames_submitted(&self) -> u64 {
+    pub fn frames_submitted(&self, _output: &Output) -> u64 {
         self.presented
     }
 
     /// The last committed frame the host has shown.
-    pub fn frames_presented(&self) -> u64 {
+    pub fn frames_presented(&self, _output: &Output) -> u64 {
         self.shown
     }
 
     /// Whether the host shows the window anywhere: not while it says the
     /// window is suspended. A host without the `suspended` state (or a
     /// window merely hidden without it) counts as showing it.
-    pub fn output_visible(&self) -> bool {
+    pub fn output_visible(&self, _output: &Output) -> bool {
         !self.suspended
     }
 
@@ -615,7 +640,7 @@ impl NestedBackend {
     /// first thing it will show: shown, or committed while the window is
     /// suspended (the host shows a window's last committed buffer when it
     /// shows it again). See `Backend::frame_shown`.
-    pub fn frame_shown(&self, n: u64) -> bool {
+    pub fn frame_shown(&self, _output: &Output, n: u64) -> bool {
         frame_shown(self.shown, self.presented, self.suspended, n)
     }
 
@@ -656,7 +681,7 @@ impl NestedBackend {
     }
 
     /// Reads back the last rendered frame.
-    pub fn read_last_frame(&self) -> anyhow::Result<RgbaImage> {
+    pub fn read_last_frame(&self, _output: &Output) -> anyhow::Result<RgbaImage> {
         let (texture, _) = self.frame.as_ref().context("no frame rendered yet")?;
         readback::read_texture(&self.gpu, texture, false)
     }
@@ -864,7 +889,8 @@ fn frame(state: &mut Limen) {
         true
     });
     if go == Some(true) {
-        state.output_due();
+        let output = state.backend.output();
+        state.output_due(&output);
     }
 }
 
@@ -1140,13 +1166,10 @@ fn geometry_changed(state: &mut Limen) {
         );
         b.geometry.logical
     });
-    let Some((w, h)) = logical else {
+    if logical.is_none() {
         return;
-    };
-    state.scene.output_area = Rectangle::<i32, Logical>::new((0, 0).into(), (w, h).into());
-    let output = state.backend.output().clone();
-    smithay::desktop::layer_map_for_output(&output).arrange();
-    state.windows_changed();
+    }
+    state.outputs_changed();
     state.mark_changed();
 }
 
