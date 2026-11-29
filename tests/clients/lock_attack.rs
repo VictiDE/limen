@@ -591,3 +591,46 @@ fn a_takeover_may_unlock_only_after_a_key() {
     rescue.unlock(&mut c);
     assert!(!c.state.scene.lock.is_locked());
 }
+
+/// A finger held on a session window when the lock starts is cancelled
+/// for that window; moving it over the lock tells the window nothing.
+#[test]
+fn a_touch_held_across_the_lock_goes_no_further() {
+    use limen::{input::InputEvent, protocol::pointer_ext::Touch};
+    let mut c = start("attack-touch");
+    let mut app = TestClient::connect(&mut c);
+    let seat: WlSeat = app.bind(9);
+    let _touch = seat.get_touch(&app.qh, ());
+    app.window(&mut c, "pad", 0x202020);
+    let g = c.window_geometry("pad");
+    let (x, y) = (f64::from(g.loc.x + 40), f64::from(g.loc.y + 30));
+    c.state
+        .inject(InputEvent::Touch(Touch::Down { slot: 0, x, y }));
+    c.state.inject(InputEvent::Touch(Touch::Frame));
+    app.roundtrip(&mut c).unwrap();
+    assert!(app.state.log.iter().any(|l| l.starts_with("touch-down")));
+    let mut locker = Locker::lock(&mut c);
+    app.roundtrip(&mut c).unwrap();
+    let mark = app.state.log.len();
+    for step in 1..10 {
+        c.state.inject(InputEvent::Touch(Touch::Motion {
+            slot: 0,
+            x: x + f64::from(step) * 10.0,
+            y,
+        }));
+        c.state.inject(InputEvent::Touch(Touch::Frame));
+    }
+    c.state.inject(InputEvent::Touch(Touch::Up { slot: 0 }));
+    c.state.inject(InputEvent::Touch(Touch::Frame));
+    app.roundtrip(&mut c).unwrap();
+    let after: Vec<&String> = app.state.log[mark..]
+        .iter()
+        .filter(|l| l.starts_with("touch-motion") || l.starts_with("touch-up"))
+        .collect();
+    assert!(
+        after.is_empty(),
+        "the window followed a finger over the lock: {after:?}"
+    );
+    type_at_the_lock(&mut c, &mut locker, &mut [(&mut app, mark)], &[KEY_Z]);
+    locker.unlock(&mut c);
+}
