@@ -63,6 +63,18 @@ What the numbers say:
 - Two outputs: the one that did not change renders nothing (as before); the changing one repaints the cell.
 - Idle: nothing is rendered when nothing changed, as before (0 frames in a second left alone).
 
+### After the correctness fixes (2026-11-29)
+
+Every frame now runs in GPU error scopes (`docs/gpu-errors.md`), every scissor goes through a clipping choke point, and the frame keeps a little more state (the previous frame's description, carried damage). Same method as above (RTX 4060, release, 1000 Hz, 300 frames, three alternating rounds, median of the runs' medians), before: `main` at `9cd3bb4`, after: branch of work at `d4921e7`:
+
+| Scene | GPU ms before | GPU ms after | CPU ms before | CPU ms after | Passes | Draws | Mpx drawn | Upload MB |
+|---|---|---|---|---|---|---|---|---|
+| blink-1440-bar | 0.047 | 0.046 | 0.348 | 0.337 | 15 → 15 | 16.0 → 16.0 | 0.09 → 0.09 | 0.00 → 0.00 |
+| glass-frames-20 | 1.314 | 1.324 | 1.915 | 1.921 | 78 → 78 | 232.6 → 232.6 | 30.27 → 30.27 | 0.00 → 0.00 |
+| video-1440 | 0.155 | 0.155 | 3.080 | 2.736 | 2 → 2 | 2.0 → 2.0 | 7.37 → 7.37 | 14.75 → 14.75 |
+
+The work is the same to the draw; the times are within the spread of the runs (GPU per run: glass-frames-20 1.24 to 1.34 before, 1.30 to 1.52 after; CPU per run: blink 0.26 to 0.36 both). A first set of rounds taken while other test suites ran on the host had glass-frames-20 at up to 3.3 ms in both builds' later rounds: the GPU clocks down when the CPU is starved.
+
 ## What makes it cheap
 
 All of this is in `docs/architecture.md` (Damage and occlusion; Materials): per-surface damage from clients' buffer damage and from what moved; scissored compose, glass and present passes; buffer age for the output images; glass spreading damage exactly as far as the ladder reads; a kept capture drawn from or updated in place; occlusion culling; opaque quads written without blending; partial shm uploads; damage reported to capture clients and to the nested host; DRM frames drawn late (`docs/drm.md`); direct scan-out and the cursor plane behind flags.
