@@ -938,3 +938,174 @@ fn output_placed_at_the_ends_of_i32() {
     );
     assert!(f.error.is_none(), "{:?}", f.error);
 }
+
+/// Coordinates at the ends of i32 wherever a client gives one: the
+/// surface offset (`wl_surface.offset`, `attach` with a delta, adding up
+/// over commits), subsurface positions, the drag icon's offset, a glass
+/// region the size of the type (the backdrop it reads). Each was added to
+/// positions without a bound (a debug build panicked on the overflow).
+#[test]
+fn extreme_coordinates_everywhere() {
+    use limen::backend::TestInput;
+    let (mut c, mut f) = start("regress-extreme-coordinates");
+    let (root, _, _) = mapped_toplevel(&mut c, &mut f, 200, 200);
+    let sub = f.global("wl_subcompositor").unwrap();
+    let extremes = [
+        (i32::MAX, i32::MIN),
+        (i32::MIN, i32::MAX),
+        (i32::MAX, i32::MAX),
+    ];
+    // Subsurfaces at the ends, offsets adding up over commits.
+    let child = f.surface().unwrap();
+    let ss = f
+        .req(sub, "get_subsurface", vec![new(), O(child), O(root)])
+        .unwrap();
+    f.req(ss, "set_desync", vec![]);
+    let buffer = f.shm_buffer(20, 20, 0).unwrap();
+    for (x, y) in extremes {
+        f.req(ss, "set_position", vec![I(x), I(y)]);
+        for _ in 0..3 {
+            f.req(child, "attach", vec![O(buffer), I(0), I(0)]);
+            f.req(child, "offset", vec![I(x), I(y)]);
+            f.req(child, "commit", vec![]);
+        }
+        f.req(root, "offset", vec![I(x), I(y)]);
+        f.req(root, "commit", vec![]);
+        sync(&mut c, &mut f);
+        c.settle();
+    }
+    // Glass the size of the type.
+    if let Some(materials) = f.global("limen_material_manager_v1") {
+        let m = f
+            .req(materials, "get_surface_materials", vec![new(), O(root)])
+            .unwrap();
+        let region = f.req(m, "get_region", vec![new()]).unwrap();
+        let big = i32::MAX;
+        f.req(
+            region,
+            "set_rounded_rect",
+            vec![F(-big), F(-big), F(big), F(big), F(0), F(0), F(0), F(0)],
+        );
+        f.req(region, "set_blur", vec![F(big)]);
+        f.req(root, "commit", vec![]);
+        sync(&mut c, &mut f);
+        c.settle();
+    }
+    // A drag with an icon offset to the ends.
+    let seat = f.global("wl_seat").unwrap();
+    f.req(seat, "get_pointer", vec![new()]);
+    sync(&mut c, &mut f);
+    c.state.pointer_to(50.0, 50.0);
+    c.state.button(0x110, true);
+    sync(&mut c, &mut f);
+    let serial = f.serials.back().copied().unwrap();
+    let manager = f.global("wl_data_device_manager").unwrap();
+    let device = f
+        .req(manager, "get_data_device", vec![new(), O(seat)])
+        .unwrap();
+    let source = f.req(manager, "create_data_source", vec![new()]).unwrap();
+    f.req(source, "offer", vec![S(Some(b"text/plain".to_vec()))]);
+    let icon = f.surface().unwrap();
+    f.req(
+        device,
+        "start_drag",
+        vec![O(source), O(root), O(icon), U(serial)],
+    );
+    for (x, y) in extremes {
+        f.req(icon, "attach", vec![O(buffer), I(0), I(0)]);
+        f.req(icon, "offset", vec![I(x), I(y)]);
+        f.req(icon, "commit", vec![]);
+        sync(&mut c, &mut f);
+        c.state.pointer_to(60.0, 70.0);
+        c.settle();
+    }
+    c.state.button(0x110, false);
+    sync(&mut c, &mut f);
+    c.settle();
+    // Hit testing over everything, and a cursor surface offset to the ends.
+    let pointer = f.live("wl_pointer")[0];
+    let cursor = f.surface().unwrap();
+    for (x, y) in extremes {
+        let enter = f.serials.back().copied().unwrap();
+        f.req(pointer, "set_cursor", vec![U(enter), O(cursor), I(x), I(y)]);
+        f.req(cursor, "attach", vec![O(buffer), I(0), I(0)]);
+        f.req(cursor, "offset", vec![I(x), I(y)]);
+        f.req(cursor, "commit", vec![]);
+        sync(&mut c, &mut f);
+        for (px, py) in [(1.0, 1.0), (100.0, 100.0), (1279.0, 719.0), (640.0, 10.0)] {
+            c.state.pointer_to(px, py);
+            c.dispatch(Duration::from_millis(1));
+        }
+        c.settle();
+    }
+    // The window captured alone (its own geometry and damage).
+    if let (Some(list), Some(sources), Some(capture)) = (
+        f.global("ext_foreign_toplevel_list_v1"),
+        f.global("ext_foreign_toplevel_image_capture_source_manager_v1"),
+        f.global("ext_image_copy_capture_manager_v1"),
+    ) {
+        let _ = list;
+        sync(&mut c, &mut f);
+        if let Some(handle) = f.live("ext_foreign_toplevel_handle_v1").first().copied() {
+            let source = f
+                .req(sources, "create_source", vec![new(), O(handle)])
+                .unwrap();
+            let session = f
+                .req(capture, "create_session", vec![new(), O(source), U(1)])
+                .unwrap();
+            sync(&mut c, &mut f);
+            let frame = f.req(session, "create_frame", vec![new()]).unwrap();
+            let (w, h) = f.info(session).size.unwrap();
+            // No larger than an image the device can make.
+            assert!(
+                w as u32 <= limen::capture::MAX_CAPTURE_EDGE
+                    && h as u32 <= limen::capture::MAX_CAPTURE_EDGE,
+                "a window capture of {w}x{h}"
+            );
+            if i64::from(w) * i64::from(h) <= 1 << 26 {
+                let b = f.shm_buffer(w, h, 0).unwrap();
+                f.req(frame, "attach_buffer", vec![O(b)]);
+                f.req(frame, "capture", vec![]);
+            }
+            sync(&mut c, &mut f);
+            c.settle();
+            sync(&mut c, &mut f);
+        }
+    }
+    // A client of wl_compositor version 4: offsets come with attach.
+    let runtime = c.runtime_dir().to_path_buf();
+    let mut old = Fuzzer::connect(&c.state.socket_path, 4, "v4", &runtime);
+    let registry = old.get_registry();
+    sync(&mut c, &mut old);
+    let (name, _, _) = old
+        .globals
+        .iter()
+        .find(|g| g.1 == "wl_compositor")
+        .cloned()
+        .unwrap();
+    let comp = old
+        .req(
+            registry,
+            "bind",
+            vec![U(name), S(Some(b"wl_compositor".to_vec())), U(4), new()],
+        )
+        .unwrap();
+    let wm = old.global("xdg_wm_base").unwrap();
+    let s4 = old.req(comp, "create_surface", vec![new()]).unwrap();
+    let x4 = old.req(wm, "get_xdg_surface", vec![new(), O(s4)]).unwrap();
+    old.req(x4, "get_toplevel", vec![new()]);
+    old.req(s4, "commit", vec![]);
+    sync(&mut c, &mut old);
+    let serial = old.info(x4).configure.unwrap();
+    old.req(x4, "ack_configure", vec![U(serial)]);
+    let b4 = old.shm_buffer(30, 30, 0).unwrap();
+    for (x, y) in extremes {
+        old.req(s4, "attach", vec![O(b4), I(x), I(y)]);
+        old.req(s4, "commit", vec![]);
+        sync(&mut c, &mut old);
+        c.settle();
+    }
+    assert!(old.error.is_none(), "{:?}", old.error);
+    assert_eq!(c.state.guard.caught, 0, "{:?}", c.state.guard.last);
+    assert!(f.error.is_none(), "{:?}", f.error);
+}

@@ -820,11 +820,15 @@ fn buffer_size(
     logical: smithay::utils::Size<i32, smithay::utils::Logical>,
     scale: f64,
 ) -> (u32, u32) {
-    (
-        ((f64::from(logical.w) * scale).round() as u32).max(1),
-        ((f64::from(logical.h) * scale).round() as u32).max(1),
-    )
+    // A window's geometry is its client's to say (or the box of its
+    // subsurfaces, which may sit near the ends of i32): a capture is no
+    // larger than an image every device can make.
+    let edge = |v: i32| ((f64::from(v) * scale).round() as u32).clamp(1, MAX_CAPTURE_EDGE);
+    (edge(logical.w), edge(logical.h))
 }
+
+/// The largest side of a window capture (wgpu's guaranteed texture size).
+pub const MAX_CAPTURE_EDGE: u32 = 16384;
 
 /// The pointer in `output`'s buffer pixels (the mode's orientation), if it
 /// is on the output.
