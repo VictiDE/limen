@@ -15,7 +15,7 @@
 //! | `scroll_factor` | live, DRM backend |
 //! | `[cursor]` theme and size (`XCURSOR_THEME`/`XCURSOR_SIZE` win) | live |
 //! | `[[output]]` mode, scale, position, transform, enabled | live: the outputs are laid out again (`output::management`); `--drm-mode`, `--scale` and a headless spec's values win |
-//! | `[[output]]` vrr | live, DRM backend (`VRR_ENABLED` where the connector is `vrr_capable`); a no-op on the headless and nested backends |
+//! | `[[output]]` vrr | live, DRM backend (`VRR_ENABLED` where the connector is `vrr_capable`); a no-op on the headless and nested backends; `"fullscreen"` counts as off for now (limen does not know which window the window manager made fullscreen) |
 //! | `[motion]` spring stiffness, damping, enabled (and `reduced_motion` of `victi.toml`, not read yet) | live, for motion that starts afterwards |
 //! | `[render]` `gpu = "software"` | at start (headless) |
 //! | `[render]` `max_blur_radius` (largest blur σ, logical pixels) | live |

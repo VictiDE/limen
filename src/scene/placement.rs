@@ -3,7 +3,7 @@
 //! limen decides no window policy; the window manager does, through
 //! `limen_window_management_v1`. Without a window manager, windows are not
 //! shown. With `--fallback-placement`, windows that no window manager has
-//! placed get an equal column of the output each, inside a margin; tests and
+//! placed get an equal column of the primary output each, inside a margin; tests and
 //! quick experiments use it.
 //!
 //! It is called from one place, `Limen::windows_changed`, and its result goes
@@ -77,7 +77,7 @@ pub fn columns(area: Rectangle<i32, Logical>, count: usize) -> Vec<Rectangle<i32
 }
 
 /// The geometry of every toplevel no window manager has placed, in creation
-/// order, in the output's usable area.
+/// order, in the primary output's usable area.
 pub fn arrange(scene: &Scene) -> Vec<(NodeId, Rectangle<i32, Logical>)> {
     let ids: Vec<NodeId> = scene
         .toplevels()
