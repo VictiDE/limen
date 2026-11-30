@@ -1,6 +1,6 @@
 # Performance
 
-What limen's frames cost, how that is measured, and what makes them cheap without costing quality: every frame is still byte for byte what a full repaint gives (the one stated exception is the DRM cursor plane, below).
+What limen's frames cost, how that is measured, and what makes them cheap without costing quality: every frame is still byte for byte what a full repaint gives (the one stated exception is the cursor plane, below).
 
 ## The benchmark
 
@@ -95,13 +95,24 @@ The work is the same to the draw; the times are within the spread of the runs (G
 
 ## What makes it cheap
 
-All of this is in `docs/architecture.md` (Damage and occlusion; Materials): per-surface damage from clients' buffer damage and from what moved; scissored compose, glass and present passes; buffer age for the output images; glass spreading damage exactly as far as the ladder reads; a kept capture drawn from or updated in place; occlusion culling; opaque quads written without blending; partial shm uploads; damage reported to capture clients and to the nested host; DRM frames drawn late (`docs/drm.md`); direct scan-out and the cursor plane behind flags.
+All of this is in `docs/architecture.md` (Damage and occlusion; Materials): per-surface damage from clients' buffer damage and from what moved; scissored compose, glass and present passes; buffer age for the output images; glass spreading damage exactly as far as the ladder reads; a kept capture drawn from or updated in place; occlusion culling; opaque quads written without blending; partial shm uploads; damage reported to capture clients and to the nested host; DRM frames drawn late (`docs/drm.md`); direct scan-out behind a flag; the cursor plane (below).
 
 ## Exact and approximate
 
 - **Exact, byte for byte** against a full repaint: everything above. `LIMEN_VERIFY_DAMAGE=1` renders every frame of every test a second time in full (no damage, nothing hidden skipped, no capture kept or updated) into images of its own and compares the working image (`Rgba16Float`) and the output image byte for byte; a difference panics with where it is. Every test target passes in that mode on lavapipe and on the RTX 4060, and `tests/perf/damage.rs` runs the benchmark's scenes, small, in that mode in the normal suite. A deliberately broken damage rule was caught by it (one test failed with the differing pixels).
 - **Against `main`'s full repaint**: identical, with one stated difference: the background is now written as the nearest half float (ties to even) of its value, by the clear and by the fill alike, where `main` handed the driver the unrounded value for a clear. Both round to nearest; an 8-bit output can differ only if the driver rounded a clear differently.
-- **Approximate**: the DRM cursor plane (`--drm-cursor-plane`, off by default) blends the cursor in the display engine, on sRGB-encoded premultiplied values, where the composed cursor blends in linear light: the antialiased edge of the arrow differs by a level or two. Direct scan-out shows the client's bytes as they are; composing them decodes to linear half floats and encodes again, which gives back the same 8-bit values (the half floats' error is under a twentieth of an 8-bit level after encoding), so the two show the same picture.
+- **Approximate**: the cursor plane (`LIMEN_CURSOR_PLANE`, on by default where the backend has one; `docs/drm.md`) blends the cursor in the display engine, on sRGB-encoded premultiplied values, where the composed cursor blends in linear light: pixels where the cursor is opaque or clear are the same (within 1), its antialiased edge differs, by up to 48 levels for a half-covered pixel of the arrow's dark outline over a light background (measured on lavapipe, `clients` `cursor_plane::the_cursor_is_on_the_plane_and_looks_as_composed`). Direct scan-out shows the client's bytes as they are; composing them decodes to linear half floats and encodes again, which gives back the same 8-bit values (the half floats' error is under a twentieth of an 8-bit level after encoding), so the two show the same picture.
+
+## The pointer over a still desktop
+
+With the cursor on a cursor plane a pointer move is no frame: the plane's position is committed alone, nothing is rendered and no frame callback is sent (`docs/drm.md`, The cursor plane). `tests/perf/cursor_plane.rs`, 200 pointer steps over the idle 1280x720 desktop with the bar, on the headless backend's made-up plane (lavapipe):
+
+| | frames due | rendered | pixels drawn | frame callbacks | plane commits |
+|---|---|---|---|---|---|
+| cursor plane | 0 | 0 | 0 | 0 | 200 |
+| composed | 200 | 200 | 132 786 (about 660 a step: where the cursor was and is) | one per visible surface per frame | 0 |
+
+On DRM each composed step is also a page flip of the primary plane and up to one frame per refresh of every visible window's frame callbacks (at 240 Hz, 240 a second per window while the mouse moves).
 
 ## Memory
 
