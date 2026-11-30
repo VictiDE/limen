@@ -529,3 +529,34 @@ mod tests {
         assert!(err.contains("device is lost"), "{err}");
     }
 }
+
+impl GpuDevice {
+    /// limen's own GPU objects and their memory, and the allocator's
+    /// blocks (the debug state's `gpu.objects`): what limen holds, told
+    /// apart from what the driver keeps (found in a soak run). Object
+    /// counts and bytes come from wgpu's counters; `allocated` is what
+    /// limen's objects take of the allocator's blocks, `reserved` the
+    /// blocks themselves (memory the driver was asked for). Imported
+    /// dmabufs are counted as textures but are the clients' memory.
+    pub fn objects_json(&self) -> serde_json::Value {
+        let hal = self.device.get_internal_counters().hal;
+        let report = self.device.generate_allocator_report();
+        serde_json::json!({
+            "textures": hal.textures.read(),
+            "texture_views": hal.texture_views.read(),
+            "buffers": hal.buffers.read(),
+            "bind_groups": hal.bind_groups.read(),
+            "samplers": hal.samplers.read(),
+            "render_pipelines": hal.render_pipelines.read(),
+            "shader_modules": hal.shader_modules.read(),
+            "command_encoders": hal.command_encoders.read(),
+            "fences": hal.fences.read(),
+            "texture_bytes": hal.texture_memory.read(),
+            "buffer_bytes": hal.buffer_memory.read(),
+            "memory_allocations": hal.memory_allocations.read(),
+            "allocated_bytes": report.as_ref().map(|r| r.total_allocated_bytes),
+            "reserved_bytes": report.as_ref().map(|r| r.total_reserved_bytes),
+            "blocks": report.as_ref().map(|r| r.blocks.len()),
+        })
+    }
+}

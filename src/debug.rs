@@ -777,6 +777,8 @@ impl Limen {
                 "rendered": self.stats.rendered,
                 // The card out of memory (`render::memory`).
                 "memory": self.renderer.memory.describe(),
+                // limen's own GPU objects and the allocator's blocks.
+                "objects": self.renderer.gpu.objects_json(),
             }),
             "high_contrast": self.high_contrast(),
             "output": self.scene.primary_output().map(|o| self.output_json(o)),
