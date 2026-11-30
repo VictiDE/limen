@@ -480,3 +480,140 @@ fn kiosk_mode_passes_sigterm_on() {
         "the socket was not removed"
     );
 }
+
+/// The interfaces a client connecting to `socket` is offered.
+fn globals_offered(socket: &std::path::Path) -> Vec<String> {
+    use wayland_client::{
+        Connection, Dispatch, QueueHandle,
+        globals::{GlobalListContents, registry_queue_init},
+        protocol::wl_registry::{self, WlRegistry},
+    };
+    struct Registry;
+    impl Dispatch<WlRegistry, GlobalListContents> for Registry {
+        fn event(
+            _: &mut Self,
+            _: &WlRegistry,
+            _: wl_registry::Event,
+            _: &GlobalListContents,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    let stream = std::os::unix::net::UnixStream::connect(socket).expect("connecting");
+    let connection = Connection::from_socket(stream).expect("a connection");
+    let (globals, _queue) = registry_queue_init::<Registry>(&connection).expect("the registry");
+    globals
+        .contents()
+        .clone_list()
+        .into_iter()
+        .map(|g| g.interface)
+        .collect()
+}
+
+/// With `LIMEN_TEST_HOOKS=1` the debug socket withholds a privileged global
+/// from the clients that connect from then on (victi-settings' tests of a
+/// session without output management): they are not offered it, clients
+/// connected before keep it, `off` offers it again, and a global limen
+/// does not decide the visibility of cannot be withheld.
+#[test]
+fn a_test_hook_withholds_a_global_from_new_clients() {
+    let runtime_dir = RuntimeDir::new("cli-withhold");
+    let mut command = limen_command(&runtime_dir);
+    command
+        .args([
+            "--backend",
+            "headless",
+            "--socket",
+            "limen-withhold",
+            "--size",
+            "64x64",
+            "--debug-socket",
+            "limen-withhold-debug",
+        ])
+        .env("LIMEN_TEST_HOOKS", "1");
+    let mut limen = ChildProcess::spawn(command);
+    wait_for(&limen, "WAYLAND_DISPLAY=limen-withhold");
+    let socket = runtime_dir.path().join("limen-withhold");
+    let debug = |request: &[&str]| -> (bool, serde_json::Value) {
+        let output = limen_command(&runtime_dir)
+            .arg("debug")
+            .arg("limen-withhold-debug")
+            .args(request)
+            .output()
+            .expect("running limen debug");
+        let reply = serde_json::from_slice(&output.stdout).expect("a JSON reply");
+        (output.status.success(), reply)
+    };
+    const NAME: &str = "zwlr_output_manager_v1";
+    let offered = |socket: &std::path::Path| globals_offered(socket).iter().any(|g| g == NAME);
+
+    assert!(offered(&socket), "not offered to begin with");
+    let (ok, reply) = debug(&["test-withhold-global", NAME, "on"]);
+    assert!(ok, "{reply}");
+    assert_eq!(reply["withheld"], serde_json::json!([NAME]));
+    let others = globals_offered(&socket);
+    assert!(!others.iter().any(|g| g == NAME), "{others:?}");
+    assert!(others.iter().any(|g| g == "wl_compositor"), "{others:?}");
+    assert!(
+        others.iter().any(|g| g == "zwlr_layer_shell_v1"),
+        "{others:?}"
+    );
+
+    let (ok, reply) = debug(&["test-withhold-global", "wl_compositor", "on"]);
+    assert!(!ok, "{reply}");
+    assert!(
+        reply["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("cannot be withheld")),
+        "{reply}"
+    );
+
+    let (ok, reply) = debug(&["test-withhold-global", NAME, "off"]);
+    assert!(ok, "{reply}");
+    assert_eq!(reply["withheld"], serde_json::json!([]));
+    assert!(offered(&socket), "not offered again");
+
+    limen.terminate();
+    assert!(limen.wait(TIMEOUT).success());
+}
+
+/// Without `LIMEN_TEST_HOOKS=1` there is no such request.
+#[test]
+fn the_withhold_hook_needs_the_test_hooks() {
+    let runtime_dir = RuntimeDir::new("cli-withhold-off");
+    let mut command = limen_command(&runtime_dir);
+    command
+        .args([
+            "--backend",
+            "headless",
+            "--socket",
+            "limen-withhold-off",
+            "--size",
+            "64x64",
+            "--debug-socket",
+            "limen-withhold-off-debug",
+        ])
+        .env_remove("LIMEN_TEST_HOOKS");
+    let mut limen = ChildProcess::spawn(command);
+    wait_for(&limen, "WAYLAND_DISPLAY=limen-withhold-off");
+    let output = limen_command(&runtime_dir)
+        .args([
+            "debug",
+            "limen-withhold-off-debug",
+            "test-withhold-global",
+            "zwlr_output_manager_v1",
+            "on",
+        ])
+        .output()
+        .expect("running limen debug");
+    assert!(!output.status.success());
+    let socket = runtime_dir.path().join("limen-withhold-off");
+    assert!(
+        globals_offered(&socket)
+            .iter()
+            .any(|g| g == "zwlr_output_manager_v1")
+    );
+    limen.terminate();
+    assert!(limen.wait(TIMEOUT).success());
+}

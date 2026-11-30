@@ -306,6 +306,27 @@ impl Limen {
                 self.mark_changed();
                 Ok(json!({}))
             }
+            // Test hook: a privileged global withheld from the clients
+            // that connect from now on (`on`), or shown to them again
+            // (`off`); clients already connected keep what they saw.
+            ["test-withhold-global", name, switch @ ("on" | "off")] if test_hooks() => {
+                anyhow::ensure!(
+                    crate::protocol::security::WITHHOLDABLE.contains(name),
+                    "{name} cannot be withheld (only {})",
+                    crate::protocol::security::WITHHOLDABLE.join(", ")
+                );
+                let mut withheld: Vec<String> = self
+                    .withheld_globals
+                    .iter()
+                    .filter(|w| w != name)
+                    .cloned()
+                    .collect();
+                if *switch == "on" {
+                    withheld.push(name.to_string());
+                }
+                self.withheld_globals = std::sync::Arc::new(withheld);
+                Ok(json!({ "withheld": *self.withheld_globals }))
+            }
             // Test hook: a panic outside any client's requests, which ends
             // limen (status 3 while the session is locked).
             ["test-panic"] if test_hooks() => {

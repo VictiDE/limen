@@ -229,6 +229,9 @@ pub struct ClientState {
     pub gone: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// What it holds (`protocol::limits`).
     pub counts: crate::protocol::limits::ClientCounts,
+    /// Globals a test withheld when it connected
+    /// (`protocol::security::WITHHOLDABLE`).
+    pub withheld: Arc<Vec<String>>,
 }
 
 impl ClientData for ClientState {
@@ -317,6 +320,9 @@ pub struct Limen {
     /// Popups of popups held back until their parent is placed and mapped
     /// (`protocol::popup`).
     pub(crate) deferred_popups: Vec<smithay::wayland::shell::xdg::PopupSurface>,
+    /// Globals withheld from clients that connect from now on (the debug
+    /// socket's `test-withhold-global`; `protocol::security::WITHHOLDABLE`).
+    pub(crate) withheld_globals: Arc<Vec<String>>,
     pub layer_shell_state: WlrLayerShellState,
     pub activation_state: XdgActivationState,
     pub wm: WmState,
@@ -573,7 +579,7 @@ impl Limen {
         // keyboard (exclusive interactivity) and can imitate system
         // dialogs, the portal's consent dialog among them.
         let layer_shell_state = WlrLayerShellState::new_with_filter::<Self, _>(&dh, |client| {
-            !crate::protocol::security::is_restricted(client)
+            crate::protocol::security::may_see(client, "zwlr_layer_shell_v1")
         });
         let activation_state = XdgActivationState::new::<Self>(&dh);
         let wm = WmState::new(&dh, options.hold_timeouts);
@@ -618,6 +624,7 @@ impl Limen {
             seat,
             popups: PopupManager::default(),
             deferred_popups: Vec::new(),
+            withheld_globals: Arc::default(),
             materials,
             dmabuf_state: DmabufState::new(),
             dmabuf: DmabufGlobals::default(),
