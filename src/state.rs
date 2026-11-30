@@ -253,6 +253,9 @@ impl ClientData for ClientState {
 pub struct FrameRecord {
     pub output: String,
     pub time: Duration,
+    /// Headless: when the output's frame timer for this frame was due (its
+    /// own pacing; `time` is when the frame sampled the scene).
+    pub due: Option<std::time::Instant>,
     pub nodes: Vec<NodeBox>,
 }
 
@@ -1094,9 +1097,14 @@ impl Limen {
             FrameOutcome::Rendered => {
                 self.stats.rendered += 1;
                 if let (Some(log), Some(nodes)) = (&mut self.frame_log, nodes) {
+                    let due = match &self.backend {
+                        crate::backend::Backend::Headless(b) => b.last_frame_due(output),
+                        _ => None,
+                    };
                     log.push(FrameRecord {
                         output: output.name(),
                         time: sample.max(now),
+                        due,
                         nodes,
                     });
                 }

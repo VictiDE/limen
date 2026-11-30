@@ -530,6 +530,14 @@ fn motion_follows_each_outputs_clock() {
         c.window_geometry("a").loc == (60, 560).into() && c.state.frame_is_current()
     });
     let log = c.state.frame_log.clone().unwrap();
+    // When each output's frame timer was due: its own pacing, whatever the
+    // machine's load did to when the frame was drawn.
+    let dues = |name: &str| -> Vec<std::time::Instant> {
+        log.iter()
+            .filter(|f| f.output == name)
+            .filter_map(|f| f.due)
+            .collect()
+    };
     let ys = |name: &str| -> Vec<(Duration, f64)> {
         log.iter()
             .filter(|f| f.output == name)
@@ -553,21 +561,24 @@ fn motion_follows_each_outputs_clock() {
     // never faster than every 16.7 ms, the 144 Hz one faster than that
     // (on a GPU about 2.4 times as many frames; lavapipe under load may
     // not keep up with every 144 Hz slot).
-    let intervals = |frames: &[(Duration, f64)]| -> Vec<f64> {
-        frames
-            .windows(2)
-            .map(|w| (w[1].0 - w[0].0).as_secs_f64() * 1000.0)
+    let intervals = |dues: &[std::time::Instant]| -> Vec<f64> {
+        dues.windows(2)
+            .map(|w| (w[1] - w[0]).as_secs_f64() * 1000.0)
             .collect()
     };
-    let slow_min = intervals(&slow).into_iter().fold(f64::MAX, f64::min);
-    let fast_min = intervals(&fast).into_iter().fold(f64::MAX, f64::min);
+    let slow_min = intervals(&dues("HEADLESS-1"))
+        .into_iter()
+        .fold(f64::MAX, f64::min);
+    let fast_min = intervals(&dues("HEADLESS-2"))
+        .into_iter()
+        .fold(f64::MAX, f64::min);
     assert!(
-        slow_min > 16.0,
-        "the 60 Hz output drew frames {slow_min} ms apart"
+        slow_min > 16.6,
+        "the 60 Hz output's frames were due {slow_min} ms apart"
     );
     assert!(
-        fast_min < 12.0,
-        "the 144 Hz output never drew faster than {fast_min} ms"
+        (6.9..16.0).contains(&fast_min),
+        "the 144 Hz output's frames were due at best {fast_min} ms apart"
     );
     if !crate::harness::software_gpu() {
         let ratio = fast.len() as f64 / slow.len() as f64;
