@@ -73,6 +73,8 @@ impl CompositorHandler for Limen {
             surface,
             |state, surface| {
                 crate::render::import::surface_destroyed(surface, &state.renderer.retirement);
+                // Its frame callbacks die with it (`protocol::frame_callbacks`).
+                super::frame_callbacks::surface_destroyed(state, surface);
             },
         );
         super::surface::add_subsurface_position_hook(surface);
@@ -86,6 +88,9 @@ impl CompositorHandler for Limen {
     }
 
     fn commit(&mut self, surface: &WlSurface) {
+        // Committed frame callbacks are answered by a frame that shows the
+        // surface, else about a second later (`protocol::frame_callbacks`).
+        self.frame_callbacks_committed(surface);
         // Lets smithay track the buffer, its damage and the surface view
         // (size, viewport, subsurface position) in RendererSurfaceState.
         on_commit_buffer_handler::<Self>(surface);
@@ -320,8 +325,8 @@ impl Dispatch<WlSurface, SurfaceUserData> for Limen {
         dh: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
-        match &request {
-            wl_surface::Request::Frame { .. } => {
+        match request {
+            wl_surface::Request::Frame { callback } => {
                 let pending = with_states(resource, |states| {
                     states
                         .cached_state
@@ -338,6 +343,9 @@ impl Dispatch<WlSurface, SurfaceUserData> for Limen {
                     limits::exceeded(dh, client, &what);
                     return;
                 }
+                // Made as smithay makes it, and known until it is gone.
+                super::frame_callbacks::frame_requested(resource, callback, data_init);
+                return;
             }
             wl_surface::Request::Damage { .. } | wl_surface::Request::DamageBuffer { .. } => {
                 // Beyond the limit the whole buffer counts as damaged.

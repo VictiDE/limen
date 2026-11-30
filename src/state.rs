@@ -336,6 +336,9 @@ pub struct Limen {
     pub dmabuf: DmabufGlobals,
     /// Listener back-off, connection counts (`protocol::limits`).
     pub limits: crate::protocol::limits::Limits,
+    /// Frame callbacks nothing draws an answer for
+    /// (`protocol::frame_callbacks`).
+    pub frame_callbacks: crate::protocol::frame_callbacks::FrameCallbacks,
     /// `wlr-output-management` (`protocol::output_management`).
     pub output_management: crate::protocol::output_management::OutputManagementState,
     /// Screen capture: its globals, sessions and copies (`crate::capture`).
@@ -618,6 +621,7 @@ impl Limen {
             ),
             retire_timer: None,
             limits: Default::default(),
+            frame_callbacks: Default::default(),
             clients,
             guard: Default::default(),
             layer_shell_state,
@@ -1149,12 +1153,12 @@ impl Limen {
         }
 
         // Frame callbacks, from the output that shows most of a surface:
-        // visible windows every frame of it, hidden ones (not mapped or not
+        // visible windows every frame of it; hidden ones (not mapped or not
         // placed yet, behind the lock, or covered by opaque surfaces
-        // everywhere, `scene::occlusion`) at most about once a second,
-        // unless a capture or a view (`limen_view_v1`) shows them (not while
-        // locked: a window's capture is black then).
-        let throttle = Some(Duration::from_millis(995));
+        // everywhere, `scene::occlusion`) none here, unless a capture or a
+        // view (`limen_view_v1`) shows them (not while locked: a window's
+        // capture is black then). What no frame answers is answered about
+        // a second after its commit (`protocol::frame_callbacks`).
         let primary_output = self.scene.primary_output().cloned();
         for node in self.scene.toplevels() {
             let seen = node.is_visible() && !occluded.contains(&node.id);
@@ -1170,33 +1174,47 @@ impl Limen {
                 primary_output.clone()
             };
             let send = shown && on.as_ref() == Some(output);
-            node.window
-                .send_frame(output, frame_time, throttle, |_, _| {
-                    send.then(|| output.clone())
-                });
+            node.window.send_frame(output, frame_time, None, |_, _| {
+                send.then(|| output.clone())
+            });
         }
+        // Shell, layer and decoration surfaces from the output they are
+        // on, unless they are hidden; behind the lock none of them is
+        // shown. Lock surfaces from their own output.
         let mut others: Vec<(WlSurface, Option<Output>)> = Vec::new();
         others.extend(self.scene.shells().map(|s| {
-            let on = self
-                .scene
-                .output_for_rect(shell_rect(&self.scene, s))
-                .cloned();
+            let on = s
+                .is_visible()
+                .then(|| {
+                    self.scene
+                        .output_for_rect(shell_rect(&self.scene, s))
+                        .cloned()
+                })
+                .flatten();
             (s.surface.clone(), on)
         }));
-        others.extend(
-            self.scene
-                .layers()
-                .map(|l| (l.surface.wl_surface().clone(), Some(l.output.clone()))),
-        );
+        others.extend(self.scene.layers().map(|l| {
+            let on = (!l.hidden).then(|| l.output.clone());
+            (l.surface.wl_surface().clone(), on)
+        }));
         others.extend(self.scene.toplevels().flat_map(|n| {
-            let on = self
-                .scene
-                .output_for_rect(node_rect(&self.scene, n))
-                .cloned();
+            let on = n
+                .is_visible()
+                .then(|| {
+                    self.scene
+                        .output_for_rect(node_rect(&self.scene, n))
+                        .cloned()
+                })
+                .flatten();
             n.decorations
                 .iter()
                 .map(move |d| (d.surface.clone(), on.clone()))
         }));
+        if locked {
+            for (_, on) in &mut others {
+                *on = None;
+            }
+        }
         others.extend(
             self.scene
                 .lock
@@ -1206,7 +1224,7 @@ impl Limen {
                 .map(|e| (e.surface.wl_surface().clone(), Some(e.output.clone()))),
         );
         for (surface, on) in others {
-            send_frames_for_tree(&surface, output, frame_time, throttle, on.as_ref());
+            send_frames_for_tree(&surface, output, frame_time, on.as_ref());
         }
         self.frame_done_clients(output, frame_time);
         self.send_output_state_to_surfaces();
@@ -1402,16 +1420,17 @@ pub(crate) fn shell_rect(scene: &Scene, shell: &crate::scene::node::ShellNode) -
 }
 
 /// Sends frame callbacks for a surface tree that is not a window, from the
-/// output it is on (`on`); elsewhere at most about once a second.
+/// output it is on (`on`; `None`: it is not shown). What is not answered
+/// here is answered about a second after its commit
+/// (`protocol::frame_callbacks`).
 fn send_frames_for_tree(
     surface: &WlSurface,
     output: &Output,
     time: smithay::utils::Time<Monotonic>,
-    throttle: Option<Duration>,
     on: Option<&Output>,
 ) {
     let here = on == Some(output);
-    smithay::desktop::utils::send_frames_surface_tree(surface, output, time, throttle, |_, _| {
+    smithay::desktop::utils::send_frames_surface_tree(surface, output, time, None, |_, _| {
         here.then(|| output.clone())
     });
 }
