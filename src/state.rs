@@ -720,6 +720,9 @@ impl Limen {
         self.gpu_loss_check();
         self.arrange_fallback();
         self.popups.cleanup();
+        // A popup held back for its parent holds its surface: not past its
+        // client (`protocol::popup`).
+        self.deferred_popups.retain(|p| p.alive());
         self.lock_after_dispatch();
         self.exclusive_guard_keyboard();
         self.popup_grab_check();
