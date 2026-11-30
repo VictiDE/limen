@@ -537,12 +537,16 @@ impl GpuDevice {
     /// counts and bytes come from wgpu's counters; `allocated` is what
     /// limen's objects take of the allocator's blocks, `reserved` the
     /// blocks themselves (memory the driver was asked for). Imported
-    /// dmabufs are counted as textures but are the clients' memory.
+    /// dmabufs are the clients' memory and not in these bytes.
     pub fn objects_json(&self) -> serde_json::Value {
         let hal = self.device.get_internal_counters().hal;
         let report = self.device.generate_allocator_report();
+        // No count of textures: wgpu-hal 30's Vulkan device takes one off
+        // at every destroyed texture but adds one only for some (its
+        // `add_raw_texture`), so the count falls below zero by itself (by
+        // about 4.5 a window manager restart); their bytes are counted at
+        // both ends.
         serde_json::json!({
-            "textures": hal.textures.read(),
             "texture_views": hal.texture_views.read(),
             "buffers": hal.buffers.read(),
             "bind_groups": hal.bind_groups.read(),
