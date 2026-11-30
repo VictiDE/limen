@@ -12,6 +12,9 @@
 //!   ages 2 and 3), and the cases damage tracking must get right there
 //!   (failed presents, frames off the swapchain, output changes, hotplug,
 //!   resets, animations coming to rest);
+//! - `cursor_plane.rs`: pointer motion over a still desktop with the
+//!   cursor on a (made-up) cursor plane: no frame, no render, no frame
+//!   callback;
 //! - `errors.rs`: frames the GPU rejects (`render::errors`): drawn again
 //!   without what caused it, never left on the screen stale.
 
@@ -29,6 +32,7 @@ mod watchdog;
 
 mod ages;
 mod bench;
+mod cursor_plane;
 mod damage;
 mod errors;
 mod scenes;
