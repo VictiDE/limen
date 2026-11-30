@@ -388,6 +388,13 @@ fn output_mode(mode: &control::Mode) -> OutputMode {
     }
 }
 
+/// `LIMEN_DRM_ZERO_STAMPS=1`: page-flip timestamps are taken as zero (see
+/// `DrmBackend::flipped`).
+fn zero_stamps() -> bool {
+    static ZERO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ZERO.get_or_init(|| std::env::var_os("LIMEN_DRM_ZERO_STAMPS").is_some_and(|v| v == "1"))
+}
+
 /// Runs `f` on the DRM backend, if that is what runs.
 fn with_drm<R>(state: &mut Limen, f: impl FnOnce(&mut DrmBackend) -> R) -> Option<R> {
     match &mut state.backend {
@@ -468,8 +475,15 @@ impl DrmBackend {
                 connector = c.name,
                 connected = c.connected,
                 modes = c.modes.len(),
+                non_desktop = c.non_desktop,
                 "connector"
             );
+            if c.connected && c.non_desktop {
+                tracing::info!(
+                    connector = c.name,
+                    "a non-desktop connector (a VR headset): not an output"
+                );
+            }
         }
         let wanted: Vec<ObjectId> = hotplug::wanted(&connectors, options.connector.as_deref())
             .map(|c| c.id)
@@ -871,6 +885,7 @@ impl DrmBackend {
                         "enabled": crtc.and_then(|c| self.kms.props.value(c, "VRR_ENABLED")).map(|v| v == 1),
                     },
                     "refresh_interval_us": o.clock.interval().as_micros() as u64,
+                    "estimated_stamps": o.clock.estimated,
                     "commits": o.presentation.commits,
                     "flips": o.presentation.flipped,
                     "blanked": o.presentation.blanked,
@@ -879,6 +894,7 @@ impl DrmBackend {
                     "render_budget_us": o.budget.budget().map(|b| b.as_micros() as u64),
                     "cursor_plane": o.cursor.as_ref().map(|c| c.plane),
                     "direct_scanout": !o.direct.is_empty(),
+                    "early_flips": o.presentation.early_flips,
                     "failures": o.machine.failures,
                     "needs_modeset": o.machine.needs_modeset,
                 })
@@ -948,9 +964,25 @@ impl DrmBackend {
     }
 
     /// The last presentation on `output`'s screen: its time
-    /// (`CLOCK_MONOTONIC`) and vblank sequence.
+    /// (`CLOCK_MONOTONIC`) and vblank sequence, when the driver's stamp
+    /// was believed (`clock::check_stamp`): what an unchanged frame's
+    /// feedback reports with `HwClock`.
     pub fn last_presented(&self, output: &Output) -> Option<(Duration, u64)> {
-        self.get(output).and_then(|o| o.clock.last_presented())
+        self.get(output)
+            .and_then(|o| o.clock.last_presented_by_driver())
+    }
+
+    /// The refresh presentation feedback reports for `output`: variable
+    /// (the mode's interval, the fastest) while its CRTC has
+    /// `VRR_ENABLED`, else the measured interval.
+    pub fn refresh(&self, output: &Output) -> Option<Refresh> {
+        let o = self.get(output)?;
+        o.surface.as_ref()?;
+        Some(if o.clock.vrr() {
+            Refresh::Variable(o.clock.nominal_interval())
+        } else {
+            Refresh::fixed(o.clock.interval())
+        })
     }
 
     /// Whether the output's monitor is connected and driven.
@@ -981,10 +1013,16 @@ impl DrmBackend {
         }
         let now = clock::monotonic_now();
         let wait = pump::unchanged_wait(o.drawing.and_then(|d| d.aimed), o.clock.interval(), now);
-        if wait.is_zero() {
+        self.pace(i, wait);
+    }
+
+    /// Output `i` draws no frame for `wait` (none if it is zero): after an
+    /// unchanged frame, or a flip event that came early.
+    fn pace(&mut self, i: usize, wait: Duration) {
+        if wait.is_zero() || self.outputs[i].paced.is_some() {
             return;
         }
-        let connector = o.id();
+        let connector = self.outputs[i].id();
         let token = self
             .handle
             .insert_source(Timer::from_duration(wait), move |_, _, state| {
@@ -2596,8 +2634,10 @@ impl DrmBackend {
         readback::read_texture(&self.gpu, &image.texture, image.format.swap_rb)
     }
 
-    /// DPMS: turns `output` off or back on. A hook for the idle and power
-    /// settings; nothing calls it yet.
+    /// DPMS: turns `output` off or back on (`crate::output::power` decides
+    /// when: idle through `zwlr_output_power_management_v1`, input wakes).
+    /// Off: one commit turns the CRTC and its planes off once no flip is in
+    /// flight; on: a modeset with the next frame, drawn in full.
     pub fn set_power(&mut self, output: &Output, on: bool) {
         let Some(i) = self.index(output) else {
             return;
@@ -2616,7 +2656,14 @@ impl DrmBackend {
             match build_power_off(&self.kms.props, pipe, cursor) {
                 Ok(request) => {
                     match kms::commit(&self.card, &request, AtomicCommitFlags::ALLOW_MODESET) {
-                        Ok(()) => self.kms.props.apply(&request),
+                        Ok(()) => {
+                            self.kms.props.apply(&request);
+                            // Dark now: covered for the session lock; the
+                            // next commit (the power-on modeset) is a frame
+                            // drawn anew.
+                            self.outputs[i].presentation.blanked = true;
+                            tracing::info!(output = self.outputs[i].name, "powered off");
+                        }
                         Err(e) => tracing::warn!(output = self.outputs[i].name, "power off: {e}"),
                     }
                 }
@@ -2695,14 +2742,12 @@ impl DrmBackend {
     }
 
     /// A page-flip event of `crtc`: the output it drives shows its frame.
-    fn flipped(&mut self, crtc: crtc::Handle, frame: u32, time: Duration) {
-        // Not stamped with `CLOCK_MONOTONIC` (the driver says): the time
-        // the event is read stands in.
-        let time = if self.monotonic_timestamps {
-            time
-        } else {
-            clock::monotonic_now()
-        };
+    fn flipped(&mut self, crtc: crtc::Handle, frame: u32, stamp: Duration) {
+        let now = clock::monotonic_now();
+        // `LIMEN_DRM_ZERO_STAMPS=1`: every stamp zero, as NVIDIA's
+        // proprietary driver gives with realtime stamps (niri found it), to
+        // try the fallback on a display.
+        let stamp = if zero_stamps() { Duration::ZERO } else { stamp };
         let Some(i) = self
             .outputs
             .iter()
@@ -2712,6 +2757,19 @@ impl DrmBackend {
             return;
         };
         let o = &mut self.outputs[i];
+        // A stamp that cannot be right (zero, another clock, after now,
+        // backwards; or the driver says they are not `CLOCK_MONOTONIC`):
+        // the time the event is read stands in (`clock::check_stamp`).
+        let previous = o.clock.last_presented().map(|(t, _)| t);
+        let mut stamp = clock::check_stamp(stamp, now, previous, self.monotonic_timestamps);
+        if !stamp.trusted() && o.clock.estimated == 0 && self.monotonic_timestamps {
+            tracing::warn!(
+                output = o.name,
+                "a page-flip event's timestamp cannot be right; the time it was read stands in \
+                 (said once)"
+            );
+        }
+        let time = stamp.time();
         if o.machine.flip_pending && time < o.last_commit_at {
             // The vblank came before the pending commit was made: the late
             // event of an earlier one, which the watchdog stopped waiting
@@ -2744,7 +2802,27 @@ impl DrmBackend {
             kms::remove_framebuffer(&self.card, fb);
         }
         let o = &mut self.outputs[i];
-        let presented = o.clock.presented(time, frame);
+        let vrr = o
+            .surface
+            .as_ref()
+            .is_some_and(|s| self.kms.props.value(object_id(s.crtc), "VRR_ENABLED") == Some(1));
+        o.clock.set_vrr(vrr);
+        // Less than half a refresh after the previous flip: a driver that
+        // delivers vblanks early. Its stamp is not believed, and the next
+        // frame waits until a refresh after the previous one.
+        let early = pump::early_flip_wait(previous, time, o.clock.interval());
+        if early.is_some() {
+            if o.presentation.early_flips == 0 {
+                tracing::warn!(
+                    output = o.name,
+                    "a page-flip event came less than half a refresh after the previous one; \
+                     the next frame waits (said once)"
+                );
+            }
+            o.presentation.early_flips += 1;
+            stamp = clock::Stamp::Estimated(time);
+        }
+        let presented = o.clock.presented_at(stamp, frame);
         if presented.vblanks > 1 {
             tracing::trace!(
                 output = o.name,
@@ -2772,12 +2850,14 @@ impl DrmBackend {
                 .or(reported);
             pump::account_flip(&mut o.budget, o.clock.interval(), drawing, time);
         }
-        let vrr = o
-            .surface
-            .as_ref()
-            .is_some_and(|s| self.kms.props.value(object_id(s.crtc), "VRR_ENABLED") == Some(1));
         if let Some(mut feedback) = o.feedback.take() {
             use wp_presentation_feedback::Kind;
+            // The time is the hardware's only when its stamp was believed.
+            let kind = if stamp.trusted() {
+                Kind::Vsync | Kind::HwClock | Kind::HwCompletion
+            } else {
+                Kind::Vsync | Kind::HwCompletion
+            };
             feedback.presented::<_, Monotonic>(
                 time,
                 if vrr {
@@ -2786,10 +2866,13 @@ impl DrmBackend {
                     Refresh::fixed(o.clock.interval())
                 },
                 presented.sequence,
-                Kind::Vsync | Kind::HwClock | Kind::HwCompletion,
+                kind,
             );
         }
-        self.wake(i);
+        match early {
+            Some(wait) => self.pace(i, wait),
+            None => self.wake(i),
+        }
     }
 
     /// Output `connector` is due a frame: powers off if that is due, tests
@@ -2858,7 +2941,7 @@ impl DrmBackend {
         let now = clock::monotonic_now();
         o.drawing = Some(pump::Drawing {
             started: now,
-            aimed: o.clock.next_vblank(now),
+            aimed: o.clock.aim(now),
             gpu_done: None,
         });
         Some(o.output.clone())
@@ -3023,6 +3106,9 @@ fn resume(state: &mut Limen) {
     if resumed == Some(true) {
         // No key is held now: whatever the seat still thinks is held goes.
         release_stuck_keys(state);
+        // Someone switched back to this VT: monitors powered off come on
+        // (as niri does), so none keeps another master's last picture.
+        state.power_on_monitors("the session is active again");
     }
     apply_output_change(state);
 }
@@ -3431,6 +3517,9 @@ fn input_event(state: &mut Limen, event: RawInput<LibinputInputBackend>) {
             stop,
         }),
         Translated::Event(e) => state.inject(e),
+        // Not input a person gives a window: the lid rule
+        // (`crate::output::power`).
+        Translated::Lid { closed } => state.lid_switch(closed),
         Translated::DeviceAdded | Translated::Other => {}
     }
 }

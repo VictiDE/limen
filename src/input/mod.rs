@@ -141,6 +141,9 @@ impl Limen {
     /// Feeds one input event into the seat, as a backend would. While input
     /// is held behind a triggered binding, the event is queued.
     pub fn inject(&mut self, event: InputEvent) {
+        // Monitors powered off come on again; the event then goes where it
+        // would have gone (`output::power`).
+        self.power_wake(&event);
         self.idle_activity();
         if self.input.hold.is_some() {
             self.input.queue.push_back(event);
