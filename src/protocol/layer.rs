@@ -68,7 +68,8 @@ impl WlrLayerShellHandler for Limen {
     }
 
     /// `get_popup`: the popup was tracked when it was created; now that it
-    /// has a parent it can be placed (`protocol::popup`).
+    /// has a parent it can be placed (`protocol::popup`). Popups made on it
+    /// before are placed at their first commit.
     fn new_popup(
         &mut self,
         _parent: WlrLayerSurface,
@@ -81,6 +82,8 @@ impl WlrLayerShellHandler for Limen {
         let Some(id) = self.scene.layer_for_surface(surface.wl_surface()) else {
             return;
         };
+        // Its popups are done, children first, as when it unmaps.
+        self.popups_parent_unmapped(surface.wl_surface());
         self.scene.remove_layer(id);
         self.arrange_layers();
         self.refresh_keyboard_focus();
@@ -329,6 +332,27 @@ impl Dispatch<ZwlrLayerSurfaceV1, WlrLayerSurfaceUserData> for Limen {
                 bottom: clamp(bottom),
                 left: clamp(left),
             },
+            // The popup must have been made without a parent (smithay would
+            // replace one, leaving it in its old parent's tree, placed
+            // against another surface).
+            Request::GetPopup { popup } => {
+                let has_parent = state
+                    .xdg_shell_state
+                    .get_popup(&popup)
+                    .is_none_or(|p| p.get_parent_surface().is_some());
+                if has_parent {
+                    if let Some(p) = state.xdg_shell_state.get_popup(&popup) {
+                        super::xdg::post_on_wm_base(
+                            dh,
+                            p.wl_surface(),
+                            smithay::reexports::wayland_protocols::xdg::shell::server::xdg_wm_base::Error::InvalidPopupParent,
+                            "get_popup of a popup that has a parent already",
+                        );
+                    }
+                    return;
+                }
+                Request::GetPopup { popup }
+            }
             other => other,
         };
         <WlrLayerShellState as Dispatch<ZwlrLayerSurfaceV1, WlrLayerSurfaceUserData, Self>>::request(

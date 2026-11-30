@@ -49,7 +49,7 @@ pub mod materials;
 pub mod output;
 pub mod output_management;
 pub mod pointer_ext;
-mod popup;
+pub(crate) mod popup;
 pub mod security;
 pub mod selection;
 pub mod shell_ext;

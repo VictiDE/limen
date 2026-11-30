@@ -205,6 +205,148 @@ fn popups_whose_parents_lead_nowhere() {
     assert!(f.error.is_none(), "{:?}", f.error);
 }
 
+/// A layer surface (300x40 at the top), not mapped: its popups are placed
+/// against its output all the same.
+fn panel(f: &mut Fuzzer) -> u32 {
+    let shell = f.global("zwlr_layer_shell_v1").unwrap();
+    let surface = f.surface().unwrap();
+    let layer = f
+        .req(
+            shell,
+            "get_layer_surface",
+            vec![new(), O(surface), O(0), U(2), S(Some(b"panel".to_vec()))],
+        )
+        .unwrap();
+    f.req(layer, "set_size", vec![U(300), U(40)]);
+    f.req(layer, "set_anchor", vec![U(1)]);
+    f.req(surface, "commit", vec![]);
+    layer
+}
+
+/// A popup of `parent` (0: none yet): its surface, xdg_surface, xdg_popup.
+fn chain_popup(f: &mut Fuzzer, parent: u32) -> (u32, u32, u32) {
+    let wm = f.global("xdg_wm_base").unwrap();
+    let s = f.surface().unwrap();
+    let x = f.req(wm, "get_xdg_surface", vec![new(), O(s)]).unwrap();
+    let p = positioner(f);
+    let popup = f.req(x, "get_popup", vec![new(), O(parent), O(p)]).unwrap();
+    (s, x, popup)
+}
+
+/// The protocol error the client got, as (interface, name).
+fn error_of(f: &Fuzzer) -> Option<(String, Option<&'static str>)> {
+    f.error.as_ref().map(|e| (e.interface.clone(), e.name))
+}
+
+/// Popups of popups of a layer surface (a panel's submenus, which scaena
+/// makes): limen refused them with `invalid_popup_parent` because the
+/// chain had to end in a toplevel. A submenu made on the panel's menu
+/// before `get_popup` gives the menu its parent, or after, is placed and
+/// configured once its menu is mapped; one whose chain still leads nowhere
+/// at its first commit, a second `get_popup` of the same popup and a menu
+/// destroyed before its submenu are the protocol's errors.
+#[test]
+fn popups_nested_on_layer_surfaces() {
+    for order in ["before", "between", "after"] {
+        let (mut c, mut f) = start("regress-layer-chain");
+        let layer = panel(&mut f);
+        let (menu, menu_xdg, menu_popup) = chain_popup(&mut f, 0);
+        let mut child = None;
+        if order == "before" {
+            child = Some(chain_popup(&mut f, menu_xdg));
+        }
+        f.req(layer, "get_popup", vec![O(menu_popup)]);
+        if order == "between" {
+            child = Some(chain_popup(&mut f, menu_xdg));
+        }
+        f.req(menu, "commit", vec![]);
+        if order == "after" {
+            child = Some(chain_popup(&mut f, menu_xdg));
+        }
+        let (sub, sub_xdg, sub_popup) = child.unwrap();
+        f.req(sub, "commit", vec![]);
+        sync(&mut c, &mut f);
+        assert_eq!(error_of(&f), None, "{order}");
+        // The submenu waits for its menu to be mapped.
+        assert!(f.info(sub_xdg).configure.is_none(), "{order}");
+        let serial = f.info(menu_xdg).configure.expect("the menu's configure");
+        f.req(menu_xdg, "ack_configure", vec![U(serial)]);
+        let buffer = f.shm_buffer(10, 10, 1).unwrap();
+        f.req(menu, "attach", vec![O(buffer), I(0), I(0)]);
+        f.req(menu, "commit", vec![]);
+        sync(&mut c, &mut f);
+        let serial = f.info(sub_xdg).configure.expect("the submenu's configure");
+        f.req(sub_xdg, "ack_configure", vec![U(serial)]);
+        let buffer = f.shm_buffer(10, 10, 1).unwrap();
+        f.req(sub, "attach", vec![O(buffer), I(0), I(0)]);
+        f.req(sub, "commit", vec![]);
+        sync(&mut c, &mut f);
+        let root = c
+            .state
+            .scene
+            .layers()
+            .next()
+            .unwrap()
+            .surface
+            .wl_surface()
+            .clone();
+        assert_eq!(
+            smithay::desktop::PopupManager::popups_for_surface(&root).count(),
+            2,
+            "{order}"
+        );
+        // Taken down children first: no error.
+        for (s, x, p) in [(sub, sub_xdg, sub_popup), (menu, menu_xdg, menu_popup)] {
+            f.req(p, "destroy", vec![]);
+            f.req(x, "destroy", vec![]);
+            f.req(s, "destroy", vec![]);
+        }
+        sync(&mut c, &mut f);
+        assert_eq!(error_of(&f), None, "{order}");
+        c.settle();
+    }
+
+    let errors: [(&str, &str); 3] = [
+        (
+            "a submenu committed before its menu has a parent",
+            "invalid_popup_parent",
+        ),
+        ("get_popup of a popup with a parent", "invalid_popup_parent"),
+        (
+            "the menu destroyed before its submenu",
+            "not_the_topmost_popup",
+        ),
+    ];
+    for (case, expected) in errors {
+        let (mut c, mut f) = start("regress-layer-chain-error");
+        let layer = panel(&mut f);
+        let (menu, menu_xdg, menu_popup) = chain_popup(&mut f, 0);
+        let (sub, _, _) = chain_popup(&mut f, menu_xdg);
+        match case {
+            "a submenu committed before its menu has a parent" => {
+                f.req(sub, "commit", vec![]);
+            }
+            "get_popup of a popup with a parent" => {
+                f.req(layer, "get_popup", vec![O(menu_popup)]);
+                f.req(layer, "get_popup", vec![O(menu_popup)]);
+            }
+            _ => {
+                f.req(layer, "get_popup", vec![O(menu_popup)]);
+                f.req(menu, "commit", vec![]);
+                f.req(sub, "commit", vec![]);
+                f.req(menu_popup, "destroy", vec![]);
+            }
+        }
+        sync(&mut c, &mut f);
+        assert_eq!(
+            error_of(&f),
+            Some(("xdg_wm_base".to_string(), Some(expected))),
+            "{case}"
+        );
+        c.settle();
+    }
+}
+
 /// Positioner values, the window geometry and size limits near the ends
 /// of i32, or negative: smithay builds `Size`s of them (a debug assertion
 /// when negative) and adds anchor rectangle, offset and size up when it

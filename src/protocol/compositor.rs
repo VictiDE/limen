@@ -101,7 +101,10 @@ impl CompositorHandler for Limen {
             // Applied when the parent commits.
             return;
         }
+        self.popup_committed(surface);
         self.popups.commit(surface);
+        // A parent popup that mapped now takes its held-back children.
+        self.track_deferred_popups();
 
         let mut root = surface.clone();
         while let Some(parent) = get_parent(&root) {
@@ -118,12 +121,8 @@ impl CompositorHandler for Limen {
             }
         }
 
-        if let Some(PopupKind::Xdg(popup)) = self.popups.find_popup(surface)
-            && !popup.is_initial_configure_sent()
-            // The initial configure is always allowed.
-            && let Err(err) = popup.send_configure()
-        {
-            tracing::warn!("cannot configure popup: {err}");
+        if let Some(PopupKind::Xdg(popup)) = self.popups.find_popup(surface) {
+            self.initial_popup_configure(&popup);
         }
 
         self.mark_changed();

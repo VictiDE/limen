@@ -322,8 +322,10 @@ impl Limen {
     /// While a layer surface has the keyboard exclusively, nothing else
     /// does: a keyboard grab made before it mapped (a popup's) ends, and a
     /// focus smithay moved on its own (a popup grab that ended hands the
-    /// keyboard back to the popup's root) goes back to it. Called after
-    /// every dispatch and before every key, like the lock's guard.
+    /// keyboard back to the popup's root) goes back to it. Its own popups
+    /// may grab (the session menu's submenus): their grab keeps the
+    /// keyboard on its topmost popup. Called after every dispatch and
+    /// before every key, like the lock's guard.
     pub(crate) fn exclusive_guard_keyboard(&mut self) {
         if self.scene.lock.is_locked() {
             return;
@@ -334,6 +336,16 @@ impl Limen {
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
         };
+        let own_grab = self.input.popup_grab.as_ref().is_some_and(|grab| {
+            let previous = grab.previous_serial().unwrap_or(grab.serial());
+            !grab.has_ended()
+                && grab.keyboard_grab_start_data().focus.as_ref().map(|f| &f.0) == Some(&layer)
+                && keyboard.is_grabbed()
+                && (keyboard.has_grab(grab.serial()) || keyboard.has_grab(previous))
+        });
+        if own_grab {
+            return;
+        }
         if keyboard.is_grabbed() {
             tracing::debug!("a keyboard grab while a layer surface has the keyboard: ended");
             keyboard.unset_grab(self);
