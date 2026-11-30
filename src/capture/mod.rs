@@ -782,10 +782,13 @@ fn target_for(
     dmabuf_allowed: bool,
 ) -> Option<Target> {
     let buffer = capture.frames.get(&frame_id)?.buffer.clone()?;
-    match capture
-        .gpu
-        .target(&renderer.gpu, &renderer.memory, &buffer, size, dmabuf_allowed)
-    {
+    match capture.gpu.target(
+        &renderer.gpu,
+        &renderer.memory,
+        &buffer,
+        size,
+        dmabuf_allowed,
+    ) {
         Ok(target) => Some(target),
         Err(err) => {
             tracing::debug!("capture frame failed: {err}");

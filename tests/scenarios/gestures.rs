@@ -246,7 +246,11 @@ fn the_window_manager_going_mid_gesture_leaves_nothing_moving() {
     c.run_until("rest", |c| {
         !c.state.scene.is_moving() && c.state.is_settled()
     });
-    assert_eq!(c.state.scene.groups().count(), 0, "a group outlived its window manager");
+    assert_eq!(
+        c.state.scene.groups().count(),
+        0,
+        "a group outlived its window manager"
+    );
     for app_id in ["red", "blue"] {
         let props = &c.state.scene.node(c.window_id(app_id)).unwrap().props;
         assert!(!props.direct, "{app_id} left in direct mode");
@@ -260,7 +264,10 @@ fn the_window_manager_going_mid_gesture_leaves_nothing_moving() {
     }
     let frames = c.state.stats.rendered;
     c.run_for(std::time::Duration::from_millis(300));
-    assert_eq!(c.state.stats.rendered, frames, "frames with nothing changing");
+    assert_eq!(
+        c.state.stats.rendered, frames,
+        "frames with nothing changing"
+    );
     let motion = &c.state.debug_state()["motion"];
     assert_eq!(motion["moving"], false, "{motion}");
 }

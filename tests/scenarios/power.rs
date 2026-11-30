@@ -366,7 +366,10 @@ fn motion_in_the_dark_ends_on_its_target() {
     x.set(400);
     c.wm(wm).request_update();
     c.run_until("the window manager's move, settled in the dark", |c| {
-        c.state.scene.toplevels().any(|n| n.props.position.target()[0] == 400.0)
+        c.state
+            .scene
+            .toplevels()
+            .any(|n| n.props.position.target()[0] == 400.0)
             && c.state.is_settled()
     });
     assert!(!c.state.scene.is_moving());
@@ -374,7 +377,11 @@ fn motion_in_the_dark_ends_on_its_target() {
     let motion = &c.state.debug_state()["motion"];
     assert_eq!(motion["moving"], false, "{motion}");
     assert!(motion["ended_dark"].as_u64().unwrap() >= 1, "{motion}");
-    assert_eq!(c.state.backend.frames_submitted(&one), frames, "drew in the dark");
+    assert_eq!(
+        c.state.backend.frames_submitted(&one),
+        frames,
+        "drew in the dark"
+    );
 
     // Waking draws at once, the window where it went.
     c.state.pointer_to(5.0, 5.0);

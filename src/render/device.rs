@@ -518,18 +518,6 @@ impl Drop for GpuDevice {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn a_panic_in_a_guarded_call_is_an_error_with_its_message() {
-        assert_eq!(super::guarded(|| 7), Ok(7));
-        let err =
-            super::guarded(|| -> u32 { panic!("Error in Device::poll: Parent device is lost") })
-                .unwrap_err();
-        assert!(err.contains("device is lost"), "{err}");
-    }
-}
-
 impl GpuDevice {
     /// limen's own GPU objects and their memory, and the allocator's
     /// blocks (the debug state's `gpu.objects`): what limen holds, told
@@ -562,5 +550,17 @@ impl GpuDevice {
             "reserved_bytes": report.as_ref().map(|r| r.total_reserved_bytes),
             "blocks": report.as_ref().map(|r| r.blocks.len()),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_panic_in_a_guarded_call_is_an_error_with_its_message() {
+        assert_eq!(super::guarded(|| 7), Ok(7));
+        let err =
+            super::guarded(|| -> u32 { panic!("Error in Device::poll: Parent device is lost") })
+                .unwrap_err();
+        assert!(err.contains("device is lost"), "{err}");
     }
 }

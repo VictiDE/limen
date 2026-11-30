@@ -189,7 +189,10 @@ impl CardMemory {
                  with back-off"
             );
         } else {
-            tracing::debug!(class = class.name(), "the card is still out of memory ({what})");
+            tracing::debug!(
+                class = class.name(),
+                "the card is still out of memory ({what})"
+            );
         }
     }
 
