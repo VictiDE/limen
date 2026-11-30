@@ -942,6 +942,7 @@ R destroy 1 1
 R update_finish 1 0
 R update_dirty 1 0
 R get_shell_surface 1 0 id:n:limen_shell_surface_v1 surface:o:wl_surface
+R get_group 1 0 id:n:limen_node_v1
 R exit_session 1 0
 E finished 1 0
 E update_start 1 0
@@ -965,6 +966,7 @@ R set_tag 1 0 tag:s
 R get_view 1 0 id:n:limen_view_v1
 E closed 1 0
 E identifier 1 0 identifier:s
+E pid 1 0 pid:i uid:u gid:u
 E app_id 1 0 app_id:s:?
 E title 1 0 title:s:?
 E parent 1 0 parent:o:limen_window_v1:?
@@ -1004,6 +1006,8 @@ R place_top 1 0
 R place_bottom 1 0
 R place_above 1 0 other:o:limen_node_v1
 R place_below 1 0 other:o:limen_node_v1
+R set_group 1 0 group:o:limen_node_v1:?
+R set_output 1 0 output:o:limen_output_v1:? area:u:=confine_area
 R set_motion_spring 1 0 properties:u:=property stiffness:f damping_ratio:f
 R set_motion_timed 1 0 properties:u:=property duration:u x1:f y1:f x2:f y2:f
 R set_motion_instant 1 0 properties:u:=property
@@ -1011,8 +1015,9 @@ R begin_direct 1 0
 R set_direct_position 1 0 x:f y:f
 R end_direct 1 0 velocity_x:f velocity_y:f
 E direct_started 1 0 x:f y:f
-N error 0 0:invalid_size 1:invalid_scale 2:invalid_opacity 3:invalid_clip 4:invalid_motion 5:direct_state
+N error 0 0:invalid_size 1:invalid_scale 2:invalid_opacity 3:invalid_clip 4:invalid_motion 5:direct_state 6:invalid_group
 N property 1 1:position 2:size 4:scale 8:opacity 16:clip
+N confine_area 0 0:output 1:usable_area
 I limen_decoration_v1 1
 R destroy 1 1
 R set_offset 1 0 x:i y:i
@@ -1038,6 +1043,7 @@ E name 1 0 name:s
 E identity 1 0 make:s:? model:s:? serial_number:s:?
 E geometry 1 0 x:i y:i width:i height:i
 E scale 1 0 scale:f
+E primary 1 0 primary:u
 E usable_area 1 0 x:i y:i width:i height:i
 I limen_layer_v1 1
 R destroy 1 1
@@ -1062,6 +1068,9 @@ R clear_focus 1 0
 R set_pointer_tracking 1 0 mode:u:=pointer_tracking
 R get_key_binding 1 0 id:n:limen_key_binding_v1 keysym:u modifiers:u:=modifiers
 R get_pointer_binding 1 0 id:n:limen_pointer_binding_v1 button:u modifiers:u:=modifiers
+R get_gesture_binding 1 0 id:n:limen_gesture_binding_v1 kind:u:=gesture_kind fingers:u modifiers:u:=modifiers
+R toggle_shortcuts_inhibitor 1 0
+R set_keyboard_layout 1 0 index:u
 R start_pointer_op 1 0
 R end_pointer_op 1 0
 E removed 1 0
@@ -1071,23 +1080,41 @@ E pointer_position 1 0 x:f y:f
 E pointer_window 1 0 window:o:limen_window_v1:?
 E window_interaction 1 0 window:o:limen_window_v1
 E shell_surface_interaction 1 0 shell_surface:o:limen_shell_surface_v1
+E keyboard_layouts 1 0 count:u
+E keyboard_layout_name 1 0 index:u name:s
+E keyboard_layout 1 0 index:u
+E keyboard_locks 1 0 locks:u:=keyboard_locks
+E switch_toggled 1 0 kind:u:=switch_kind state:u:=switch_state
 E pointer_op_started 1 0 x:f y:f
 E pointer_op_motion 1 0 dx:f dy:f
 E pointer_op_release 1 0 velocity_x:f velocity_y:f
 N modifiers 1 0:none 1:shift 4:ctrl 8:mod1 32:mod3 64:mod4 128:mod5
 N pointer_tracking 0 0:none 1:windows
+N gesture_kind 0 0:swipe 1:pinch 2:hold
+N keyboard_locks 1 0:none 1:caps_lock 2:num_lock
+N switch_kind 0 1:lid 2:tablet_mode
+N switch_state 0 0:off 1:on
 I limen_key_binding_v1 1
 R destroy 1 1
 R enable 1 0
 R disable 1 0
+R set_switches 1 0 flags:u:=switches
 E pressed 1 0
 E released 1 0
+N switches 1 0:none 1:when_locked 2:not_inhibitable
 I limen_pointer_binding_v1 1
 R destroy 1 1
 R enable 1 0
 R disable 1 0
 E pressed 1 0 window:o:limen_window_v1:? x:f y:f
 E released 1 0
+I limen_gesture_binding_v1 1
+R destroy 1 1
+R enable 1 0
+R disable 1 0
+E begin 1 0 window:o:limen_window_v1:? x:f y:f
+E update 1 0 dx:f dy:f dx_unaccelerated:f dy_unaccelerated:f scale:f rotation:f
+E end 1 0 cancelled:u velocity_x:f velocity_y:f
 P limen_materials_v1
 I limen_material_manager_v1 1
 R destroy 1 1
