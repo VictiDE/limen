@@ -15,6 +15,11 @@
 //! - **Shortcut inhibitors.** A client that asks (a remote desktop, a
 //!   virtual machine) gets the window manager's key bindings while its
 //!   surface has keyboard focus; an inhibitor is active from its creation.
+//!   The bindings an inhibitor cannot take still trigger (`input::keyboard`),
+//!   and [`Limen::toggle_shortcuts_inhibitor`] lets the focused surface's
+//!   inhibitor go until it is toggled again (the user's way out of such a
+//!   window; the window manager's protocol cannot ask for it before its next
+//!   revision).
 //!
 //! The input method and virtual keyboard can read and type into every
 //! window: sandboxed clients do not see them (`security::is_restricted`).
@@ -23,7 +28,8 @@
 //! keyboard the lock might want): the lock surface's text inputs have no
 //! focus, so no input method is activated for it and nothing is committed
 //! into it; keys and modifiers of virtual keyboards are dropped; shortcut
-//! inhibitors are inactive (no binding triggers while locked anyway).
+//! inhibitors are inactive (only the bindings that work at the lock screen
+//! trigger then, `input::keyboard`).
 //! Shortcut inhibitors are active only while their surface has keyboard
 //! focus, and never for a sandboxed client.
 
@@ -76,6 +82,9 @@ pub struct KeyboardGlobals {
     pub shortcuts_inhibit: KeyboardShortcutsInhibitState,
     /// The surface whose shortcut inhibitor is active.
     inhibiting: Option<WlSurface>,
+    /// Surfaces whose inhibitor the user let go (`toggle_shortcuts_inhibitor`):
+    /// not activated again by focus until toggled back.
+    let_go: Vec<WlSurface>,
 }
 
 impl KeyboardGlobals {
@@ -90,6 +99,7 @@ impl KeyboardGlobals {
             }),
             shortcuts_inhibit: KeyboardShortcutsInhibitState::new::<Limen>(dh),
             inhibiting: None,
+            let_go: Vec::new(),
         }
     }
 }
@@ -110,9 +120,14 @@ impl Limen {
         }
         // Never for a sandboxed client: it could
         // take every binding of the window manager away.
+        let keyboard = &mut self.clients.keyboard;
+        keyboard
+            .let_go
+            .retain(smithay::reexports::wayland_server::Resource::is_alive);
         let wanted = focused
             .filter(|_| !locked)
             .filter(|s| !surface_is_restricted(s))
+            .filter(|s| !keyboard.let_go.contains(s))
             .cloned();
         let previous = self.clients.keyboard.inhibiting.take();
         if previous != wanted
@@ -130,9 +145,42 @@ impl Limen {
         }
     }
 
+    /// The user's way out of a window that takes every key: the focused
+    /// surface's active shortcuts inhibitor lets go (and stays let go when
+    /// the focus comes back), or one let go takes effect again. Nothing
+    /// while locked (no inhibitor is active then) or when the focused
+    /// surface has no inhibitor. Returns whether the surface inhibits now.
+    pub fn toggle_shortcuts_inhibitor(&mut self) -> bool {
+        if self.scene.lock.is_locked() {
+            return false;
+        }
+        let Some(surface) = self.input.keyboard_focus.clone() else {
+            return false;
+        };
+        let Some(inhibitor) = self.seat.keyboard_shortcuts_inhibitor_for_surface(&surface) else {
+            return false;
+        };
+        let keyboard = &mut self.clients.keyboard;
+        if inhibitor.is_active() {
+            inhibitor.inactivate();
+            keyboard.inhibiting = None;
+            keyboard.let_go.push(surface);
+            tracing::info!("a shortcuts inhibitor let go by the user");
+            false
+        } else {
+            keyboard.let_go.retain(|s| s != &surface);
+            if surface_is_restricted(&surface) {
+                return false;
+            }
+            inhibitor.activate();
+            keyboard.inhibiting = Some(surface);
+            true
+        }
+    }
+
     /// Whether the surface with keyboard focus inhibits the window
     /// manager's key bindings.
-    pub(crate) fn shortcuts_inhibited(&self) -> bool {
+    pub fn shortcuts_inhibited(&self) -> bool {
         self.input.keyboard_focus.as_ref().is_some_and(|surface| {
             self.seat
                 .keyboard_shortcuts_inhibitor_for_surface(surface)
@@ -217,8 +265,14 @@ impl KeyboardShortcutsInhibitHandler for Limen {
     }
 
     fn new_inhibitor(&mut self, inhibitor: KeyboardShortcutsInhibitor) {
-        // Active while its surface has keyboard focus (and not locked).
+        // Active while its surface has keyboard focus (and not locked); a
+        // new inhibitor of a surface the user let go is let go too.
         if !self.scene.lock.is_locked()
+            && !self
+                .clients
+                .keyboard
+                .let_go
+                .contains(inhibitor.wl_surface())
             && !surface_is_restricted(inhibitor.wl_surface())
             && self.input.keyboard_focus.as_ref() == Some(inhibitor.wl_surface())
         {

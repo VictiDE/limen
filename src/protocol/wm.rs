@@ -306,6 +306,13 @@ pub(crate) struct KeyBinding {
     keysym: u32,
     modifiers: u32,
     enabled: bool,
+    /// Also triggers while the session is locked (`input::keyboard`'s
+    /// lock rule). Revision 4 of the protocol cannot say it: false, but for
+    /// [`Limen::set_key_binding_switches`].
+    when_locked: bool,
+    /// A shortcuts inhibitor takes its key. Revision 4 cannot say
+    /// otherwise: true, but for [`Limen::set_key_binding_switches`].
+    inhibitable: bool,
 }
 
 pub(crate) struct PointerBinding {
@@ -1312,10 +1319,38 @@ impl Limen {
                         id: b.id,
                         keysym: b.keysym,
                         modifiers: b.modifiers,
+                        when_locked: b.when_locked,
+                        inhibitable: b.inhibitable,
                     })
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Tests: gives the window manager's key bindings of `keysym` and
+    /// `modifiers` the two switches the protocol's next revision is meant to
+    /// carry (`docs/lock-security.md`, "Bindings at the lock screen";
+    /// `input::keyboard`). Revision 4 has no request for them, so nothing
+    /// else sets them. Returns how many bindings were changed.
+    pub fn set_key_binding_switches(
+        &mut self,
+        keysym: u32,
+        modifiers: u32,
+        when_locked: bool,
+        inhibitable: bool,
+    ) -> usize {
+        let Some(session) = &mut self.wm.session else {
+            return 0;
+        };
+        let mut changed = 0;
+        for b in &mut session.key_bindings {
+            if b.keysym == keysym && b.modifiers == modifiers {
+                b.when_locked = when_locked;
+                b.inhibitable = inhibitable;
+                changed += 1;
+            }
+        }
+        changed
     }
 
     pub(crate) fn wm_enabled_pointer_bindings(&self) -> Vec<PointerBindingSpec> {
