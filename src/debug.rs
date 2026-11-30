@@ -24,6 +24,8 @@
 //! | `motion DX DY` | moves the pointer by a delta, as a mouse does (relative motion, constraints) |
 //! | `scroll DX DY` | scrolls by DX, DY logical pixels (a finger on a touchpad) |
 //! | `axis vertical\|horizontal VALUE [v120 N]` | a mouse wheel: VALUE logical pixels on one axis, with N 120ths of a notch (default: 120 per 15 pixels, rounded) |
+//! | `power off\|on [OUTPUT]` | powers every output (or the one named) off until the next input, or on again (`output::power`); `state`'s `power` says which are off |
+//! | `switch lid closed\|open` | with `LIMEN_TEST_HOOKS=1` only: the laptop lid's switch, as libinput sends it |
 //! | `record-frames` | from now on every rendered frame is read back and kept (slow; tests) |
 //! | `recorded-frames DIR` | writes the kept frames as `DIR/frame-N.png` and forgets them; the reply lists each with `number`, `locked` and `confirmed` |
 //!
@@ -456,6 +458,40 @@ impl Limen {
                 self.inject(InputEvent::Gesture(gesture));
                 Ok(json!({}))
             }
+            ["power", state, rest @ ..] => {
+                let on = match *state {
+                    "on" => true,
+                    "off" => false,
+                    other => anyhow::bail!("{other:?} is neither on nor off"),
+                };
+                match rest {
+                    [] if on => self.power_on_monitors("the debug socket"),
+                    [] => self.power_off_monitors("the debug socket"),
+                    [name] => {
+                        let output = self
+                            .scene
+                            .output_named(name)
+                            .cloned()
+                            .with_context(|| format!("no output named {name} in the layout"))?;
+                        anyhow::ensure!(
+                            self.set_output_power(&output, on, "the debug socket"),
+                            "{name} cannot be powered {state}"
+                        );
+                    }
+                    _ => anyhow::bail!("usage: power off|on [OUTPUT]"),
+                }
+                Ok(json!({}))
+            }
+            // Test hook: the lid switch (`output::power`).
+            ["switch", "lid", state] if test_hooks() => {
+                let closed = match *state {
+                    "closed" => true,
+                    "open" => false,
+                    other => anyhow::bail!("{other:?} is neither closed nor open"),
+                };
+                self.lid_switch(closed);
+                Ok(json!({}))
+            }
             ["layout", index] => {
                 let index = index.parse().context("the layout is not a number")?;
                 self.set_keyboard_layout(index);
@@ -710,6 +746,7 @@ impl Limen {
             "views": views,
             "layers": layers,
             "lock": self.lock_debug_state(),
+            "power": self.power_debug_state(),
             "capture": self.capture_json(),
             "clients": self.clients_json(),
         })

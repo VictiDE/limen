@@ -140,9 +140,13 @@ impl Limen {
             .unwrap_or_default();
         let scale_pinned = self.clients.config_pinned.scale;
         OutputSettings {
+            // A laptop's panel with the lid closed while another monitor
+            // is enabled is off whatever the settings say
+            // (`output::power`).
             enabled: over
                 .enabled
-                .unwrap_or_else(|| config.is_none_or(|c| c.enabled)),
+                .unwrap_or_else(|| config.is_none_or(|c| c.enabled))
+                && !self.lid_disables(output),
             mode: over
                 .mode
                 .or(pins.mode)
@@ -167,10 +171,67 @@ impl Limen {
                 .position
                 .or(pins.position)
                 .or_else(|| config.and_then(|c| c.position.map(|p| (p.x, p.y)))),
-            vrr: over
-                .vrr
-                .unwrap_or_else(|| config.is_some_and(|c| matches!(c.vrr, victi_config::Vrr::On))),
+            vrr: over.vrr.unwrap_or_else(|| match config.map(|c| c.vrr) {
+                Some(victi_config::Vrr::On) => true,
+                Some(victi_config::Vrr::Fullscreen) => self.shows_fullscreen(output),
+                _ => false,
+            }),
         }
+    }
+
+    /// Whether `output` shows a full-screen window: a visible toplevel in
+    /// the `fullscreen` state (as its client last committed it) that is
+    /// mostly on this output. What `[[output]] vrr = "fullscreen"` turns
+    /// variable refresh on for: a game or a video, not the desktop, whose
+    /// refreshes at every pointer move and frame rate changes make some
+    /// panels flicker (on-demand VRR; niri does it per window rule).
+    pub fn shows_fullscreen(&self, output: &Output) -> bool {
+        use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State;
+        self.scene.toplevels().any(|n| {
+            n.is_visible()
+                && n.window
+                    .toplevel()
+                    .is_some_and(|t| t.current_state().states.contains(State::Fullscreen))
+                && self
+                    .scene
+                    .output_for_rect(crate::state::node_rect(&self.scene, n))
+                    == Some(output)
+        })
+    }
+
+    /// Before a frame of `output`: with `vrr = "fullscreen"` (and no tool's
+    /// override) variable refresh follows whether a full-screen window is
+    /// on it ([`Self::shows_fullscreen`]); a no-op where nothing changes.
+    pub(crate) fn vrr_follow_fullscreen(&mut self, output: &Output) {
+        let name = output.name();
+        if self
+            .outputs
+            .overrides
+            .get(&name)
+            .is_some_and(|o| o.vrr.is_some())
+        {
+            return;
+        }
+        let identity = self.backend.output_identity(output);
+        let fullscreen_mode = config_for(&self.outputs.config, &name, &identity)
+            .is_some_and(|c| c.vrr == victi_config::Vrr::Fullscreen);
+        if fullscreen_mode {
+            let on = self.shows_fullscreen(output);
+            self.backend.set_output_vrr(output, on);
+        }
+    }
+
+    /// Whether `output`'s settings enable it, before the lid rule: a tool's
+    /// override, else its `[[output]]` entry, else enabled.
+    pub(crate) fn configured_enabled(&self, output: &Output) -> bool {
+        let name = output.name();
+        let identity = self.backend.output_identity(output);
+        let config = config_for(&self.outputs.config, &name, &identity);
+        self.outputs
+            .overrides
+            .get(&name)
+            .and_then(|o| o.enabled)
+            .unwrap_or_else(|| config.is_none_or(|c| c.enabled))
     }
 
     /// Applies every output's settings and lays the outputs out again:
@@ -345,6 +406,7 @@ impl Limen {
             "output added"
         );
         self.lock_output_added(output);
+        self.power_output_joined(output);
         self.mark_changed();
     }
 
@@ -412,6 +474,7 @@ impl Limen {
         self.scene.remove_output(output);
         self.outputs.evaluated.retain(|(o, _)| o != output);
         self.lock_output_removed(output);
+        self.power_output_left(output);
         let layers: Vec<_> = self
             .scene
             .layers()
