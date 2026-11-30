@@ -666,6 +666,9 @@ impl Fuzzer {
         }
         // A new registry announces every global again.
         self.globals.clear();
+        // A missing object argument noted for a request the generator then
+        // dropped is not this request's (it has none).
+        self.missing = false;
         let r = self.req(1, "get_registry", vec![Val::N(0)]).unwrap();
         self.registry = Some(r);
         r
