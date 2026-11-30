@@ -1169,6 +1169,124 @@ fn a_popup_grab_of_an_inhibiting_window() {
     assert_eq!(c.wm(wm).state.key_bindings[0].pressed, 1);
 }
 
+/// Locks the session with a lock client of its own that draws its lock
+/// surface; returns the client and the lock.
+fn lock_session(
+    c: &mut Compositor,
+) -> (
+    TestClient,
+    wayland_protocols::ext::session_lock::v1::client::ext_session_lock_v1::ExtSessionLockV1,
+) {
+    use wayland_client::protocol::wl_output::WlOutput;
+    use wayland_protocols::ext::session_lock::v1::client::ext_session_lock_manager_v1::ExtSessionLockManagerV1;
+    let mut lock = TestClient::connect(c);
+    let (_seat, _pointer, _keyboard) = lock.seat();
+    let output: WlOutput = lock.bind(4);
+    let manager: ExtSessionLockManagerV1 = lock.bind(1);
+    let session_lock = manager.lock(&lock.qh, ());
+    let surface = lock.surface();
+    let role = session_lock.get_lock_surface(&surface, &output, &lock.qh, ());
+    lock.pump_until(c, "the lock surface's configure", |s, _| {
+        s.values.contains_key("lock-configure")
+    });
+    let configure = lock.state.values["lock-configure"].clone();
+    let mut parts = configure.split(' ').map(|v| v.parse::<i32>().unwrap());
+    let (serial, w, h) = (
+        parts.next().unwrap(),
+        parts.next().unwrap(),
+        parts.next().unwrap(),
+    );
+    role.ack_configure(serial as u32);
+    let blue = lock.solid(w, h, 0x0000ff);
+    surface.attach(Some(&blue), 0, 0);
+    surface.commit();
+    lock.pump_until(c, "locked", |s, _| s.has("session-locked"));
+    (lock, session_lock)
+}
+
+/// The toggle is ignored while the session is locked: the inhibitor,
+/// inactive while locked, is active again after the unlock (a toggle that
+/// had acted would have left it released).
+#[test]
+fn the_toggle_is_ignored_while_locked() {
+    let wanted = std::sync::Arc::new(std::sync::Mutex::new(ToggleWm {
+        focus: "vm".into(),
+        ..Default::default()
+    }));
+    let (mut c, wm) = toggle_session("inhibit-toggle-locked", wanted.clone());
+    let mut client = TestClient::connect(&mut c);
+    let (seat, _pointer, _keyboard) = client.seat();
+    let window = client.window(&mut c, "vm", 0x000000);
+    c.wm(wm).request_update();
+    client.pump_until(&mut c, "keyboard focus", |s, _| {
+        s.log.iter().any(|l| l.starts_with("keyboard-enter"))
+    });
+    let manager: ZwpKeyboardShortcutsInhibitManagerV1 = client.bind(1);
+    let _inhibitor = manager.inhibit_shortcuts(&window.surface, &seat, &client.qh, ());
+    client.roundtrip(&mut c).unwrap();
+    assert_eq!(count(&client, "inhibitor-active"), 1);
+
+    let (mut lock, session_lock) = lock_session(&mut c);
+    client.pump_until(&mut c, "inactive while locked", |s, _| {
+        s.log.iter().any(|l| l == "inhibitor-inactive")
+    });
+    let updates = c.wm(wm).state.updates;
+    wanted.lock().unwrap().toggles = 1;
+    c.wm(wm).request_update();
+    c.run_until("the toggle's update", |c| c.wm(wm).state.updates > updates);
+    c.run_for(Duration::from_millis(50));
+    assert_eq!(wanted.lock().unwrap().toggles, 0, "the toggle was sent");
+
+    session_lock.unlock_and_destroy();
+    lock.roundtrip(&mut c).unwrap();
+    client.pump_until(&mut c, "active again after the unlock", |s, _| {
+        s.log.iter().filter(|l| *l == "inhibitor-active").count() == 2
+    });
+    assert!(c.state.shortcuts_inhibited());
+}
+
+/// A sandboxed client's inhibitor is never active,
+/// and the window manager's toggle changes nothing for it: no event, and
+/// every binding triggers over its window before and after.
+#[test]
+fn the_toggle_leaves_a_sandboxed_clients_inhibitor_alone() {
+    let wanted = std::sync::Arc::new(std::sync::Mutex::new(ToggleWm {
+        focus: "vm".into(),
+        ..Default::default()
+    }));
+    let (mut c, wm) = toggle_session("inhibit-toggle-sandboxed", wanted.clone());
+    let mut ordinary = TestClient::connect(&mut c);
+    let (mut app, _close) = crate::shell::sandboxed_client(&mut c, &mut ordinary);
+    let (seat, _pointer, _keyboard) = app.seat();
+    let window = app.window(&mut c, "vm", 0x000000);
+    c.wm(wm).request_update();
+    app.pump_until(&mut c, "keyboard focus", |s, _| {
+        s.log.iter().any(|l| l.starts_with("keyboard-enter"))
+    });
+    let manager: ZwpKeyboardShortcutsInhibitManagerV1 = app.bind(1);
+    let _inhibitor = manager.inhibit_shortcuts(&window.surface, &seat, &app.qh, ());
+    app.roundtrip(&mut c).unwrap();
+    assert!(!c.state.shortcuts_inhibited());
+    for round in 1..=2u32 {
+        let updates = c.wm(wm).state.updates;
+        wanted.lock().unwrap().toggles = 1;
+        c.wm(wm).request_update();
+        c.run_until("the toggle's update", |c| c.wm(wm).state.updates > updates);
+        app.roundtrip(&mut c).unwrap();
+        assert!(!c.state.shortcuts_inhibited());
+        super_tap(&mut c, KEY_A);
+        c.run_until("Super+A the window manager's", |c| {
+            c.wm(wm).state.key_bindings[0].pressed == round
+        });
+    }
+    app.roundtrip(&mut c).unwrap();
+    assert!(
+        !app.state.log.iter().any(|l| l.starts_with("inhibitor-")),
+        "{:?}",
+        app.state.log
+    );
+}
+
 // Client sides of the protocols.
 
 impl Dispatch<WlDataDevice, ()> for ClientState {
