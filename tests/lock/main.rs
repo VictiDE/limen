@@ -943,3 +943,215 @@ fn a_panic_while_locked_exits_with_3_and_the_state_file_stays_locked() {
     assert_eq!(std::fs::read_to_string(&state_file).unwrap(), "locked\n");
     drop(lock);
 }
+
+// Bindings at the lock screen (`docs/lock-security.md`, "Bindings at the
+// lock screen"). Revision 4 of the window-management protocol cannot mark a
+// binding as one that works there; `Limen::set_key_binding_switches` does
+// what the next revision's request is meant to.
+
+const KEY_S: u32 = 31;
+const KEY_E: u32 = 18;
+const KEY_M: u32 = 50;
+const KEY_LEFTSHIFT: u32 = 42;
+const KEY_VOLUMEUP: u32 = 115;
+const XF86_AUDIO_RAISE_VOLUME: u32 = 0x1008_ff13;
+const SYM_A: u32 = 0x61;
+const SYM_S: u32 = 0x73;
+const MOD4: u32 = 64;
+
+/// The window manager's bindings, in this order: the volume key, `s` alone,
+/// Super+`s`, Super+`a`. It focuses `late` once there is one, else `red`.
+fn session_with_lock_bindings(name: &str) -> (Compositor, usize, usize) {
+    use limen_protocols::window_management::client::limen_seat_v1::Modifiers;
+    use support::wm::{Tag, WmKeyBinding};
+
+    let mut c = Compositor::start_launched(name, |o| o.size = SIZE);
+    c.state.record_lock_frames();
+    let wm = c.connect_wm();
+    c.wm(wm).state.policy = Some(Box::new(|wm, qh| {
+        wm.place("red", qh, (0, 0, 400, 300));
+        wm.place("late", qh, (0, 0, 200, 150));
+        let focus = wm.window_index("late").or_else(|| wm.window_index("red"));
+        if let Some(index) = focus {
+            let window = wm.windows[index].object.clone();
+            wm.seats[0].object.focus_window(&window);
+        }
+        if wm.key_bindings.is_empty() {
+            for (keysym, modifiers) in [
+                (XF86_AUDIO_RAISE_VOLUME, Modifiers::empty()),
+                (SYM_S, Modifiers::empty()),
+                (SYM_S, Modifiers::Mod4),
+                (SYM_A, Modifiers::Mod4),
+            ] {
+                let object = wm.seats[0]
+                    .object
+                    .get_key_binding(keysym, modifiers, qh, Tag);
+                object.enable();
+                wm.key_bindings.push(WmKeyBinding {
+                    object,
+                    pressed: 0,
+                    released: 0,
+                });
+            }
+        }
+    }));
+    let client = c.spawn_client(&["--window", "red=ff0000"]);
+    c.wait_for_windows(&["red"]);
+    c.run_until("keyboard-enter red", |c| {
+        c.client(client).has_line("keyboard-enter red")
+    });
+    // The volume key and Super+S work at the lock screen; so would `s`
+    // alone, but limen refuses to take a letter from the lock.
+    assert_eq!(
+        c.state
+            .set_key_binding_switches(XF86_AUDIO_RAISE_VOLUME, 0, true, true),
+        1
+    );
+    assert_eq!(c.state.set_key_binding_switches(SYM_S, 0, true, true), 1);
+    assert_eq!(c.state.set_key_binding_switches(SYM_S, MOD4, true, true), 1);
+    (c, wm, client)
+}
+
+fn pressed(c: &mut Compositor, wm: usize) -> Vec<u32> {
+    c.wm(wm)
+        .state
+        .key_bindings
+        .iter()
+        .map(|b| b.pressed)
+        .collect()
+}
+
+/// While locked, a binding marked as working at the lock screen triggers
+/// and takes its key (press and release) from the lock; every other key,
+/// including the letter of a marked binding without its Super, and the
+/// chord of an unmarked one, goes to the lock surface and to nothing else.
+/// What the window manager does about it (focusing a window, one the
+/// binding's program opens) gives no other surface a key or a pixel.
+#[test]
+fn a_binding_that_works_at_the_lock_screen_triggers_there_and_nothing_else_does() {
+    let (mut c, wm, client) = session_with_lock_bindings("lock-bindings");
+    let mut lock = lock_and_draw(&mut c, LOCK_BLUE);
+    c.run_until("the window manager hears the lock", |c| {
+        c.wm(wm).state.log.iter().any(|l| l == "SessionLocked")
+    });
+    c.run_until("keyboard-leave red", |c| {
+        c.client(client).has_line("keyboard-leave red")
+    });
+    let lines_at_lock = c.client(client).lines().len();
+
+    c.state.tap(KEY_VOLUMEUP);
+    c.state.tap(KEY_S);
+    c.state.key(KEY_LEFTMETA, true);
+    c.state.tap(KEY_S);
+    c.state.tap(KEY_A);
+    c.state.key(KEY_LEFTMETA, false);
+    lock.run_until(&mut c, "the keys at the lock", |s, _| {
+        s.keyboard
+            .iter()
+            .any(|l| l == &format!("key {KEY_LEFTMETA} released"))
+    });
+    c.run_until("the bindings at the window manager", |c| {
+        c.wm(wm).state.key_bindings[2].released == 1
+    });
+    assert_eq!(pressed(&mut c, wm), [1, 0, 1, 0]);
+    assert_eq!(c.wm(wm).state.key_bindings[0].released, 1);
+    let keys: Vec<&String> = lock
+        .state
+        .keyboard
+        .iter()
+        .filter(|l| l.starts_with("key "))
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            &format!("key {KEY_S} pressed"),
+            &format!("key {KEY_S} released"),
+            &format!("key {KEY_LEFTMETA} pressed"),
+            &format!("key {KEY_A} pressed"),
+            &format!("key {KEY_A} released"),
+            &format!("key {KEY_LEFTMETA} released"),
+        ],
+        "the lock gets every key but those of the marked bindings"
+    );
+
+    // The binding's program opens a window, and the window manager focuses
+    // it: it gets neither the keyboard nor the screen.
+    let late = c.spawn_client(&["--window", "late=00ff00"]);
+    c.wait_for_windows(&["late"]);
+    c.run_for(Duration::from_millis(150));
+    c.state.tap(KEY_E);
+    lock.run_until(&mut c, "a key after the new window", |s, _| {
+        s.keyboard
+            .iter()
+            .any(|l| l == &format!("key {KEY_E} released"))
+    });
+    c.run_for(Duration::from_millis(100));
+    assert!(
+        !c.client(late)
+            .lines()
+            .iter()
+            .any(|l| l.starts_with("keyboard-enter") || l.starts_with("key ")),
+        "the new window got the keyboard while locked: {:?}",
+        c.client(late).lines()
+    );
+    let after: Vec<String> = c.client(client).lines()[lines_at_lock..].to_vec();
+    assert!(
+        after
+            .iter()
+            .all(|l| !l.starts_with("key ") && !l.starts_with("keyboard-enter")),
+        "keys reached the session while locked: {after:?}"
+    );
+
+    lock.unlock();
+    lock.roundtrip(&mut c).unwrap();
+    c.run_until("the window manager hears the unlock", |c| {
+        c.wm(wm).state.log.iter().any(|l| l == "SessionUnlocked")
+    });
+    check_frames(&c, "bindings");
+}
+
+/// A password made of the letters of the marked bindings (`s` alone, which
+/// limen refuses to take from the lock, and the `s` and `a` of Super+S and
+/// Super+A), typed without Super, reaches the lock whole: the lock checks it
+/// and unlocks. No binding triggers.
+#[test]
+fn a_password_with_the_letters_of_bindings_that_work_there_unlocks() {
+    let (mut c, wm, _client) = session_with_lock_bindings("lock-password");
+    let mut lock = lock_and_draw(&mut c, LOCK_BLUE);
+    c.run_until("the window manager hears the lock", |c| {
+        c.wm(wm).state.log.iter().any(|l| l == "SessionLocked")
+    });
+    // "sesame", "s" again with Shift: "sesameS".
+    let password = [KEY_S, KEY_E, KEY_S, KEY_A, KEY_M, KEY_E];
+    for key in password {
+        c.state.tap(key);
+    }
+    c.state.key(KEY_LEFTSHIFT, true);
+    c.state.tap(KEY_S);
+    c.state.key(KEY_LEFTSHIFT, false);
+    lock.run_until(&mut c, "the password at the lock", |s, _| {
+        s.keyboard
+            .iter()
+            .any(|l| l == &format!("key {KEY_LEFTSHIFT} released"))
+    });
+    // The lock program's check: what it was typed is the password.
+    let typed: Vec<u32> = lock
+        .state
+        .keyboard
+        .iter()
+        .filter_map(|l| {
+            l.strip_prefix("key ")?
+                .strip_suffix(" pressed")?
+                .parse()
+                .ok()
+        })
+        .collect();
+    let mut want = password.to_vec();
+    want.extend([KEY_LEFTSHIFT, KEY_S]);
+    assert_eq!(typed, want, "the lock got the password whole");
+    lock.unlock();
+    lock.roundtrip(&mut c).unwrap();
+    c.run_until("unlocked", |c| !c.state.scene.lock.is_locked());
+    assert_eq!(pressed(&mut c, wm), [0, 0, 0, 0], "a binding triggered");
+    check_frames(&c, "password");
+}
