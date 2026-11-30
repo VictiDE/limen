@@ -280,6 +280,10 @@ pub struct FrameStats {
     /// nothing of them for [`UNSEEN_FRAMES`](crate::motion::unseen::UNSEEN_FRAMES)
     /// frames in a row.
     pub motions_ended_unseen: u64,
+    /// Times motions were ended because no output presents at all (the
+    /// monitors powered off, a nested host hiding every window): no frame
+    /// advances them there (found in a soak run).
+    pub motions_ended_dark: u64,
 }
 
 /// Removes an event source once the current turn of the event loop is
@@ -759,6 +763,7 @@ impl Limen {
         // its state, buffers and pools (a client's memory) alive.
         self.forget_dead_input_surfaces();
         self.lock_after_dispatch();
+        self.motion_in_the_dark();
         self.exclusive_guard_keyboard();
         self.popup_grab_check();
         self.repick_pointer_if_due();
@@ -807,6 +812,33 @@ impl Limen {
             Ok(token) => self.retire_timer = Some(token),
             Err(err) => tracing::error!("cannot insert the buffer release timer: {err}"),
         }
+    }
+
+    /// Motion while no output presents (every monitor powered off, the
+    /// session inactive on DRM, every nested window suspended by its host)
+    /// ends on its targets at once. Motion is advanced only by frames, and
+    /// no output makes one then: a spring started in the dark (a window
+    /// manager placing windows again after a restart, as a soak run
+    /// did) stayed "moving" until the next input, so the scene never
+    /// settled; nobody sees it, which is the rule of `motion::unseen` with
+    /// no output left to have a say.
+    fn motion_in_the_dark(&mut self) {
+        if !self.scene.is_moving()
+            || self
+                .scene
+                .outputs()
+                .iter()
+                .any(|o| self.backend.output_presents(o))
+        {
+            return;
+        }
+        tracing::debug!("motion while no output presents: it ends on its targets");
+        let now = self.backend.now();
+        self.scene.advance(now);
+        self.scene.finish_motions();
+        self.unseen_motion.reset();
+        self.stats.motions_ended_dark += 1;
+        self.mark_changed();
     }
 
     /// Records that the picture may have changed and asks for a frame.

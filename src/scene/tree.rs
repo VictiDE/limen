@@ -496,6 +496,11 @@ impl Scene {
         }
     }
 
+    /// The groups of nodes (the window manager's).
+    pub fn groups(&self) -> impl Iterator<Item = &GroupNode> {
+        self.groups.iter()
+    }
+
     /// Removes every group (the window manager went away).
     pub fn remove_groups(&mut self, now: Duration) {
         let ids: Vec<NodeId> = self.groups.iter().map(|g| g.id).collect();

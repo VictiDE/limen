@@ -197,6 +197,74 @@ fn a_swipe_binding_scrolls_a_group_of_windows() {
     assert_eq!(props.position.target(), [-300.0, 100.0]);
 }
 
+/// Found in a soak run, the window manager's side: the window manager goes
+/// (a crash, a restart) in the middle of a swipe, its strip in direct mode
+/// under the fingers: the group goes, nothing stays in direct mode or moving, the rest of the gesture
+/// moves nothing, and the scene settles on the targets (the group's offset
+/// folded into its windows) and draws no more frames.
+#[test]
+fn the_window_manager_going_mid_gesture_leaves_nothing_moving() {
+    let mut c = Compositor::start("gesture-wm-gone");
+    let strip = Rc::new(RefCell::new(Strip::default()));
+    let wm = strip_wm(&mut c, strip.clone());
+    c.spawn_client(&["--window", "red=ff0000", "--window", "blue=0000ff"]);
+    c.wait_for_windows(&["red", "blue"]);
+    c.settle();
+    c.state.pointer_to(150.0, 150.0);
+    let swipe = |c: &mut Compositor, g: Gesture| c.state.inject(InputEvent::Gesture(g));
+    swipe(&mut c, Gesture::SwipeBegin { fingers: 3 });
+    c.run_until("the group in direct mode", |_| {
+        strip.borrow().start.is_some()
+    });
+    swipe(
+        &mut c,
+        Gesture::SwipeUpdate {
+            dx: -60.0,
+            dy: 0.0,
+            dx_unaccel: -30.0,
+            dy_unaccel: 0.0,
+        },
+    );
+    c.run_until("the strip to follow", |c| {
+        c.window_geometry("red").loc.x == 40
+    });
+    assert!(c.state.scene.groups().any(|g| g.props.direct));
+
+    c.disconnect_wm(wm);
+    c.run_until("the window manager to go", |c| !c.state.wm.is_bound());
+    // The rest of the gesture is withheld, moving nothing.
+    swipe(
+        &mut c,
+        Gesture::SwipeUpdate {
+            dx: -100.0,
+            dy: 0.0,
+            dx_unaccel: -50.0,
+            dy_unaccel: 0.0,
+        },
+    );
+    swipe(&mut c, Gesture::SwipeEnd { cancelled: false });
+    c.run_until("rest", |c| {
+        !c.state.scene.is_moving() && c.state.is_settled()
+    });
+    assert_eq!(c.state.scene.groups().count(), 0, "a group outlived its window manager");
+    for app_id in ["red", "blue"] {
+        let props = &c.state.scene.node(c.window_id(app_id)).unwrap().props;
+        assert!(!props.direct, "{app_id} left in direct mode");
+        assert!(!props.is_moving(), "{app_id} left moving");
+        assert_eq!(props.group, None);
+        assert_eq!(
+            props.position.value(),
+            props.position.target(),
+            "{app_id} not on its target"
+        );
+    }
+    let frames = c.state.stats.rendered;
+    c.run_for(std::time::Duration::from_millis(300));
+    assert_eq!(c.state.stats.rendered, frames, "frames with nothing changing");
+    let motion = &c.state.debug_state()["motion"];
+    assert_eq!(motion["moving"], false, "{motion}");
+}
+
 /// A gesture no binding takes (four fingers, or the binding's swipe with a
 /// modifier held) does not start an update; a cancelled one ends with
 /// `cancelled`.

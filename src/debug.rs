@@ -43,7 +43,9 @@
 //! row motion asked for without anything changing (`unseen_frames`, the
 //! most of any output; once every output that presents has
 //! `motion::unseen::UNSEEN_FRAMES` the motions end, which `ended_unseen`
-//! counts) and how many frames came out unchanged in all: a frame is drawn
+//! counts; `ended_dark` counts motions ended because no output presented
+//! at all) and how many frames came out unchanged in all, since limen
+//! started (a total, not a run of frames): a frame is drawn
 //! only for a change, and nothing stays "moving" without one. `glass` lists
 //! a surface's committed material regions (`limen_materials_v1`: rect in
 //! surface-local logical pixels, opacity);
@@ -747,6 +749,7 @@ impl Limen {
                 "moving": self.scene.is_moving(),
                 "unseen_frames": self.stats.unseen_motion,
                 "ended_unseen": self.stats.motions_ended_unseen,
+                "ended_dark": self.stats.motions_ended_dark,
                 "unchanged_frames": self.stats.unchanged,
             },
             "backend": self.backend.describe(),
