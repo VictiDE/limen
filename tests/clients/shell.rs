@@ -242,12 +242,14 @@ pub fn sandboxed_client(c: &mut Compositor, ordinary: &mut TestClient) -> (TestC
 
 #[test]
 fn security_contexts_hide_privileged_globals() {
-    const PRIVILEGED: [&str; 13] = [
+    const PRIVILEGED: [&str; 14] = [
         // Sandboxed clients cannot lock.
         "ext_session_lock_manager_v1",
         // Nor cover everything, take the keyboard or imitate dialogs.
         "zwlr_layer_shell_v1",
         "zwlr_output_manager_v1",
+        // Nor power the monitors off.
+        "zwlr_output_power_manager_v1",
         "zwlr_data_control_manager_v1",
         "ext_data_control_manager_v1",
         "zwp_input_method_manager_v2",

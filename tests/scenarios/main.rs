@@ -8,6 +8,7 @@ mod harness;
 mod kiosk;
 mod launcher;
 mod outputs;
+mod power;
 mod reference;
 mod scanout;
 #[path = "../support/mod.rs"]
