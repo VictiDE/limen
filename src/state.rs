@@ -755,6 +755,9 @@ impl Limen {
         // A popup held back for its parent holds its surface: not past its
         // client (`protocol::popup`).
         self.deferred_popups.retain(|p| p.alive());
+        // Nor surfaces remembered for input: a dead surface's handle keeps
+        // its state, buffers and pools (a client's memory) alive.
+        self.forget_dead_input_surfaces();
         self.lock_after_dispatch();
         self.exclusive_guard_keyboard();
         self.popup_grab_check();
