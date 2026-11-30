@@ -463,29 +463,51 @@ pub enum Translated {
         y: f64,
     },
     Event(InputEvent),
-    /// The laptop's lid closed (`true`) or opened (libinput's lid switch;
-    /// libinput also says it once when a lid switch device is added with
-    /// the lid closed).
-    Lid {
-        closed: bool,
+    /// A switch toggled: the laptop's lid closed (on) or opened, a
+    /// convertible in tablet mode or not (libinput's switch events;
+    /// libinput also says it once when a device is added with the lid
+    /// closed or in tablet mode).
+    Switch {
+        kind: crate::input::switches::SwitchKind,
+        on: bool,
     },
     DeviceAdded,
     Other,
 }
 
-/// A switch toggled: the lid's says whether it is closed; others (tablet
-/// mode) are not used.
+/// A switch toggled: the lid (on: closed) or tablet mode.
 pub fn translate_switch(
     switch: Option<smithay::backend::input::Switch>,
     state: smithay::backend::input::SwitchState,
 ) -> Translated {
+    use crate::input::switches::SwitchKind;
     use smithay::backend::input::{Switch, SwitchState};
-    match switch {
-        Some(Switch::Lid) => Translated::Lid {
-            closed: state == SwitchState::On,
-        },
-        _ => Translated::Other,
+    let kind = match switch {
+        Some(Switch::Lid) => SwitchKind::Lid,
+        Some(Switch::TabletMode) => SwitchKind::TabletMode,
+        _ => return Translated::Other,
+    };
+    Translated::Switch {
+        kind,
+        on: state == SwitchState::On,
     }
+}
+
+/// The kinds of switches a libinput device has.
+pub fn switch_kinds(device: &libinput::Device) -> Vec<crate::input::switches::SwitchKind> {
+    use crate::input::switches::SwitchKind;
+    use libinput::event::switch::Switch;
+    if !device.has_capability(libinput::DeviceCapability::Switch) {
+        return Vec::new();
+    }
+    [
+        (Switch::Lid, SwitchKind::Lid),
+        (Switch::TabletMode, SwitchKind::TabletMode),
+    ]
+    .into_iter()
+    .filter(|(s, _)| device.switch_has_switch(*s) == Ok(true))
+    .map(|(_, k)| k)
+    .collect()
 }
 
 /// Translates a smithay input event.
@@ -637,18 +659,28 @@ mod tests {
 
     #[test]
     fn the_lid_switch_says_closed_and_open() {
+        use crate::input::switches::SwitchKind;
         use smithay::backend::input::{Switch, SwitchState};
         assert_eq!(
             translate_switch(Some(Switch::Lid), SwitchState::On),
-            Translated::Lid { closed: true }
+            Translated::Switch {
+                kind: SwitchKind::Lid,
+                on: true
+            }
         );
         assert_eq!(
             translate_switch(Some(Switch::Lid), SwitchState::Off),
-            Translated::Lid { closed: false }
+            Translated::Switch {
+                kind: SwitchKind::Lid,
+                on: false
+            }
         );
         assert_eq!(
             translate_switch(Some(Switch::TabletMode), SwitchState::On),
-            Translated::Other
+            Translated::Switch {
+                kind: SwitchKind::TabletMode,
+                on: true
+            }
         );
         assert_eq!(translate_switch(None, SwitchState::On), Translated::Other);
     }

@@ -211,9 +211,16 @@ impl Limen {
         self.output_power_gone(output);
     }
 
-    /// The laptop's lid closed or opened (libinput's lid switch, or a test):
-    /// the internal panel follows (see the module documentation).
+    /// Tests and the debug socket: the lid switch of a device named `lid`
+    /// closed or opened, as libinput reports one (`input::switches`: the
+    /// window manager hears it, and the lid rule follows).
     pub fn lid_switch(&mut self, closed: bool) {
+        self.switch_toggled("lid", crate::input::switches::SwitchKind::Lid, closed);
+    }
+
+    /// The lid (every lid switch device combined, `input::switches`) closed
+    /// or opened: the internal panel follows (see the module documentation).
+    pub(crate) fn apply_lid(&mut self, closed: bool) {
         if self.power.lid_closed == Some(closed) {
             return;
         }

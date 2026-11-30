@@ -119,7 +119,7 @@ use limen_protocols::window_management::server::{
     limen_node_v1::LimenNodeV1,
     limen_output_v1::LimenOutputV1,
     limen_pointer_binding_v1::LimenPointerBindingV1,
-    limen_seat_v1::LimenSeatV1,
+    limen_seat_v1::{self, LimenSeatV1},
     limen_shell_surface_v1::LimenShellSurfaceV1,
     limen_window_manager_v1::{self, LimenWindowManagerV1},
     limen_window_v1::{self, LimenWindowV1},
@@ -300,18 +300,24 @@ pub(crate) struct ViewEntry {
     node: Option<LimenNodeV1>,
 }
 
+/// `limen_key_binding_v1.switches`: may trigger while locked (within the
+/// lock rule, `input::keyboard`).
+pub(crate) const SWITCH_WHEN_LOCKED: u32 = 1;
+/// `limen_key_binding_v1.switches`: triggers past an active shortcuts
+/// inhibitor.
+pub(crate) const SWITCH_NOT_INHIBITABLE: u32 = 2;
+
 pub(crate) struct KeyBinding {
     id: u64,
     object: LimenKeyBindingV1,
     keysym: u32,
     modifiers: u32,
     enabled: bool,
-    /// Also triggers while the session is locked (`input::keyboard`'s
-    /// lock rule). Revision 4 of the protocol cannot say it: false, but for
-    /// [`Limen::set_key_binding_switches`].
+    /// `set_switches`' `when_locked`: may trigger while the session is
+    /// locked, within `input::keyboard`'s lock rule. False until set.
     when_locked: bool,
-    /// A shortcuts inhibitor takes its key. Revision 4 cannot say
-    /// otherwise: true, but for [`Limen::set_key_binding_switches`].
+    /// An active shortcuts inhibitor takes its key: true unless
+    /// `set_switches` gave it `not_inhibitable`.
     inhibitable: bool,
 }
 
@@ -425,6 +431,14 @@ pub struct WmSession {
     groups: Vec<GroupEntry>,
     /// The keyboard layouts and the active one, as last told.
     reported_layouts: Option<(Vec<String>, u32)>,
+    /// `keyboard_locks` as last told.
+    reported_locks: Option<u32>,
+    /// The switches' states were told (in the seat's first update).
+    switches_told: bool,
+    /// Switch changes since, in order, to be told with the next update.
+    switch_changes: Vec<(crate::input::switches::SwitchKind, bool)>,
+    /// The last state told per switch kind.
+    told_switches: Vec<(crate::input::switches::SwitchKind, bool)>,
     one_shots: Vec<OneShot>,
     syncs: Vec<SyncRequest>,
     unresponsive_timer: Option<RegistrationToken>,
@@ -657,6 +671,10 @@ impl GlobalDispatch<LimenWindowManagerV1, ()> for Limen {
             gesture_bindings: Vec::new(),
             groups: Vec::new(),
             reported_layouts: None,
+            reported_locks: None,
+            switches_told: false,
+            switch_changes: Vec::new(),
+            told_switches: Vec::new(),
             one_shots: Vec::new(),
             syncs: Vec::new(),
             unresponsive_timer: None,
@@ -1327,32 +1345,6 @@ impl Limen {
             .unwrap_or_default()
     }
 
-    /// Tests: gives the window manager's key bindings of `keysym` and
-    /// `modifiers` the two switches the protocol's next revision is meant to
-    /// carry (`docs/lock-security.md`, "Bindings at the lock screen";
-    /// `input::keyboard`). Revision 4 has no request for them, so nothing
-    /// else sets them. Returns how many bindings were changed.
-    pub fn set_key_binding_switches(
-        &mut self,
-        keysym: u32,
-        modifiers: u32,
-        when_locked: bool,
-        inhibitable: bool,
-    ) -> usize {
-        let Some(session) = &mut self.wm.session else {
-            return 0;
-        };
-        let mut changed = 0;
-        for b in &mut session.key_bindings {
-            if b.keysym == keysym && b.modifiers == modifiers {
-                b.when_locked = when_locked;
-                b.inhibitable = inhibitable;
-                changed += 1;
-            }
-        }
-        changed
-    }
-
     pub(crate) fn wm_enabled_pointer_bindings(&self) -> Vec<PointerBindingSpec> {
         self.wm
             .session
@@ -1793,11 +1785,30 @@ impl Limen {
         self.wm_after_apply(applied);
     }
 
+    /// A switch's combined state changed (`input::switches`): told with
+    /// the next update, in order; a change alone starts one (after the
+    /// dispatch, `wm_has_state_changes`). Before the seat's first update
+    /// its states are told then.
+    pub(crate) fn wm_switch_changed(&mut self, kind: crate::input::switches::SwitchKind, on: bool) {
+        if let Some(session) = &mut self.wm.session
+            && session.switches_told
+            && !session.seat_destroyed
+        {
+            session.switch_changes.push((kind, on));
+        }
+    }
+
     fn wm_after_apply(&mut self, applied: Applied) {
         if let Some(session) = &mut self.wm.session {
             for (id, enabled) in applied.key_bindings {
                 if let Some(b) = session.key_bindings.iter_mut().find(|b| b.id == id) {
                     b.enabled = enabled;
+                }
+            }
+            for (id, flags) in applied.key_binding_switches {
+                if let Some(b) = session.key_bindings.iter_mut().find(|b| b.id == id) {
+                    b.when_locked = flags & SWITCH_WHEN_LOCKED != 0;
+                    b.inhibitable = flags & SWITCH_NOT_INHIBITABLE == 0;
                 }
             }
             for (id, enabled) in applied.pointer_bindings {
@@ -1819,6 +1830,11 @@ impl Limen {
         }
         if let Some(index) = applied.keyboard_layout {
             self.set_keyboard_layout(index);
+        }
+        // After the update's focus requests (`apply_transaction` moved the
+        // focus already); ignored while locked.
+        for _ in 0..applied.toggle_inhibitor {
+            self.toggle_shortcuts_inhibitor();
         }
         if let Some(on) = applied.pointer_tracking
             && let Some(session) = &mut self.wm.session
@@ -1987,7 +2003,9 @@ impl Limen {
             return true;
         }
         if !session.seat_destroyed
-            && session.reported_layouts.as_ref() != Some(&self.keyboard_layouts())
+            && (session.reported_layouts.as_ref() != Some(&self.keyboard_layouts())
+                || session.reported_locks != Some(self.input.keyboard_locks)
+                || !session.switch_changes.is_empty())
         {
             return true;
         }
@@ -2068,6 +2086,8 @@ impl Limen {
             })
             .collect();
         let layouts = self.keyboard_layouts();
+        let locks = self.input.keyboard_locks;
+        let switch_states = self.input.switches.states();
         let focused = match self.input.wm_focus {
             FocusTarget::Window(id) => Some(id),
             _ => None,
@@ -2231,6 +2251,43 @@ impl Limen {
                 }
                 seat.keyboard_layout(*active);
                 session.reported_layouts = Some(layouts.clone());
+            }
+            if session.reported_locks != Some(locks) {
+                seat.keyboard_locks(limen_seat_v1::KeyboardLocks::from_bits_truncate(locks));
+                session.reported_locks = Some(locks);
+            }
+            // The switches: their states in the seat's first update, then
+            // every change in order (none merged), each only if it differs
+            // from what was told for its kind.
+            let changes = if session.switches_told {
+                std::mem::take(&mut session.switch_changes)
+            } else {
+                session.switches_told = true;
+                session.switch_changes.clear();
+                switch_states
+            };
+            for (kind, on) in changes {
+                let told = session.told_switches.iter_mut().find(|(k, _)| *k == kind);
+                if told.as_ref().is_some_and(|(_, t)| *t == on) {
+                    continue;
+                }
+                match told {
+                    Some(entry) => entry.1 = on,
+                    None => session.told_switches.push((kind, on)),
+                }
+                seat.switch_toggled(
+                    match kind {
+                        crate::input::switches::SwitchKind::Lid => limen_seat_v1::SwitchKind::Lid,
+                        crate::input::switches::SwitchKind::TabletMode => {
+                            limen_seat_v1::SwitchKind::TabletMode
+                        }
+                    },
+                    if on {
+                        limen_seat_v1::SwitchState::On
+                    } else {
+                        limen_seat_v1::SwitchState::Off
+                    },
+                );
             }
             if pointer_changed {
                 seat.pointer_position(pointer[0], pointer[1]);
