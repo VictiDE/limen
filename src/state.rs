@@ -903,6 +903,7 @@ impl Limen {
         let frame_time = self.clock.now();
         let now = self.backend.now();
         let moving = self.scene.advance(now);
+        self.repick_after_motion(moving);
         let sample = self.backend.presentation_time(output);
         self.outputs.set_evaluated(output, self.generation);
         let view = self.frame_view(output);
