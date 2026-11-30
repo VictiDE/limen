@@ -529,7 +529,7 @@ impl Limen {
                  key CODE press|release, pointer X Y, button CODE press|release, \
                  motion DX DY, scroll DX DY, axis ..., gesture KIND PHASE ..., layout N, \
                  output-add SPEC, output-remove NAME, output-set NAME SPEC, \
-                 record-frames, recorded-frames DIR)"
+                 power off|on [OUTPUT], record-frames, recorded-frames DIR)"
             ),
         }
     }
