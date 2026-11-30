@@ -915,10 +915,11 @@ fn layer_submenus_under_the_lock() {
         "20,40",
         "--menu-on-press",
     ]);
-    c.run_until("the stub's panel", |c| {
+    c.run_until("the stub's panel drawn", |c| {
         c.client(stub).has_line("layer-configure top 1280 40")
+            && c.state.frame_is_current()
+            && c.state.scene.layers().any(|l| l.mapped)
     });
-    c.settle();
     for (x, y, what) in [(300.0, 20.0, "top/menu"), (60.0, 100.0, "top/submenu")] {
         c.state.pointer_to(x, y);
         c.state.button(BTN_LEFT, true);
