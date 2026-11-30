@@ -173,6 +173,9 @@ struct HeadlessOutput {
     render_state: OutputRenderState,
     timer: Option<RegistrationToken>,
     last_frame_at: Option<Instant>,
+    /// When the frame timer that started the last frame was due (the
+    /// output's own pacing, before any delay in firing it).
+    last_frame_due: Option<Instant>,
     sequence: u64,
     /// Tests unplug outputs ([`Limen::headless_unplug`]): an unplugged
     /// output has no global and makes no frames.
@@ -317,6 +320,7 @@ impl HeadlessBackend {
             render_state: OutputRenderState::default(),
             timer: None,
             last_frame_at: None,
+            last_frame_due: None,
             sequence: 0,
             connected: true,
             enabled: true,
@@ -374,6 +378,13 @@ impl HeadlessBackend {
 
     pub fn output_global(&self, output: &Output) -> Option<&GlobalId> {
         self.get(output).and_then(|o| o.global.as_ref())
+    }
+
+    /// When the frame timer of `output`'s last frame was due: the output's
+    /// own pacing (tests measure it; the wall time a frame was drawn at
+    /// depends on the machine's load).
+    pub fn last_frame_due(&self, output: &Output) -> Option<Instant> {
+        self.get(output)?.last_frame_due
     }
 
     /// Powers `output` off or on (see `Backend::set_output_power`): off, a
@@ -850,6 +861,7 @@ fn schedule(o: &mut HeadlessOutput, handle: &LoopHandle<'static, Limen>) {
             return TimeoutAction::Drop;
         }
         o.last_frame_at = Some(Instant::now());
+        o.last_frame_due = Some(deadline);
         state.output_due(&output);
         TimeoutAction::Drop
     });
