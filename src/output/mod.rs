@@ -8,7 +8,9 @@
 //!   test helpers that add, remove and change outputs at run time;
 //! - [`management`]: what the layout and the outputs' modes, scales and
 //!   transforms are, wherever they are changed from (`limen.toml`, a
-//!   backend, `wlr-output-management`).
+//!   backend, `wlr-output-management`);
+//! - [`gamma`]: gamma ramps, as the display applies them after the frame
+//!   (night light).
 //!
 //! An output's area in the global space is its mode in logical pixels
 //! (mode size divided by the scale, rounded, then rotated by the
@@ -17,6 +19,7 @@
 //! outputs that are part of the layout ([`crate::scene::Scene::outputs`]);
 //! every other module asks it.
 
+pub mod gamma;
 pub mod layout;
 pub mod management;
 pub mod spec;
