@@ -1,6 +1,10 @@
 //! Builds and submits one frame for one output.
 
-use std::collections::{HashMap, VecDeque};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Mutex,
+    time::Instant,
+};
 
 use smithay::{
     backend::renderer::utils::RendererSurfaceStateUserData,
@@ -17,7 +21,8 @@ use super::{
     },
     dmabuf::{DmabufTexture, Ownership},
     errors,
-    import::{ImportedFrom, Importer, SurfaceTextureSlot},
+    import::{ImportError, ImportedFrom, Importer, SurfaceTextureSlot},
+    memory::ImportShort,
     passes::{
         compose::{Quad, QuadClip, UvMap},
         material::{self, Cover, GlassOutputState, Repaint, Repainting, SurfaceMapping, Working},
@@ -204,6 +209,7 @@ fn importer(renderer: &Renderer) -> Importer<'_> {
         quarantine: &renderer.quarantine,
         import_errors: &renderer.import_errors,
         invalid_draw: &renderer.invalid_draw,
+        memory: &renderer.memory,
     }
 }
 
@@ -316,17 +322,26 @@ fn render(
     // last frame drawn, and all of them, with their commits.
     let mut changed: Vec<crate::render::Quarantined> = Vec::new();
     let mut all: Vec<crate::render::Quarantined> = Vec::new();
-    for attempt in [
+    // The card had no memory for this frame: it is tried once more, lean
+    // (`render::memory`), and never by leaving clients out.
+    let mut short = false;
+    let attempts = [
         Attempt::Normal,
         Attempt::Full,
         Attempt::WithoutChanged,
         Attempt::WithoutClients,
-    ] {
+    ];
+    let mut next = 0;
+    while next < attempts.len() {
+        let attempt = attempts[next];
+        next += 1;
         let excluded: &[crate::render::Quarantined] = match attempt {
             Attempt::WithoutChanged => &changed,
             Attempt::WithoutClients => &all,
             _ => &[],
         };
+        let lean = renderer.memory.lean();
+        renderer.material.lean = lean;
         let scope = errors::Scope::push(&device);
         let (outcome, first_acquires) = render_attempt(
             renderer,
@@ -340,7 +355,11 @@ fn render(
             excluded,
         );
         let errors = scope.pop();
-        if errors.is_empty() {
+        let simulated = renderer.memory.take_simulated();
+        // A capture image the card refused while encoding made the frame
+        // lean on the way (`material::encode_layers`).
+        let lean = renderer.material.lean;
+        if errors.is_empty() && !simulated {
             if attempt >= Attempt::WithoutChanged {
                 tracing::error!(
                     left_out = excluded.len(),
@@ -358,6 +377,9 @@ fn render(
                 {
                     *hook = None;
                 }
+            }
+            if outcome == FrameOutcome::Rendered {
+                renderer.memory.frame_drawn(lean);
             }
             // (Not on a lost device: nothing it was given is done.)
             if outcome == FrameOutcome::Rendered
@@ -383,6 +405,29 @@ fn render(
             texture.forget_acquire();
         }
         renderer.gpu_errors.rejected_frames += 1;
+        if simulated || crate::render::memory::out_of_memory(&errors) {
+            // Not the clients' doing: none is left out. What the output
+            // keeps for glass and its working image go (made again when
+            // there is room), and the frame is tried once more, lean; then
+            // the last frame stays on the screen and the next try waits
+            // (`Limen::output_due`).
+            for error in &errors {
+                renderer.gpu_errors.total += 1;
+                renderer.gpu_errors.note(format!("frame ({attempt:?} attempt): {error}"));
+            }
+            renderer
+                .memory
+                .refused(crate::render::memory::AllocClass::Frame, "a frame's images");
+            state.forget();
+            state.working = None;
+            if short || renderer.reference {
+                break;
+            }
+            short = true;
+            // The same attempt again, lean now.
+            next -= 1;
+            continue;
+        }
         renderer
             .gpu_errors
             .record(&format!("frame ({attempt:?} attempt)"), &errors);
@@ -394,7 +439,11 @@ fn render(
             break;
         }
     }
-    tracing::error!("the GPU rejected every attempt at a frame; nothing was drawn");
+    if short {
+        tracing::debug!("the card had no memory for a frame; the last one stays on the screen");
+    } else {
+        tracing::error!("the GPU rejected every attempt at a frame; nothing was drawn");
+    }
     FrameOutcome::Failed
 }
 
@@ -570,6 +619,16 @@ fn render_attempt(
         return (FrameOutcome::Unchanged, Vec::new());
     }
 
+    if renderer
+        .memory
+        .take_fault(crate::render::memory::AllocClass::Frame)
+    {
+        // Test hook: the card had no memory for the frame's working image
+        // (`render::memory`), as if it were being made now.
+        state.working = None;
+        renderer.memory.simulate();
+        return (FrameOutcome::Failed, Vec::new());
+    }
     if state
         .working
         .as_ref()
@@ -610,7 +669,14 @@ fn render_attempt(
     let dsts: Vec<[f32; 4]> = prepared.iter().map(|p| p.drawn.dst).collect();
     let covers: Vec<Cover> = prepared.iter().map(|p| p.cover).collect();
     let keys: Vec<&SurfaceKey> = prepared.iter().map(|p| &p.drawn.key).collect();
-    let plan = material::plan_layers(&dsts, &glass, size, high_contrast);
+    // Lean while the card is short of memory: no glass capture
+    // (`render::memory`).
+    let plan = material::plan_layers(
+        &dsts,
+        &glass,
+        size,
+        high_contrast || renderer.material.lean,
+    );
     // Surfaces in both frames: (this frame, last frame).
     let matched: Vec<(usize, usize)> = match &previous_keys {
         Some(previous) => keys
@@ -1041,7 +1107,21 @@ fn prepare_surface(
         if refused.lock().unwrap().as_ref() == Some(&wanted) {
             return None;
         }
-        if slot.as_ref().map(|t| &t.source) != Some(&wanted) {
+        // A buffer the card had no memory to import: the surface keeps its
+        // last content until the next try (`render::memory`).
+        states
+            .data_map
+            .insert_if_missing_threadsafe(|| Mutex::new(None::<ImportShort>));
+        let short = states.data_map.get::<Mutex<Option<ImportShort>>>()?;
+        let waiting = {
+            let mut short = short.lock().unwrap();
+            if short.as_ref().is_some_and(|s| s.wanted != wanted) {
+                // A newer commit: tried at once.
+                *short = None;
+            }
+            short.as_ref().is_some_and(|s| Instant::now() < s.next)
+        };
+        if !waiting && slot.as_ref().map(|t| &t.source) != Some(&wanted) {
             // What the client damaged since the contents the texture holds.
             let damage: Option<Vec<[i32; 4]>> = slot.as_ref().map(|t| {
                 renderer_state
@@ -1059,7 +1139,19 @@ fn prepare_surface(
             // In an error scope of its own: a buffer the GPU refuses (too
             // large, for one) is this surface's failure, not the frame's.
             let previous = slot.take();
+            // What the surface shows if the card has no memory for the new
+            // buffer (shared handles: a reused texture is the same one,
+            // which an upload the card refused left as it was).
+            let last = previous.clone();
+            // Test hook: the card refuses the upload's memory before
+            // anything is written (`render::memory`).
+            let fault = importer
+                .memory
+                .take_fault(crate::render::memory::AllocClass::Import);
             let (imported, errors) = errors::catch(&importer.gpu.device, || {
+                if fault {
+                    return Err(ImportError::Unknown);
+                }
                 if invalid {
                     // Test hook: what a client's oversized buffer does.
                     let _ = importer
@@ -1082,8 +1174,29 @@ fn prepare_surface(
                 }
                 importer.import_buffer(buffer, commit, previous, damage.as_deref())
             });
-            match imported {
-                Ok(texture) if errors.is_empty() => *slot = Some(texture),
+            let oom = fault || crate::render::memory::out_of_memory(&errors);
+            if oom {
+                // Nothing made for it is kept; the last content stays (its
+                // own source, so the next try uploads again).
+                drop(imported);
+                *slot = last;
+                let mut short = short.lock().unwrap();
+                let tries = short.as_ref().map_or(0, |s| s.tries) + 1;
+                let wait = ImportShort::wait(tries);
+                *short = Some(ImportShort {
+                    wanted: wanted.clone(),
+                    next: Instant::now() + wait,
+                    tries,
+                });
+                importer.memory.refused(
+                    crate::render::memory::AllocClass::Import,
+                    "a client buffer's texture",
+                );
+                importer.memory.retry_after(wait);
+            } else {
+                *short.lock().unwrap() = None;
+                match imported {
+                    Ok(texture) if errors.is_empty() => *slot = Some(texture),
                 Ok(_) => {
                     let message = errors
                         .iter()
@@ -1097,10 +1210,11 @@ fn prepare_surface(
                         .push(((id, commit), format!("importing a buffer: {message}")));
                     return None;
                 }
-                Err(err) => {
-                    tracing::warn!(surface = ?surface.surface.id(), "cannot import buffer: {err}");
-                    *refused.lock().unwrap() = Some(wanted);
-                    return None;
+                    Err(err) => {
+                        tracing::warn!(surface = ?surface.surface.id(), "cannot import buffer: {err}");
+                        *refused.lock().unwrap() = Some(wanted);
+                        return None;
+                    }
                 }
             }
         }

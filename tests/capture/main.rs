@@ -1195,3 +1195,33 @@ fn output_cursor_sessions_hear_nothing_while_locked() {
         s.cursors[&cursor_session.id()].position == Some((40, 30))
     });
 }
+
+/// Found in a soak run: a capture whose images the card has no memory for
+/// (`render::memory`, its test hook) fails to its client with `failed`, and
+/// nothing invalid is kept: the client's next capture into the same session
+/// is whole and equals the screenshot. The compositor's frames go on, with
+/// no GPU error.
+#[test]
+fn a_capture_the_card_has_no_memory_for_fails_cleanly() {
+    use limen::render::memory::AllocClass;
+    const UNKNOWN: u32 = 0;
+    let mut c = start("capture-oom");
+    two_windows(&mut c);
+    let mut client = CaptureClient::connect(&mut c);
+    let source = client.output_source(&mut c);
+    let session = client.session(&mut c, &source, false);
+    c.state.renderer.memory.fail_next(AllocClass::Capture, 1);
+    let (_, events) = client.capture_shm(&mut c, &session, wl_shm::Format::Xrgb8888);
+    assert_eq!(events.failed, Some(UNKNOWN), "{events:?}");
+    assert!(!events.ready);
+    assert_eq!(
+        c.state.renderer.memory.refused_count(AllocClass::Capture),
+        1
+    );
+
+    let screenshot = c.frame();
+    let (image, events) = client.capture_shm(&mut c, &session, wl_shm::Format::Xrgb8888);
+    assert!(events.ready, "the next capture: {events:?}");
+    assert_same(&image, &screenshot, "the capture after the refused one");
+    assert_eq!(c.state.renderer.gpu_errors.total, 0);
+}

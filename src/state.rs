@@ -368,6 +368,9 @@ pub struct Limen {
     /// Polls the GPU while client buffers wait for it (see
     /// `render::import::Retirement`).
     retire_timer: Option<RegistrationToken>,
+    /// When frames are asked for again after the card had no memory
+    /// (`render::memory`), and the timer.
+    memory_retry: Option<(std::time::Instant, RegistrationToken)>,
     /// The client-facing protocols beyond the core (`protocol::clients`).
     pub clients: crate::protocol::clients::ClientProtocols,
     /// Panics caught while handling a client's requests (`crate::guard`).
@@ -669,6 +672,7 @@ impl Limen {
             ),
             power: crate::output::power::PowerState::new(),
             retire_timer: None,
+            memory_retry: None,
             limits: Default::default(),
             frame_callbacks: Default::default(),
             clients,
@@ -839,6 +843,29 @@ impl Limen {
         self.unseen_motion.reset();
         self.stats.motions_ended_dark += 1;
         self.mark_changed();
+    }
+
+    /// Asks for a frame of every output in `wait` (something the card had
+    /// no memory for is tried again then, `render::memory`). One such
+    /// timer at a time: the earliest wins.
+    fn retry_frames_in(&mut self, wait: Duration) {
+        let at = std::time::Instant::now() + wait;
+        if let Some((due, token)) = self.memory_retry.take() {
+            if due <= at {
+                self.memory_retry = Some((due, token));
+                return;
+            }
+            self.loop_handle.remove(token);
+        }
+        let timer = Timer::from_duration(wait);
+        match self.loop_handle.insert_source(timer, |_, _, state| {
+            state.memory_retry = None;
+            state.mark_changed();
+            TimeoutAction::Drop
+        }) {
+            Ok(token) => self.memory_retry = Some((at, token)),
+            Err(err) => tracing::error!("cannot insert the frame retry timer: {err}"),
+        }
     }
 
     /// Records that the picture may have changed and asks for a frame.
@@ -1085,7 +1112,10 @@ impl Limen {
                 }
             }
         }
-        let outcome = if lost {
+        // A frame the card had no memory for waits out its back-off: no
+        // frame is tried meanwhile (`render::memory`), the last one stays.
+        let held = !lost && self.renderer.memory.frames_held();
+        let outcome = if lost || held {
             FrameOutcome::Failed
         } else {
             let Some((target, render_state)) = self.backend.frame_parts(output) else {
@@ -1170,7 +1200,20 @@ impl Limen {
                 feedback.discarded();
                 if !lost {
                     self.stats.failed += 1;
-                    self.mark_changed();
+                    if held {
+                        // Its retry is set.
+                        self.generation += 1;
+                    } else if self.renderer.memory.short() {
+                        // The card had no memory for it: the last frame
+                        // stays on the screen and the next try waits
+                        // (`render::memory`), instead of asking the card
+                        // again at every refresh.
+                        let wait = self.renderer.memory.frame_failed();
+                        self.generation += 1;
+                        self.retry_frames_in(wait);
+                    } else {
+                        self.mark_changed();
+                    }
                 }
             }
             FrameOutcome::Unchanged if direct => {
@@ -1319,6 +1362,16 @@ impl Limen {
             }
         }
         self.stats.unseen_motion = self.unseen_motion.most();
+        // The card out of memory (`render::memory`): frames gone lean or
+        // whole repaint every output in full; what was refused is tried
+        // again when its wait is over.
+        if self.renderer.memory.take_lean_change() {
+            self.backend.forget_frames();
+            self.mark_changed();
+        }
+        if let Some(at) = self.renderer.memory.take_retry() {
+            self.retry_frames_in(at.saturating_duration_since(std::time::Instant::now()));
+        }
         // Keep frames coming while anything moves. With the manual clock,
         // time stands still between steps, so the next step asks instead.
         if moving && !self.backend.clock_is_manual() {

@@ -53,6 +53,7 @@ limen/
     render/
   · device.rs          wgpu instance, adapter, device (opened through wgpu-hal); noticing a lost device
   · errors.rs          wgpu errors caught in scopes, counted; fatal in tests (docs/gpu-errors.md)
+  · memory.rs          the card out of memory: what limen does without blur, imports, frames, captures
   · import.rs          client buffers into textures (shm, dmabuf); releasing them after the GPU
   · dmabuf.rs          what the device can import; dmabuf import; ownership barriers
   · damage.rs          what changed since the last frame: regions of pixels, per surface

@@ -784,7 +784,7 @@ fn target_for(
     let buffer = capture.frames.get(&frame_id)?.buffer.clone()?;
     match capture
         .gpu
-        .target(&renderer.gpu, &buffer, size, dmabuf_allowed)
+        .target(&renderer.gpu, &renderer.memory, &buffer, size, dmabuf_allowed)
     {
         Ok(target) => Some(target),
         Err(err) => {

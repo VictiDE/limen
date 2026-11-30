@@ -12,6 +12,7 @@ pub mod dmabuf;
 pub mod errors;
 pub mod frame;
 pub mod import;
+pub mod memory;
 pub mod passes;
 pub mod profile;
 pub mod verify;
@@ -125,6 +126,9 @@ pub struct Renderer {
     pub(crate) import_errors: std::sync::Mutex<Vec<(Quarantined, String)>>,
     /// Test hook: a draw the GPU must reject ([`Renderer::inject_invalid_draw`]).
     pub(crate) invalid_draw: std::sync::Mutex<Option<InvalidDraw>>,
+    /// What the card had no memory for, and what is done meanwhile
+    /// ([`memory`]).
+    pub memory: memory::CardMemory,
 }
 
 /// One surface commit kept from being drawn: the surface and the commit.
@@ -205,6 +209,7 @@ impl Renderer {
             quarantine: std::sync::Mutex::new(Vec::new()),
             import_errors: std::sync::Mutex::new(Vec::new()),
             invalid_draw: std::sync::Mutex::new(None),
+            memory: memory::CardMemory::default(),
         }
     }
 

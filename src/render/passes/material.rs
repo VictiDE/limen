@@ -627,6 +627,8 @@ pub struct MaterialStats {
     pub glass_regions: u64,
     /// High-contrast fills drawn.
     pub fills: u64,
+    /// Glass regions drawn lean, without a capture (`render::memory`).
+    pub lean_regions: u64,
 }
 
 /// What the material pass keeps per output: the ladder and the bind group
@@ -663,6 +665,9 @@ pub struct MaterialPass {
     instances: Option<wgpu::Buffer>,
     /// High-contrast mode: fills instead of glass, no backdrop.
     pub high_contrast: bool,
+    /// The card is short of memory (`render::memory`): glass is drawn
+    /// without a capture, its tint over what is behind, for this frame.
+    pub lean: bool,
     pub stats: MaterialStats,
 }
 
@@ -792,6 +797,7 @@ impl MaterialPass {
             sampler,
             instances: None,
             high_contrast: false,
+            lean: false,
             stats: MaterialStats::default(),
         }
     }
@@ -1286,13 +1292,39 @@ pub fn encode_layers(
     let high_contrast = renderer.material.high_contrast;
     let device = &renderer.gpu.device;
     let takes = repaint.modes.contains(&CaptureMode::Take);
+    let mut pyramid = None;
     if takes
         && state
             .pyramid
             .as_ref()
             .is_none_or(|p| p.size != working.size)
     {
-        let pyramid = renderer.backdrop.pyramid(device, working.size);
+        // The old one goes first: the card may need its memory.
+        state.pyramid = None;
+        state.bind_group = None;
+        state.persisted = None;
+        let (made, oom) = crate::render::memory::catch_oom(device, || {
+            renderer.backdrop.pyramid(device, working.size)
+        });
+        if oom
+            || renderer
+                .memory
+                .take_fault(crate::render::memory::AllocClass::Blur)
+        {
+            // Nothing invalid is kept: this frame and the next ones draw
+            // their glass lean, until the card has room again.
+            drop(made);
+            renderer.memory.refused(
+                crate::render::memory::AllocClass::Blur,
+                "a glass capture's images",
+            );
+            renderer.material.lean = true;
+        } else {
+            pyramid = Some(made);
+        }
+    }
+    let lean = renderer.material.lean;
+    if let Some(pyramid) = pyramid {
         state.bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("material glass"),
             layout: &renderer.material.glass_layout,
@@ -1320,6 +1352,10 @@ pub fn encode_layers(
             ],
         }));
         state.pyramid = Some(pyramid);
+    }
+    if lean {
+        // No capture is read: what the pyramid holds is not this frame's.
+        state.persisted = None;
     }
     renderer
         .compose
@@ -1369,6 +1405,7 @@ pub fn encode_layers(
                     &mut renderer.frame_stats,
                 );
             }
+            PlanStep::Capture(_) if lean => {}
             PlanStep::Capture(c) => match repaint.modes[*c] {
                 CaptureMode::Take => {
                     let pyramid = state.pyramid.as_ref().expect("allocated above");
@@ -1398,7 +1435,7 @@ pub fn encode_layers(
                 CaptureMode::Persisted | CaptureMode::Unneeded => {}
             },
             PlanStep::Glass(range) => {
-                let (fill, group) = if high_contrast {
+                let (fill, group) = if high_contrast || lean {
                     (true, &renderer.material.fill_group)
                 } else if let Some(group) = &state.bind_group {
                     (false, group)
@@ -1418,6 +1455,8 @@ pub fn encode_layers(
                 );
                 if high_contrast {
                     stats.fills += drawn;
+                } else if lean {
+                    stats.lean_regions += drawn;
                 } else {
                     stats.glass_regions += drawn;
                 }

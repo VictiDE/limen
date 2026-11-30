@@ -443,7 +443,13 @@ impl TargetImporter {
         if let Some(target) = self.cache.get(&key) {
             return Ok(Arc::clone(target));
         }
-        let target = Arc::new(self.create(gpu, dmabuf)?);
+        // What the card had no memory for is not kept (`render::memory`):
+        // every later capture into this buffer would use it.
+        let (made, oom) = crate::render::memory::catch_oom(&gpu.device, || self.create(gpu, dmabuf));
+        if oom {
+            return Err(TargetError::Other(OUT_OF_MEMORY.into()));
+        }
+        let target = Arc::new(made?);
         self.imports += 1;
         self.cleanup();
         self.cache.insert(key, Arc::clone(&target));
@@ -800,6 +806,9 @@ pub struct Job<T> {
     deadline: Instant,
     /// Keeps the target alive until the GPU is done with it.
     _target: Option<Arc<DmabufTarget>>,
+    /// Failed before anything was submitted (the card had no memory for
+    /// its images): handed back by the next [`CaptureGpu::poll`].
+    failed: Option<String>,
 }
 
 struct Readback {
@@ -867,6 +876,7 @@ impl<T> CaptureGpu<T> {
     pub fn target(
         &mut self,
         gpu: &GpuDevice,
+        memory: &crate::render::memory::CardMemory,
         buffer: &WlBuffer,
         size: (u32, u32),
         dmabuf_allowed: bool,
@@ -887,7 +897,16 @@ impl<T> CaptureGpu<T> {
                     size.1
                 )));
             }
-            return targets.import(gpu, dmabuf).map(Target::Dmabuf);
+            let target = targets.import(gpu, dmabuf);
+            if let Err(TargetError::Other(why)) = &target
+                && why == OUT_OF_MEMORY
+            {
+                memory.refused(
+                    crate::render::memory::AllocClass::Capture,
+                    "a capture's dmabuf target",
+                );
+            }
+            return target.map(Target::Dmabuf);
         }
         shm_fits(buffer, size)?;
         Ok(Target::Shm(buffer.clone()))
@@ -917,6 +936,7 @@ impl<T> CaptureGpu<T> {
             readback: None,
             deadline: Instant::now() + DEADLINE,
             _target: None,
+            failed: None,
         };
         match target {
             Target::Dmabuf(target) => {
@@ -977,25 +997,52 @@ impl<T> CaptureGpu<T> {
                         }
                     }
                 }
-                let (texture, view) = self.staging.entry(input.size).or_insert_with(|| {
-                    let texture = device.create_texture(&wgpu::TextureDescriptor {
-                        label: Some("capture staging"),
-                        size: wgpu::Extent3d {
-                            width: input.size.0,
-                            height: input.size.1,
-                            depth_or_array_layers: 1,
-                        },
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format: SHM_STAGING,
-                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                            | wgpu::TextureUsages::COPY_SRC,
-                        view_formats: &[],
-                    });
-                    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-                    (texture, view)
+                let padded_row = (crop.width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+                    * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+                let size = u64::from(padded_row) * u64::from(crop.height);
+                // Its images are made first, under an out-of-memory scope:
+                // what the card had no memory for is neither used nor kept
+                // for the next capture (`render::memory`); the capture
+                // fails to its client.
+                let staged = self.staging.contains_key(&input.size);
+                let pooled = self.readbacks.iter().position(|b| b.size() == size);
+                let ((), oom) = crate::render::memory::catch_oom(device, || {
+                    if !staged {
+                        let made = make_staging(device, input.size);
+                        self.staging.insert(input.size, made);
+                    }
+                    if pooled.is_none() {
+                        self.readbacks.push(device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("capture readback"),
+                            size,
+                            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                            mapped_at_creation: false,
+                        }));
+                    }
                 });
+                let fault = (!staged || pooled.is_none())
+                    && renderer
+                        .memory
+                        .take_fault(crate::render::memory::AllocClass::Capture);
+                if oom || fault {
+                    if !staged {
+                        self.staging.remove(&input.size);
+                    }
+                    if pooled.is_none() {
+                        self.readbacks.pop();
+                    }
+                    renderer.memory.refused(
+                        crate::render::memory::AllocClass::Capture,
+                        "a capture's staging image",
+                    );
+                    job.failed = Some(OUT_OF_MEMORY.into());
+                    self.jobs.push(job);
+                    return;
+                }
+                let (texture, view) = self
+                    .staging
+                    .entry(input.size)
+                    .or_insert_with(|| make_staging(device, input.size));
                 let (texture, view) = (texture.clone(), view.clone());
                 renderer.present.encode(
                     device,
@@ -1008,9 +1055,6 @@ impl<T> CaptureGpu<T> {
                     input.size,
                     cursor.as_ref(),
                 );
-                let padded_row = (crop.width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
-                    * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-                let size = u64::from(padded_row) * u64::from(crop.height);
                 let buffer = match self.readbacks.iter().position(|b| b.size() == size) {
                     Some(i) => self.readbacks.swap_remove(i),
                     None => device.create_buffer(&wgpu::BufferDescriptor {
@@ -1124,6 +1168,19 @@ impl<T> CaptureGpu<T> {
         if self.jobs.is_empty() {
             return Vec::new();
         }
+        let mut failed = Vec::new();
+        let mut i = 0;
+        while i < self.jobs.len() {
+            if self.jobs[i].failed.is_some() {
+                let job = self.jobs.swap_remove(i);
+                failed.push((job.tag, JobResult::Failed(job.failed.unwrap())));
+            } else {
+                i += 1;
+            }
+        }
+        if !failed.is_empty() {
+            return failed;
+        }
         if !gpu.poll() {
             // Lost (this poll used to panic): nothing in
             // flight will finish.
@@ -1174,6 +1231,29 @@ impl<T> CaptureGpu<T> {
         }
         finished
     }
+}
+
+/// Why a capture failed when the card had no memory for its images.
+const OUT_OF_MEMORY: &str = "the card is out of memory";
+
+/// A staging image for shm captures of `size`, and its view.
+fn make_staging(device: &wgpu::Device, size: (u32, u32)) -> (wgpu::Texture, wgpu::TextureView) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("capture staging"),
+        size: wgpu::Extent3d {
+            width: size.0,
+            height: size.1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: SHM_STAGING,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    (texture, view)
 }
 
 /// Checks that `buffer` is a wl_shm buffer of `size` in a format captures

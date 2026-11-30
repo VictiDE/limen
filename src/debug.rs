@@ -27,6 +27,7 @@
 //! | `axis vertical\|horizontal VALUE [v120 N]` | a mouse wheel: VALUE logical pixels on one axis, with N 120ths of a notch (default: 120 per 15 pixels, rounded) |
 //! | `power off\|on [OUTPUT]` | powers every output (or the one named) off until the next input, or on again (`output::power`); `state`'s `power` says which are off |
 //! | `switch lid closed\|open`, `switch tablet-mode on\|off` | with `LIMEN_TEST_HOOKS=1` only: the laptop lid's or a convertible's tablet-mode switch, as libinput sends it |
+//! | `test-alloc-fail import\|blur\|frame\|capture N` | with `LIMEN_TEST_HOOKS=1` only: the next N allocations of that class report that the card is out of memory (`render::memory`; 0 ends it); `state`'s `gpu.memory` counts what was refused |
 //! | `record-frames` | from now on every rendered frame is read back and kept (slow; tests) |
 //! | `recorded-frames DIR` | writes the kept frames as `DIR/frame-N.png` and forgets them; the reply lists each with `number`, `locked` and `confirmed` |
 //!
@@ -323,6 +324,19 @@ impl Limen {
                 self.backend.forget_frames();
                 self.mark_changed();
                 Ok(json!({}))
+            }
+            // Test hook: the next N allocations of a class report that the
+            // card is out of memory (`render::memory`); 0 ends it.
+            ["test-alloc-fail", class, n] if test_hooks() => {
+                let class = crate::render::memory::AllocClass::parse(class).ok_or_else(|| {
+                    anyhow::anyhow!("{class:?} is not one of import, blur, frame, capture")
+                })?;
+                let n: u32 = n.parse().context("N")?;
+                self.renderer.memory.fail_next(class, n);
+                // Frames that would make it: every output paints in full.
+                self.backend.forget_frames();
+                self.mark_changed();
+                Ok(json!({ "memory": self.renderer.memory.describe() }))
             }
             // Test hook: a privileged global withheld from the clients
             // that connect from now on (`on`), or shown to them again
@@ -761,6 +775,8 @@ impl Limen {
                 "attempts": self.gpu_recovery.attempts,
                 "given_up": self.gpu_recovery.given_up,
                 "rendered": self.stats.rendered,
+                // The card out of memory (`render::memory`).
+                "memory": self.renderer.memory.describe(),
             }),
             "high_contrast": self.high_contrast(),
             "output": self.scene.primary_output().map(|o| self.output_json(o)),
