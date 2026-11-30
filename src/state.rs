@@ -384,7 +384,7 @@ pub struct Limen {
     /// Bumped by every change that can alter the picture; each output
     /// records the generation its last frame looked at
     /// (`OutputsState::evaluated`).
-    generation: u64,
+    pub(crate) generation: u64,
 
     /// What the clients' buffers need when they go: the render node their
     /// syncobj release points are signalled through (smithay's timelines
@@ -716,6 +716,7 @@ impl Limen {
         self.lock_after_dispatch();
         self.exclusive_guard_keyboard();
         self.popup_grab_check();
+        self.repick_pointer_if_due();
         debug_assert!(
             self.popup_grab_consistent(),
             "the keyboard is grabbed by a popup grab whose popups are gone"

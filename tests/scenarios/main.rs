@@ -11,6 +11,7 @@ mod layer_popups;
 mod outputs;
 mod reference;
 mod scanout;
+mod still_pointer;
 #[path = "../support/mod.rs"]
 mod support;
 mod views;

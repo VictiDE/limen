@@ -19,6 +19,18 @@ use crate::{
 /// How far back the release velocity of a pointer operation looks.
 const VELOCITY_WINDOW: f64 = 0.1;
 
+/// What [`Limen::repick_pointer`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Repick {
+    /// Nothing to tell, or not now (a grab, a pointer operation).
+    Unchanged,
+    /// The surfaces under the pointer were told.
+    Changed,
+    /// Something else is under the pointer, but an active pointer
+    /// constraint keeps it where it is.
+    HeldByConstraint,
+}
+
 /// An enabled pointer binding, as the matcher sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PointerBindingSpec {
@@ -98,6 +110,7 @@ impl Limen {
                 smithay::input::pointer::CursorImageStatus::default_named();
         }
         self.input.pointer_focus = focus_surface;
+        self.input.pointer_focus_at = focus.clone();
         let event = MotionEvent {
             location: point,
             serial: SERIAL_COUNTER.next_serial(),
@@ -113,6 +126,82 @@ impl Limen {
         }
         pointer.frame(self);
         self.update_pointer_constraint();
+    }
+
+    /// After anything that may change what is under a pointer that did not
+    /// move (a surface mapped, unmapped, resized or given another input
+    /// region; layer surfaces arranged again; the window manager moving,
+    /// restacking or hiding nodes; a frame of motion; outputs changing):
+    /// picks the pointer's surface again, if that is due (see
+    /// [`Self::repick_pointer`]). After every dispatch: at most once per
+    /// change of the scene, once per frame while something moves.
+    pub(crate) fn repick_pointer_if_due(&mut self) {
+        let moving = self.scene.is_moving();
+        let due = std::mem::take(&mut self.input.repick_due)
+            || self.input.repicked_generation != self.generation
+            || moving
+            || self.input.repick_moving;
+        if !due {
+            return;
+        }
+        self.input.repicked_generation = self.generation;
+        self.input.repick_moving = moving;
+        if self.repick_pointer() == Repick::HeldByConstraint {
+            // Again after the next dispatch: the constraint may be gone.
+            self.input.repick_due = true;
+        }
+    }
+
+    /// Picks the surface under the pointer again where the pointer is, as
+    /// wlroots compositors rebase the cursor: a new surface gets
+    /// `wl_pointer.enter` (the old one `leave`, and the cursor goes back to
+    /// the default until the new client sets its own), the same surface
+    /// moved under the pointer gets a `motion` with the new surface-local
+    /// point; nothing is sent when neither changed. The window manager is
+    /// told no pointer motion (the pointer did not move: its position is
+    /// reported only when it changes), so focus follows the mouse only on
+    /// real motion.
+    ///
+    /// Not during a grab (a held button, a drag, a popup's grab) or a
+    /// pointer operation, where focus stays put; not while a pointer
+    /// constraint is active on a surface still shown (a game keeps its
+    /// locked or confined pointer whatever slides over it). While the
+    /// session is locked only lock surfaces are under the pointer.
+    pub(crate) fn repick_pointer(&mut self) -> Repick {
+        let Some(pointer) = self.seat.get_pointer() else {
+            return Repick::Unchanged;
+        };
+        if self.input.pointer_op.is_some()
+            || pointer.is_grabbed()
+            || !self.input.pressed_buttons.is_empty()
+        {
+            return Repick::Unchanged;
+        }
+        let point: Point<f64, Logical> = (self.input.pointer[0], self.input.pointer[1]).into();
+        let under = self
+            .scene
+            .surface_under(point)
+            .map(|(surface, local)| (surface.surface, point - local));
+        let current = pointer.current_focus();
+        let unchanged = under.as_ref().map(|(s, _)| s) == current.as_ref()
+            && under == self.input.pointer_focus_at;
+        if unchanged {
+            return Repick::Unchanged;
+        }
+        if let Some(focused) = &current
+            && smithay::reexports::wayland_server::Resource::is_alive(focused)
+            && self.pointer_constrained(focused)
+            && self
+                .scene
+                .visible_surfaces()
+                .iter()
+                .any(|s| &s.surface == focused)
+        {
+            return Repick::HeldByConstraint;
+        }
+        tracing::trace!("the surface under a still pointer changed: picked again");
+        self.update_pointer_focus();
+        Repick::Changed
     }
 
     fn pointer_velocity(&self) -> [f64; 2] {
@@ -144,6 +233,9 @@ impl Limen {
             self.input.press_position = self.input.pointer;
         } else {
             self.input.pressed_buttons.retain(|b| *b != button);
+            // What changed under the pointer while the button was held is
+            // told once it is let go (`repick_pointer`).
+            self.input.repick_due = true;
         }
 
         if let Some(op) = &mut self.input.pointer_op {
