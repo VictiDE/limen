@@ -762,10 +762,19 @@ impl Limen {
         self.exclusive_guard_keyboard();
         self.popup_grab_check();
         self.repick_pointer_if_due();
-        debug_assert!(
-            self.popup_grab_consistent(),
-            "the keyboard is grabbed by a popup grab whose popups are gone"
-        );
+        // The invariant the debug state reports as `grab_consistent`, the
+        // same function: fatal in debug builds, said once per episode in
+        // release builds (where a debug_assert alone said nothing).
+        if self.popup_grab_consistent() {
+            self.input.grab_invariant_said = false;
+        } else {
+            if cfg!(debug_assertions) {
+                panic!("the keyboard is grabbed by a popup grab whose popups are gone");
+            }
+            if !std::mem::replace(&mut self.input.grab_invariant_said, true) {
+                tracing::error!("the keyboard is grabbed by a popup grab whose popups are gone");
+            }
+        }
         self.after_dispatch_clients();
         self.wm_maybe_start_update();
         self.release_retired_buffers();

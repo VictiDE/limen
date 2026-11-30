@@ -209,6 +209,9 @@ impl XdgShellHandler for Limen {
 
     fn popup_destroyed(&mut self, _surface: PopupSurface) {
         self.mark_changed();
+        // A grab ends with its last popup, in this request's handling, not
+        // after the dispatch (found in a soak run).
+        self.popup_gone();
     }
 
     fn grab(&mut self, surface: PopupSurface, seat: wl_seat::WlSeat, serial: Serial) {
