@@ -314,6 +314,9 @@ pub struct Limen {
     pub seat_state: SeatState<Limen>,
     pub seat: Seat<Limen>,
     pub popups: PopupManager,
+    /// Popups of popups held back until their parent is placed and mapped
+    /// (`protocol::popup`).
+    pub(crate) deferred_popups: Vec<smithay::wayland::shell::xdg::PopupSurface>,
     pub layer_shell_state: WlrLayerShellState,
     pub activation_state: XdgActivationState,
     pub wm: WmState,
@@ -614,6 +617,7 @@ impl Limen {
             seat_state,
             seat,
             popups: PopupManager::default(),
+            deferred_popups: Vec::new(),
             materials,
             dmabuf_state: DmabufState::new(),
             dmabuf: DmabufGlobals::default(),

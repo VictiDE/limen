@@ -96,6 +96,8 @@
 
 mod objects;
 
+pub(crate) use objects::{DECORATION_ROLE, SHELL_SURFACE_ROLE};
+
 use std::{
     os::fd::AsFd,
     sync::{
