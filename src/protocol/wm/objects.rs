@@ -980,6 +980,8 @@ impl Dispatch<LimenSeatV1, ObjectData> for Limen {
                         keysym,
                         modifiers: bits(modifiers, crate::input::keyboard::BINDING_MODIFIERS),
                         enabled: false,
+                        when_locked: false,
+                        inhibitable: true,
                     });
                 }
             }

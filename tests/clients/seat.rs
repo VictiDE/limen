@@ -748,6 +748,199 @@ fn shortcut_inhibitors_get_bound_keys() {
     );
 }
 
+/// A window manager that focuses the window named in `focus` and has key
+/// bindings on Super+`a` and Super+`l`.
+fn inhibit_session(
+    name: &str,
+    focus: std::sync::Arc<std::sync::Mutex<String>>,
+) -> (Compositor, usize) {
+    use crate::support::wm::{Tag, WmKeyBinding};
+    use limen_protocols::window_management::client::limen_seat_v1;
+    let mut c = Compositor::start(name);
+    let wm = c.connect_wm();
+    c.wm(wm).state.policy = Some(Box::new(move |wm, qh| {
+        for (i, app_id) in ["vm", "other"].iter().enumerate() {
+            wm.place(app_id, qh, (i as i32 * 200, 0, 200, 300));
+        }
+        let wanted = focus.lock().unwrap().clone();
+        if let Some(index) = wm.window_index(&wanted) {
+            let window = wm.windows[index].object.clone();
+            wm.seats[0].object.focus_window(&window);
+        }
+        if wm.key_bindings.is_empty() {
+            for keysym in [0x61, 0x6c] {
+                let object = wm.seats[0].object.get_key_binding(
+                    keysym,
+                    limen_seat_v1::Modifiers::Mod4,
+                    qh,
+                    Tag,
+                );
+                object.enable();
+                wm.key_bindings.push(WmKeyBinding {
+                    object,
+                    pressed: 0,
+                    released: 0,
+                });
+            }
+        }
+    }));
+    (c, wm)
+}
+
+const KEY_LEFTMETA: u32 = 125;
+const KEY_A: u32 = 30;
+const KEY_L: u32 = 38;
+
+fn super_tap(c: &mut Compositor, key: u32) {
+    c.state.key(KEY_LEFTMETA, true);
+    c.state.tap(key);
+    c.state.key(KEY_LEFTMETA, false);
+}
+
+/// A binding an inhibitor cannot take (the lock's Super+L) triggers over a
+/// window that inhibits shortcuts; the others still go to the window.
+#[test]
+fn bindings_an_inhibitor_cannot_take_still_trigger() {
+    let focus = std::sync::Arc::new(std::sync::Mutex::new("vm".to_owned()));
+    let (mut c, wm) = inhibit_session("inhibit-cannot-take", focus);
+    let mut client = TestClient::connect(&mut c);
+    let (seat, _pointer, _keyboard) = client.seat();
+    let window = client.window(&mut c, "vm", 0x000000);
+    client.pump_until(&mut c, "keyboard focus", |s, _| {
+        s.log.iter().any(|l| l.starts_with("keyboard-enter"))
+    });
+    // What the protocol's next revision lets the window manager say.
+    assert_eq!(c.state.set_key_binding_switches(0x6c, 64, false, false), 1);
+    let manager: ZwpKeyboardShortcutsInhibitManagerV1 = client.bind(1);
+    let _inhibitor = manager.inhibit_shortcuts(&window.surface, &seat, &client.qh, ());
+    client.roundtrip(&mut c).unwrap();
+    assert!(
+        client.state.has("inhibitor-active"),
+        "{:?}",
+        client.state.log
+    );
+
+    super_tap(&mut c, KEY_A);
+    super_tap(&mut c, KEY_L);
+    client.roundtrip(&mut c).unwrap();
+    c.run_for(Duration::from_millis(50));
+    client.roundtrip(&mut c).unwrap();
+    assert!(client.state.has("key 30 pressed"), "{:?}", client.state.log);
+    assert!(
+        !client.state.has("key 38 pressed"),
+        "{:?}",
+        client.state.log
+    );
+    assert!(
+        !client.state.has("key 38 released"),
+        "{:?}",
+        client.state.log
+    );
+    let bindings = &c.wm(wm).state.key_bindings;
+    assert_eq!((bindings[0].pressed, bindings[1].pressed), (0, 1));
+    assert_eq!(bindings[1].released, 1);
+}
+
+/// The way out: toggled, the inhibitor lets go (the window is told) and the
+/// bindings trigger again, also after the focus went elsewhere and came
+/// back; toggled again, it takes effect again.
+#[test]
+fn a_toggled_inhibitor_lets_go_until_it_is_toggled_again() {
+    let focus = std::sync::Arc::new(std::sync::Mutex::new("vm".to_owned()));
+    let (mut c, wm) = inhibit_session("inhibit-toggle", focus.clone());
+    let mut client = TestClient::connect(&mut c);
+    let (seat, _pointer, _keyboard) = client.seat();
+    let window = client.window(&mut c, "vm", 0x000000);
+    client.window(&mut c, "other", 0x000000);
+    *focus.lock().unwrap() = "vm".to_owned();
+    c.wm(wm).request_update();
+    client.pump_until(&mut c, "keyboard focus", |s, _| {
+        s.log.iter().any(|l| l.starts_with("keyboard-enter"))
+    });
+    let manager: ZwpKeyboardShortcutsInhibitManagerV1 = client.bind(1);
+    let _inhibitor = manager.inhibit_shortcuts(&window.surface, &seat, &client.qh, ());
+    client.roundtrip(&mut c).unwrap();
+    assert!(
+        client.state.has("inhibitor-active"),
+        "{:?}",
+        client.state.log
+    );
+    assert!(c.state.shortcuts_inhibited());
+
+    assert!(!c.state.toggle_shortcuts_inhibitor(), "let go");
+    client.roundtrip(&mut c).unwrap();
+    assert!(
+        client.state.has("inhibitor-inactive"),
+        "{:?}",
+        client.state.log
+    );
+    super_tap(&mut c, KEY_A);
+    c.run_until("the binding", |c| {
+        c.wm(wm).state.key_bindings[0].pressed == 1
+    });
+
+    // Away and back: still let go.
+    *focus.lock().unwrap() = "other".to_owned();
+    c.wm(wm).request_update();
+    let enters = |s: &ClientState| {
+        s.log
+            .iter()
+            .filter(|l| l.starts_with("keyboard-enter"))
+            .count()
+    };
+    let before = enters(&client.state);
+    client.pump_until(&mut c, "the other window focused", |s, _| {
+        enters(s) > before
+    });
+    assert!(
+        !c.state.toggle_shortcuts_inhibitor(),
+        "nothing to toggle on the other window"
+    );
+    *focus.lock().unwrap() = "vm".to_owned();
+    c.wm(wm).request_update();
+    let before = enters(&client.state);
+    client.pump_until(&mut c, "the window focused again", |s, _| {
+        enters(s) > before
+    });
+    assert!(!c.state.shortcuts_inhibited());
+    super_tap(&mut c, KEY_A);
+    c.run_until("the binding again", |c| {
+        c.wm(wm).state.key_bindings[0].pressed == 2
+    });
+
+    // Toggled again: the window takes the keys.
+    let active = client
+        .state
+        .log
+        .iter()
+        .filter(|l| *l == "inhibitor-active")
+        .count();
+    assert!(c.state.toggle_shortcuts_inhibitor(), "in effect again");
+    client.roundtrip(&mut c).unwrap();
+    assert_eq!(
+        client
+            .state
+            .log
+            .iter()
+            .filter(|l| *l == "inhibitor-active")
+            .count(),
+        active + 1
+    );
+    let lines = client.state.log.len();
+    super_tap(&mut c, KEY_A);
+    client.roundtrip(&mut c).unwrap();
+    c.run_for(Duration::from_millis(50));
+    client.roundtrip(&mut c).unwrap();
+    assert!(
+        client.state.log[lines..]
+            .iter()
+            .any(|l| l == "key 30 pressed"),
+        "{:?}",
+        &client.state.log[lines..]
+    );
+    assert_eq!(c.wm(wm).state.key_bindings[0].pressed, 2);
+}
+
 // Client sides of the protocols.
 
 impl Dispatch<WlDataDevice, ()> for ClientState {
