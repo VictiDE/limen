@@ -7,7 +7,8 @@
 //!             [--subsurface-offset DX,DY] [--popup COLOR] [--duration SECONDS]
 //!             [--layer NAMESPACE=COLOR [--layer-anchor EDGES] [--layer-size WxH]
 //!              [--layer-exclusive N] [--layer-layer LAYER] [--layer-keyboard MODE]
-//!              [--layer-output NAME] [--layer-remap SECONDS] [--pattern NAME]
+//!              [--layer-output NAME] [--layer-remap SECONDS] [--layer-frames]
+//!              [--pattern NAME]
 //!              [--material SPEC]...] ...
 //!             [--dmabuf [--dmabuf-format FOURCC]]
 //! ```
@@ -55,7 +56,10 @@
 //! it was first drawn (a null buffer) and maps it again at once, as the
 //! protocol says: a commit without a buffer, then a buffer once the
 //! compositor configures it again (`layer-unmapped NAMESPACE`,
-//! `layer-remap NAMESPACE`).
+//! `layer-remap NAMESPACE`). `--layer-frames` makes the layer surface an
+//! animating one: every commit asks for a frame callback, and each `done`
+//! commits again with a new one, so one is always outstanding
+//! (`layer-frame NAMESPACE` at the first `done`).
 //!
 //! `--dmabuf` puts every buffer in GPU memory instead of wl_shm: a dmabuf
 //! allocated and filled with Vulkan on the high-performance GPU (see
@@ -368,6 +372,8 @@ struct LayerArgs {
     /// `--layer-remap`: unmap this long after the first draw, then map
     /// again.
     remap: Option<Duration>,
+    /// `--layer-frames`: always a frame callback outstanding.
+    frames: bool,
 }
 
 #[derive(Debug, Default)]
@@ -496,7 +502,14 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                     materials: Vec::new(),
                     output: None,
                     remap: None,
+                    frames: false,
                 });
+            }
+            "--layer-frames" => {
+                out.layers
+                    .last_mut()
+                    .ok_or("--layer-frames needs a --layer before it")?
+                    .frames = true;
             }
             option @ ("--layer-anchor" | "--layer-size" | "--layer-exclusive" | "--layer-layer"
             | "--layer-keyboard" | "--layer-output" | "--layer-remap") => {
@@ -591,6 +604,8 @@ struct Layer {
     /// `--layer-remap`: when to unmap, once drawn; done once.
     remap_at: Option<Instant>,
     remapped: bool,
+    /// `--layer-frames`: a `done` was seen.
+    framed: bool,
 }
 
 struct Subsurface {
@@ -813,6 +828,7 @@ fn run(args: Args) -> Result<(), String> {
                 closed: false,
                 remap_at: None,
                 remapped: false,
+                framed: false,
             }
         })
         .collect();
@@ -1327,6 +1343,9 @@ impl App {
             } as i32,
         );
         if layer.size == Some(size) {
+            if layer.args.frames {
+                layer.surface.frame(qh, LayerFrame(index));
+            }
             layer.surface.commit();
             return;
         }
@@ -1346,6 +1365,9 @@ impl App {
         let layer = &mut self.layers[index];
         layer.surface.attach(Some(&buffer), 0, 0);
         layer.surface.damage_buffer(0, 0, size.0, size.1);
+        if layer.args.frames {
+            layer.surface.frame(qh, LayerFrame(index));
+        }
         layer.surface.commit();
         layer.size = Some(size);
         if !layer.remapped
@@ -1666,6 +1688,33 @@ impl Dispatch<WlCallback, usize> for App {
     ) {
         if let wl_callback::Event::Done { .. } = event {
             say(format_args!("frame {}", app.windows[*index].app_id));
+        }
+    }
+}
+
+/// The frame callback of a layer surface with `--layer-frames` (its index).
+struct LayerFrame(usize);
+
+impl Dispatch<WlCallback, LayerFrame> for App {
+    fn event(
+        app: &mut Self,
+        _: &WlCallback,
+        event: wl_callback::Event,
+        index: &LayerFrame,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { .. } = event {
+            let layer = &mut app.layers[index.0];
+            if !layer.framed {
+                layer.framed = true;
+                say(format_args!("layer-frame {}", layer.args.namespace));
+            }
+            if layer.closed || layer.size.is_none() {
+                return;
+            }
+            layer.surface.frame(qh, LayerFrame(index.0));
+            layer.surface.commit();
         }
     }
 }

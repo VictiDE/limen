@@ -6,7 +6,9 @@
 //! unchanged. The regression tests of what it found are in `regress.rs`,
 //! the resource limits in `limits.rs`, the window manager's socket in
 //! `privileged.rs`, malformed wire data in `malformed.rs`, outputs that
-//! come and go (nothing of an unplugged one held) in `outputs.rs`.
+//! come and go (nothing of an unplugged one held) in `outputs.rs`, frame
+//! callbacks and registries a client cannot destroy itself in
+//! `callbacks.rs`.
 //!
 //! `LIMEN_FUZZ_SECONDS=600` fuzzes for that long instead of the quick fixed
 //! seeds (`LIMEN_FUZZ_SEED` picks the first seed, `LIMEN_FUZZ_STEPS` the
@@ -24,6 +26,7 @@ mod support;
 #[path = "../scenarios/watchdog.rs"]
 mod watchdog;
 
+mod callbacks;
 mod client;
 mod fuzz;
 mod generator;
