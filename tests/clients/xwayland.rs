@@ -37,12 +37,16 @@ fn satellite_is_started_restarted_and_stopped() {
     std::fs::create_dir_all(&scratch).unwrap();
     let log = scratch.join("log");
     let command = fake_satellite(&scratch, &log);
+    // The first free display, not a fixed one: test runs of other builds
+    // on the same machine (same user, same /tmp) take displays too, and a
+    // fixed one may be held by such a run just then.
     let mut c = Compositor::start_with("xwayland", |o| {
         o.clients.xwayland = Some(XwaylandOptions {
             command: command.to_string_lossy().into_owned(),
-            display: Some(97),
+            display: None,
         });
     });
+    let display = c.state.clients.xwayland.as_ref().unwrap().display();
     let socket = c.state.socket_path.clone();
     let lines = |log: &std::path::Path| -> Vec<String> {
         std::fs::read_to_string(log)
@@ -51,20 +55,27 @@ fn satellite_is_started_restarted_and_stopped() {
             .map(str::to_string)
             .collect()
     };
-    c.run_until("the satellite to start", |_| !lines(&log).is_empty());
+    c.run_until("the satellite to start", |_| {
+        std::fs::read_to_string(&log).is_ok_and(|l| l.ends_with('\n'))
+    });
     assert_eq!(
         lines(&log),
-        [format!(":97 {} none", socket.display())],
+        [format!(":{display} {} none", socket.display())],
         "the display, limen's socket, and no DISPLAY of its own"
     );
-    assert_eq!(c.state.debug_state()["xwayland"]["display"], ":97");
+    assert_eq!(
+        c.state.debug_state()["xwayland"]["display"],
+        format!(":{display}")
+    );
 
     // It dies: limen starts it again on the same display.
     let first = c.state.clients.xwayland.as_ref().unwrap().pid().unwrap();
     unsafe {
         libc::kill(first as i32, libc::SIGKILL);
     }
-    c.run_until("the restart", |_| lines(&log).len() == 2);
+    c.run_until("the restart", |_| {
+        lines(&log).len() == 2 && std::fs::read_to_string(&log).is_ok_and(|l| l.ends_with('\n'))
+    });
     c.run_for(Duration::from_millis(50));
     let second = c.state.clients.xwayland.as_ref().unwrap().pid().unwrap();
     assert_ne!(first, second);
