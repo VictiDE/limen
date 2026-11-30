@@ -111,6 +111,19 @@ pub struct InputState {
     /// The pointer position last told to the window manager.
     pub reported_pointer: Option<[f64; 2]>,
     pub pointer_focus: Option<WlSurface>,
+    /// The surface and its origin limen last gave the pointer (smithay's
+    /// pointer keeps them to itself).
+    pub pointer_focus_at: Option<(
+        WlSurface,
+        smithay::utils::Point<f64, smithay::utils::Logical>,
+    )>,
+    /// The scene's generation when the pointer's surface was last picked
+    /// again without input (`Limen::repick_pointer_if_due`), whether
+    /// anything moved then, and whether something asks for a pick anyway
+    /// (a button let go, a grab ended).
+    pub repicked_generation: u64,
+    pub repick_moving: bool,
+    pub repick_due: bool,
     pub pressed_buttons: Vec<u32>,
     /// Where the pointer was at the latest button press: where a drag
     /// started by that press begins.
