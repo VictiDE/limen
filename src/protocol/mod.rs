@@ -9,6 +9,8 @@
 //! - `output`: wl_output with xdg-output, wp_presentation
 //! - [`output_management`]: `wlr-output-management-unstable-v1`, for
 //!   `wlr-randr`, `kanshi`, `wdisplays`
+//! - [`gamma`]: `wlr-gamma-control-unstable-v1`, for night light
+//!   (`wlsunset`, `gammastep`)
 //! - `layer`: wlr-layer-shell
 //! - [`wm`]: `limen_window_management_v1`, the window manager
 //! - [`materials`]: `limen_materials_v1` and `ext-background-effect-v1`
@@ -39,6 +41,7 @@ pub mod dmabuf;
 pub mod fixes;
 pub mod foreign;
 pub mod frame_callbacks;
+pub mod gamma;
 pub mod idle;
 pub mod keyboard_ext;
 pub mod launcher;

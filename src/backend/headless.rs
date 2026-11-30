@@ -52,7 +52,7 @@ use crate::{
     Limen,
     backend::{Backend, ModeRequest, OutputPins},
     input::InputEvent,
-    output::OutputSpec,
+    output::{OutputSpec, gamma::GammaRamp},
     render::{
         GpuDevice, OutputEncoding, RenderTarget,
         capture::{RgbaImage, read_rgba_texture},
@@ -66,6 +66,10 @@ pub const HEADLESS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm
 
 /// The refresh rate of a headless output without one in its spec.
 pub const DEFAULT_REFRESH_MHZ: u32 = 60_000;
+
+/// The ramp size of the software gamma path: one entry per 8-bit value,
+/// as legacy KMS gamma and X11 have it.
+pub const SOFTWARE_GAMMA_SIZE: u32 = 256;
 
 /// The images of a simulated swapchain from `LIMEN_TEST_SWAPCHAIN` (1, no
 /// swapchain, if unset; at most 4).
@@ -179,6 +183,10 @@ struct HeadlessOutput {
     powered: bool,
     /// A simulated swapchain, when there is one (see the module docs).
     ring: Option<Ring>,
+    /// The gamma ramp a client set (`zwlr_gamma_control_v1`), applied to
+    /// what the output "shows" (`Limen::read_displayed_frame`), never to
+    /// its frames.
+    gamma: Option<GammaRamp>,
 }
 
 #[derive(Debug)]
@@ -191,6 +199,9 @@ pub struct HeadlessBackend {
     default_scale: Option<f64>,
     /// Images per output (1: no simulated swapchain).
     swapchain: usize,
+    /// The software gamma path (`output::gamma`): the ramp size outputs
+    /// offer, or `None` (no ramps; the default outside tests).
+    software_gamma: Option<u32>,
 }
 
 impl HeadlessBackend {
@@ -211,6 +222,7 @@ impl HeadlessBackend {
             next_number: 1,
             default_scale,
             swapchain: swapchain_from_env(),
+            software_gamma: crate::debug::test_hooks().then_some(SOFTWARE_GAMMA_SIZE),
         };
         for spec in specs {
             backend.add(gpu, spec.clone())?;
@@ -284,6 +296,7 @@ impl HeadlessBackend {
             enabled: true,
             powered: true,
             ring,
+            gamma: None,
         });
         Ok(output)
     }
@@ -539,6 +552,40 @@ impl HeadlessBackend {
             Some(shown) => read_rgba_texture(gpu, shown),
             None => read_rgba_texture(gpu, &o.target),
         }
+    }
+
+    /// The ramp size of `output` with the software gamma path on, while
+    /// it is plugged in and enabled.
+    pub fn gamma_size(&self, output: &Output) -> Option<u32> {
+        let o = self.get(output)?;
+        (o.connected && o.enabled)
+            .then_some(self.software_gamma)
+            .flatten()
+    }
+
+    /// Sets the ramp `read_displayed_frame` applies (`None`: none).
+    pub fn set_gamma(
+        &mut self,
+        output: &smithay::output::WeakOutput,
+        ramp: Option<GammaRamp>,
+    ) -> anyhow::Result<()> {
+        let size = output.upgrade().and_then(|o| self.gamma_size(&o));
+        let Some(o) = self.outputs.iter_mut().find(|o| *output == o.output) else {
+            return Ok(());
+        };
+        if let Some(ramp) = &ramp {
+            anyhow::ensure!(
+                size == Some(ramp.size() as u32),
+                "the output takes no ramp of {} entries",
+                ramp.size()
+            );
+        }
+        o.gamma = ramp;
+        Ok(())
+    }
+
+    pub fn gamma_ramp(&self, output: &Output) -> Option<GammaRamp> {
+        self.get(output)?.gamma.clone()
     }
 
     /// Changes the mode to the asked size (any size is a mode here) and
@@ -819,6 +866,16 @@ impl Limen {
         }
         self.mark_changed();
         Ok(())
+    }
+
+    /// Turns the software gamma path on with ramps of `size` entries, or
+    /// off (`None`): headless outputs then take `zwlr_gamma_control_v1`
+    /// ramps and [`Limen::read_displayed_frame`] applies them. On with
+    /// `LIMEN_TEST_HOOKS=1` (256 entries).
+    pub fn headless_software_gamma(&mut self, size: Option<u32>) {
+        if let Backend::Headless(b) = &mut self.backend {
+            b.software_gamma = size.map(|s| s.clamp(2, crate::output::gamma::MAX_SIZE));
+        }
     }
 
     /// Plugs in a new output; returns it.

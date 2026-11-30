@@ -11,8 +11,10 @@
 //! and virtual keyboard (reading and typing into every window), and the
 //! security-context manager itself (no nesting), and screen capture
 //! (`ext_image_copy_capture_manager_v1`, both capture source managers,
-//! `zwlr_screencopy_manager_v1`, `ext_foreign_toplevel_list_v1`). The window
-//! manager's global is restricted to its own socket anyway.
+//! `zwlr_screencopy_manager_v1`, `ext_foreign_toplevel_list_v1`), output
+//! management (`zwlr_output_manager_v1`) and gamma control
+//! (`zwlr_gamma_control_manager_v1`: a ramp can black out the screen). The
+//! window manager's global is restricted to its own socket anyway.
 
 use std::sync::Arc;
 
