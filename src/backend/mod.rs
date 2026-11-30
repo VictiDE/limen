@@ -513,4 +513,43 @@ impl Backend {
             Self::Drm(_) | Self::Nested(_) => None,
         }
     }
+
+    // The cursor plane (`crate::cursor_plane`). DRM: the CRTC's cursor
+    // plane (`drm::cursor`); headless: only the made-up plane of tests
+    // (`Limen::headless_fake_cursor_plane`); nested: none.
+
+    /// Whether `output` has a cursor plane the cursor can be put on (made
+    /// on first use).
+    pub fn cursor_plane_available(&mut self, output: &Output) -> bool {
+        match self {
+            Self::Headless(b) => b.cursor_plane_available(output),
+            Self::Drm(b) => b.cursor_plane_available(output),
+            Self::Nested(_) => false,
+        }
+    }
+
+    /// What `output`'s cursor plane shows from its next commit on (`None`:
+    /// nothing). Refused where the plane cannot show it; then it shows
+    /// nothing, and the cursor is to be composed.
+    pub fn cursor_plane_show(
+        &mut self,
+        output: &Output,
+        cursor: Option<&crate::cursor_plane::PlaneCursor>,
+    ) -> Result<(), crate::cursor_plane::Fallback> {
+        match self {
+            Self::Headless(b) => b.cursor_plane_show(output, cursor),
+            Self::Drm(b) => b.cursor_plane_show(output, cursor),
+            Self::Nested(_) => Err(crate::cursor_plane::Fallback::NoPlane),
+        }
+    }
+
+    /// Commits `output`'s cursor plane alone if what it is to show changed
+    /// (no frame was drawn): at once, or once a pending page flip is done.
+    pub fn cursor_plane_commit(&mut self, output: &Output) {
+        match self {
+            Self::Headless(b) => b.cursor_plane_commit(output),
+            Self::Drm(b) => b.cursor_plane_commit(output),
+            Self::Nested(_) => {}
+        }
+    }
 }

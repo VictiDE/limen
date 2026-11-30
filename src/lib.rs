@@ -8,6 +8,7 @@ pub mod backend;
 pub mod capture;
 pub mod config;
 pub mod cursor;
+pub mod cursor_plane;
 pub mod debug;
 pub mod gpu_loss;
 pub mod guard;

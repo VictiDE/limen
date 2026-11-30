@@ -699,6 +699,7 @@ impl Limen {
                 "kind": g.kind as u32,
             })),
             "cursor": self.clients.cursor.describe(),
+            "cursor_plane": self.clients.cursor.plane.describe(),
             "bells": self.clients.shell.bells,
             "xwayland": self.clients.xwayland.as_ref().map(|s| json!({
                 "display": format!(":{}", s.display()),

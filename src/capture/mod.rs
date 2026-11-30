@@ -488,6 +488,14 @@ impl CaptureState {
         self.any_waiting()
     }
 
+    /// Whether pointer motion must make frames for captures: one waits
+    /// for a frame (it paints the cursor itself, from its own frame), or a
+    /// cursor session follows the pointer. With the cursor on a plane,
+    /// motion makes none otherwise (`crate::cursor_plane`).
+    pub(crate) fn wants_pointer_frames(&self) -> bool {
+        self.any_waiting() || !self.cursor_sessions.is_empty()
+    }
+
     fn any_waiting(&self) -> bool {
         self.frames.values().any(|f| f.state == FrameState::Waiting)
             || self

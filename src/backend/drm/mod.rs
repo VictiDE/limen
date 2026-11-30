@@ -33,6 +33,7 @@ pub mod alloc;
 pub mod assign;
 pub mod atomic;
 pub mod clock;
+pub mod cursor;
 /// The arrow, painted into captures by `crate::capture` (the frame's own
 /// cursor is `crate::cursor`).
 pub mod edid;
@@ -149,8 +150,9 @@ pub struct DrmOptions {
     /// Show a full-screen client buffer on the primary plane without
     /// composing (`--drm-direct-scanout`; off until proven on a display).
     pub direct_scanout: bool,
-    /// Draw the cursor on the CRTC's cursor plane where it has one and the
-    /// image fits (`--drm-cursor-plane`; off until proven on a display).
+    /// `--drm-cursor-plane`: the cursor plane as `LIMEN_CURSOR_PLANE=on`
+    /// (every fallback to the composed cursor logged as a warning). The
+    /// plane is used by default (`auto`, `crate::cursor_plane`).
     pub cursor_plane: bool,
     pub input: InputConfig,
     /// `limen.toml`'s `[[output]]` entries: their mode and VRR are used
@@ -176,25 +178,13 @@ impl Slot {
     }
 }
 
-/// The cursor plane of an output's CRTC: two images (one shown, one to
-/// draw the next picture into) at the driver's cursor size.
+/// The cursor plane of an output's CRTC (`cursor.rs`): what it shows, its
+/// two CPU-filled buffers, and the timer of a cursor-only commit that
+/// waits (VRR, `EBUSY`).
 struct CursorPlane {
-    crtc: crtc::Handle,
-    plane: ObjectId,
-    size: (u32, u32),
-    images: Vec<Slot>,
-    /// Which image is shown and what it holds (the cursor's contents and
-    /// its size in pixels), and a picture the GPU still draws into the
-    /// other one.
-    shown: planes::CursorImages<(crate::render::import::ImportedFrom, (u32, u32))>,
-    /// Set by the GPU when the drawing in flight is done.
-    drawn_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
-    /// Polls the device until it is (1 ms), while a drawing is in flight.
-    poll_timer: Option<RegistrationToken>,
-    state: OutputRenderState,
-    /// What the next commit sets, and what the last one did.
-    pending: Option<planes::CursorFrame>,
-    committed: Option<planes::CursorFrame>,
+    state: cursor::PlaneState,
+    buffers: Vec<cursor::Buffer>,
+    timer: Option<RegistrationToken>,
 }
 
 /// The pipe of one output and its buffers.
@@ -284,8 +274,11 @@ struct DrmOutput {
     last_commit_at: Duration,
     /// The timer that tries a failed commit again.
     retry_timer: Option<RegistrationToken>,
-    /// The cursor plane, made on first use (`--drm-cursor-plane`).
+    /// The cursor plane, made on first use (`crate::cursor_plane`).
     cursor: Option<CursorPlane>,
+    /// The CRTC for which no cursor plane could be made (not tried again
+    /// for it).
+    cursor_missing: Option<ObjectId>,
     /// Client buffers scanned out directly, with the commit that showed
     /// each: held until a later commit is on the screen.
     direct: Vec<(u64, Framebuffer, smithay::backend::renderer::utils::Buffer)>,
@@ -877,7 +870,11 @@ impl DrmBackend {
                     "missed_vblanks": o.clock.missed,
                     "late_frames_missed": o.budget.missed,
                     "render_budget_us": o.budget.budget().map(|b| b.as_micros() as u64),
-                    "cursor_plane": o.cursor.as_ref().map(|c| c.plane),
+                    "cursor_plane": o.cursor.as_ref().map(|c| {
+                        let mut v = c.state.describe();
+                        v["buffers"] = serde_json::json!(c.buffers.first().map(|b| format!("{:?}", b.kind())));
+                        v
+                    }),
                     "direct_scanout": !o.direct.is_empty(),
                     "failures": o.machine.failures,
                     "needs_modeset": o.machine.needs_modeset,
@@ -1024,9 +1021,7 @@ impl DrmBackend {
         self.gpu = Arc::clone(&gpu);
         self.device = gpu.device.clone();
         for i in 0..self.outputs.len() {
-            if let Some(cursor) = self.outputs[i].cursor.take() {
-                self.free_cursor(cursor);
-            }
+            // The cursor plane's buffers are the CPU's: they stay.
             let o = &mut self.outputs[i];
             o.fallback = None;
             o.render_state = OutputRenderState::default();
@@ -1125,28 +1120,54 @@ impl DrmBackend {
     }
 
     /// Makes output `i`'s cursor plane if it has none for its CRTC yet;
-    /// false if there is none to be had.
+    /// false if there is none to be had (said once per CRTC).
     fn ensure_cursor_plane(&mut self, i: usize) -> bool {
-        if !self.options.cursor_plane {
-            return false;
-        }
         let Some(crtc) = self.outputs[i].surface.as_ref().map(|s| s.crtc) else {
             return false;
         };
         if self.outputs[i]
             .cursor
             .as_ref()
-            .is_some_and(|c| c.crtc == crtc)
+            .is_some_and(|c| c.state.crtc == object_id(crtc))
         {
             return true;
         }
         if let Some(old) = self.outputs[i].cursor.take() {
             self.free_cursor(old);
         }
+        if self.outputs[i].cursor_missing == Some(object_id(crtc)) {
+            return false;
+        }
+        match self.make_cursor_plane(i, crtc) {
+            Ok(c) => {
+                tracing::info!(
+                    output = self.outputs[i].name,
+                    plane = c.state.plane,
+                    size = ?c.state.size,
+                    buffers = ?c.buffers[0].kind(),
+                    "cursor plane"
+                );
+                self.outputs[i].cursor = Some(c);
+                true
+            }
+            Err(e) => {
+                tracing::info!(
+                    output = self.outputs[i].name,
+                    "no cursor plane: {e:#}; the cursor is composed"
+                );
+                self.outputs[i].cursor_missing = Some(object_id(crtc));
+                false
+            }
+        }
+    }
+
+    fn make_cursor_plane(&self, i: usize, crtc: crtc::Handle) -> anyhow::Result<CursorPlane> {
         let taken: Vec<ObjectId> = self
             .outputs
             .iter()
-            .filter_map(|o| o.cursor.as_ref().map(|c| c.plane))
+            .enumerate()
+            .filter(|&(j, _)| j != i)
+            .filter_map(|(_, o)| o.cursor.as_ref().map(|c| c.state.plane))
             .collect();
         let candidates: Vec<_> = self
             .kms
@@ -1161,270 +1182,231 @@ impl DrmBackend {
                 )
             })
             .collect();
-        let Some(plane) = planes::cursor_plane(&candidates, object_id(crtc), &taken) else {
-            return false;
-        };
-        let size = self.card.cursor_size();
-        let Some(format) = formats::scanout_format(drm_fourcc::DrmFourcc::Argb8888) else {
-            return false;
-        };
-        let Some(modifier) = self.ctx.cursor_modifier(&format, size) else {
-            tracing::info!(
-                output = self.outputs[i].name,
-                "no cursor plane: this GPU cannot render and export a LINEAR cursor image"
-            );
-            return false;
-        };
-        let mut images = Vec::new();
-        for _ in 0..2 {
-            let image = match alloc::allocate_vulkan(&self.ctx, size, &format, &[modifier]) {
-                Ok(image) => image,
-                Err(e) => {
-                    tracing::warn!("no cursor plane image: {e:#}");
-                    return false;
-                }
-            };
-            match kms::add_framebuffer(&self.card, &image) {
-                Ok(fb) => images.push(Slot {
-                    image,
-                    fb: Some(fb),
-                    released: std::cell::Cell::new(false),
-                }),
-                Err(e) => {
-                    tracing::warn!("no framebuffer of the cursor image: {e}");
-                    return false;
-                }
+        let plane = planes::cursor_plane(&candidates, object_id(crtc), &taken)
+            .context("the CRTC has no free cursor plane that takes ARGB8888 without a modifier")?;
+        let hints = self
+            .kms
+            .props
+            .value(plane, "SIZE_HINTS")
+            .filter(|blob| *blob != 0)
+            .and_then(|blob| self.card.get_property_blob(blob).ok())
+            .map(|blob| cursor::parse_size_hints(&blob))
+            .unwrap_or_default();
+        let size = cursor::buffer_size(&hints, self.card.cursor_size());
+        let only = cursor::buffer_preference();
+        let first = cursor::Buffer::allocate(&self.card, self.gbm.as_ref(), size, only)?;
+        let second = match cursor::Buffer::allocate(&self.card, self.gbm.as_ref(), size, only) {
+            Ok(b) => b,
+            Err(e) => {
+                first.free(&self.card);
+                return Err(e);
             }
-        }
-        tracing::info!(output = self.outputs[i].name, plane, ?size, "cursor plane");
-        self.outputs[i].cursor = Some(CursorPlane {
-            crtc,
+        };
+        let state = cursor::PlaneState::new(
             plane,
+            object_id(crtc),
             size,
-            images,
-            shown: Default::default(),
-            drawn_flag: None,
-            poll_timer: None,
-            state: OutputRenderState::default(),
-            pending: None,
-            committed: None,
-        });
-        true
+            [object_id(first.fb), object_id(second.fb)],
+        );
+        Ok(CursorPlane {
+            state,
+            buffers: vec![first, second],
+            timer: None,
+        })
     }
 
     fn free_cursor(&self, cursor: CursorPlane) {
-        if let Some(timer) = cursor.poll_timer {
+        if let Some(timer) = cursor.timer {
             self.handle.remove(timer);
         }
-        for slot in cursor.images {
-            if let Some(fb) = slot.fb {
-                kms::remove_framebuffer(&self.card, fb);
-            }
+        for buffer in cursor.buffers {
+            buffer.free(&self.card);
         }
     }
 
-    /// Whether the cursor plane takes a cursor image of `size` pixels on
-    /// `output` (`--drm-cursor-plane`, a plane there, and the image fits),
-    /// and if so whether `contents` must be drawn into it first.
-    pub fn cursor_plane_takes(
-        &mut self,
-        output: &Output,
-        contents: &crate::render::import::ImportedFrom,
-        size: (u32, u32),
-    ) -> Option<bool> {
-        let i = self.index(output)?;
-        if !self.ensure_cursor_plane(i) {
-            return None;
-        }
-        let c = self.outputs[i].cursor.as_mut()?;
-        if !planes::cursor_fits(size, Some((u64::from(c.size.0), u64::from(c.size.1)))) {
-            c.pending = None;
-            return None;
-        }
-        Some(c.shown.needs_draw(&(contents.clone(), size)))
+    /// Whether `output` has a cursor plane (made on first use).
+    pub fn cursor_plane_available(&mut self, output: &Output) -> bool {
+        let Some(i) = self.index(output) else {
+            return false;
+        };
+        self.outputs[i].enabled && self.ensure_cursor_plane(i)
     }
 
-    /// The cursor plane's next image, to draw the cursor into (top-left,
-    /// on transparent), and its render state.
-    pub fn cursor_plane_target(
-        &mut self,
-        output: &Output,
-    ) -> Option<(RenderTarget<'_>, &mut OutputRenderState)> {
-        let i = self.index(output)?;
-        let c = self.outputs[i].cursor.as_mut()?;
-        let next = c.shown.next();
-        let slot = &c.images[next];
-        if slot.released.replace(false) {
-            let acquire = alloc::ownership_barriers(
-                &self.ctx,
-                &self.device,
-                &[slot.image.raw],
-                alloc::Ownership::Acquire,
-            );
-            self.gpu.submit([acquire]);
-        }
-        let image = &slot.image;
-        Some((
-            RenderTarget {
-                view: &image.view,
-                texture: Some(&image.texture),
-                format: image.format.wgpu,
-                size: image.dmabuf.size,
-                encoding: OutputEncoding {
-                    transfer: Transfer::Srgb,
-                    swap_rb: image.format.swap_rb,
-                    keep_alpha: true,
-                },
-                age: 0,
-                chained: true,
-            },
-            &mut c.state,
-        ))
-    }
-
-    /// The cursor goes to `position` (CRTC pixels of its top-left corner);
-    /// with `drawn`, the next image now holds that picture: it goes back to
-    /// KMS and is shown once the GPU is done with it (the plane has no
-    /// fence; a finding: this used to wait for the GPU on the loop).
-    /// Until then the plane shows the image it showed, at `position`.
+    /// What `output`'s cursor plane shows from its next commit on. The
+    /// first picture after the plane was made or the session resumed is
+    /// tried with a `TEST_ONLY` commit; a refusal makes the plane take
+    /// nothing until the next resume.
     pub fn cursor_plane_show(
         &mut self,
         output: &Output,
-        position: (i32, i32),
-        drawn: Option<(crate::render::import::ImportedFrom, (u32, u32))>,
-    ) {
-        let Some(i) = self.index(output) else {
-            return;
-        };
-        let Some(c) = self.outputs[i].cursor.as_mut() else {
-            return;
-        };
-        if let Some(picture) = drawn {
-            let next = c.shown.next();
-            let release = alloc::ownership_barriers(
-                &self.ctx,
-                &self.device,
-                &[c.images[next].image.raw],
-                alloc::Ownership::Release,
-            );
-            c.images[next].released.set(true);
-            c.shown.drawing(picture);
-            let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            c.drawn_flag = Some(Arc::clone(&flag));
-            {
-                let _submitting = self.gpu.submission_lock();
-                self.gpu.queue.submit([release]);
-                self.gpu.queue.on_submitted_work_done(move || {
-                    flag.store(true, std::sync::atomic::Ordering::Release);
-                });
-            }
-            self.poll_cursor_drawing(i);
+        wanted: Option<&crate::cursor_plane::PlaneCursor>,
+    ) -> Result<(), crate::cursor_plane::Fallback> {
+        use crate::cursor_plane::Fallback;
+        let i = self.index(output).ok_or(Fallback::NoPlane)?;
+        let session_active = self.session_active;
+        let o = &mut self.outputs[i];
+        let ready = !o.machine.needs_modeset;
+        let pipe = o
+            .surface
+            .as_ref()
+            .map(Surface::pipe)
+            .ok_or(Fallback::NoPlane)?;
+        let c = o.cursor.as_mut().ok_or(Fallback::NoPlane)?;
+        c.state.show(wanted)?;
+        if wanted.is_none() || c.state.tested || !session_active || !ready {
+            return Ok(());
         }
-        let c = self.outputs[i].cursor.as_mut().unwrap();
-        if c.shown.drawn.is_some() {
-            c.pending = Some(planes::CursorFrame {
-                fb: c.images[c.shown.current].fb_id(),
-                size: c.size,
-                position,
-            });
+        // The plane with the picture at its place (any buffer of the
+        // right size: a test reads no pixels).
+        let prepared = c.state.prepare();
+        let tested = planes::build_frame(
+            &self.kms.props,
+            pipe,
+            None,
+            Some((c.state.plane, prepared.frame)),
+            None,
+        )
+        .map_err(|e| std::io::Error::other(e.to_string()))
+        .and_then(|r| {
+            kms::commit(&self.card, &r, AtomicCommitFlags::TEST_ONLY)
+                .map_err(|e| std::io::Error::new(e.kind(), format!("{e}; {}", r.describe())))
+        });
+        match tested {
+            Ok(()) => {
+                c.state.tested = true;
+                Ok(())
+            }
+            Err(e) => {
+                tracing::warn!(
+                    output = o.name,
+                    "the driver refuses the cursor plane ({e}); the cursor is composed"
+                );
+                c.state.refuse(Fallback::Refused);
+                Err(Fallback::Refused)
+            }
         }
     }
 
-    /// While output `i`'s cursor image is drawn: polls the device every
-    /// millisecond (wgpu runs the done callback only in a poll); once it is
-    /// drawn, the plane shows it with the next commit, which is asked for.
-    fn poll_cursor_drawing(&mut self, i: usize) {
+    /// Commits `output`'s cursor plane alone if what it shows changed (no
+    /// frame was drawn): now, at the pending page flip, or a little later
+    /// with VRR (`cursor::when_to_commit`).
+    pub fn cursor_plane_commit(&mut self, output: &Output) {
+        if let Some(i) = self.index(output) {
+            self.cursor_commit(i);
+        }
+    }
+
+    fn cursor_commit(&mut self, i: usize) {
+        let session_active = self.session_active;
+        let o = &mut self.outputs[i];
+        let (Some(c), Some(surface)) = (o.cursor.as_mut(), o.surface.as_ref()) else {
+            return;
+        };
+        let may_commit = session_active
+            && o.enabled
+            && o.machine.connected
+            && o.machine.power_on
+            && !o.machine.needs_modeset
+            && !o.machine.failing();
+        let vrr = self.kms.props.value(object_id(surface.crtc), "VRR_ENABLED") == Some(1);
+        let facts = c.state.facts(
+            may_commit,
+            o.machine.flip_pending,
+            vrr,
+            clock::monotonic_now(),
+        );
+        match cursor::when_to_commit(facts) {
+            cursor::CursorCommit::Nothing => {}
+            cursor::CursorCommit::AfterFlip => c.state.deferred = true,
+            cursor::CursorCommit::In(wait) => self.cursor_commit_after(i, wait),
+            cursor::CursorCommit::Now => self.commit_cursor_only(i),
+        }
+    }
+
+    /// Tries output `i`'s cursor-only commit again after `wait`.
+    fn cursor_commit_after(&mut self, i: usize, wait: Duration) {
         let connector = self.outputs[i].id();
         let Some(c) = self.outputs[i].cursor.as_mut() else {
             return;
         };
-        if c.poll_timer.is_some() {
+        if c.timer.is_some() {
             return;
         }
-        let started = std::time::Instant::now();
-        let token = self.handle.insert_source(
-            Timer::from_duration(Duration::from_millis(1)),
-            move |_, _, state| {
-                let again = with_drm(state, |b| {
-                    let Some(i) = b.index_of(connector) else {
-                        return false;
-                    };
-                    let lost = !b.gpu.poll();
-                    let c = b.outputs[i].cursor.as_mut().unwrap();
-                    let done = c
-                        .drawn_flag
-                        .as_ref()
-                        .is_none_or(|f| f.load(std::sync::atomic::Ordering::Acquire));
-                    // A lost device never finishes; the image is taken as it
-                    // is after 2 s, as the old wait gave up.
-                    if !(done || lost || started.elapsed() > Duration::from_secs(2)) {
-                        return true;
+        let token = self
+            .handle
+            .insert_source(Timer::from_duration(wait), move |_, _, state| {
+                with_drm(state, |b| {
+                    if let Some(i) = b.index_of(connector) {
+                        if let Some(c) = b.outputs[i].cursor.as_mut() {
+                            c.timer = None;
+                        }
+                        b.cursor_commit(i);
                     }
-                    c.poll_timer = None;
-                    c.drawn_flag = None;
-                    if c.shown.finished()
-                        && let Some(p) = c.pending.as_mut()
-                    {
-                        p.fb = c.images[c.shown.current].fb_id();
-                    }
-                    b.outputs[i].machine.request_frame();
-                    b.wake(i);
-                    false
                 });
-                if again == Some(true) {
-                    TimeoutAction::ToDuration(Duration::from_millis(1))
-                } else {
-                    TimeoutAction::Drop
-                }
-            },
-        );
+                TimeoutAction::Drop
+            });
         match token {
-            Ok(token) => c.poll_timer = Some(token),
+            Ok(token) => c.timer = Some(token),
+            Err(e) => tracing::warn!("cannot insert the cursor plane's timer: {e}"),
+        }
+    }
+
+    /// Writes the picture `prepared` shows into its buffer, if it does not
+    /// hold it yet. Only while no commit of the CRTC is pending.
+    fn write_cursor(&mut self, i: usize, prepared: &cursor::Prepared) -> anyhow::Result<()> {
+        let (Some(buffer), Some(key)) = (prepared.buffer, prepared.write) else {
+            return Ok(());
+        };
+        let card = &self.card;
+        let Some(c) = self.outputs[i].cursor.as_mut() else {
+            return Ok(());
+        };
+        let picture = c
+            .state
+            .wanted()
+            .map(|w| w.picture.clone())
+            .filter(|p| p.key == key)
+            .context("the cursor's picture changed")?;
+        match c.buffers[buffer].write(card, &picture.pixels, picture.size) {
+            Ok(()) => {
+                c.state.written(buffer, key);
+                Ok(())
+            }
             Err(e) => {
-                tracing::warn!("cannot poll for the cursor image: {e}");
-                c.drawn_flag = None;
-                c.shown.finished();
+                c.state.write_failed(buffer);
+                Err(e)
             }
         }
     }
 
-    /// The cursor plane shows nothing from the next commit on.
-    pub fn cursor_plane_hide(&mut self, output: &Output) {
-        if let Some(i) = self.index(output)
-            && let Some(c) = self.outputs[i].cursor.as_mut()
-        {
-            c.pending = None;
-        }
-    }
-
-    /// After a frame that drew nothing: commits the cursor plane alone if
-    /// it moved or changed, or asks for a frame after the pending flip.
-    pub fn cursor_plane_commit(&mut self, output: &Output) {
-        let Some(i) = self.index(output) else {
+    /// A commit of output `i`'s cursor plane alone: not a frame (nothing
+    /// drawn, no frame callbacks, no render-time sample), but its page flip
+    /// is waited for like a frame's.
+    fn commit_cursor_only(&mut self, i: usize) {
+        use crate::cursor_plane::Fallback;
+        let Some(pipe) = self.outputs[i].surface.as_ref().map(Surface::pipe) else {
             return;
         };
-        let o = &self.outputs[i];
-        let (Some(c), Some(surface)) = (o.cursor.as_ref(), o.surface.as_ref()) else {
+        let Some(prepared) = self.outputs[i].cursor.as_ref().map(|c| c.state.prepare()) else {
             return;
         };
-        if c.pending == c.committed || o.machine.needs_modeset || !o.machine.session_active {
+        if let Err(e) = self.write_cursor(i, &prepared) {
+            tracing::warn!(output = self.outputs[i].name, "cursor plane: {e:#}");
+            self.cursor_refused(i, Fallback::CommitFailed);
             return;
         }
-        if o.machine.flip_pending {
-            self.outputs[i].machine.request_frame();
-            return;
-        }
-        let pipe = surface.pipe();
+        let plane = self.outputs[i].cursor.as_ref().unwrap().state.plane;
         let request = match planes::build_frame(
             &self.kms.props,
             pipe,
             None,
-            Some((c.plane, c.pending)),
+            Some((plane, prepared.frame)),
             None,
         ) {
             Ok(r) => r,
             Err(e) => {
-                tracing::debug!("cursor plane request: {e}");
+                tracing::warn!("cursor plane request: {e}");
+                self.cursor_refused(i, Fallback::Refused);
                 return;
             }
         };
@@ -1435,7 +1417,7 @@ impl DrmBackend {
                 self.kms.props.apply(&request);
                 let o = &mut self.outputs[i];
                 if let Some(c) = o.cursor.as_mut() {
-                    c.committed = c.pending;
+                    c.state.taken(&prepared, committing, false);
                 }
                 // Not a frame: the primary plane keeps what it shows, and
                 // the frame count (what the lock waits for) stays.
@@ -1443,7 +1425,116 @@ impl DrmBackend {
                 o.last_commit_at = committing;
                 self.arm_flip_watchdog(i);
             }
-            Err(e) => tracing::debug!("cursor plane commit: {e}"),
+            Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {
+                // A commit of the CRTC is still pending (one the flip
+                // watchdog stopped waiting for): try again in a refresh.
+                tracing::debug!(output = self.outputs[i].name, "cursor plane commit: EBUSY");
+                let interval = self.outputs[i].clock.interval();
+                self.cursor_commit_after(i, interval);
+            }
+            Err(e) if cursor::refuses_state(&e) => {
+                tracing::warn!(
+                    output = self.outputs[i].name,
+                    request = request.describe(),
+                    "cursor plane commit refused ({e}); the cursor is composed"
+                );
+                self.cursor_refused(i, Fallback::CommitFailed);
+            }
+            Err(e) => tracing::debug!(output = self.outputs[i].name, "cursor plane commit: {e}"),
+        }
+    }
+
+    /// Output `i`'s cursor plane takes nothing until the session resumes;
+    /// a frame composes the cursor (the compositor's next `show` hears why).
+    fn cursor_refused(&mut self, i: usize, reason: crate::cursor_plane::Fallback) {
+        if let Some(c) = self.outputs[i].cursor.as_mut() {
+            c.state.refuse(reason);
+        }
+        self.outputs[i].machine.request_frame();
+        self.wake(i);
+    }
+
+    /// Output `i`'s cursor plane in a frame's request: its properties if
+    /// what it shows changes (always with a modeset, which may have turned
+    /// it off), the picture written first. What to record once the commit
+    /// is taken ([`Self::cursor_taken`]).
+    fn cursor_into(
+        &mut self,
+        i: usize,
+        request: &mut atomic::AtomicRequest,
+        pipe: Pipe,
+        modeset: bool,
+    ) -> Option<cursor::Prepared> {
+        let changed = self.outputs[i].cursor.as_ref()?.state.changed();
+        if !modeset && !changed {
+            return None;
+        }
+        let mut prepared = self.outputs[i].cursor.as_ref()?.state.prepare();
+        if let Err(e) = self.write_cursor(i, &prepared) {
+            tracing::warn!(output = self.outputs[i].name, "cursor plane: {e:#}");
+            self.cursor_refused(i, crate::cursor_plane::Fallback::CommitFailed);
+            prepared = self.outputs[i].cursor.as_ref()?.state.prepare();
+        }
+        let plane = self.outputs[i].cursor.as_ref()?.state.plane;
+        match planes::set_cursor(request, &self.kms.props, pipe, plane, prepared.frame) {
+            Ok(()) => Some(prepared),
+            Err(e) => {
+                tracing::debug!("cursor plane: {e}");
+                None
+            }
+        }
+    }
+
+    /// A frame's commit with `prepared` (from [`Self::cursor_into`]) was
+    /// taken.
+    fn cursor_taken(&mut self, i: usize, prepared: Option<cursor::Prepared>) {
+        let now = clock::monotonic_now();
+        if let Some(c) = self.outputs[i].cursor.as_mut() {
+            match prepared {
+                Some(p) => c.state.taken(&p, now, true),
+                None => c.state.frame_committed(now),
+            }
+        }
+    }
+
+    /// A frame's commit of output `i` failed: if it carried a change of the
+    /// cursor plane and the driver refuses the state, the plane takes
+    /// nothing until a resume (the retry composes the cursor).
+    fn cursor_frame_failed(&mut self, i: usize, error: &anyhow::Error) {
+        let refused = error
+            .chain()
+            .filter_map(|e| e.downcast_ref::<std::io::Error>())
+            .any(cursor::refuses_state);
+        let o = &mut self.outputs[i];
+        if let Some(c) = o.cursor.as_mut()
+            && refused
+            && c.state.changed()
+            && c.state.wanted().is_some()
+        {
+            tracing::warn!(
+                output = o.name,
+                "a frame with the cursor plane was refused; the cursor is composed"
+            );
+            c.state.refuse(crate::cursor_plane::Fallback::CommitFailed);
+        }
+    }
+
+    /// The other outputs' cursor planes, with their CRTCs: what a modeset
+    /// of output `i` spares (`cursor::spare_cursor_planes`).
+    fn other_cursor_planes(&self, i: usize) -> Vec<(ObjectId, ObjectId)> {
+        self.outputs
+            .iter()
+            .enumerate()
+            .filter(|&(j, _)| j != i)
+            .filter_map(|(_, o)| o.cursor.as_ref().map(|c| (c.state.plane, c.state.crtc)))
+            .collect()
+    }
+
+    /// Output `i`'s pipe was turned off (power off, blank, disable): its
+    /// cursor plane with it.
+    fn cursor_turned_off(&mut self, i: usize) {
+        if let Some(c) = self.outputs[i].cursor.as_mut() {
+            c.state.turned_off();
         }
     }
 
@@ -1501,8 +1592,8 @@ impl DrmBackend {
         };
         let pipe = surface.pipe();
         let frame = PlaneFrame::full(object_id(fb.fb), surface.size());
-        let cursor = o.cursor.as_ref().map(|c| (c.plane, c.pending));
-        let request = match planes::build_frame(&self.kms.props, pipe, Some(&frame), cursor, None) {
+        let mut request = match planes::build_frame(&self.kms.props, pipe, Some(&frame), None, None)
+        {
             Ok(r) => r,
             Err(e) => {
                 tracing::debug!("direct scan-out request: {e}");
@@ -1510,6 +1601,8 @@ impl DrmBackend {
                 return Err(feedback);
             }
         };
+        let cursor = self.cursor_into(i, &mut request, pipe, false);
+        let o = &self.outputs[i];
         let test = AtomicCommitFlags::TEST_ONLY;
         if let Err(e) = kms::commit(&self.card, &request, test) {
             tracing::debug!(
@@ -1527,10 +1620,8 @@ impl DrmBackend {
             return Err(feedback);
         }
         self.kms.props.apply(&request);
+        self.cursor_taken(i, cursor);
         let o = &mut self.outputs[i];
-        if let Some(c) = o.cursor.as_mut() {
-            c.committed = c.pending;
-        }
         // The drawing slot goes back unused (`end_frame`); the swapchain's
         // images do not hold this frame, so the next composed frame is
         // painted in full.
@@ -1704,6 +1795,7 @@ impl DrmBackend {
                 self.arm_flip_watchdog(i);
             }
             Err(e) => {
+                self.cursor_frame_failed(i, &e);
                 let o = &mut self.outputs[i];
                 tracing::error!(output = o.name, "commit failed: {e:#}");
                 if let Some(surface) = o.surface.as_mut() {
@@ -1770,7 +1862,7 @@ impl DrmBackend {
         let Some(pipe) = self.outputs[i].surface.as_ref().map(Surface::pipe) else {
             return;
         };
-        let cursor = self.outputs[i].cursor.as_ref().map(|c| c.plane);
+        let cursor = self.outputs[i].cursor.as_ref().map(|c| c.state.plane);
         let result = build_power_off(&self.kms.props, pipe, cursor)
             .map_err(anyhow::Error::from)
             .and_then(|request| {
@@ -1781,6 +1873,9 @@ impl DrmBackend {
         match result {
             Ok(request) => {
                 self.kms.props.apply(&request);
+                if let Some(c) = o.cursor.as_mut() {
+                    c.state.turned_off();
+                }
                 o.presentation.blanked = true;
                 if let Some(s) = o.surface.as_mut() {
                     s.swapchain.reset_states();
@@ -1859,18 +1954,16 @@ impl DrmBackend {
                 if let Some(s) = self.outputs[i].surface.as_mut() {
                     s.adopt = false;
                 }
+                let other_cursors = self.other_cursor_planes(i);
+                let mut cursor = None;
                 match request.map(|mut request| {
-                    if let Some(c) = &self.outputs[i].cursor
-                        && let Err(e) = planes::set_cursor(
-                            &mut request,
-                            &self.kms.props,
-                            pipe,
-                            c.plane,
-                            c.pending,
-                        )
-                    {
-                        tracing::debug!("cursor plane: {e}");
-                    }
+                    cursor::spare_cursor_planes(
+                        &mut request,
+                        &self.kms.props,
+                        object_id(crtc),
+                        &other_cursors,
+                    );
+                    cursor = self.cursor_into(i, &mut request, pipe, true);
                     request
                 }) {
                     Ok(request) => {
@@ -1882,6 +1975,7 @@ impl DrmBackend {
                         match kms::commit(&self.card, &request, flags) {
                             Ok(()) => {
                                 self.kms.props.apply(&request);
+                                self.cursor_taken(i, cursor);
                                 self.outputs[i].clock.reset(refresh);
                                 self.outputs[i].budget.reset();
                                 return Ok(());
@@ -1899,6 +1993,11 @@ impl DrmBackend {
             if let Some(entry) = self.kms.crtc_modes.iter_mut().find(|(c, _)| *c == crtc) {
                 entry.1 = Some(mode);
             }
+            // The cursor plane: set again (the modeset turns off what no
+            // pipe holds), the other outputs' spared.
+            let mut cursor_request = atomic::AtomicRequest::default();
+            let cursor = self.cursor_into(i, &mut cursor_request, pipe, true);
+            let other_cursors = self.other_cursor_planes(i);
             let build = |props: &atomic::PropTable, frame: &PlaneFrame| {
                 build_modeset(
                     props,
@@ -1911,13 +2010,13 @@ impl DrmBackend {
                 )
             };
             let mut request = build(&self.kms.props, &frame)?;
-            if let Some(c) = &self.outputs[i].cursor {
-                planes::set_cursor(&mut request, &self.kms.props, pipe, c.plane, c.pending)?;
-            }
+            cursor::spare_cursor_planes(&mut request, &self.kms.props, pipe.crtc, &other_cursors);
+            request.merge(&cursor_request);
             tracing::info!(output = name, request = request.describe(), "modeset");
             match kms::commit(&self.card, &request, flags) {
                 Ok(()) => {
                     self.kms.props.apply(&request);
+                    self.cursor_taken(i, cursor);
                     self.outputs[i].clock.reset(refresh);
                     self.outputs[i].budget.reset();
                     return Ok(());
@@ -1930,11 +2029,14 @@ impl DrmBackend {
             // Without the fence: if that is taken, the fence was the
             // trouble, and fences rest a while.
             frame.in_fence = None;
-            let request = build(&self.kms.props, &frame)?;
+            let mut request = build(&self.kms.props, &frame)?;
+            cursor::spare_cursor_planes(&mut request, &self.kms.props, pipe.crtc, &other_cursors);
+            request.merge(&cursor_request);
             self.wait_gpu_idle();
             kms::commit(&self.card, &request, flags).context("atomic modeset")?;
             self.fence_refused(i);
             self.kms.props.apply(&request);
+            self.cursor_taken(i, cursor);
             self.outputs[i].clock.reset(refresh);
             self.outputs[i].budget.reset();
             return Ok(());
@@ -1944,15 +2046,11 @@ impl DrmBackend {
         let vrr = tested.and_then(|t| t.vrr).map(|_| vrr);
         let flags = AtomicCommitFlags::NONBLOCK | AtomicCommitFlags::PAGE_FLIP_EVENT;
         let mut request = build_flip(&self.kms.props, pipe, &frame, vrr)?;
-        if let Some(c) = &self.outputs[i].cursor {
-            planes::set_cursor(&mut request, &self.kms.props, pipe, c.plane, c.pending)?;
-        }
+        let cursor = self.cursor_into(i, &mut request, pipe, false);
         match kms::commit(&self.card, &request, flags) {
             Ok(()) => {
                 self.kms.props.apply(&request);
-                if let Some(c) = self.outputs[i].cursor.as_mut() {
-                    c.committed = c.pending;
-                }
+                self.cursor_taken(i, cursor);
                 Ok(())
             }
             Err(e) if frame.in_fence.is_some() => {
@@ -1960,18 +2058,14 @@ impl DrmBackend {
                 frame.in_fence = None;
                 self.wait_gpu_idle();
                 let mut request = build_flip(&self.kms.props, pipe, &frame, vrr)?;
-                if let Some(c) = &self.outputs[i].cursor {
-                    planes::set_cursor(&mut request, &self.kms.props, pipe, c.plane, c.pending)?;
-                }
+                let cursor = self.cursor_into(i, &mut request, pipe, false);
                 kms::commit(&self.card, &request, flags).context("atomic page flip")?;
                 // Taken without the fence: fences rest a while (were it
                 // refused with and without it, the fence was not the
                 // trouble, around a VT switch for one).
                 self.fence_refused(i);
                 self.kms.props.apply(&request);
-                if let Some(c) = self.outputs[i].cursor.as_mut() {
-                    c.committed = c.pending;
-                }
+                self.cursor_taken(i, cursor);
                 Ok(())
             }
             Err(e) => Err(e).context("atomic page flip"),
@@ -2077,6 +2171,7 @@ impl DrmBackend {
             retry_timer: None,
             direct: Vec::new(),
             cursor: None,
+            cursor_missing: None,
             render_state: OutputRenderState::default(),
             fallback: None,
             feedback: None,
@@ -2542,15 +2637,23 @@ impl DrmBackend {
         if !self.session_active {
             return;
         }
+        let crtc = object_id(surface.crtc);
         let cursor = self
             .outputs
             .iter()
-            .find_map(|o| o.cursor.as_ref().filter(|c| c.crtc == surface.crtc))
-            .map(|c| c.plane);
+            .find_map(|o| o.cursor.as_ref().filter(|c| c.state.crtc == crtc))
+            .map(|c| c.state.plane);
         match build_disable(&self.kms.props, surface.pipe(), cursor) {
             Ok(request) => {
                 match kms::commit(&self.card, &request, AtomicCommitFlags::ALLOW_MODESET) {
-                    Ok(()) => self.kms.props.apply(&request),
+                    Ok(()) => {
+                        self.kms.props.apply(&request);
+                        for o in &mut self.outputs {
+                            if let Some(c) = o.cursor.as_mut().filter(|c| c.state.crtc == crtc) {
+                                c.state.turned_off();
+                            }
+                        }
+                    }
                     Err(e) => tracing::warn!("turning the pipe off: {e}"),
                 }
             }
@@ -2611,12 +2714,15 @@ impl DrmBackend {
     }
 
     fn power_off(&mut self, i: usize) {
-        let cursor = self.outputs[i].cursor.as_ref().map(|c| c.plane);
+        let cursor = self.outputs[i].cursor.as_ref().map(|c| c.state.plane);
         if let Some(pipe) = self.outputs[i].surface.as_ref().map(Surface::pipe) {
             match build_power_off(&self.kms.props, pipe, cursor) {
                 Ok(request) => {
                     match kms::commit(&self.card, &request, AtomicCommitFlags::ALLOW_MODESET) {
-                        Ok(()) => self.kms.props.apply(&request),
+                        Ok(()) => {
+                            self.kms.props.apply(&request);
+                            self.cursor_turned_off(i);
+                        }
                         Err(e) => tracing::warn!(output = self.outputs[i].name, "power off: {e}"),
                     }
                 }
@@ -2790,6 +2896,12 @@ impl DrmBackend {
             );
         }
         self.wake(i);
+        // A cursor that moved while the flip was pending goes now, unless
+        // the next frame carries it.
+        let o = &self.outputs[i];
+        if o.cursor.as_ref().is_some_and(|c| c.state.deferred) && !o.machine.frame_wanted {
+            self.cursor_commit(i);
+        }
     }
 
     /// Output `connector` is due a frame: powers off if that is due, tests
@@ -2958,6 +3070,14 @@ fn pause(state: &mut Limen) {
             o.machine.pause();
             o.drawing = None;
             o.frame_fence = None;
+            if let Some(c) = o.cursor.as_mut() {
+                // Another master may change the plane; it is set again
+                // with the resume's modeset.
+                c.state.unknown();
+                if let Some(timer) = c.timer.take() {
+                    b.handle.remove(timer);
+                }
+            }
             if let Some(mut f) = o.feedback.take() {
                 f.discarded();
             }
@@ -3007,6 +3127,10 @@ fn resume(state: &mut Limen) {
         for o in &mut b.outputs {
             o.machine.resume();
             o.render_state.reset_damage();
+            if let Some(c) = o.cursor.as_mut() {
+                // Tested again before it shows anything.
+                c.state.resume();
+            }
             if let Some(s) = o.surface.as_mut() {
                 // A refusal around the switch said nothing about fences.
                 s.fences.resume();
@@ -3453,6 +3577,12 @@ impl Drop for DrmBackend {
             .collect();
         let mut framebuffers = Vec::new();
         for o in &mut self.outputs {
+            // Removing the cursor's framebuffers turns its plane off.
+            if let Some(c) = o.cursor.take() {
+                for buffer in c.buffers {
+                    buffer.free(&self.card);
+                }
+            }
             if let Some(surface) = o.surface.take() {
                 kms::destroy_blob(&self.card, surface.mode_blob);
                 framebuffers.extend(
