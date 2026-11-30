@@ -559,6 +559,8 @@ impl Limen {
         // Version 6: the preferred buffer scale and transform are sent
         // (`protocol::surface`).
         let compositor_state = CompositorState::new_v6::<Self>(&dh);
+        // wl_fixes: registries can be destroyed (`protocol::fixes`).
+        crate::protocol::fixes::create_global(&dh);
         let shm_state = ShmState::new::<Self>(&dh, Vec::new());
         let xdg_shell_state = XdgShellState::new::<Self>(&dh);
         let xdg_decoration_state = XdgDecorationState::new::<Self>(&dh);
