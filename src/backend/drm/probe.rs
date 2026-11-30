@@ -579,6 +579,22 @@ fn probe_kms(card: &Card, options: &ProbeOptions, out: &mut String) -> anyhow::R
         )?;
         let names: Vec<&str> = state.props.names(id);
         writeln!(out, "    properties: {}", names.join(", "))?;
+        // Night light (`gamma.rs`): how this CRTC takes a ramp.
+        let gamma = match super::gamma::mode(&state.props, id, info.gamma_length()) {
+            Some(super::gamma::GammaMode::Lut { size }) => format!(
+                "GAMMA_LUT of {size} entries (now blob {})",
+                state.props.value(id, "GAMMA_LUT").unwrap_or(0)
+            ),
+            Some(super::gamma::GammaMode::Legacy { size }) => {
+                format!("legacy gamma of {size} entries (no GAMMA_LUT)")
+            }
+            None => "none".to_string(),
+        };
+        writeln!(
+            out,
+            "    gamma: {gamma}; legacy gamma size {}",
+            info.gamma_length()
+        )?;
     }
 
     writeln!(out, "\nPlanes")?;
