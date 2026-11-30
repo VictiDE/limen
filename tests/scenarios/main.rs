@@ -7,10 +7,12 @@ mod gestures;
 mod harness;
 mod kiosk;
 mod launcher;
+mod layer_popups;
 mod outputs;
 mod power;
 mod reference;
 mod scanout;
+mod still_pointer;
 #[path = "../support/mod.rs"]
 mod support;
 mod views;

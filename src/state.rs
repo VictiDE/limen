@@ -229,6 +229,9 @@ pub struct ClientState {
     pub gone: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// What it holds (`protocol::limits`).
     pub counts: crate::protocol::limits::ClientCounts,
+    /// Globals a test withheld when it connected
+    /// (`protocol::security::WITHHOLDABLE`).
+    pub withheld: Arc<Vec<String>>,
 }
 
 impl ClientData for ClientState {
@@ -314,6 +317,12 @@ pub struct Limen {
     pub seat_state: SeatState<Limen>,
     pub seat: Seat<Limen>,
     pub popups: PopupManager,
+    /// Popups of popups held back until their parent is placed and mapped
+    /// (`protocol::popup`).
+    pub(crate) deferred_popups: Vec<smithay::wayland::shell::xdg::PopupSurface>,
+    /// Globals withheld from clients that connect from now on (the debug
+    /// socket's `test-withhold-global`; `protocol::security::WITHHOLDABLE`).
+    pub(crate) withheld_globals: Arc<Vec<String>>,
     pub layer_shell_state: WlrLayerShellState,
     pub activation_state: XdgActivationState,
     pub wm: WmState,
@@ -387,7 +396,7 @@ pub struct Limen {
     /// Bumped by every change that can alter the picture; each output
     /// records the generation its last frame looked at
     /// (`OutputsState::evaluated`).
-    generation: u64,
+    pub(crate) generation: u64,
 
     /// What the clients' buffers need when they go: the render node their
     /// syncobj release points are signalled through (smithay's timelines
@@ -576,7 +585,7 @@ impl Limen {
         // keyboard (exclusive interactivity) and can imitate system
         // dialogs, the portal's consent dialog among them.
         let layer_shell_state = WlrLayerShellState::new_with_filter::<Self, _>(&dh, |client| {
-            !crate::protocol::security::is_restricted(client)
+            crate::protocol::security::may_see(client, "zwlr_layer_shell_v1")
         });
         let activation_state = XdgActivationState::new::<Self>(&dh);
         let wm = WmState::new(&dh, options.hold_timeouts);
@@ -620,6 +629,8 @@ impl Limen {
             seat_state,
             seat,
             popups: PopupManager::default(),
+            deferred_popups: Vec::new(),
+            withheld_globals: Arc::default(),
             materials,
             dmabuf_state: DmabufState::new(),
             dmabuf: DmabufGlobals::default(),
@@ -720,9 +731,13 @@ impl Limen {
         self.gpu_loss_check();
         self.arrange_fallback();
         self.popups.cleanup();
+        // A popup held back for its parent holds its surface: not past its
+        // client (`protocol::popup`).
+        self.deferred_popups.retain(|p| p.alive());
         self.lock_after_dispatch();
         self.exclusive_guard_keyboard();
         self.popup_grab_check();
+        self.repick_pointer_if_due();
         debug_assert!(
             self.popup_grab_consistent(),
             "the keyboard is grabbed by a popup grab whose popups are gone"

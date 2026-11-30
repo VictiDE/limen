@@ -62,7 +62,7 @@ use smithay::{
     },
 };
 
-use super::security::is_restricted;
+use super::security::may_see;
 use crate::{Limen, scene::tree::SurfaceOffset};
 
 /// The globals of this module.
@@ -87,10 +87,11 @@ pub struct SelectionGlobals {
 impl SelectionGlobals {
     pub fn new(dh: &DisplayHandle) -> Self {
         let primary = PrimarySelectionState::new::<Limen>(dh);
-        let wlr_data_control =
-            DataControlState::new::<Limen, _>(dh, Some(&primary), |client| !is_restricted(client));
+        let wlr_data_control = DataControlState::new::<Limen, _>(dh, Some(&primary), |client| {
+            may_see(client, "zwlr_data_control_manager_v1")
+        });
         let ext_data_control = ExtDataControlState::new::<Limen, _>(dh, Some(&primary), |client| {
-            !is_restricted(client)
+            may_see(client, "ext_data_control_manager_v1")
         });
         Self {
             data_device: DataDeviceState::new::<Limen>(dh),

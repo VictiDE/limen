@@ -354,6 +354,71 @@ fn drag_and_drop_with_an_icon() {
     );
 }
 
+/// A surface that maps under a pointer held still does not take it from a
+/// window whose pointer is locked (a game): the window keeps the pointer
+/// and its lock; once the lock goes, the bar over it gets the pointer.
+#[test]
+fn a_locked_pointer_stays_with_its_window_when_a_surface_maps_over_it() {
+    let mut c = Compositor::start_fallback("pointer-lock-still");
+    let mut client = TestClient::connect(&mut c);
+    let (_seat, pointer, _keyboard) = client.seat();
+    let constraints: ZwpPointerConstraintsV1 = client.bind(1);
+    let window = client.window(&mut c, "game", 0x102030);
+    let g = c.window_geometry("game");
+    let (x, y) = (g.loc.x + 300, g.loc.y + 200);
+    c.state.pointer_to(f64::from(x), f64::from(y));
+    client.roundtrip(&mut c).unwrap();
+    let lock = constraints.lock_pointer(
+        &window.surface,
+        &pointer,
+        None,
+        Lifetime::Persistent,
+        &client.qh,
+        (),
+    );
+    client.roundtrip(&mut c).unwrap();
+    assert!(client.state.has("locked"), "{:?}", client.state.log);
+    client.state.log.clear();
+    let bar = c.spawn_client(&[
+        "--layer",
+        "bar=00ff00",
+        "--layer-anchor",
+        "top,bottom,left,right",
+        "--layer-layer",
+        "overlay",
+    ]);
+    c.run_until("the bar", |c| {
+        c.client(bar).has_line("layer-configure bar 1280 720")
+    });
+    c.settle();
+    c.run_for(Duration::from_millis(100));
+    client.roundtrip(&mut c).unwrap();
+    assert!(
+        !c.client(bar)
+            .lines()
+            .iter()
+            .any(|l| l.starts_with("pointer-")),
+        "{:?}",
+        c.client(bar).lines()
+    );
+    assert!(
+        !client
+            .state
+            .log
+            .iter()
+            .any(|l| l.starts_with("pointer-leave") || l == "unlocked"),
+        "{:?}",
+        client.state.log
+    );
+    // The lock goes: the bar over the pointer has it now.
+    lock.destroy();
+    client.roundtrip(&mut c).unwrap();
+    let entered = format!("pointer-enter bar {x} {y}");
+    c.run_until("the bar to get the pointer", |c| {
+        c.client(bar).has_line(&entered)
+    });
+}
+
 /// A locked pointer stays where it is and the client gets relative motion
 /// only; a confined one cannot leave the region.
 #[test]

@@ -25,21 +25,248 @@
 //!   keyboard, and smithay's popup grab ignores later focus changes).
 //! - **Layer surfaces.** `zwlr_layer_surface_v1.get_popup` gives an xdg
 //!   popup a layer surface as parent; it is placed and drawn with the layer.
+//! - **Chains.** A popup's parents lead to its root: a toplevel, a layer
+//!   surface, or a decoration or shell surface of the window manager
+//!   (`popup_chain`). A popup of a popup of a layer surface (a panel's
+//!   submenu) is as good as one of a toplevel. The popup made for a layer
+//!   surface or for the window manager has no parent until their
+//!   `get_popup` gives it one, and a child may be made on it before that:
+//!   such a chain is judged at the child's first commit, when it must have
+//!   reached a root (`xdg_wm_base.invalid_popup_parent` otherwise). A chain
+//!   that leads to the popup itself, to a surface without a role or deeper
+//!   than [`MAX_POPUP_DEPTH`] is refused when the popup is made (smithay
+//!   would walk it for ever).
+//! - **Tracking.** smithay's popup manager keeps a tree of popups per root,
+//!   from which they are drawn, hit and dismissed, children first. A popup
+//!   of a popup goes into it under its parent once that parent is in the
+//!   tree and mapped (xdg-shell maps parents first); until then it is held
+//!   back (`deferred_popups`) and gets its initial configure when it goes
+//!   in, placed against its root then. A popup destroyed while a popup of
+//!   its own lives is `xdg_wm_base.not_the_topmost_popup` (`protocol::xdg`).
 
 use smithay::{
+    backend::renderer::utils::with_renderer_surface_state,
     desktop::{
-        PopupKeyboardGrab, PopupKind, PopupPointerGrab, PopupUngrabStrategy,
-        find_popup_root_surface, get_popup_toplevel_coords,
+        PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab, PopupUngrabStrategy,
+        get_popup_toplevel_coords,
     },
     input::{Seat, pointer::Focus},
-    reexports::wayland_server::{Resource, protocol::wl_seat::WlSeat},
+    reexports::wayland_server::{
+        Resource,
+        protocol::{wl_seat::WlSeat, wl_surface::WlSurface},
+    },
     utils::{Logical, Rectangle, SERIAL_COUNTER, Serial},
-    wayland::shell::xdg::PopupSurface,
+    wayland::{
+        compositor::{get_role, with_states},
+        shell::{
+            wlr_layer::LAYER_SURFACE_ROLE,
+            xdg::{PopupSurface, XDG_POPUP_ROLE, XDG_TOPLEVEL_ROLE, XdgPopupSurfaceData},
+        },
+    },
 };
 
 use crate::Limen;
 
+/// The deepest chain of popups: far more than any menu has.
+pub const MAX_POPUP_DEPTH: usize = 64;
+
+/// The roles of surfaces popups belong to: toplevels, layer surfaces
+/// (`get_popup`), the window manager's decorations and shell surfaces (its
+/// `get_popup`). A surface's role never changes once it has one.
+const ROOT_ROLES: [&str; 4] = [
+    XDG_TOPLEVEL_ROLE,
+    LAYER_SURFACE_ROLE,
+    super::wm::DECORATION_ROLE,
+    super::wm::SHELL_SURFACE_ROLE,
+];
+
+/// Where the parents of a popup lead.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum PopupChain {
+    /// The surface the popups belong to.
+    Root(WlSurface),
+    /// A popup on the way has no parent yet: one made for a layer surface
+    /// or the window manager, before their `get_popup`.
+    Unresolved,
+    /// Never anywhere: the popup itself, a surface that can have no popups,
+    /// a loop, too deep.
+    Invalid(&'static str),
+}
+
+/// The parent of a popup's surface, if it has one yet.
+fn popup_parent(surface: &WlSurface) -> Option<WlSurface> {
+    with_states(surface, |states| {
+        states
+            .data_map
+            .get::<XdgPopupSurfaceData>()
+            .and_then(|d| d.lock().unwrap().parent.clone())
+    })
+}
+
+/// Walks up from the popup on `popup` (a surface with the popup role) to
+/// the surface its popups belong to, at most [`MAX_POPUP_DEPTH`] steps.
+pub(crate) fn popup_chain(popup: &WlSurface) -> PopupChain {
+    let Some(mut at) = popup_parent(popup) else {
+        return PopupChain::Unresolved;
+    };
+    if &at == popup {
+        return PopupChain::Invalid("a popup cannot be its own parent");
+    }
+    for _ in 0..MAX_POPUP_DEPTH {
+        match get_role(&at) {
+            Some(XDG_POPUP_ROLE) => {}
+            Some(role) if ROOT_ROLES.contains(&role) => return PopupChain::Root(at),
+            _ => {
+                return PopupChain::Invalid(
+                    "the parent of a popup must be a toplevel or a popup \
+                     leading to a toplevel, a layer surface or a window manager's surface",
+                );
+            }
+        }
+        match popup_parent(&at) {
+            None => return PopupChain::Unresolved,
+            Some(next) if &next == popup => {
+                return PopupChain::Invalid("the parents of the popup form a loop");
+            }
+            Some(next) => at = next,
+        }
+    }
+    PopupChain::Invalid("popups nested too deep")
+}
+
+/// The root of the popup on `surface`, if its chain reaches one.
+pub(crate) fn popup_root(surface: &WlSurface) -> Option<WlSurface> {
+    match popup_chain(surface) {
+        PopupChain::Root(root) => Some(root),
+        _ => None,
+    }
+}
+
+/// How many popups lead from the popup on `surface` to its root (1 for a
+/// popup of the root itself).
+fn popup_depth(surface: &WlSurface) -> usize {
+    let mut depth = 1;
+    let mut at = popup_parent(surface);
+    while let Some(parent) = at {
+        if get_role(&parent) != Some(XDG_POPUP_ROLE) || depth > MAX_POPUP_DEPTH {
+            break;
+        }
+        depth += 1;
+        at = popup_parent(&parent);
+    }
+    depth
+}
+
 impl Limen {
+    /// A new xdg popup: tracked by the popup manager now, or held back
+    /// until its parent popup is placed and mapped (see the module
+    /// documentation).
+    pub(crate) fn track_xdg_popup(&mut self, popup: PopupSurface) {
+        if !self.popup_trackable(&popup) {
+            self.deferred_popups.push(popup);
+            return;
+        }
+        if let Err(err) = self.popups.track_popup(PopupKind::Xdg(popup)) {
+            tracing::warn!("cannot track popup: {err}");
+        }
+    }
+
+    /// Whether the popup manager can take `popup` now: its parent is not a
+    /// popup (a root, or none yet: the manager waits for its commit), or it
+    /// is a mapped popup in its root's tree.
+    fn popup_trackable(&self, popup: &PopupSurface) -> bool {
+        let Some(parent) = popup.get_parent_surface() else {
+            return true;
+        };
+        if get_role(&parent) != Some(XDG_POPUP_ROLE) {
+            return true;
+        }
+        let Some(root) = popup_root(popup.wl_surface()) else {
+            return false;
+        };
+        let mapped =
+            with_renderer_surface_state(&parent, |s| s.buffer().is_some()).unwrap_or(false);
+        mapped && PopupManager::popups_for_surface(&root).any(|(p, _)| p.wl_surface() == &parent)
+    }
+
+    /// Tracks the held-back popups whose parents are placed and mapped now;
+    /// each that made its first commit already gets its initial configure.
+    /// Called after every commit.
+    pub(crate) fn track_deferred_popups(&mut self) {
+        self.deferred_popups.retain(|p| p.alive());
+        while let Some(i) = self
+            .deferred_popups
+            .iter()
+            .position(|p| self.popup_trackable(p))
+        {
+            let popup = self.deferred_popups.remove(i);
+            if let Err(err) = self.popups.track_popup(PopupKind::Xdg(popup.clone())) {
+                tracing::warn!("cannot track popup: {err}");
+                continue;
+            }
+            let committed = with_states(popup.wl_surface(), |states| {
+                states
+                    .data_map
+                    .get::<XdgPopupSurfaceData>()
+                    .is_some_and(|d| d.lock().unwrap().committed)
+            });
+            if committed {
+                self.initial_popup_configure(&popup);
+            }
+        }
+    }
+
+    /// A popup's initial configure, placed against its root as it is now
+    /// (a popup adopted by a layer surface, or made on a popup that was
+    /// adopted after it, learns its root late).
+    pub(crate) fn initial_popup_configure(&self, popup: &PopupSurface) {
+        if popup.is_initial_configure_sent() {
+            return;
+        }
+        self.unconstrain_popup(popup);
+        // The initial configure is always allowed.
+        if let Err(err) = popup.send_configure() {
+            tracing::warn!("cannot configure popup: {err}");
+        }
+    }
+
+    /// A popup surface committed: its parents must lead to a root by now
+    /// (`get_popup` of a layer surface or the window manager comes before
+    /// the popup's first commit). A popup without a parent of its own is
+    /// smithay's error (`not_constructed`).
+    pub(crate) fn popup_committed(&mut self, surface: &WlSurface) {
+        if get_role(surface) != Some(XDG_POPUP_ROLE) || popup_parent(surface).is_none() {
+            return;
+        }
+        if popup_chain(surface) == PopupChain::Unresolved {
+            super::xdg::post_on_wm_base(
+                &self.display_handle,
+                surface,
+                smithay::reexports::wayland_protocols::xdg::shell::server::xdg_wm_base::Error::InvalidPopupParent,
+                "a popup's parents lead to no toplevel, layer surface or window manager's \
+                 surface at its first commit",
+            );
+        }
+    }
+
+    /// Whether limen knows the popup on `surface`: tracked, or held back.
+    pub(crate) fn popup_known(&self, surface: &WlSurface) -> bool {
+        self.popups.find_popup(surface).is_some()
+            || self
+                .deferred_popups
+                .iter()
+                .any(|p| p.alive() && p.wl_surface() == surface)
+    }
+
+    /// Whether a live popup has the popup on `surface` as its parent.
+    pub(crate) fn has_live_child_popup(&self, surface: &WlSurface) -> bool {
+        self.xdg_shell_state.popup_surfaces().iter().any(|p| {
+            p.alive()
+                && p.wl_surface() != surface
+                && p.get_parent_surface().as_ref() == Some(surface)
+        })
+    }
+
     /// Ends the popup grab once its popups are gone, by whatever path (the
     /// client destroyed them or went, their parent unmapped, limen
     /// dismissed them), and gives the keyboard back to what should have it
@@ -70,7 +297,7 @@ impl Limen {
         // falls back to the root once none is).
         let live = grab
             .current_grab()
-            .filter(|f| f.0.is_alive() && self.popups.find_popup(&f.0).is_some());
+            .filter(|f| f.0.is_alive() && self.popup_known(&f.0));
         if !grab.has_ended() && live.is_some() {
             if keyboard.current_focus() != live {
                 // A nested popup went: its parent popup has the keyboard.
@@ -112,11 +339,21 @@ impl Limen {
     /// `surface` (a window or a layer surface) was unmapped: its popups are
     /// dismissed (`popup_done`; xdg-shell has no popup of an unmapped
     /// parent), and a grab of them ends now, not when the client gets round
-    /// to destroying them.
-    pub(crate) fn popups_parent_unmapped(
-        &mut self,
-        surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
-    ) {
+    /// to destroying them. Children are told before their parents: the popups still held back
+    /// (the deepest first), then smithay's tree, which dismisses each
+    /// popup's children before it.
+    pub(crate) fn popups_parent_unmapped(&mut self, surface: &WlSurface) {
+        let mut held: Vec<PopupSurface> = self
+            .deferred_popups
+            .iter()
+            .filter(|p| p.alive() && popup_root(p.wl_surface()).as_ref() == Some(surface))
+            .cloned()
+            .collect();
+        held.sort_by_key(|p| std::cmp::Reverse(popup_depth(p.wl_surface())));
+        for popup in &held {
+            popup.send_popup_done();
+        }
+        self.deferred_popups.retain(|p| !held.contains(p));
         if let Some(mut grab) = self.input.popup_grab.clone()
             && grab.keyboard_grab_start_data().focus.as_ref().map(|f| &f.0) == Some(surface)
         {
@@ -142,7 +379,7 @@ impl Limen {
                 !grab.has_ended()
                     && grab
                         .current_grab()
-                        .is_some_and(|f| f.0.is_alive() && self.popups.find_popup(&f.0).is_some())
+                        .is_some_and(|f| f.0.is_alive() && self.popup_known(&f.0))
             }
             // A keyboard grabbed with no popup grab is an input method's.
             None => {
@@ -178,7 +415,7 @@ impl Limen {
     /// geometry.
     fn popup_constraint(&self, popup: &PopupSurface) -> Option<Rectangle<i32, Logical>> {
         let kind = PopupKind::Xdg(popup.clone());
-        let root = find_popup_root_surface(&kind).ok()?;
+        let root = popup_root(popup.wl_surface())?;
         // The output a popup is kept on: the one that shows most of what
         // it belongs to (a window, a decoration's window, a shell surface),
         // a layer surface's own; the primary one for what is on none.
@@ -247,8 +484,17 @@ impl Limen {
         // A layer surface that has the keyboard exclusively (the session
         // menu) keeps it: a grab of any other surface's popup is refused
         // (it took every key from the menu).
+        // Its parents must lead somewhere by now.
+        let Some(root) = popup_root(surface.wl_surface()) else {
+            tracing::debug!(
+                ?serial,
+                "a popup grab before the popup has a root: dismissed"
+            );
+            surface.send_popup_done();
+            return;
+        };
         if let Some(layer) = self.exclusive_keyboard_layer()
-            && find_popup_root_surface(&PopupKind::Xdg(surface.clone())).ok() != Some(layer)
+            && root != layer
         {
             tracing::debug!(
                 ?serial,
@@ -268,9 +514,6 @@ impl Limen {
             return;
         }
         let kind = PopupKind::Xdg(surface.clone());
-        let Ok(root) = find_popup_root_surface(&kind) else {
-            return;
-        };
         let mut grab = match self.popups.grab_popup(root.into(), kind, &seat, serial) {
             Ok(grab) => grab,
             Err(err) => {

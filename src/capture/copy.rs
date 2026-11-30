@@ -53,7 +53,7 @@ impl GlobalDispatch<ExtImageCopyCaptureManagerV1, ()> for Limen {
 
     /// Not for sandboxed clients (`protocol::security`).
     fn can_view(client: smithay::reexports::wayland_server::Client, _global_data: &()) -> bool {
-        !crate::protocol::security::is_restricted(&client)
+        crate::protocol::security::may_see(&client, "ext_image_copy_capture_manager_v1")
     }
 }
 

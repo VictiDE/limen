@@ -80,8 +80,8 @@ pub struct BindingData {
     id: u64,
 }
 
-const DECORATION_ROLE: &str = "limen_decoration_v1";
-const SHELL_SURFACE_ROLE: &str = "limen_shell_surface_v1";
+pub(crate) const DECORATION_ROLE: &str = "limen_decoration_v1";
+pub(crate) const SHELL_SURFACE_ROLE: &str = "limen_shell_surface_v1";
 
 /// A surface may get a window-manager role only if it has no role and no
 /// buffer yet.

@@ -403,7 +403,7 @@ impl CaptureState {
         Self {
             gpu: CaptureGpu::new(renderer),
             toplevel_list: ForeignToplevelListState::new_with_filter::<Limen>(dh, |client| {
-                !crate::protocol::security::is_restricted(client)
+                crate::protocol::security::may_see(client, "ext_foreign_toplevel_list_v1")
             }),
             toplevels: HashMap::new(),
             sessions: HashMap::new(),
