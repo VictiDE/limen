@@ -381,6 +381,17 @@ fn an_exclusive_panels_own_submenus_grab() {
     wait_for_line(&mut c, client, "key panel/submenu 30 released");
     c.state.tap(KEY_LEFT);
     wait_for_line(&mut c, client, "popup-closed panel/submenu");
+    // Once limen has seen it go, the menu has the keyboard back.
+    c.run_until("the menu to have the keyboard back", |c| {
+        let lines = c.client(client).lines();
+        let closed = lines
+            .iter()
+            .position(|l| l == "popup-closed panel/submenu")
+            .unwrap();
+        lines[closed..]
+            .iter()
+            .any(|l| l == "keyboard-enter panel/menu")
+    });
     c.state.tap(KEY_A);
     wait_for_line(&mut c, client, "key panel/menu 30 released");
     assert_eq!(keyboard(&c), (true, true, true));
