@@ -474,7 +474,10 @@ impl Limen {
     /// Adds a connection accepted on a listening socket (the main one, a
     /// security context's), unless its process is over a limit; `data` is
     /// its client data.
-    pub(crate) fn admit_client(&mut self, stream: UnixStream, data: ClientState) {
+    pub(crate) fn admit_client(&mut self, stream: UnixStream, mut data: ClientState) {
+        // What a test withholds from clients from now on
+        // (`protocol::security::WITHHOLDABLE`).
+        data.withheld = std::sync::Arc::clone(&self.withheld_globals);
         let pid = rustix::net::sockopt::socket_peercred(&stream)
             .ok()
             .map(|c| c.pid.as_raw_nonzero().get());

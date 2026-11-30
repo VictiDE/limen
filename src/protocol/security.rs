@@ -51,7 +51,43 @@ pub fn security_context(client: &Client) -> Option<SecurityContext> {
 }
 
 pub fn new_global(dh: &DisplayHandle) -> SecurityContextState {
-    SecurityContextState::new::<Limen, _>(dh, |client| !is_restricted(client))
+    SecurityContextState::new::<Limen, _>(dh, |client| {
+        may_see(client, "wp_security_context_manager_v1")
+    })
+}
+
+/// The globals a test may withhold from the clients that connect from
+/// then on (the debug socket's `test-withhold-global`, only with
+/// `LIMEN_TEST_HOOKS=1`; victi-settings tests "no output management" with
+/// it): the ones whose visibility limen decides per client.
+pub const WITHHOLDABLE: [&str; 13] = [
+    "zwlr_output_manager_v1",
+    "zwlr_layer_shell_v1",
+    "ext_session_lock_manager_v1",
+    "zwlr_data_control_manager_v1",
+    "ext_data_control_manager_v1",
+    "zwp_input_method_manager_v2",
+    "zwp_virtual_keyboard_manager_v1",
+    "wp_security_context_manager_v1",
+    "ext_image_copy_capture_manager_v1",
+    "ext_output_image_capture_source_manager_v1",
+    "ext_foreign_toplevel_image_capture_source_manager_v1",
+    "zwlr_screencopy_manager_v1",
+    "ext_foreign_toplevel_list_v1",
+];
+
+/// Whether `interface` was withheld from `client` by a test (see
+/// [`WITHHOLDABLE`]).
+pub fn withheld(client: &Client, interface: &str) -> bool {
+    client
+        .get_data::<ClientState>()
+        .is_some_and(|data| data.withheld.iter().any(|w| w == interface))
+}
+
+/// Whether `client` may see the privileged global `interface`: not when
+/// it is sandboxed (`is_restricted`), nor when a test withheld it.
+pub fn may_see(client: &Client, interface: &str) -> bool {
+    !is_restricted(client) && !withheld(client, interface)
 }
 
 impl SecurityContextHandler for Limen {
