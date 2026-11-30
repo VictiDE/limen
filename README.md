@@ -33,6 +33,7 @@ Milestone 1: the window-manager protocol, motion, layer-shell and materials, on 
 | Global | Version |
 |---|---|
 | `wl_compositor` / `wl_subcompositor` | 6 / 1 |
+| `wl_fixes` (`destroy_registry`) | 1 |
 | `wl_shm` | 2 |
 | `zwp_linux_dmabuf_v1` / `wp_linux_drm_syncobj_manager_v1` (GPU with a DRM node) | 5 / 1 |
 | `wl_output` (one per output) / `zxdg_output_manager_v1` / `wp_presentation` | 4 / 3 / 2 |
@@ -110,7 +111,7 @@ Ctrl+Alt+F1..F12 switch VTs, Ctrl+Alt+Backspace stops limen (not while the sessi
 
 | Request | Reply / effect |
 |---|---|
-| `state` | the scene: the outputs (`outputs`: area, scale, transform, mode, usable area, identity; `output` is the primary one) and the layout's bounds, windows (`rect` as drawn now, `target`, `content`, `visible`, `focused`, `stack`, ...), shell surfaces, layers (`rect`, `layer`, `exclusive_zone`, ...), each surface's committed material regions (`glass`: `rect`, `opacity`), the window manager (`bound`, `in_update`, `held`, `focus`), the pointer, the stacking order, `high_contrast`, live captures per output and window (`capture`), the session lock (`locked`, `confirmed`, `client`, `surfaces`), and `settled` |
+| `state` | the scene: the outputs (`outputs`: area, scale, transform, mode, usable area, identity; `output` is the primary one) and the layout's bounds, windows (`rect` as drawn now, `target`, `content`, `visible`, `focused`, `stack`, ...), shell surfaces, layers (`rect`, `layer`, `exclusive_zone`, ...), each surface's committed material regions (`glass`: `rect`, `opacity`), the window manager (`bound`, `in_update`, `held`, `focus`), the pointer, the stacking order, `high_contrast`, live captures per output and window (`capture`), the session lock (`locked`, `confirmed`, `client`, `surfaces`), every client with its live objects (`clients`: `id`, `pid`, `role`, `objects` in all and `interfaces`, the ten with the most as `[name, count]`, counted when asked), and `settled` |
 | `screenshot PATH [OUTPUT]` | the last rendered frame of the primary output (or of OUTPUT) as PNG |
 | `screenshot-layout PATH [SCALE]` | every output's last frame, upright, at its place in one PNG |
 | `output-add SPEC`, `output-remove NAME`, `output-set NAME SPEC` | headless: plug an output in (`WIDTHxHEIGHT[@SCALE][+X+Y][:key=value]...`), unplug it, change it |
