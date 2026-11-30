@@ -1196,3 +1196,93 @@ fn foreign_parent_of_itself() {
     assert!(!has_parent(&c), "the parent stayed after its export went");
     assert!(f.seen.contains_key(&("zxdg_imported_v2", "destroyed")));
 }
+
+/// Gamma tables that lie about themselves (`zwlr_gamma_control_v1`; no
+/// finding, the reads are bounded from the start): the compositor reads a
+/// regular file of exactly the size it asked for, never maps it and never
+/// reads where a read could block. Short, long, empty, huge, shrunk after
+/// sending: `invalid_gamma`; a pipe (its writer open or closed): `failed`.
+#[test]
+fn gamma_tables_that_lie() {
+    let size = u64::from(limen::backend::headless::SOFTWARE_GAMMA_SIZE);
+    let right = size * 6;
+    for case in [
+        "short",
+        "long",
+        "empty",
+        "huge",
+        "shrunk",
+        "pipe-open",
+        "pipe-closed",
+        "right",
+    ] {
+        let (mut c, mut f) = start("regress-gamma");
+        c.state
+            .headless_software_gamma(Some(limen::backend::headless::SOFTWARE_GAMMA_SIZE));
+        let manager = f.global("zwlr_gamma_control_manager_v1").unwrap();
+        let output = f.global("wl_output").unwrap();
+        let control = f
+            .req(manager, "get_gamma_control", vec![new(), O(output)])
+            .unwrap();
+        sync(&mut c, &mut f);
+        assert_eq!(
+            f.seen.get(&("zwlr_gamma_control_v1", "gamma_size")),
+            Some(&1),
+            "{case}"
+        );
+        let mut shrink = None;
+        let fd = match case {
+            "short" => f.memfd(right - 1),
+            "long" => f.memfd(right + 2),
+            "empty" => f.memfd(0),
+            "huge" => f.memfd(1 << 32),
+            "shrunk" => {
+                let fd = f.memfd(right);
+                shrink = Some(fd.try_clone().unwrap());
+                fd
+            }
+            "pipe-open" | "pipe-closed" => {
+                let (r, w) = rustix::pipe::pipe().unwrap();
+                rustix::io::write(&w, &[1u8; 100]).unwrap();
+                if case == "pipe-open" {
+                    f.kept.push(w);
+                }
+                r
+            }
+            _ => f.memfd(right),
+        };
+        f.req(control, "set_gamma", vec![H(fd)]);
+        if let Some(fd) = shrink {
+            rustix::fs::ftruncate(&fd, right / 2).unwrap();
+        }
+        sync(&mut c, &mut f);
+        let output = c.state.backend.outputs()[0].clone();
+        match case {
+            "pipe-open" | "pipe-closed" => {
+                assert!(f.error.is_none(), "{case}: {:?}", f.error);
+                assert_eq!(
+                    f.seen.get(&("zwlr_gamma_control_v1", "failed")),
+                    Some(&1),
+                    "{case}"
+                );
+                assert!(c.state.backend.gamma_ramp(&output).is_none(), "{case}");
+            }
+            "right" => {
+                assert!(f.error.is_none(), "{case}: {:?}", f.error);
+                assert!(c.state.backend.gamma_ramp(&output).is_some(), "{case}");
+            }
+            _ => {
+                assert_eq!(
+                    f.error.as_ref().and_then(|e| e.name),
+                    Some("invalid_gamma"),
+                    "{case}"
+                );
+            }
+        }
+        drop(f);
+        c.run_until("the ramp gone with the client", |c| {
+            c.state.backend.gamma_ramp(&output).is_none()
+        });
+        c.settle();
+    }
+}

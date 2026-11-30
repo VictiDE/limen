@@ -826,6 +826,16 @@ I zwlr_data_control_offer_v1 1
 R receive 1 0 mime_type:s fd:h
 R destroy 1 1
 E offer 1 0 mime_type:s
+P wlr_gamma_control_unstable_v1
+I zwlr_gamma_control_manager_v1 1
+R get_gamma_control 1 0 id:n:zwlr_gamma_control_v1 output:o:wl_output
+R destroy 1 1
+I zwlr_gamma_control_v1 1
+R set_gamma 1 0 fd:h
+R destroy 1 1
+E gamma_size 1 0 size:u
+E failed 1 0
+N error 0 1:invalid_gamma
 P wlr_layer_shell_unstable_v1
 I zwlr_layer_shell_v1 5
 R get_layer_surface 1 0 id:n:zwlr_layer_surface_v1 surface:o:wl_surface output:o:wl_output:? layer:u:=layer namespace:s
