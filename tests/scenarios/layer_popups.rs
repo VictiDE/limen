@@ -245,7 +245,7 @@ fn a_panels_menus_grab_and_hand_back() {
     let mut c = Compositor::start("layer-submenu-grabs");
     let client = c.spawn_client(&panel_args("20,40", &["--menu-on-press"]));
     wait_for_line(&mut c, client, "layer-configure panel 1280 40");
-    c.settle();
+    wait_for_pixel(&mut c, "the panel drawn", 600, 20, PANEL);
 
     open_both(&mut c, client);
     // The pointer over the submenu is the submenu's.
@@ -332,7 +332,7 @@ fn a_menu_destroyed_before_its_submenu_is_a_protocol_error() {
         &panel_args("20,40", &["--menu-on-press", "--menu-parent-first"]),
     );
     wait_for_line(&mut c, client, "layer-configure panel 1280 40");
-    c.settle();
+    wait_for_pixel(&mut c, "the panel drawn", 600, 20, PANEL);
     open_both(&mut c, client);
     c.state.tap(KEY_ESC);
     c.run_until("the client to end", |c| {
@@ -351,7 +351,7 @@ fn a_menu_destroyed_before_its_submenu_is_a_protocol_error() {
 
     let again = c.spawn_client(&panel_args("20,40", &["--menu-on-press"]));
     wait_for_line(&mut c, again, "layer-configure panel 1280 40");
-    c.settle();
+    wait_for_pixel(&mut c, "the panel drawn", 600, 20, PANEL);
     open_both(&mut c, again);
     assert_alive(&mut c, again);
 }
@@ -375,7 +375,7 @@ fn an_exclusive_panels_own_submenus_grab() {
     ));
     wait_for_line(&mut c, client, "layer-configure panel 1280 40");
     wait_for_line(&mut c, client, "keyboard-enter panel");
-    c.settle();
+    wait_for_pixel(&mut c, "the panel drawn", 600, 20, PANEL);
     open_both(&mut c, client);
     c.state.tap(KEY_A);
     wait_for_line(&mut c, client, "key panel/submenu 30 released");
