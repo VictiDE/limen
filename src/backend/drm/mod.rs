@@ -3582,6 +3582,10 @@ fn input_event(state: &mut Limen, event: RawInput<LibinputInputBackend>) {
             b.add_input_device(device.clone());
             b.input_seat.device_added();
         });
+        let kinds = input::switch_kinds(device);
+        if !kinds.is_empty() {
+            state.switch_device_added(device.sysname(), &kinds);
+        }
         return;
     }
     if let RawInput::DeviceRemoved { device } = &event {
@@ -3589,6 +3593,15 @@ fn input_event(state: &mut Limen, event: RawInput<LibinputInputBackend>) {
             b.remove_input_device(device);
             b.input_seat.device_removed();
         });
+        state.switch_device_removed(device.sysname());
+        return;
+    }
+    // A switch: by its device (several lids combine).
+    if let RawInput::SwitchToggle { event: toggle } = &event {
+        use smithay::backend::input::Event as _;
+        if let input::Translated::Switch { kind, on } = input::translate(&event) {
+            state.switch_toggled(toggle.device().sysname(), kind, on);
+        }
         return;
     }
     // Scrolling is multiplied by the device's scroll factor.
@@ -3685,9 +3698,8 @@ fn input_event(state: &mut Limen, event: RawInput<LibinputInputBackend>) {
             stop,
         }),
         Translated::Event(e) => state.inject(e),
-        // Not input a person gives a window: the lid rule
-        // (`crate::output::power`).
-        Translated::Lid { closed } => state.lid_switch(closed),
+        // Handled above, with the device.
+        Translated::Switch { .. } => {}
         Translated::DeviceAdded | Translated::Other => {}
     }
 }

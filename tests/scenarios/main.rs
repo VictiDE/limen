@@ -12,6 +12,7 @@ mod outputs;
 mod power;
 mod reference;
 mod scanout;
+mod seat_state;
 mod still_pointer;
 #[path = "../support/mod.rs"]
 mod support;

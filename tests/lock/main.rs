@@ -1038,9 +1038,8 @@ fn a_lock_while_the_monitors_are_off_is_confirmed_and_wakes_to_the_lock() {
 }
 
 // Bindings at the lock screen (`docs/lock-security.md`, "Bindings at the
-// lock screen"). Revision 4 of the window-management protocol cannot mark a
-// binding as one that works there; `Limen::set_key_binding_switches` does
-// what the next revision's request is meant to.
+// lock screen"): the window manager marks them with
+// `limen_key_binding_v1.set_switches(when_locked)` (revision 5).
 
 const KEY_S: u32 = 31;
 const KEY_E: u32 = 18;
@@ -1053,15 +1052,43 @@ const SYM_S: u32 = 0x73;
 const MOD4: u32 = 64;
 
 /// The window manager's bindings, in this order: the volume key, `s` alone,
-/// Super+`s`, Super+`a`. It focuses `late` once there is one, else `red`.
+/// Super+`s`, Super+`a`; all but Super+`a` marked `when_locked` (so would
+/// `s` alone be taken, but limen refuses to take a letter from the lock).
+/// It focuses `late` once there is one, else `red`.
 fn session_with_lock_bindings(name: &str) -> (Compositor, usize, usize) {
+    use limen_protocols::window_management::client::limen_key_binding_v1::Switches;
     use limen_protocols::window_management::client::limen_seat_v1::Modifiers;
+    session_with_bindings(
+        name,
+        vec![
+            (
+                XF86_AUDIO_RAISE_VOLUME,
+                Modifiers::empty(),
+                Switches::WhenLocked,
+            ),
+            (SYM_S, Modifiers::empty(), Switches::WhenLocked),
+            (SYM_S, Modifiers::Mod4, Switches::WhenLocked),
+            (SYM_A, Modifiers::Mod4, Switches::empty()),
+        ],
+    )
+}
+
+type BindingSpec = (
+    u32,
+    limen_protocols::window_management::client::limen_seat_v1::Modifiers,
+    limen_protocols::window_management::client::limen_key_binding_v1::Switches,
+);
+
+/// A session whose window manager makes `bindings` (keysym, modifiers,
+/// switches) in that order, enabled, in its first update. It focuses
+/// `late` once there is one, else `red`.
+fn session_with_bindings(name: &str, bindings: Vec<BindingSpec>) -> (Compositor, usize, usize) {
     use support::wm::{Tag, WmKeyBinding};
 
     let mut c = Compositor::start_launched(name, |o| o.size = SIZE);
     c.state.record_lock_frames();
     let wm = c.connect_wm();
-    c.wm(wm).state.policy = Some(Box::new(|wm, qh| {
+    c.wm(wm).state.policy = Some(Box::new(move |wm, qh| {
         wm.place("red", qh, (0, 0, 400, 300));
         wm.place("late", qh, (0, 0, 200, 150));
         let focus = wm.window_index("late").or_else(|| wm.window_index("red"));
@@ -1070,16 +1097,12 @@ fn session_with_lock_bindings(name: &str) -> (Compositor, usize, usize) {
             wm.seats[0].object.focus_window(&window);
         }
         if wm.key_bindings.is_empty() {
-            for (keysym, modifiers) in [
-                (XF86_AUDIO_RAISE_VOLUME, Modifiers::empty()),
-                (SYM_S, Modifiers::empty()),
-                (SYM_S, Modifiers::Mod4),
-                (SYM_A, Modifiers::Mod4),
-            ] {
+            for (keysym, modifiers, switches) in bindings.iter().copied() {
                 let object = wm.seats[0]
                     .object
                     .get_key_binding(keysym, modifiers, qh, Tag);
                 object.enable();
+                object.set_switches(switches);
                 wm.key_bindings.push(WmKeyBinding {
                     object,
                     pressed: 0,
@@ -1093,15 +1116,6 @@ fn session_with_lock_bindings(name: &str) -> (Compositor, usize, usize) {
     c.run_until("keyboard-enter red", |c| {
         c.client(client).has_line("keyboard-enter red")
     });
-    // The volume key and Super+S work at the lock screen; so would `s`
-    // alone, but limen refuses to take a letter from the lock.
-    assert_eq!(
-        c.state
-            .set_key_binding_switches(XF86_AUDIO_RAISE_VOLUME, 0, true, true),
-        1
-    );
-    assert_eq!(c.state.set_key_binding_switches(SYM_S, 0, true, true), 1);
-    assert_eq!(c.state.set_key_binding_switches(SYM_S, MOD4, true, true), 1);
     (c, wm, client)
 }
 
@@ -1247,4 +1261,204 @@ fn a_password_with_the_letters_of_bindings_that_work_there_unlocks() {
     c.run_until("unlocked", |c| !c.state.scene.lock.is_locked());
     assert_eq!(pressed(&mut c, wm), [0, 0, 0, 0], "a binding triggered");
     check_frames(&c, "password");
+}
+
+// Revision 5's lock rule, decided per press on what the key produces
+// (`limen_key_binding_v1.set_switches`).
+
+const KEY_LEFTCTRL: u32 = 29;
+const KEY_F5: u32 = 63;
+const KEY_KP4: u32 = 75;
+const KEY_CAPSLOCK: u32 = 58;
+const SYM_SHIFT_L: u32 = 0xffe1;
+const SYM_KP_LEFT: u32 = 0xff96;
+const SYM_F5: u32 = 0xffc2;
+
+/// The keys the lock surface got (`key N pressed|released`).
+fn lock_keys(lock: &LockClient) -> Vec<String> {
+    lock.state
+        .keyboard
+        .iter()
+        .filter(|l| l.starts_with("key "))
+        .cloned()
+        .collect()
+}
+
+/// While locked: a modifier key never triggers a binding, not even in a
+/// chord with Ctrl; a key that produces an editing keysym (the keypad's 4
+/// without Num Lock is KP_Left) does not either; F5 does. Of two bindings
+/// of the volume key, the one created last has no `when_locked`: it is
+/// passed over while locked and the earlier one triggers; unlocked, the
+/// last one wins again.
+#[test]
+fn the_lock_rule_is_decided_per_press() {
+    use limen_protocols::window_management::client::limen_key_binding_v1::Switches;
+    use limen_protocols::window_management::client::limen_seat_v1::Modifiers;
+    let (mut c, wm, _client) = session_with_bindings(
+        "lock-rule-per-press",
+        vec![
+            (SYM_SHIFT_L, Modifiers::Ctrl, Switches::WhenLocked),
+            (SYM_KP_LEFT, Modifiers::empty(), Switches::WhenLocked),
+            (SYM_F5, Modifiers::empty(), Switches::WhenLocked),
+            (
+                XF86_AUDIO_RAISE_VOLUME,
+                Modifiers::empty(),
+                Switches::WhenLocked,
+            ),
+            (
+                XF86_AUDIO_RAISE_VOLUME,
+                Modifiers::empty(),
+                Switches::empty(),
+            ),
+        ],
+    );
+    let mut lock = lock_and_draw(&mut c, LOCK_BLUE);
+    c.state.key(KEY_LEFTCTRL, true);
+    c.state.tap(KEY_LEFTSHIFT);
+    c.state.key(KEY_LEFTCTRL, false);
+    c.state.tap(KEY_KP4);
+    c.state.tap(KEY_F5);
+    c.state.tap(KEY_VOLUMEUP);
+    c.state.tap(KEY_E);
+    lock.run_until(&mut c, "the keys at the lock", |s, _| {
+        s.keyboard
+            .iter()
+            .any(|l| l == &format!("key {KEY_E} released"))
+    });
+    c.run_until("the bindings", |c| {
+        c.wm(wm).state.key_bindings[3].released == 1
+    });
+    assert_eq!(pressed(&mut c, wm), [0, 0, 1, 1, 0]);
+    assert_eq!(
+        lock_keys(&lock),
+        [
+            format!("key {KEY_LEFTCTRL} pressed"),
+            format!("key {KEY_LEFTSHIFT} pressed"),
+            format!("key {KEY_LEFTSHIFT} released"),
+            format!("key {KEY_LEFTCTRL} released"),
+            format!("key {KEY_KP4} pressed"),
+            format!("key {KEY_KP4} released"),
+            format!("key {KEY_E} pressed"),
+            format!("key {KEY_E} released"),
+        ]
+    );
+    lock.unlock();
+    lock.roundtrip(&mut c).unwrap();
+    c.run_until("unlocked", |c| !c.state.scene.lock.is_locked());
+    c.state.tap(KEY_VOLUMEUP);
+    c.run_until("the last binding", |c| {
+        c.wm(wm).state.key_bindings[4].pressed == 1
+    });
+    assert_eq!(pressed(&mut c, wm), [0, 0, 1, 1, 1]);
+    check_frames(&c, "lock_rule");
+}
+
+/// A binding that passes the rule triggers while the lock surface cannot
+/// take keys yet (the keys typed meanwhile are kept for the lock, not the
+/// binding's) and after the lock client died; and limen does not hold the
+/// keys that follow for the window manager's update: with the window
+/// manager not finishing its update, the next key reaches the lock at once.
+#[test]
+fn a_binding_at_the_lock_triggers_whatever_the_lock_can_take() {
+    let (mut c, wm, _client) = session_with_lock_bindings("lock-binding-any-time");
+    let mut lock = LockClient::connect(&mut c);
+    lock.lock();
+    lock.roundtrip(&mut c).unwrap();
+    lock.make_surfaces();
+    lock.roundtrip(&mut c).unwrap();
+    // No buffer yet.
+    c.state.tap(KEY_S);
+    c.state.tap(KEY_VOLUMEUP);
+    c.run_until("the volume binding", |c| {
+        c.wm(wm).state.key_bindings[0].released == 1
+    });
+    lock.draw(LOCK_BLUE);
+    lock.run_until(&mut c, "locked", |s, _| s.locked);
+    lock.run_until(&mut c, "the kept key", |s, _| {
+        s.keyboard
+            .iter()
+            .any(|l| l == &format!("key {KEY_S} released"))
+    });
+    assert_eq!(
+        lock_keys(&lock),
+        [
+            format!("key {KEY_S} pressed"),
+            format!("key {KEY_S} released")
+        ],
+        "the volume key was the binding's"
+    );
+
+    // The window manager sits on its update: the lock's keys still go.
+    c.wm(wm).state.auto_finish = false;
+    let updates = c.wm(wm).state.updates;
+    c.state.tap(KEY_VOLUMEUP);
+    c.state.tap(KEY_E);
+    lock.run_until(&mut c, "a key while the update is open", |s, _| {
+        s.keyboard
+            .iter()
+            .any(|l| l == &format!("key {KEY_E} released"))
+    });
+    assert!(c.wm(wm).state.updates > updates, "pressed starts an update");
+    assert!(c.wm(wm).state.in_update, "the update is still open");
+    c.wm(wm).state.auto_finish = true;
+    c.wm(wm).finish_update();
+
+    // The lock client dies: the session stays locked, the binding works.
+    lock.die();
+    c.run_until("the lock client gone", |c| {
+        !c.state.session_lock.client_alive()
+    });
+    assert!(c.state.scene.lock.is_locked());
+    c.state.tap(KEY_VOLUMEUP);
+    c.run_until("the binding with no lock client", |c| {
+        c.wm(wm).state.key_bindings[0].pressed == 3
+    });
+    assert_eq!(pressed(&mut c, wm), [3, 0, 0, 0]);
+}
+
+/// A key a binding took before the lock stays the binding's: its release
+/// while locked reaches no client (not the lock) and `released` is sent.
+#[test]
+fn a_bound_key_held_across_the_lock_stays_the_bindings() {
+    let (mut c, wm, _client) = session_with_lock_bindings("lock-held-binding");
+    c.state.key(KEY_LEFTMETA, true);
+    c.state.key(KEY_A, true);
+    c.run_until("Super+A", |c| c.wm(wm).state.key_bindings[3].pressed == 1);
+    let mut lock = lock_and_draw(&mut c, LOCK_BLUE);
+    c.state.key(KEY_A, false);
+    c.state.key(KEY_LEFTMETA, false);
+    lock.run_until(&mut c, "Super's release at the lock", |s, _| {
+        s.keyboard
+            .iter()
+            .any(|l| l == &format!("key {KEY_LEFTMETA} released"))
+    });
+    c.run_until("released", |c| c.wm(wm).state.key_bindings[3].released == 1);
+    assert!(
+        !lock_keys(&lock)
+            .iter()
+            .any(|l| l.starts_with(&format!("key {KEY_A} "))),
+        "{:?}",
+        lock_keys(&lock)
+    );
+}
+
+/// Seat state is reported while locked: Caps Lock (typed at the lock) and
+/// the lid.
+#[test]
+fn seat_state_is_reported_while_locked() {
+    let (mut c, wm, _client) = session_with_lock_bindings("lock-seat-state");
+    c.run_until("the first locks", |c| c.wm(wm).state.keyboard_locks == [0]);
+    let mut lock = lock_and_draw(&mut c, LOCK_BLUE);
+    c.state.tap(KEY_CAPSLOCK);
+    c.run_until("Caps Lock told", |c| {
+        c.wm(wm).state.keyboard_locks == [0, 1]
+    });
+    c.state.lid_switch(true);
+    c.run_until("the lid told", |c| c.wm(wm).state.switches == [(1, 1)]);
+    lock.run_until(&mut c, "Caps Lock at the lock", |s, _| {
+        s.keyboard
+            .iter()
+            .any(|l| l == &format!("key {KEY_CAPSLOCK} released"))
+    });
+    assert!(c.state.scene.lock.is_locked());
 }

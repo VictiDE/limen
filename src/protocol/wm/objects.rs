@@ -1083,6 +1083,7 @@ impl Dispatch<LimenSeatV1, ObjectData> for Limen {
                     )),
                     Request::EndPointerOp => Op::EndPointerOp,
                     Request::SetKeyboardLayout { index } => Op::KeyboardLayout(index),
+                    Request::ToggleShortcutsInhibitor => Op::ToggleShortcutsInhibitor,
                     _ => return,
                 };
                 state.wm_push(session, op);
@@ -1109,13 +1110,21 @@ impl Dispatch<LimenKeyBindingV1, BindingData> for Limen {
         _data_init: &mut DataInit<'_, Self>,
     ) {
         use limen_key_binding_v1::Request;
-        let enabled = match request {
-            Request::Enable => true,
-            Request::Disable => false,
+        let op = match request {
+            Request::Enable => Op::KeyBindingEnabled(data.id, true),
+            Request::Disable => Op::KeyBindingEnabled(data.id, false),
+            // Bits the enum does not define are ignored.
+            Request::SetSwitches { flags } => Op::KeyBindingSwitches(
+                data.id,
+                bits(
+                    flags,
+                    super::SWITCH_WHEN_LOCKED | super::SWITCH_NOT_INHIBITABLE,
+                ),
+            ),
             _ => return,
         };
         if state.wm.current(data.session).is_some() && state.wm_check_update(data.session) {
-            state.wm_push(data.session, Op::KeyBindingEnabled(data.id, enabled));
+            state.wm_push(data.session, op);
         }
     }
 

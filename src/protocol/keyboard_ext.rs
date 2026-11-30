@@ -16,10 +16,12 @@
 //!   virtual machine) gets the window manager's key bindings while its
 //!   surface has keyboard focus; an inhibitor is active from its creation.
 //!   The bindings an inhibitor cannot take still trigger (`input::keyboard`),
-//!   and [`Limen::toggle_shortcuts_inhibitor`] lets the focused surface's
-//!   inhibitor go until it is toggled again (the user's way out of such a
-//!   window; the window manager's protocol cannot ask for it before its next
-//!   revision).
+//!   and [`Limen::toggle_shortcuts_inhibitor`] (the window manager's
+//!   `limen_seat_v1.toggle_shortcuts_inhibitor`, revision 5) lets the
+//!   focused surface's inhibitor go until it is toggled again (the user's
+//!   way out of such a window). A release belongs to the surface: it lasts
+//!   across focus changes, a new inhibitor of the surface and a new window
+//!   manager, until toggled again or the surface is gone.
 //!
 //! The input method and virtual keyboard can read and type into every
 //! window: sandboxed clients do not see them (`security::is_restricted`).
@@ -168,10 +170,12 @@ impl Limen {
             tracing::info!("a shortcuts inhibitor let go by the user");
             false
         } else {
-            keyboard.let_go.retain(|s| s != &surface);
-            if surface_is_restricted(&surface) {
+            // Only one this toggle released comes back; one kept inactive
+            // by policy (a sandboxed client's) stays so.
+            if !keyboard.let_go.contains(&surface) || surface_is_restricted(&surface) {
                 return false;
             }
+            keyboard.let_go.retain(|s| s != &surface);
             inhibitor.activate();
             keyboard.inhibiting = Some(surface);
             true

@@ -15,6 +15,7 @@ pub mod gesture;
 pub mod keyboard;
 pub mod pointer;
 pub mod seat;
+pub mod switches;
 
 use std::collections::{HashMap, VecDeque};
 
@@ -140,6 +141,11 @@ pub struct InputState {
     pub gesture_cancelled_by_lock: Option<u64>,
     /// The keymap's layout names, as last read (`Limen::refresh_keyboard_layouts`).
     pub layout_names: Vec<String>,
+    /// Caps Lock (1) and Num Lock (2) as the keyboard's indicators show
+    /// them, as last read (`Limen::refresh_keyboard_locks`).
+    pub keyboard_locks: u32,
+    /// Lid and tablet-mode switches (`input::switches`).
+    pub switches: switches::Switches,
     /// Milliseconds for input event timestamps.
     start: Option<std::time::Instant>,
 }

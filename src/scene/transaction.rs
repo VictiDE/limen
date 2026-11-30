@@ -53,6 +53,10 @@ pub enum Op {
     LayerHidden(NodeId, bool),
     Focus(FocusTarget),
     KeyBindingEnabled(u64, bool),
+    /// `limen_key_binding_v1.set_switches` (revision 5).
+    KeyBindingSwitches(u64, u32),
+    /// `limen_seat_v1.toggle_shortcuts_inhibitor` (revision 5).
+    ToggleShortcutsInhibitor,
     PointerBindingEnabled(u64, bool),
     GestureBindingEnabled(u64, bool),
     /// `limen_seat_v1.set_keyboard_layout`.
@@ -86,6 +90,10 @@ pub struct Applied {
     /// Nodes that entered direct mode, with the position they stopped at.
     pub direct_started: Vec<(NodeId, [f64; 2])>,
     pub key_bindings: Vec<(u64, bool)>,
+    pub key_binding_switches: Vec<(u64, u32)>,
+    /// How many times the update toggles the focused surface's shortcuts
+    /// inhibitor (after its focus requests).
+    pub toggle_inhibitor: u32,
     pub pointer_bindings: Vec<(u64, bool)>,
     pub gesture_bindings: Vec<(u64, bool)>,
     pub keyboard_layout: Option<u32>,
@@ -299,6 +307,8 @@ impl Limen {
                 }
                 Op::Focus(target) => focus = Some(target),
                 Op::KeyBindingEnabled(id, enabled) => applied.key_bindings.push((id, enabled)),
+                Op::KeyBindingSwitches(id, flags) => applied.key_binding_switches.push((id, flags)),
+                Op::ToggleShortcutsInhibitor => applied.toggle_inhibitor += 1,
                 Op::PointerBindingEnabled(id, enabled) => {
                     applied.pointer_bindings.push((id, enabled))
                 }

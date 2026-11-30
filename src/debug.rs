@@ -26,7 +26,7 @@
 //! | `scroll DX DY` | scrolls by DX, DY logical pixels (a finger on a touchpad) |
 //! | `axis vertical\|horizontal VALUE [v120 N]` | a mouse wheel: VALUE logical pixels on one axis, with N 120ths of a notch (default: 120 per 15 pixels, rounded) |
 //! | `power off\|on [OUTPUT]` | powers every output (or the one named) off until the next input, or on again (`output::power`); `state`'s `power` says which are off |
-//! | `switch lid closed\|open` | with `LIMEN_TEST_HOOKS=1` only: the laptop lid's switch, as libinput sends it |
+//! | `switch lid closed\|open`, `switch tablet-mode on\|off` | with `LIMEN_TEST_HOOKS=1` only: the laptop lid's or a convertible's tablet-mode switch, as libinput sends it |
 //! | `record-frames` | from now on every rendered frame is read back and kept (slow; tests) |
 //! | `recorded-frames DIR` | writes the kept frames as `DIR/frame-N.png` and forgets them; the reply lists each with `number`, `locked` and `confirmed` |
 //!
@@ -525,6 +525,19 @@ impl Limen {
                     other => anyhow::bail!("{other:?} is neither closed nor open"),
                 };
                 self.lid_switch(closed);
+                Ok(json!({}))
+            }
+            ["switch", "tablet-mode", state] if test_hooks() => {
+                let on = match *state {
+                    "on" => true,
+                    "off" => false,
+                    other => anyhow::bail!("{other:?} is neither on nor off"),
+                };
+                self.switch_toggled(
+                    "tablet-mode",
+                    crate::input::switches::SwitchKind::TabletMode,
+                    on,
+                );
                 Ok(json!({}))
             }
             ["layout", index] => {

@@ -184,6 +184,10 @@ pub struct WmState {
     /// `keyboard_layout`.
     pub keyboard_layouts: Vec<String>,
     pub keyboard_layout: Option<u32>,
+    /// Every `keyboard_locks` (revision 5), in order.
+    pub keyboard_locks: Vec<u32>,
+    /// Every `switch_toggled` (revision 5) as (kind, state), in order.
+    pub switches: Vec<(u32, u32)>,
     /// Nodes that got `direct_started`, with the position.
     pub direct_started: Vec<(f64, f64)>,
     /// The last `pointer_op_motion` and `pointer_op_release` of a seat.
@@ -262,6 +266,8 @@ impl TestWm {
                 gesture_bindings: Vec::new(),
                 keyboard_layouts: Vec::new(),
                 keyboard_layout: None,
+                keyboard_locks: Vec::new(),
+                switches: Vec::new(),
                 direct_started: Vec::new(),
                 pointer_op_motion: None,
                 pointer_op_release: None,
@@ -858,6 +864,14 @@ impl Dispatch<LimenLayerV1, ()> for WmState {
     }
 }
 
+/// An enum argument's value on the wire.
+fn wire<T: Into<u32>>(value: wayland_client::WEnum<T>) -> u32 {
+    match value {
+        wayland_client::WEnum::Value(v) => v.into(),
+        wayland_client::WEnum::Unknown(v) => v,
+    }
+}
+
 impl Dispatch<LimenSeatV1, ()> for WmState {
     fn event(
         state: &mut Self,
@@ -894,6 +908,10 @@ impl Dispatch<LimenSeatV1, ()> for WmState {
             Event::KeyboardLayouts { .. } => state.keyboard_layouts.clear(),
             Event::KeyboardLayoutName { name, .. } => state.keyboard_layouts.push(name),
             Event::KeyboardLayout { index } => state.keyboard_layout = Some(index),
+            Event::KeyboardLocks { locks } => state.keyboard_locks.push(wire(locks)),
+            Event::SwitchToggled { kind, state: on } => {
+                state.switches.push((wire(kind), wire(on)));
+            }
             _ => {}
         }
     }
