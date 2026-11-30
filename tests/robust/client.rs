@@ -658,9 +658,14 @@ impl Fuzzer {
 
     /// The registry, made on first use.
     pub fn get_registry(&mut self) -> u32 {
-        if let Some(r) = self.registry {
+        // Unless it was destroyed (`wl_fixes.destroy_registry`).
+        if let Some(r) = self.registry
+            && self.alive(r)
+        {
             return r;
         }
+        // A new registry announces every global again.
+        self.globals.clear();
         let r = self.req(1, "get_registry", vec![Val::N(0)]).unwrap();
         self.registry = Some(r);
         r

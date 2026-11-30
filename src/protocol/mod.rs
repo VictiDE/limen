@@ -3,6 +3,7 @@
 //!
 //! - `compositor`: wl_compositor, wl_subcompositor, wl_shm, wl_buffer
 //! - [`frame_callbacks`]: frame callbacks of surfaces not drawn or gone
+//! - [`fixes`]: `wl_fixes`, registries a client can destroy
 //! - [`dmabuf`]: zwp_linux_dmabuf_v1, wp_linux_drm_syncobj_manager_v1
 //! - `xdg`: xdg_wm_base (toplevels, popups), xdg-decoration
 //! - `output`: wl_output with xdg-output, wp_presentation
@@ -35,6 +36,7 @@ pub mod clients;
 pub mod compositor;
 pub mod cursor;
 pub mod dmabuf;
+pub mod fixes;
 pub mod foreign;
 pub mod frame_callbacks;
 pub mod idle;
