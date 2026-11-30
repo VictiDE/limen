@@ -330,3 +330,58 @@ fn vrr_fullscreen_follows_a_full_screen_window() {
     c.state.outputs.config[0].vrr = victi_config::Vrr::Off;
     assert!(!c.state.output_settings(&one).vrr);
 }
+
+/// Found in a soak run: a motion that starts while every output is off (a
+/// window manager placing its windows again after a restart, in the dark)
+/// ends on its target at once: no frame advances motion there, and it used
+/// to stay "moving" (the scene never settled) until the monitors woke. The
+/// wake then draws the window where it is, in one fresh frame.
+#[test]
+fn motion_in_the_dark_ends_on_its_target() {
+    use std::{cell::Cell, rc::Rc};
+
+    use crate::support::wm::Property;
+
+    let mut c = Compositor::start_with("power-dark-motion", |o| o.size = (640, 480));
+    let wm = c.connect_wm();
+    let x = Rc::new(Cell::new(20));
+    let policy_x = x.clone();
+    c.wm(wm).state.policy = Some(Box::new(move |wm, qh| {
+        let Some(index) = wm.window_index("a") else {
+            return;
+        };
+        let node = wm.node(index, qh);
+        // A spring of a few seconds.
+        node.set_motion_spring(Property::Position, 4.0, 1.0);
+        node.set_position(policy_x.get(), 20);
+        wm.windows[index].object.propose_size(200, 150);
+    }));
+    c.spawn_client(&["--window", "a=ff0000"]);
+    c.wait_for_windows_shown(&["a"]);
+    c.settle();
+    let one = output(&c, "HEADLESS-1");
+    c.state.power_off_monitors("a test");
+    let frames = c.state.backend.frames_submitted(&one);
+
+    x.set(400);
+    c.wm(wm).request_update();
+    c.run_until("the window manager's move, settled in the dark", |c| {
+        c.state.scene.toplevels().any(|n| n.props.position.target()[0] == 400.0)
+            && c.state.is_settled()
+    });
+    assert!(!c.state.scene.is_moving());
+    assert_eq!(c.window_geometry("a").loc.x, 400, "not on its target");
+    let motion = &c.state.debug_state()["motion"];
+    assert_eq!(motion["moving"], false, "{motion}");
+    assert!(motion["ended_dark"].as_u64().unwrap() >= 1, "{motion}");
+    assert_eq!(c.state.backend.frames_submitted(&one), frames, "drew in the dark");
+
+    // Waking draws at once, the window where it went.
+    c.state.pointer_to(5.0, 5.0);
+    c.run_until("a frame after the wake", |c| {
+        c.state.backend.frames_submitted(&one) > frames
+    });
+    c.settle();
+    let frame = c.output_frame("HEADLESS-1");
+    assert_pixel(&frame, 410, 30, RED, 2);
+}
