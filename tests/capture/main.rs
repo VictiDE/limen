@@ -429,6 +429,75 @@ fn frames_come_only_after_a_change() {
     harness::assert_pixel(&buffer.read_rgba(), 5, 5, [0, 255, 0], 0);
 }
 
+/// With the cursor on a cursor plane (`limen::cursor_plane`, the headless
+/// backend's made-up one) the frame holds no cursor, but captures paint it
+/// as before: a painted capture is the screen as composed with the cursor,
+/// one without it the frame; a painted cursor that moves still makes the
+/// next frame due (pointer motion makes frames while a capture waits).
+#[test]
+fn cursor_on_a_plane_is_still_painted_into_captures() {
+    let mut c = Compositor::start_with("capture-cursor-plane", |o| {
+        o.fallback_placement = true;
+        o.size = SIZE;
+        o.clients.draw_cursor = true;
+    });
+    two_windows(&mut c);
+    c.state.pointer_to(100.0, 100.0);
+    c.settle();
+    let composed = c.frame();
+    c.state.headless_fake_cursor_plane(Some((64, 64)));
+    c.settle();
+    let plane = |c: &Compositor| {
+        c.state
+            .backend
+            .as_headless()
+            .unwrap()
+            .fake_cursor_plane("HEADLESS-1")
+            .and_then(|p| p.shown.clone())
+    };
+    assert!(plane(&c).is_some(), "the cursor on the plane");
+    let output = c.state.scene.primary_output().unwrap().clone();
+    let raw = c
+        .state
+        .backend
+        .read_last_frame(&c.state.renderer.gpu, &output)
+        .unwrap();
+    c.save(&raw, "frame-without-cursor");
+    assert!(
+        max_difference(&raw, &composed).0 > 0,
+        "the frame has no cursor"
+    );
+
+    let mut client = CaptureClient::connect(&mut c);
+    let source = client.output_source(&mut c);
+    let painted = client.session(&mut c, &source, true);
+    let (image, _) = client.capture_shm(&mut c, &painted, wl_shm::Format::Xrgb8888);
+    c.save(&image, "painted");
+    assert_same(&image, &composed, "painted with the cursor on a plane");
+    let plain = client.session(&mut c, &source, false);
+    let (image, _) = client.capture_shm(&mut c, &plain, wl_shm::Format::Xrgb8888);
+    assert_same(&image, &raw, "not painted");
+
+    // A painted cursor that moves makes the next frame due, plane or not.
+    let buffer = client.shm_buffer(SIZE, wl_shm::Format::Xrgb8888);
+    let frame = client.capture(&painted, &buffer.buffer, SIZE);
+    client.pump_for(&mut c, Duration::from_millis(200));
+    assert!(!client.frame_events(&frame).finished());
+    c.state.pointer_to(40.0, 30.0);
+    assert!(client.wait_frame(&mut c, &frame).ready);
+    c.settle();
+    let moved = buffer.read_rgba();
+    assert!(
+        max_difference(&moved, &raw).0 > 0,
+        "the moved cursor is painted"
+    );
+    assert_eq!(
+        plane(&c).map(|p| p.position.0 < 40),
+        Some(true),
+        "the plane followed too"
+    );
+}
+
 /// Cursors: painted in only when asked, as the screen shows them (the same
 /// picture, byte for byte, in output and window captures), and as a cursor
 /// session of their own with position, hotspot and the screen's image.

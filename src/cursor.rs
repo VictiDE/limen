@@ -4,8 +4,9 @@
 //!
 //! The cursor is laid over each frame by the present pass, over everything
 //! and not composed into the working image (`render::frame`), so captures
-//! take the frame with it or without it; with `--drm-cursor-plane` it is
-//! on the CRTC's cursor plane instead. The headless backend draws it only
+//! take the frame with it or without it; where the backend has a cursor
+//! plane that takes it, it is on that plane instead (`crate::cursor_plane`,
+//! `LIMEN_CURSOR_PLANE`). The headless backend draws it only
 //! when asked (`Options::draw_cursor`), so that pictures of tests that move
 //! the pointer stay as they were. Captures draw the same picture whether
 //! the screen does or not (`crate::capture`).
@@ -20,7 +21,9 @@
 //!   one) is drawn at size × s, so the cursor is equally big and sharp on
 //!   every scale. A client surface is drawn like any surface, at the
 //!   output's scale.
-//! - Animated cursors show their first frame.
+//! - Animated cursors show their first frame. (A client that animates its
+//!   own cursor surface commits each image: a new picture each time, on the
+//!   plane too.)
 
 use std::collections::HashMap;
 
@@ -78,6 +81,8 @@ pub struct CursorState {
     pub status: CursorImageStatus,
     /// Draw the cursor into frames.
     pub draw: bool,
+    /// The cursor on the backend's cursor planes (`crate::cursor_plane`).
+    pub plane: crate::cursor_plane::PlaneCursors,
     theme_name: String,
     /// Logical pixels.
     size: u32,
@@ -102,6 +107,9 @@ impl CursorState {
         let mut state = Self {
             status: CursorImageStatus::default_named(),
             draw,
+            plane: crate::cursor_plane::PlaneCursors::new(
+                crate::cursor_plane::PlaneMode::from_env(crate::cursor_plane::PlaneMode::Auto),
+            ),
             theme_name: String::new(),
             size: DEFAULT_SIZE,
             theme: None,

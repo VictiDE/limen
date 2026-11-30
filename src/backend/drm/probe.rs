@@ -147,6 +147,9 @@ fn probe(options: &ProbeOptions, out: &mut String) -> anyhow::Result<()> {
         Some(card) => Some(probe_kms(card, options, out)?),
         None => None,
     };
+    if let (Some(card), Some(state)) = (&card, &state) {
+        probe_cursor(card, state, options, out)?;
+    }
 
     // The GPU that drives the card.
     let dev = rdev(&card_path)
@@ -660,6 +663,104 @@ fn probe_kms(card: &Card, options: &ProbeOptions, out: &mut String) -> anyhow::R
         )?;
     }
     Ok(state)
+}
+
+/// The cursor plane each output would use (`cursor.rs`): the plane, what
+/// it takes, its buffer size, and whether its buffers can be made (a dumb
+/// buffer, else GBM `CURSOR | WRITE`, registered with `ADDFB2`; neither
+/// needs master). Nothing is shown.
+fn probe_cursor(
+    card: &Card,
+    state: &KmsState,
+    options: &ProbeOptions,
+    out: &mut String,
+) -> anyhow::Result<()> {
+    use super::{cursor, planes};
+    writeln!(out, "\nCursor plane")?;
+    let cap = card.cursor_size();
+    writeln!(
+        out,
+        "  DRM_CAP_CURSOR_WIDTH/HEIGHT: {}x{} (64x64 if the driver does not say)",
+        cap.0, cap.1
+    )?;
+    let candidates: Vec<_> = state
+        .planes
+        .iter()
+        .map(|p| {
+            (
+                kms::object_id(p.handle),
+                p.kind == PlaneType::Cursor,
+                p.possible_crtcs
+                    .iter()
+                    .map(|c| kms::object_id(*c))
+                    .collect(),
+                p.formats.clone(),
+            )
+        })
+        .collect();
+    let gbm = card
+        .0
+        .try_clone()
+        .ok()
+        .and_then(|fd| smithay::reexports::gbm::Device::new(Card(fd)).ok());
+    let mut taken = Vec::new();
+    for pipe in &choose_pipes(state, options).pipes {
+        let Some(plane) = planes::cursor_plane(&candidates, kms::object_id(pipe.crtc), &taken)
+        else {
+            writeln!(
+                out,
+                "  output {}: no cursor plane that takes ARGB8888 linear (the cursor is composed)",
+                pipe.name
+            )?;
+            continue;
+        };
+        taken.push(plane);
+        let modifiers: Vec<String> = state
+            .planes
+            .iter()
+            .find(|p| kms::object_id(p.handle) == plane)
+            .map(|p| {
+                p.formats
+                    .modifiers(drm_fourcc::DrmFourcc::Argb8888)
+                    .iter()
+                    .map(|m| modifier_name(*m))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let hints = state
+            .props
+            .value(plane, "SIZE_HINTS")
+            .filter(|b| *b != 0)
+            .and_then(|b| card.get_property_blob(b).ok())
+            .map(|b| cursor::parse_size_hints(&b))
+            .unwrap_or_default();
+        let size = cursor::buffer_size(&hints, cap);
+        writeln!(
+            out,
+            "  output {}: cursor plane {plane}, ARGB8888 modifiers [{}], SIZE_HINTS {:?}, \
+             buffers {}x{}",
+            pipe.name,
+            modifiers.join(", "),
+            hints,
+            size.0,
+            size.1
+        )?;
+        match cursor::Buffer::allocate(card, gbm.as_ref(), size, cursor::buffer_preference()) {
+            Ok(buffer) => {
+                writeln!(
+                    out,
+                    "    a {:?} cursor buffer with a framebuffer: ok",
+                    buffer.kind()
+                )?;
+                buffer.free(card);
+            }
+            Err(e) => writeln!(
+                out,
+                "    no cursor buffer: {e:#} (the cursor would be composed)"
+            )?,
+        }
+    }
+    Ok(())
 }
 
 /// Exports a sync file for an empty submission and checks it signals.

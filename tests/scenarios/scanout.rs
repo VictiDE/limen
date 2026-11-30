@@ -646,36 +646,83 @@ fn sync_file_covers_its_own_submission_on_a_shared_device() {
     eprintln!("{exported} of {frames} frames had a sync file to wait for");
 }
 
-/// The cursor plane's image is LINEAR, which a driver need not
-/// render or export (the RTX 4060 does not). The cursor plane is used only
-/// where it can; then the image is made LINEAR and exported as such.
+/// The cursor plane's buffers on this GPU (`drm::cursor`), as far as a
+/// user without the card node can see them: the driver's cursor size
+/// (asked on the render node), and a GBM `CURSOR | WRITE` buffer of 64x64
+/// and 256x256: allocated, written with `gbm_bo_write` as limen writes it,
+/// and read back through GBM's map where the driver can. Dumb buffers need
+/// the card node (the supervised run checks them, `docs/drm.md`). What the
+/// driver does not offer is said on stderr: limen then uses the dumb
+/// buffer, or composes the cursor.
 #[test]
-fn a_cursor_plane_image_only_where_linear_is_exportable() {
-    let _watch = Watch::new("a cursor plane image");
-    let gpu = test_gpu();
-    let Some(ctx) = vulkan_ctx(&gpu, "the cursor plane test") else {
+fn a_gbm_cursor_buffer_holds_what_the_cpu_wrote() {
+    use limen::backend::drm::cursor;
+    if software_gpu() {
+        crate::support::skip::gpu(
+            "a_gbm_cursor_buffer_holds_what_the_cpu_wrote",
+            "GBM buffers belong to the GPU's driver, not to lavapipe",
+        );
+        return;
+    }
+    let Some(node) = render_node() else {
+        crate::support::skip::gpu(
+            "a_gbm_cursor_buffer_holds_what_the_cpu_wrote",
+            "no render node",
+        );
         return;
     };
-    let format = scanout_format(DrmFourcc::Argb8888).unwrap();
-    for size in [(64, 64), (256, 256)] {
-        let linear_exportable = ctx
-            .exportable_modifiers(&format, size)
-            .contains(&limen::backend::drm::formats::MOD_LINEAR);
-        let modifier = ctx.cursor_modifier(&format, size);
-        assert_eq!(modifier.is_some(), linear_exportable, "{size:?}");
-        eprintln!(
-            "{}: cursor plane at {size:?}: {}",
-            gpu.info.name,
-            if modifier.is_some() {
-                "LINEAR"
-            } else {
-                "none (composed cursor)"
+    let card = Card::open(&node).expect("opening the render node");
+    eprintln!(
+        "{}: DRM_CAP_CURSOR_WIDTH/HEIGHT (64x64 if unsaid): {:?}",
+        node.display(),
+        card.cursor_size()
+    );
+    let gbm_device = gbm::Device::new(card).expect("a GBM device");
+    let backend = gbm_device.backend_name().to_string();
+    for size in [(64u32, 64u32), (256, 256)] {
+        let mut bo = match cursor::allocate_gbm(&gbm_device, size) {
+            Ok(bo) => bo,
+            Err(e) => {
+                eprintln!("GBM ({backend}): no CURSOR | WRITE buffer of {size:?}: {e}");
+                continue;
             }
+        };
+        let stride = bo.stride();
+        eprintln!(
+            "GBM ({backend}): CURSOR | WRITE buffer of {size:?}: stride {stride}, modifier {}",
+            modifier_name(u64::from(bo.modifier()))
         );
-        if let Some(modifier) = modifier {
-            let image = alloc::allocate_vulkan(&ctx, size, &format, &[modifier])
-                .expect("allocating the cursor image");
-            assert_eq!(image.dmabuf.modifier, modifier);
+        assert!(stride >= size.0 * 4, "a row does not fit its stride");
+        // A picture with something different in every pixel.
+        let picture: Vec<u8> = (0..size.0 * size.1)
+            .flat_map(|i| {
+                let (x, y) = (i % size.0, i / size.0);
+                [x as u8, y as u8, (x ^ y) as u8, 255]
+            })
+            .collect();
+        let mut bytes = vec![0u8; stride as usize * size.1 as usize];
+        cursor::fill(&mut bytes, stride as usize, size, &picture, size);
+        if let Err(e) = cursor::write_gbm(&mut bo, &bytes) {
+            eprintln!("GBM ({backend}): gbm_bo_write of {size:?} refused: {e}");
+            continue;
+        }
+        match bo.map(0, 0, size.0, size.1, |m| {
+            let mut read = Vec::with_capacity(picture.len());
+            for y in 0..size.1 as usize {
+                read.extend_from_slice(
+                    &m.buffer()[y * m.stride() as usize..][..size.0 as usize * 4],
+                );
+            }
+            read
+        }) {
+            Ok(read) => {
+                assert!(
+                    read == picture,
+                    "the GBM cursor buffer does not hold what was written"
+                );
+                eprintln!("GBM ({backend}): {size:?} written and read back: equal");
+            }
+            Err(e) => eprintln!("GBM ({backend}): cannot map the cursor buffer to check it: {e}"),
         }
     }
 }

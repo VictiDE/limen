@@ -67,7 +67,7 @@ pub fn resample(pixels: &[u8], from: (u32, u32), to: (u32, u32)) -> Vec<u8> {
 
 /// The pixels of a `wl_shm` buffer as premultiplied BGRA rows without
 /// padding (`XRGB8888` made opaque); `None` for other buffers.
-fn shm_pixels(
+pub(crate) fn shm_pixels(
     buffer: &smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer,
 ) -> Option<((u32, u32), Vec<u8>)> {
     shm::with_buffer_contents(buffer, |ptr, len, data| {
