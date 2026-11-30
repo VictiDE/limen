@@ -11,6 +11,7 @@
 //!              [--pattern NAME]
 //!              [--material SPEC]...] ...
 //!             [--dmabuf [--dmabuf-format FOURCC]]
+//!             [--gamma R,G,B [--gamma-output NAME]]
 //! ```
 //!
 //! COLOR is `rrggbb` or `aarrggbb` (straight alpha; the client premultiplies).
@@ -69,6 +70,16 @@
 //! for opaque colours and patterns) unless `--dmabuf-format` names one of
 //! `AR24`, `XR24`, `AB24`, `XB24`, `AB30`, `XB30`. The client exits with an
 //! error if the compositor offers no dmabuf or the GPU cannot make one.
+//!
+//! `--gamma R,G,B` sets a gamma ramp (`wlr-gamma-control-unstable-v1`) on
+//! every output, or only on the one named by `--gamma-output`: each
+//! channel's encoded value scaled by its factor (0 to 1), as `wlsunset`
+//! and `gammastep` make a warm white point (`1,0.8,0.6`; `0,0,0` is a black
+//! screen). The table goes in a memfd of exactly the size the compositor
+//! asks for. The ramp holds while the client runs; the compositor takes it
+//! away when the client exits. Lines: `gamma-size OUTPUT N`,
+//! `gamma-set OUTPUT`, `gamma-failed OUTPUT`. With `--gamma` the client
+//! needs no window, and exits (status 0) when every control failed.
 //!
 //! `--activate APP` asks (xdg-activation-v1) for the window APP of this
 //! client to be activated when the client first gets keyboard focus, with a
@@ -161,6 +172,10 @@ use wayland_protocols::xdg::{
         xdg_toplevel::{self, XdgToplevel},
         xdg_wm_base::{self, XdgWmBase},
     },
+};
+use wayland_protocols_wlr::gamma_control::v1::client::{
+    zwlr_gamma_control_manager_v1::ZwlrGammaControlManagerV1,
+    zwlr_gamma_control_v1::{self, ZwlrGammaControlV1},
 };
 use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_shell_v1::{self, ZwlrLayerShellV1},
@@ -388,6 +403,10 @@ struct Args {
     activate: Vec<(String, bool)>,
     /// `--dmabuf`, with the `--dmabuf-format` if given.
     dmabuf: Option<Option<Fourcc>>,
+    /// `--gamma`: the factor of each channel.
+    gamma: Option<[f64; 3]>,
+    /// `--gamma-output`: only this output.
+    gamma_output: Option<String>,
 }
 
 fn parse_pair<T: std::str::FromStr>(v: &str, separator: char) -> Option<(T, T)> {
@@ -563,12 +582,29 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                     }
                 }
             }
+            "--gamma" => {
+                let v = value("--gamma")?;
+                let factors: Vec<f64> = v
+                    .split(',')
+                    .map(|f| f.parse::<f64>())
+                    .collect::<Result<_, _>>()
+                    .map_err(|_| format!("--gamma wants R,G,B, got {v:?}"))?;
+                let [r, g, b] = factors[..] else {
+                    return Err(format!("--gamma wants R,G,B, got {v:?}"));
+                };
+                if [r, g, b].iter().any(|f| !(0.0..=1.0).contains(f)) {
+                    return Err(format!("--gamma factors are 0 to 1, got {v:?}"));
+                }
+                out.gamma = Some([r, g, b]);
+            }
+            "--gamma-output" => out.gamma_output = Some(value("--gamma-output")?),
             other => return Err(format!("unknown argument {other:?}")),
         }
     }
-    if out.windows.is_empty() && out.layers.is_empty() {
+    if out.windows.is_empty() && out.layers.is_empty() && out.gamma.is_none() {
         return Err(
-            "at least one --window APP_ID=COLOR or --layer NAMESPACE=COLOR is needed".to_string(),
+            "at least one --window APP_ID=COLOR, --layer NAMESPACE=COLOR or --gamma R,G,B is needed"
+                .to_string(),
         );
     }
     Ok(out)
@@ -651,6 +687,16 @@ struct App {
     failed: Option<String>,
     /// With `--dmabuf`: where buffers come from.
     gpu: Option<GpuBuffers>,
+    /// `--gamma`: the factors and a control per output.
+    gamma: Option<[f64; 3]>,
+    gamma_controls: Vec<GammaControl>,
+}
+
+/// `--gamma`: one output's control.
+struct GammaControl {
+    output: String,
+    _object: ZwlrGammaControlV1,
+    failed: bool,
 }
 
 /// `--dmabuf`: the GPU, the compositor's formats and the live buffers.
@@ -849,6 +895,34 @@ fn run(args: Args) -> Result<(), String> {
         None => None,
     };
 
+    // `--gamma`: a control per output (or the one named).
+    let gamma_manager: Option<ZwlrGammaControlManagerV1> = match args.gamma {
+        Some(_) => Some(
+            globals
+                .bind(&qh, 1..=1, ())
+                .map_err(bind_err("zwlr_gamma_control_manager_v1"))?,
+        ),
+        None => None,
+    };
+    let mut gamma_controls = Vec::new();
+    if let Some(manager) = &gamma_manager {
+        for (output, name) in output_names(&conn, &globals)? {
+            let name = name.unwrap_or_else(|| "?".to_string());
+            if args.gamma_output.as_ref().is_some_and(|n| *n != name) {
+                continue;
+            }
+            let index = gamma_controls.len();
+            gamma_controls.push(GammaControl {
+                output: name,
+                _object: manager.get_gamma_control(&output, &qh, index),
+                failed: false,
+            });
+        }
+        if gamma_controls.is_empty() {
+            return Err("no output to set a gamma ramp on".to_string());
+        }
+    }
+
     let mut app = App {
         compositor,
         shm,
@@ -873,13 +947,17 @@ fn run(args: Args) -> Result<(), String> {
         axis: [(0.0, None); 2],
         failed: None,
         gpu,
+        gamma: args.gamma,
+        gamma_controls,
     };
 
     let deadline = args.duration.map(|d| Instant::now() + d);
     loop {
         if stop.load(Ordering::Relaxed)
             || deadline.is_some_and(|d| Instant::now() >= d)
-            || (app.windows.iter().all(|w| w.closed) && app.layers.iter().all(|l| l.closed))
+            || (app.windows.iter().all(|w| w.closed)
+                && app.layers.iter().all(|l| l.closed)
+                && app.gamma_controls.iter().all(|c| c.failed))
         {
             break;
         }
@@ -1965,6 +2043,56 @@ impl Dispatch<WlSeat, ()> for App {
 }
 
 delegate_noop!(App: ignore ZwlrLayerShellV1);
+delegate_noop!(App: ignore ZwlrGammaControlManagerV1);
+
+impl Dispatch<ZwlrGammaControlV1, usize> for App {
+    fn event(
+        app: &mut Self,
+        control: &ZwlrGammaControlV1,
+        event: zwlr_gamma_control_v1::Event,
+        index: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let name = app.gamma_controls[*index].output.clone();
+        match event {
+            zwlr_gamma_control_v1::Event::GammaSize { size } => {
+                say(format_args!("gamma-size {name} {size}"));
+                match gamma_table(size, app.gamma.unwrap_or([1.0; 3])) {
+                    Ok(fd) => {
+                        control.set_gamma(fd.as_fd());
+                        say(format_args!("gamma-set {name}"));
+                    }
+                    Err(e) => app.failed = Some(format!("the gamma table: {e}")),
+                }
+            }
+            zwlr_gamma_control_v1::Event::Failed => {
+                say(format_args!("gamma-failed {name}"));
+                app.gamma_controls[*index].failed = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A memfd with the gamma table of `size` entries per channel: each
+/// channel's input scaled by its factor.
+fn gamma_table(size: u32, factors: [f64; 3]) -> std::io::Result<OwnedFd> {
+    let n = size.max(2) as usize;
+    let mut bytes = Vec::with_capacity(n * 6);
+    for f in factors {
+        for i in 0..n {
+            let v = (65535.0 * i as f64 / (n - 1) as f64 * f).round() as u16;
+            bytes.extend_from_slice(&v.to_ne_bytes());
+        }
+    }
+    let fd = rustix::fs::memfd_create("stub-client-gamma", rustix::fs::MemfdFlags::CLOEXEC)?;
+    let mut written = 0;
+    while written < bytes.len() {
+        written += rustix::io::pwrite(&fd, &bytes[written..], written as u64)?;
+    }
+    Ok(fd)
+}
 delegate_noop!(App: ignore XdgActivationV1);
 
 /// A token for activating the window named by the user data: once it is
