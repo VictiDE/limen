@@ -13,7 +13,8 @@
 //! (`ext_image_copy_capture_manager_v1`, both capture source managers,
 //! `zwlr_screencopy_manager_v1`, `ext_foreign_toplevel_list_v1`), output
 //! management (`zwlr_output_manager_v1`) and gamma control
-//! (`zwlr_gamma_control_manager_v1`: a ramp can black out the screen). The
+//! (`zwlr_gamma_control_manager_v1`: a ramp can black out the screen) and
+//! output power (`zwlr_output_power_manager_v1`: the monitors off). The
 //! window manager's global is restricted to its own socket anyway.
 
 use std::sync::Arc;

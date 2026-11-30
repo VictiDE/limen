@@ -136,6 +136,7 @@ impl ConnectorInfo {
             connected: self.connected,
             modes: self.modes.iter().map(ModeInfo::from_drm).collect(),
             identity: self.identity.clone(),
+            non_desktop: false,
         }
     }
 
@@ -330,8 +331,16 @@ impl KmsState {
             .or_else(|| primaries().min_by_key(|p| p.possible_crtcs.len()))
     }
 
+    /// The connectors as `hotplug` compares them, with their `non-desktop`
+    /// property from the table.
     pub fn connector_states(&self) -> Vec<ConnectorState> {
-        self.connectors.iter().map(ConnectorInfo::state).collect()
+        self.connectors
+            .iter()
+            .map(|c| ConnectorState {
+                non_desktop: self.props.value(raw(c.handle), "non-desktop") == Some(1),
+                ..c.state()
+            })
+            .collect()
     }
 }
 
@@ -650,6 +659,19 @@ mod tests {
         );
         assert_eq!(s.crtc(41), Some(h(41)));
         assert_eq!(s.crtc(42), None);
+    }
+
+    /// The `non-desktop` property of a connector's table is what
+    /// `hotplug::ConnectorState::usable` refuses (`hotplug::tests::
+    /// a_vr_headset_is_not_an_output`); absent or 0, a monitor.
+    #[test]
+    fn a_non_desktop_connector_is_read_from_its_properties() {
+        let mut s = state(connector(None));
+        assert!(!s.connector_states()[0].non_desktop);
+        s.props.insert(90, "non-desktop", 7, 0);
+        assert!(!s.connector_states()[0].non_desktop);
+        s.props.insert(90, "non-desktop", 7, 1);
+        assert!(s.connector_states()[0].non_desktop);
     }
 
     #[test]

@@ -243,6 +243,48 @@ impl Backend {
         }
     }
 
+    /// Powers `output` off or on (DPMS): off, it keeps its place and its
+    /// global and makes no frames (DRM: its CRTC is turned off); on, its
+    /// next frame is drawn in full (DRM: a modeset). False where the
+    /// backend cannot (nested: the host's monitor is not limen's).
+    /// `crate::output::power` decides when.
+    pub fn set_output_power(&mut self, output: &Output, on: bool) -> bool {
+        match self {
+            Self::Headless(b) => b.set_power(output, on),
+            Self::Drm(b) => {
+                b.set_power(output, on);
+                true
+            }
+            Self::Nested(_) => false,
+        }
+    }
+
+    /// Whether the backend can power outputs off.
+    pub fn output_power_capable(&self) -> bool {
+        !matches!(self, Self::Nested(_))
+    }
+
+    /// What presentation feedback says of `output`'s refresh: the mode's
+    /// interval (DRM: as measured), or with variable refresh on the
+    /// fastest interval as `Refresh::Variable` (smithay sends it to
+    /// clients of `wp_presentation` version 2 and 0 to older ones, as the
+    /// protocol asks).
+    pub fn output_refresh(&self, output: &Output) -> Refresh {
+        if let Self::Drm(b) = self
+            && let Some(refresh) = b.refresh(output)
+        {
+            return refresh;
+        }
+        output
+            .current_mode()
+            .map(|m| {
+                Refresh::fixed(Duration::from_secs_f64(
+                    1000.0 / f64::from(m.refresh.max(1)),
+                ))
+            })
+            .unwrap_or(Refresh::Unknown)
+    }
+
     /// Whether `output` can do variable refresh rate.
     pub fn output_vrr_capable(&self, output: &Output) -> bool {
         match self {
@@ -483,8 +525,11 @@ impl Backend {
     /// locked frame of every output is.
     ///
     /// - headless, DRM: presented; or the output is unplugged (it gets a
-    ///   newly drawn frame when it comes back). An output that is merely
-    ///   powered off (DPMS) counts as showing its last frame, and waits.
+    ///   newly drawn frame when it comes back); or it is powered off (DPMS,
+    ///   `crate::output::power`: it shows nothing, and powered on it shows
+    ///   a frame drawn anew, a lock frame while locked). On DRM a power-off
+    ///   counts once its commit was made (the screen is dark then); one
+    ///   still waiting for a flip in flight waits with it.
     /// - nested: presented by the host; or committed while the host has
     ///   the window suspended (the host shows the last committed buffer
     ///   when it shows the window again). A window the host hides without
@@ -497,7 +542,11 @@ impl Backend {
         match self {
             Self::Nested(b) => b.frame_shown(output, n),
             Self::Drm(b) => b.frame_shown(output, n),
-            Self::Headless(_) => self.frames_presented(output) >= n || !self.output_visible(output),
+            Self::Headless(b) => {
+                self.frames_presented(output) >= n
+                    || !self.output_visible(output)
+                    || !b.presents(output)
+            }
         }
     }
 

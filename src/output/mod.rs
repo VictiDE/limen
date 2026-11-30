@@ -11,6 +11,8 @@
 //!   backend, `wlr-output-management`);
 //! - [`gamma`]: gamma ramps, as the display applies them after the frame
 //!   (night light).
+//! - [`power`]: outputs powered off and on (DPMS), woken by input, and the
+//!   laptop lid.
 //!
 //! An output's area in the global space is its mode in logical pixels
 //! (mode size divided by the scale, rounded, then rotated by the
@@ -22,6 +24,7 @@
 pub mod gamma;
 pub mod layout;
 pub mod management;
+pub mod power;
 pub mod spec;
 
 use smithay::{

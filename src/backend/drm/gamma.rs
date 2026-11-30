@@ -553,6 +553,72 @@ mod tests {
         assert_eq!(touched, [CRTC, PRIMARY].into_iter().collect());
     }
 
+    /// Power (`output::power`, `session::OutputMachine`) with a ramp: the
+    /// power-off commit leaves `GAMMA_LUT` alone and the output keeps its
+    /// ramp size; the power-on modeset carries the ramp, also one set while
+    /// the output was dark, and also when power comes back before the
+    /// power-off commit was made.
+    #[test]
+    fn power_off_and_on_keep_the_ramp() {
+        use crate::backend::drm::session::OutputMachine;
+        const CURSOR: ObjectId = 301;
+        let (mut t, objects) = table(0);
+        // A cursor plane in use: the power-off commit turns it off too.
+        t.insert(CURSOR, "FB_ID", 900, 5);
+        t.insert(CURSOR, "CRTC_ID", 901, u64::from(CRTC));
+        let ours = 7;
+        let mut m = OutputMachine::new(true, true);
+        // Running with the ramp.
+        assert!(m.needs_modeset);
+        let mut r = modeset(&t, &objects, ModesetOptions::default());
+        set_gamma_lut(&mut r, &t, CRTC, ours);
+        t.apply(&r);
+        m.begin_frame();
+        m.committed();
+        assert!(m.flip_done());
+        // Off: one commit, ACTIVE 0, the planes off, GAMMA_LUT untouched.
+        m.set_power(false);
+        assert!(m.should_power_off() && !m.should_render());
+        let off = build_power_off(&t, PIPE, Some(CURSOR)).unwrap();
+        assert_eq!(off.get(CRTC, "GAMMA_LUT"), None);
+        assert_eq!(off.get(CURSOR, "FB_ID"), Some(0));
+        t.apply(&off);
+        m.powered_off();
+        assert_eq!(t.value(CRTC, "ACTIVE"), Some(0));
+        assert_eq!(t.value(CRTC, "GAMMA_LUT"), Some(ours));
+        // The ramp size does not depend on ACTIVE: the control lives on.
+        assert_eq!(mode(&t, CRTC, 0), Some(GammaMode::Lut { size: 1024 }));
+        // A new ramp while dark (blob 8): nothing is committed for it now.
+        let newer = 8;
+        assert!(!m.should_render());
+        // On: a modeset, which writes the newer ramp and lights the CRTC.
+        m.set_power(true);
+        assert!(m.needs_modeset && m.should_render());
+        let mut on = modeset(&t, &objects, ModesetOptions::default());
+        assert!(set_gamma_lut(&mut on, &t, CRTC, newer));
+        assert_eq!(on.get(CRTC, "GAMMA_LUT"), Some(newer));
+        t.apply(&on);
+        m.begin_frame();
+        m.committed();
+        assert_eq!(t.value(CRTC, "ACTIVE"), Some(1));
+        assert_eq!(t.value(CRTC, "GAMMA_LUT"), Some(newer));
+        assert!(m.flip_done());
+        // Off and on again before the power-off commit was made (a flip in
+        // flight held it back): still a modeset, still the ramp.
+        m.begin_frame();
+        m.committed();
+        m.set_power(false);
+        assert!(!m.should_power_off(), "a flip is in flight");
+        m.set_power(true);
+        assert!(!m.power_off_due && m.needs_modeset);
+        assert!(m.flip_done());
+        let mut on = modeset(&t, &objects, ModesetOptions::default());
+        assert!(!set_gamma_lut(&mut on, &t, CRTC, newer));
+        assert_eq!(on.get(CRTC, "GAMMA_LUT"), Some(newer), "not reset to 0");
+        t.apply(&on);
+        assert_eq!(t.value(CRTC, "GAMMA_LUT"), Some(newer));
+    }
+
     /// A CRTC without GAMMA_LUT gets nothing written (legacy gamma, or no
     /// ramps at all).
     #[test]

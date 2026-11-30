@@ -19,7 +19,11 @@
 //!   sample about one refresh long, so frames were never drawn late).
 //! - [`Presentation`]: only a page-flip event shows that a commit is on the
 //!   screen; the flip watchdog's "going on without it" does not, and the
-//!   session lock asks this (`Backend::frame_shown`).
+//!   session lock asks this (`Backend::frame_shown`). A pipe limen turned
+//!   off (commits failing, or powered off) shows black: covered.
+//! - [`early_flip_wait`]: a flip event less than half a refresh after the
+//!   previous one (drivers that deliver vblanks early, as niri found) does
+//!   not start the next frame before the refresh is over.
 
 use std::time::Duration;
 
@@ -136,7 +140,9 @@ pub fn start_at(
 /// How long the next frame of an output waits after one that showed no
 /// change (and so was not committed, and no flip will pace the next): until
 /// the vblank it was drawn for, so that unchanged frames come at most once
-/// a refresh; one refresh when no vblank was predicted. Without the wait,
+/// a refresh; one refresh when no vblank was predicted (also with variable
+/// refresh past an interval, where a frame aims at no vblank:
+/// `FrameClock::aim`). Without the wait,
 /// a motion that showed nothing (or an idle output while another one
 /// shows a motion) drew frame after frame until that vblank, every one
 /// sampled at the same time and unchanged (`Backend::frame_unchanged`).
@@ -145,6 +151,21 @@ pub fn unchanged_wait(aimed: Option<Duration>, interval: Duration, now: Duration
         Some(vblank) => vblank.saturating_sub(now),
         None => interval,
     }
+}
+
+/// After a flip event at `this`, how long the next frame waits when the
+/// event came less than half a refresh `interval` after the previous one
+/// at `previous` (a driver delivering vblanks early): until a refresh after
+/// the previous one. `None`: it does not wait. (niri's `VBlankThrottle`
+/// rule, behaviour only.)
+pub fn early_flip_wait(
+    previous: Option<Duration>,
+    this: Duration,
+    interval: Duration,
+) -> Option<Duration> {
+    let previous = previous?;
+    let passed = this.saturating_sub(previous);
+    (passed < interval / 2).then(|| interval - passed)
 }
 
 /// A page flip showed `drawing`'s frame at `flip`: its render time goes
@@ -179,9 +200,12 @@ pub struct Presentation {
     /// The last commit taken for shown: flipped, or given up waiting for
     /// (the flip watchdog). What frames are scheduled by, not proof.
     pub assumed: u64,
-    /// The pipe was turned off (after commits kept failing): the screen
-    /// is black, whatever was committed.
+    /// The pipe was turned off (after commits kept failing, or powered
+    /// off): the screen is black, whatever was committed.
     pub blanked: bool,
+    /// Flip events that came less than half a refresh after the previous
+    /// one ([`early_flip_wait`]).
+    pub early_flips: u64,
 }
 
 impl Presentation {
@@ -508,6 +532,161 @@ mod tests {
         for (start, aimed, _) in frames.iter().skip(12) {
             assert!(aimed.unwrap() - *start > us(16_000), "drawn at once");
         }
+    }
+
+    #[test]
+    fn an_early_flip_event_holds_the_next_frame_back() {
+        let ms = Duration::from_millis;
+        let interval = us(16_667);
+        assert_eq!(early_flip_wait(None, ms(100), interval), None);
+        assert_eq!(early_flip_wait(Some(ms(100)), ms(116), interval), None);
+        assert_eq!(
+            early_flip_wait(Some(ms(100)), ms(103), interval),
+            Some(interval - ms(3))
+        );
+        // A stamp before the previous one (taken as now by the clock first).
+        assert_eq!(
+            early_flip_wait(Some(ms(100)), ms(90), interval),
+            Some(interval)
+        );
+        assert_eq!(early_flip_wait(Some(ms(100)), ms(109), interval), None);
+    }
+
+    /// A display with variable refresh: a commit ready at `t` is shown at
+    /// the later of `t` and the last refresh plus the mode's interval (the
+    /// fastest the monitor goes); with a fixed rate, at the next vblank.
+    /// Content (a game) makes a frame every `period`; each is drawn when
+    /// [`start_at`] says, taking 1 ms. Returns the flip times.
+    fn content_flips(vrr: bool, period: Duration, frames: usize) -> Vec<Duration> {
+        let mut clock = FrameClock::new(144_000);
+        let interval = clock.nominal_interval();
+        clock.set_vrr(vrr);
+        let mut budget = RenderBudget::default();
+        let mut last_flip = us(1_000_000);
+        let mut sequence = 0u32;
+        clock.presented(last_flip, sequence);
+        let mut flips = Vec::new();
+        for frame in 1..=frames {
+            let ready_at = us(1_000_000) + period * frame as u32;
+            let now = ready_at.max(last_flip + us(100));
+            let start = start_at(&clock, &budget, now, false).unwrap_or(now);
+            let aimed = clock.aim(start);
+            let done = start + us(1_000);
+            let flip = if vrr {
+                done.max(last_flip + interval)
+            } else {
+                let mut v = last_flip;
+                while v < done {
+                    v += interval;
+                }
+                v
+            };
+            sequence += if vrr {
+                1
+            } else {
+                ((flip - last_flip).as_micros() / interval.as_micros()) as u32
+            };
+            clock.presented(flip, sequence);
+            account_flip(
+                &mut budget,
+                interval,
+                Drawing {
+                    started: start,
+                    aimed,
+                    gpu_done: Some(done),
+                },
+                flip,
+            );
+            flips.push(flip);
+            last_flip = flip;
+        }
+        flips
+    }
+
+    /// 90 fps content on a 144 Hz monitor: with variable refresh every
+    /// frame is shown 11.1 ms after the one before (the content's pace,
+    /// drawn at once); with a fixed rate the intervals are 6.9 or 13.9 ms
+    /// (judder). 200 fps content is held to 144 Hz either way.
+    #[test]
+    fn variable_refresh_follows_the_content_and_never_outruns_the_monitor() {
+        let interval = FrameClock::new(144_000).nominal_interval();
+        let game = us(11_111);
+        let gaps = |flips: &[Duration]| -> Vec<Duration> {
+            flips.windows(2).map(|w| w[1] - w[0]).collect()
+        };
+        let vrr = gaps(&content_flips(true, game, 60));
+        for gap in &vrr[10..] {
+            assert!(
+                gap.abs_diff(game) < us(200),
+                "VRR shows a 90 fps frame {gap:?} after the last"
+            );
+        }
+        let fixed = gaps(&content_flips(false, game, 60));
+        assert!(
+            fixed[10..].iter().any(|g| g.abs_diff(interval) < us(50))
+                && fixed[10..]
+                    .iter()
+                    .any(|g| g.abs_diff(interval * 2) < us(50)),
+            "a fixed rate quantizes: {fixed:?}"
+        );
+        // Faster than the monitor: never two refreshes within an interval.
+        for gap in gaps(&content_flips(true, us(5_000), 60)) {
+            assert!(gap >= interval, "{gap:?} < {interval:?}");
+        }
+    }
+
+    /// On-demand variable refresh (`vrr = "fullscreen"`) over a run of
+    /// flips, against a property table: `VRR_ENABLED` is in a flip only
+    /// when it changes, the table follows each commit, and the frame clock,
+    /// told the CRTC's value at each flip (as `DrmBackend::flipped` does),
+    /// paces by it: a frame late by more than an interval is shown at once
+    /// only while the CRTC has it on.
+    #[test]
+    fn on_demand_vrr_goes_into_flips_only_when_it_changes() {
+        use crate::backend::drm::atomic::{PlaneFrame, PropTable, build_flip};
+        const CRTC: u32 = 40;
+        const PLANE: u32 = 30;
+        let pipe = crate::backend::drm::atomic::Pipe {
+            connector: 90,
+            crtc: CRTC,
+            plane: PLANE,
+        };
+        let mut table = PropTable::default();
+        table.insert(CRTC, "VRR_ENABLED", 1, 0);
+        for (id, name) in [
+            "FB_ID", "CRTC_ID", "SRC_X", "SRC_Y", "SRC_W", "SRC_H", "CRTC_X", "CRTC_Y", "CRTC_W",
+            "CRTC_H",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            table.insert(PLANE, name, 10 + id as u32, 0);
+        }
+        let mut clock = FrameClock::new(144_000);
+        let interval = clock.nominal_interval();
+        // A full-screen game comes, stays three frames, and goes.
+        let wanted = [false, true, true, true, false, false];
+        let mut t = us(1_000_000);
+        let mut set = Vec::new();
+        for (frame, vrr) in wanted.into_iter().enumerate() {
+            let request = build_flip(
+                &table,
+                pipe,
+                &PlaneFrame::full(frame as u32 + 1, (1920, 1080)),
+                Some(vrr),
+            )
+            .unwrap();
+            set.push(request.get(CRTC, "VRR_ENABLED"));
+            table.apply(&request);
+            assert_eq!(table.value(CRTC, "VRR_ENABLED"), Some(u64::from(vrr)));
+            // The flip, 20 ms after the last: later than an interval.
+            t += us(20_000);
+            clock.set_vrr(table.value(CRTC, "VRR_ENABLED") == Some(1));
+            clock.presented(t, frame as u32);
+            let late = t + interval + us(1);
+            assert_eq!(clock.aim(late).is_none(), vrr, "frame {frame}");
+        }
+        assert_eq!(set, [None, Some(1), None, None, Some(0), None]);
     }
 
     /// An unchanged frame's successor waits for the vblank it was drawn
