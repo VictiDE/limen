@@ -305,8 +305,13 @@ impl Limen {
         }
     }
 
-    /// The pointer moved: a drawn cursor or a drag icon needs a new frame.
+    /// The pointer moved: a drawn cursor or a drag icon needs a new frame,
+    /// unless the cursor is on cursor planes, which follow it after the
+    /// dispatch without one (`crate::cursor_plane`).
     pub(crate) fn cursor_moved(&mut self) {
+        if self.clients.selection.dnd_icon.is_none() && self.cursor_plane_moved() {
+            return;
+        }
         if self.clients.cursor.draw || self.clients.selection.dnd_icon.is_some() {
             self.mark_changed();
         }
@@ -315,6 +320,7 @@ impl Limen {
     /// Call after every dispatch: client disconnections may have taken the
     /// source of a selection with them.
     pub(crate) fn after_dispatch_clients(&mut self) {
+        self.cursor_plane_after_dispatch();
         if self.take_disconnects() {
             self.refresh_selections();
             self.forget_what_went();

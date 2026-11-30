@@ -181,9 +181,31 @@ struct HeadlessOutput {
     ring: Option<Ring>,
 }
 
+/// A made-up cursor plane for tests (`HeadlessBackend::set_fake_cursor_plane`):
+/// what the compositor asks a real one to show, without a display. A
+/// picture larger than its size, or any picture while `refuse` is set, is
+/// refused, as a driver's `TEST_ONLY` would.
+#[derive(Debug, Clone, Default)]
+pub struct FakeCursorPlane {
+    /// Refuse every picture with this reason.
+    pub refuse: Option<crate::cursor_plane::Fallback>,
+    /// What the next commit shows.
+    pending: Option<crate::cursor_plane::PlaneCursor>,
+    /// What the plane shows (committed alone or with a frame).
+    pub shown: Option<crate::cursor_plane::PlaneCursor>,
+    /// Commits of the plane alone, without a frame.
+    pub commits: u64,
+    /// Frames whose commit changed the plane too.
+    pub with_frames: u64,
+}
+
 #[derive(Debug)]
 pub struct HeadlessBackend {
     outputs: Vec<HeadlessOutput>,
+    /// The buffer size of every output's made-up cursor plane, if tests
+    /// asked for one; none otherwise (the cursor is composed).
+    fake_cursor_plane: Option<(u32, u32)>,
+    cursor_planes: std::collections::HashMap<String, FakeCursorPlane>,
     clock: HeadlessClock,
     /// The number of the next `HEADLESS-N`.
     next_number: u32,
@@ -209,6 +231,8 @@ impl HeadlessBackend {
                 HeadlessClock::Real(Instant::now())
             },
             next_number: 1,
+            fake_cursor_plane: None,
+            cursor_planes: Default::default(),
             default_scale,
             swapchain: swapchain_from_env(),
         };
@@ -524,6 +548,73 @@ impl HeadlessBackend {
             o.sequence,
             wp_presentation_feedback::Kind::empty(),
         );
+        // The frame's commit carries the cursor plane's state.
+        if let Some(plane) = self.cursor_planes.get_mut(&output.name())
+            && plane.pending != plane.shown
+        {
+            plane.shown = plane.pending.clone();
+            plane.with_frames += 1;
+        }
+    }
+
+    /// Gives every output a made-up cursor plane of `size` (`None`: none),
+    /// for tests of `crate::cursor_plane`.
+    pub fn set_fake_cursor_plane(&mut self, size: Option<(u32, u32)>) {
+        self.fake_cursor_plane = size;
+        self.cursor_planes.clear();
+    }
+
+    /// The made-up cursor plane of the output named `name`.
+    pub fn fake_cursor_plane(&self, name: &str) -> Option<&FakeCursorPlane> {
+        self.cursor_planes.get(name)
+    }
+
+    pub fn fake_cursor_plane_mut(&mut self, name: &str) -> Option<&mut FakeCursorPlane> {
+        self.cursor_planes.get_mut(name)
+    }
+
+    pub fn cursor_plane_available(&mut self, output: &Output) -> bool {
+        if self.fake_cursor_plane.is_none() || self.get(output).is_none_or(|o| !o.connected) {
+            return false;
+        }
+        self.cursor_planes.entry(output.name()).or_default();
+        true
+    }
+
+    pub fn cursor_plane_show(
+        &mut self,
+        output: &Output,
+        cursor: Option<&crate::cursor_plane::PlaneCursor>,
+    ) -> Result<(), crate::cursor_plane::Fallback> {
+        use crate::cursor_plane::Fallback;
+        let size = self.fake_cursor_plane.ok_or(Fallback::NoPlane)?;
+        let plane = self
+            .cursor_planes
+            .get_mut(&output.name())
+            .ok_or(Fallback::NoPlane)?;
+        let refusal = match cursor {
+            None => None,
+            Some(_) if plane.refuse.is_some() => plane.refuse,
+            Some(c) if c.picture.size.0 > size.0 || c.picture.size.1 > size.1 => {
+                Some(Fallback::TooLarge)
+            }
+            Some(_) => None,
+        };
+        if let Some(reason) = refusal {
+            plane.pending = None;
+            return Err(reason);
+        }
+        plane.pending = cursor.cloned();
+        Ok(())
+    }
+
+    pub fn cursor_plane_commit(&mut self, output: &Output) {
+        if let Some(plane) = self.cursor_planes.get_mut(&output.name())
+            && plane.pending != plane.shown
+        {
+            plane.shown = plane.pending.clone();
+            plane.commits += 1;
+        }
     }
 
     /// Reads the last rendered frame of `output` back from the GPU.
@@ -754,6 +845,16 @@ impl Limen {
         if let Backend::Headless(b) = &mut self.backend {
             b.set_swapchain(&gpu, images);
             b.forget_frames();
+        }
+        self.mark_changed();
+    }
+
+    /// Gives every headless output a made-up cursor plane of `size`
+    /// (`None`: takes them away), as a DRM CRTC's (see
+    /// [`FakeCursorPlane`]); the next frames put the cursor there.
+    pub fn headless_fake_cursor_plane(&mut self, size: Option<(u32, u32)>) {
+        if let Backend::Headless(b) = &mut self.backend {
+            b.set_fake_cursor_plane(size);
         }
         self.mark_changed();
     }
