@@ -420,10 +420,18 @@ impl Compositor {
         replies
     }
 
-    /// The launcher goes away: its end of the channel closes.
+    /// The launcher goes away: its end of the channel closes, and this
+    /// returns once limen has seen it close. Dropping the test's end does
+    /// not close the socket at once when another test of the process is
+    /// starting a child just then: the child holds a copy of every
+    /// descriptor until it execs (close-on-exec), which under load takes
+    /// longer than one dispatch.
     #[allow(dead_code)]
     pub fn close_launcher(&mut self) {
         self.launcher = None;
+        self.run_until("limen to see the launcher's channel close", |c| {
+            c.state.launcher.as_ref().is_some_and(|l| l.gone)
+        });
     }
 
     /// Starts `stub-client` with `args`; returns its index for [`Self::client`].

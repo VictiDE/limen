@@ -134,7 +134,11 @@ fn the_x_display_sockets_are_limens_own() {
     // The path socket listens (the satellite's X server will accept).
     UnixStream::connect(&path).expect("connecting to the X socket");
 
-    c.run_until("the satellite to start", |_| log.exists());
+    // The shell creates the log before it writes the line: wait for the
+    // whole line, not for the file.
+    c.run_until("the satellite to write its command line", |_| {
+        std::fs::read_to_string(&log).is_ok_and(|l| l.ends_with('\n'))
+    });
     let line = std::fs::read_to_string(&log).unwrap();
     let words: Vec<&str> = line.split_whitespace().collect();
     assert_eq!(words[0], format!(":{display}"));
