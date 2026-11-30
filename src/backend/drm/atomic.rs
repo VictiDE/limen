@@ -140,6 +140,20 @@ impl AtomicRequest {
         self.entries.len()
     }
 
+    /// Leaves `object` out of the request (another output's cursor plane
+    /// that a modeset turned off: `cursor::spare_cursor_planes`).
+    pub fn remove_object(&mut self, object: ObjectId) {
+        self.entries.retain(|(o, _), _| *o != object);
+        self.names.retain(|(o, _), _| *o != object);
+    }
+
+    /// Adds `other`'s entries; where both set a property, `other`'s value.
+    pub fn merge(&mut self, other: &AtomicRequest) {
+        self.entries
+            .extend(other.entries.iter().map(|(k, v)| (*k, *v)));
+        self.names.extend(other.names.iter().map(|(k, v)| (*k, *v)));
+    }
+
     /// `object.NAME=value ...`, for logs.
     pub fn describe(&self) -> String {
         self.names
