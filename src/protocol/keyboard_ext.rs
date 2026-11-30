@@ -147,6 +147,33 @@ impl Limen {
         }
     }
 
+    /// Forgets surfaces that are gone from what input remembers of them:
+    /// the inhibitors released by the toggle, and the pointer's last
+    /// surface (`InputState::pointer_focus`, `pointer_focus_at`). A handle
+    /// of a destroyed surface keeps its state and buffers, and so its
+    /// client's shm pools, alive.
+    pub(crate) fn forget_dead_input_surfaces(&mut self) {
+        use smithay::reexports::wayland_server::Resource;
+        self.clients.keyboard.let_go.retain(Resource::is_alive);
+        self.idle_forget_dead();
+        if self
+            .input
+            .pointer_focus
+            .as_ref()
+            .is_some_and(|s| !s.is_alive())
+        {
+            self.input.pointer_focus = None;
+        }
+        if self
+            .input
+            .pointer_focus_at
+            .as_ref()
+            .is_some_and(|(s, _)| !s.is_alive())
+        {
+            self.input.pointer_focus_at = None;
+        }
+    }
+
     /// The user's way out of a window that takes every key: the focused
     /// surface's active shortcuts inhibitor lets go (and stays let go when
     /// the focus comes back), or one let go takes effect again. Nothing

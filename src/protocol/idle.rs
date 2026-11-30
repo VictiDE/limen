@@ -66,6 +66,14 @@ impl Limen {
         self.idle.notifier.set_is_inhibited(inhibited);
     }
 
+    /// Forgets the inhibitors of surfaces that are gone (their client
+    /// went away without destroying them: no `uninhibit` comes).
+    pub(crate) fn idle_forget_dead(&mut self) {
+        if self.idle.inhibitors.iter().any(|s| !s.is_alive()) {
+            self.idle_refresh_inhibit();
+        }
+    }
+
     /// Whether idleness is inhibited now (tests).
     pub fn idle_inhibited(&mut self) -> bool {
         self.idle.notifier.is_inhibited()
