@@ -238,6 +238,27 @@ fn debug_socket_reports_the_scene_and_takes_input() {
     );
     assert_eq!(state["high_contrast"], false);
     assert_eq!(state["wm"]["bound"], false);
+    // Every client with its live objects, in all and by interface.
+    let pid = client.pid().as_raw_nonzero().get();
+    let entry = state["clients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["pid"] == pid)
+        .unwrap_or_else(|| panic!("the client in {}", state["clients"]));
+    assert_eq!(entry["role"], "client");
+    let interfaces = entry["interfaces"].as_array().unwrap();
+    assert!(interfaces.len() <= 10, "{entry}");
+    let total: u64 = interfaces.iter().map(|i| i[1].as_u64().unwrap()).sum();
+    assert!(total <= entry["objects"].as_u64().unwrap(), "{entry}");
+    // Most first.
+    assert!(!interfaces.is_empty(), "{entry}");
+    assert!(
+        interfaces
+            .windows(2)
+            .all(|w| w[0][1].as_u64() >= w[1][1].as_u64()),
+        "{entry}"
+    );
 
     let (ok, _) = debug(&["screenshot", screenshot.to_str().unwrap()]);
     assert!(ok);
