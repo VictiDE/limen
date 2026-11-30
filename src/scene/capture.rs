@@ -7,10 +7,7 @@
 //! manager's surfaces. Popups are cut at the window geometry's edges, since
 //! the capture's size is the window's.
 
-use smithay::{
-    desktop::PopupManager,
-    utils::{Logical, Point, Size},
-};
+use smithay::utils::{Logical, Point, Size};
 
 use super::{
     NodeId, Owner, Scene, SceneSurface,
@@ -30,7 +27,7 @@ impl Scene {
         if node.mapped {
             let origin = Point::default() - geometry.loc;
             push_surface_tree(&mut out, node.wl_surface(), origin, &transform, None, owner);
-            for (popup, popup_offset) in PopupManager::popups_for_surface(node.wl_surface()) {
+            for (popup, popup_offset) in super::tree::popups_back_to_front(node.wl_surface()) {
                 let popup_origin = popup_offset - popup.geometry().loc;
                 push_surface_tree(
                     &mut out,
