@@ -37,6 +37,7 @@ pub mod clock;
 /// cursor is `crate::cursor`).
 pub mod edid;
 pub mod formats;
+pub mod gamma;
 pub mod gpu;
 pub mod handover;
 pub mod hotplug;
@@ -356,6 +357,8 @@ pub struct DrmBackend {
     /// Page-flip events are stamped with `CLOCK_MONOTONIC`; if the driver
     /// says not, the time an event is read is taken instead.
     monotonic_timestamps: bool,
+    /// The gamma ramps clients set (`gamma.rs`).
+    gamma: gamma::Ramps,
 }
 
 impl std::fmt::Debug for DrmBackend {
@@ -527,6 +530,7 @@ impl DrmBackend {
             outputs_dirty: false,
             options,
             monotonic_timestamps: card.has_monotonic_timestamps(),
+            gamma: gamma::Ramps::default(),
             card,
             session_active: active,
             session,
@@ -911,6 +915,7 @@ impl DrmBackend {
             "only_connector": self.options.connector,
             "outputs": outputs,
             "without_crtc": without_crtc,
+            "gamma": self.gamma_describe(),
         })
     }
 
@@ -1486,6 +1491,10 @@ impl DrmBackend {
         if o.machine.needs_modeset || !o.machine.should_render() && surface.drawing.is_none() {
             return Err(feedback);
         }
+        // A new gamma ramp goes with a composed frame's flip.
+        if self.gamma_pending(i) {
+            return Err(feedback);
+        }
         let Ok(code) = drm_fourcc::DrmFourcc::try_from(fourcc) else {
             return Err(feedback);
         };
@@ -1860,6 +1869,7 @@ impl DrmBackend {
                     s.adopt = false;
                 }
                 match request.map(|mut request| {
+                    self.add_gamma(i, &mut request, kept.reset_color);
                     if let Some(c) = &self.outputs[i].cursor
                         && let Err(e) = planes::set_cursor(
                             &mut request,
@@ -1909,6 +1919,10 @@ impl DrmBackend {
                     frame,
                     options,
                 )
+                .map(|mut request| {
+                    self.add_gamma(i, &mut request, options.reset_color);
+                    request
+                })
             };
             let mut request = build(&self.kms.props, &frame)?;
             if let Some(c) = &self.outputs[i].cursor {
@@ -1942,8 +1956,12 @@ impl DrmBackend {
 
         // VRR between modesets only where the tested modeset controls it.
         let vrr = tested.and_then(|t| t.vrr).map(|_| vrr);
+        // A new gamma ramp goes with the flip where the tested modeset
+        // takes colour state (`gamma.rs`).
+        let colour = tested.is_some_and(|t| t.reset_color);
         let flags = AtomicCommitFlags::NONBLOCK | AtomicCommitFlags::PAGE_FLIP_EVENT;
         let mut request = build_flip(&self.kms.props, pipe, &frame, vrr)?;
+        self.add_gamma(i, &mut request, colour);
         if let Some(c) = &self.outputs[i].cursor {
             planes::set_cursor(&mut request, &self.kms.props, pipe, c.plane, c.pending)?;
         }
@@ -1960,6 +1978,7 @@ impl DrmBackend {
                 frame.in_fence = None;
                 self.wait_gpu_idle();
                 let mut request = build_flip(&self.kms.props, pipe, &frame, vrr)?;
+                self.add_gamma(i, &mut request, colour);
                 if let Some(c) = &self.outputs[i].cursor {
                     planes::set_cursor(&mut request, &self.kms.props, pipe, c.plane, c.pending)?;
                 }
@@ -2491,7 +2510,12 @@ impl DrmBackend {
                 &frame,
                 options,
             ) {
-                Ok(r) => r,
+                Ok(mut r) => {
+                    // The output's gamma ramp is part of the colour state.
+                    let connector = object_id(surface.connector);
+                    self.add_gamma_for(connector, &mut r, options.reset_color);
+                    r
+                }
                 Err(e) => {
                     tracing::warn!(?options, "cannot build the modeset: {e}");
                     continue;
@@ -3017,6 +3041,7 @@ fn resume(state: &mut Limen) {
         // still waiting is covered by this.
         b.rescan_due = false;
         b.rescan();
+        b.gamma_resume();
         b.wake_all();
         true
     });
