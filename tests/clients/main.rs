@@ -27,6 +27,7 @@ mod layer;
 mod lock;
 mod lock_attack;
 mod output_management;
+mod output_power;
 mod outputs;
 mod popup;
 mod seat;

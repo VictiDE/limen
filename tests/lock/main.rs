@@ -943,3 +943,96 @@ fn a_panic_while_locked_exits_with_3_and_the_state_file_stays_locked() {
     assert_eq!(std::fs::read_to_string(&state_file).unwrap(), "locked\n");
     drop(lock);
 }
+
+/// The frames recorded from `from` on (`check_frames` checks each for
+/// session pixels): the first is the first frame after the monitors woke.
+fn frames_since(c: &Compositor, from: usize) -> Vec<(bool, usize)> {
+    c.state.session_lock.frames.as_ref().unwrap()[from..]
+        .iter()
+        .map(|f| (f.locked, session_pixels(&f.image)))
+        .collect()
+}
+
+/// Locked, then the monitors powered off (the lock daemon's
+/// `monitors_off_after`): nothing is drawn while they are off, the outputs
+/// stay in the layout; a key wakes them, reaches the lock surface, and the
+/// first frame after waking is the lock, never the session.
+#[test]
+fn monitors_off_while_locked_wake_to_the_lock() {
+    let (mut c, _) = session("lock-power-off");
+    let mut lock = lock_and_draw(&mut c, LOCK_BLUE);
+    let output = c.state.scene.outputs()[0].clone();
+    c.state.power_off_monitors("a test");
+    assert!(!c.state.backend.output_presents(&output));
+    let recorded = c.state.session_lock.frames.as_ref().unwrap().len();
+    c.state.mark_changed();
+    c.run_for(Duration::from_millis(300));
+    assert_eq!(
+        c.state.session_lock.frames.as_ref().unwrap().len(),
+        recorded,
+        "drawn while powered off"
+    );
+    assert!(c.state.backend.output_global(&output).is_some());
+    assert_eq!(c.state.scene.outputs().len(), 1);
+
+    c.state.tap(KEY_A);
+    assert!(c.state.backend.output_presents(&output));
+    lock.run_until(&mut c, "the waking key at the lock", |s, _| {
+        s.keyboard
+            .iter()
+            .any(|l| l == &format!("key {KEY_A} pressed"))
+    });
+    wait_lock_drawn(&mut c, &mut lock);
+    let after = frames_since(&c, recorded);
+    assert!(!after.is_empty(), "no frame after waking");
+    assert!(
+        after.iter().all(|&(locked, leaked)| locked && leaked == 0),
+        "a frame after waking was not the lock: {after:?}"
+    );
+    assert_pixel(&c.frame(), 200, 150, [0, 0, 188], 3);
+    check_frames(&c, "monitors_off_while_locked");
+    lock.unlock();
+    lock.roundtrip(&mut c).unwrap();
+}
+
+/// The monitors off first, then a lock (idle locking after the monitors
+/// went off, `loginctl lock-session`): `locked` comes without waking them,
+/// a powered-off output showing nothing; motion wakes them and the first
+/// frame shown is the lock.
+#[test]
+fn a_lock_while_the_monitors_are_off_is_confirmed_and_wakes_to_the_lock() {
+    let (mut c, _) = session("lock-while-off");
+    let output = c.state.scene.outputs()[0].clone();
+    c.state.power_off_monitors("a test");
+    let recorded = c.state.session_lock.frames.as_ref().unwrap().len();
+    let mut lock = LockClient::connect(&mut c);
+    lock.lock();
+    lock.make_surfaces();
+    lock.roundtrip(&mut c).unwrap();
+    lock.draw(LOCK_BLUE);
+    lock.run_until(&mut c, "locked while off", |s, _| s.locked);
+    assert!(
+        !c.state.backend.output_presents(&output),
+        "woken by the lock"
+    );
+    assert_eq!(
+        c.state.session_lock.frames.as_ref().unwrap().len(),
+        recorded,
+        "drawn while powered off"
+    );
+
+    c.state.pointer_to(20.0, 20.0);
+    assert!(c.state.backend.output_presents(&output));
+    wait_lock_drawn(&mut c, &mut lock);
+    let after = frames_since(&c, recorded);
+    assert!(!after.is_empty(), "no frame after waking");
+    assert!(
+        after.iter().all(|&(locked, leaked)| locked && leaked == 0),
+        "a frame after waking was not the lock: {after:?}"
+    );
+    check_frames(&c, "lock_while_off");
+    lock.unlock();
+    lock.roundtrip(&mut c).unwrap();
+    c.settle();
+    assert_pixel(&c.frame(), 200, 150, [255, 0, 0], 2);
+}
