@@ -6,9 +6,11 @@
 //! ([`Limen::headless_add_output`], [`Limen::headless_remove_output`],
 //! [`Limen::headless_reconfigure`], [`Limen::headless_unplug`] and
 //! [`Limen::headless_plug`]); the debug socket offers the same. A test can
-//! also power an output off and on ([`Limen::headless_set_power`]), as DPMS
-//! does on DRM: it stays in the layout, with its global, and makes no
-//! frames while off.
+//! also power an output off and on ([`Limen::headless_set_power`], the
+//! same path as `zwlr_output_power_management_v1` and the debug socket's
+//! `power`, `crate::output::power`), as DPMS does on DRM: it stays in the
+//! layout, with its global, and makes no frames while off; input powers it
+//! on again.
 //!
 //! Frames are produced on demand, per output. Something that changes the
 //! picture asks for a frame; each output's timer then fires at its next
@@ -348,6 +350,22 @@ impl HeadlessBackend {
 
     pub fn output_global(&self, output: &Output) -> Option<&GlobalId> {
         self.get(output).and_then(|o| o.global.as_ref())
+    }
+
+    /// Powers `output` off or on (see `Backend::set_output_power`): off, a
+    /// frame timer that is due makes no frame; on, the next frame paints in
+    /// full. False for an output it does not have.
+    pub fn set_power(&mut self, output: &Output, on: bool) -> bool {
+        let Some(o) = self.get_mut(output) else {
+            return false;
+        };
+        if o.powered != on {
+            o.powered = on;
+            if on {
+                o.render_state.forget();
+            }
+        }
+        true
     }
 
     /// The spec's settings, which win over `limen.toml`.
@@ -736,6 +754,10 @@ fn schedule(o: &mut HeadlessOutput, handle: &LoopHandle<'static, Limen>) {
             return TimeoutAction::Drop;
         };
         o.timer = None;
+        if !o.powered {
+            // Powered off since the frame was asked for.
+            return TimeoutAction::Drop;
+        }
         o.last_frame_at = Some(Instant::now());
         state.output_due(&output);
         TimeoutAction::Drop
@@ -845,26 +867,24 @@ impl Limen {
 
     /// Powers the output named `name` off or on, as DPMS does: while off
     /// it stays in the layout (with its global, windows and layer surfaces)
-    /// and makes no frames; back on, it draws its next frame in full.
+    /// and makes no frames; back on, it draws its next frame in full. The
+    /// path of `zwlr_output_power_management_v1` (`crate::output::power`):
+    /// input powers it on again.
     pub fn headless_set_power(&mut self, name: &str, on: bool) -> anyhow::Result<()> {
-        let Backend::Headless(b) = &mut self.backend else {
-            anyhow::bail!("only headless outputs can be powered off this way");
-        };
-        let o = b
-            .outputs
-            .iter_mut()
-            .find(|o| o.output.name() == name)
-            .ok_or_else(|| anyhow::anyhow!("no output named {name}"))?;
-        if o.powered == on {
-            return Ok(());
-        }
-        o.powered = on;
-        if on {
-            o.render_state.forget();
-        } else if let Some(token) = o.timer.take() {
-            self.loop_handle.remove(token);
-        }
-        self.mark_changed();
+        anyhow::ensure!(
+            matches!(self.backend, Backend::Headless(_)),
+            "only headless outputs can be powered off this way"
+        );
+        let output = self
+            .scene
+            .output_named(name)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("no output named {name} in the layout"))?;
+        anyhow::ensure!(
+            self.set_output_power(&output, on, "a test"),
+            "{name} cannot be powered {}",
+            if on { "on" } else { "off" }
+        );
         Ok(())
     }
 

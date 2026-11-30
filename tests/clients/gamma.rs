@@ -403,6 +403,67 @@ fn the_ramp_follows_its_output() {
     assert!(!failed(&app, &c1));
 }
 
+/// Powered off through `zwlr_output_power_v1` and woken by the pointer:
+/// the control lives on, the ramp is what the monitor shows again, in a
+/// frame drawn anew after the wake; a ramp set while the output is dark is
+/// the one it wakes with (on DRM the power-on modeset writes `GAMMA_LUT`:
+/// `backend::drm::gamma::tests::power_off_and_on_keep_the_ramp`).
+#[test]
+fn a_ramp_stays_across_power_off_and_on() {
+    use limen::backend::TestInput;
+    use wayland_protocols_wlr::output_power_management::v1::client::zwlr_output_power_v1;
+    let mut c = start("gamma-power");
+    let mut app = TestClient::connect(&mut c);
+    let _window = app.window(&mut c, "white", 0xffffff);
+    c.settle();
+    let at = middle(&c, "white");
+    let output: WlOutput = app.bind(4);
+    let (control, size) = get_control(&mut c, &mut app, &output);
+    assert_eq!(size, Ok(SIZE));
+    control.set_gamma(memfd(&table(SIZE, WARM)).as_fd());
+    app.roundtrip(&mut c).unwrap();
+    c.settle();
+    assert_pixel(&displayed(&c), at.0, at.1, WARM_WHITE, 1);
+
+    // Off, as the lock daemon's idle timeout does it.
+    let mut daemon = TestClient::connect(&mut c);
+    let (_manager, controls) = crate::output_power::power_controls(&mut c, &mut daemon);
+    for (_, power) in &controls {
+        power.set_mode(zwlr_output_power_v1::Mode::Off);
+    }
+    daemon.roundtrip(&mut c).unwrap();
+    let primary = c.state.scene.primary_output().cloned().unwrap();
+    assert!(!c.state.backend.output_presents(&primary));
+    app.roundtrip(&mut c).unwrap();
+    assert!(!failed(&app, &control), "power off keeps the control");
+    assert!(ramp_set(&c));
+    // Woken by the pointer: still warm, in a frame drawn after the wake.
+    let frames = c.state.backend.frames_presented(&primary);
+    c.state.pointer_to(5.0, 5.0);
+    c.settle();
+    assert!(c.state.backend.output_presents(&primary));
+    assert!(c.state.backend.frames_presented(&primary) > frames);
+    app.roundtrip(&mut c).unwrap();
+    assert!(!failed(&app, &control));
+    assert_pixel(&displayed(&c), at.0, at.1, WARM_WHITE, 1);
+    assert_pixel(&c.frame(), at.0, at.1, [255, 255, 255], 0);
+
+    // A new ramp while dark is the one it wakes with.
+    for (_, power) in &controls {
+        power.set_mode(zwlr_output_power_v1::Mode::Off);
+    }
+    daemon.roundtrip(&mut c).unwrap();
+    assert!(!c.state.backend.output_presents(&primary));
+    control.set_gamma(memfd(&table(SIZE, [0.5; 3])).as_fd());
+    app.roundtrip(&mut c).unwrap();
+    assert!(!failed(&app, &control));
+    let frames = c.state.backend.frames_presented(&primary);
+    c.state.tap(30);
+    c.settle();
+    assert!(c.state.backend.frames_presented(&primary) > frames);
+    assert_pixel(&displayed(&c), at.0, at.1, [128, 128, 128], 1);
+}
+
 /// The session lock leaves the ramp as it is (night light stays on the
 /// lock screen); an all-zero ramp is a black screen, accepted.
 #[test]

@@ -906,6 +906,17 @@ R set_transform 1 0 transform:i:=wl_output.transform
 R set_scale 1 0 scale:f
 R set_adaptive_sync 4 0 state:u:=zwlr_output_head_v1.adaptive_sync_state
 N error 0 1:already_set 2:invalid_mode 3:invalid_custom_mode 4:invalid_transform 5:invalid_scale 6:invalid_adaptive_sync_state
+P wlr_output_power_management_unstable_v1
+I zwlr_output_power_manager_v1 1
+R get_output_power 1 0 id:n:zwlr_output_power_v1 output:o:wl_output
+R destroy 1 1
+I zwlr_output_power_v1 1
+R set_mode 1 0 mode:u:=mode
+R destroy 1 1
+E mode 1 0 mode:u:=mode
+E failed 1 0
+N mode 0 0:off 1:on
+N error 0 1:invalid_mode
 P wlr_screencopy_unstable_v1
 I zwlr_screencopy_manager_v1 3
 R capture_output 1 0 frame:n:zwlr_screencopy_frame_v1 overlay_cursor:i output:o:wl_output

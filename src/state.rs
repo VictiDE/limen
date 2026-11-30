@@ -30,7 +30,7 @@ use smithay::{
         compositor::{CompositorClientState, CompositorState},
         dmabuf::DmabufState,
         output::OutputManagerState,
-        presentation::{PresentationState, Refresh},
+        presentation::PresentationState,
         shell::{
             wlr_layer::WlrLayerShellState,
             xdg::{XdgShellState, decoration::XdgDecorationState},
@@ -343,6 +343,10 @@ pub struct Limen {
     pub output_management: crate::protocol::output_management::OutputManagementState,
     /// `wlr-gamma-control` (`protocol::gamma`): the live controls.
     pub gamma: crate::protocol::gamma::GammaControls,
+    /// `zwlr_output_power_management_v1` (`protocol::output_power`).
+    pub output_power: crate::protocol::output_power::OutputPowerState,
+    /// Outputs powered off, waking them, the lid (`output::power`).
+    pub power: crate::output::power::PowerState,
     /// Screen capture: its globals, sessions and copies (`crate::capture`).
     pub capture: crate::capture::CaptureState,
     /// Polls the GPU while client buffers wait for it (see
@@ -624,6 +628,10 @@ impl Limen {
                 &display_handle_for_globals,
             ),
             gamma: crate::protocol::gamma::GammaControls::new(&display_handle_for_globals),
+            output_power: crate::protocol::output_power::OutputPowerState::new(
+                &display_handle_for_globals,
+            ),
+            power: crate::output::power::PowerState::new(),
             retire_timer: None,
             limits: Default::default(),
             frame_callbacks: Default::default(),
@@ -889,6 +897,8 @@ impl Limen {
             return;
         }
         let started = std::time::Instant::now();
+        // `vrr = "fullscreen"`: on while a full-screen window is here.
+        self.vrr_follow_fullscreen(output);
         let frame_time = self.clock.now();
         let now = self.backend.now();
         let moving = self.scene.advance(now);
@@ -1085,14 +1095,8 @@ impl Limen {
             }
             outcome
         };
-        let refresh = output
-            .current_mode()
-            .map(|m| {
-                Refresh::fixed(Duration::from_secs_f64(
-                    1000.0 / f64::from(m.refresh.max(1)),
-                ))
-            })
-            .unwrap_or(Refresh::Unknown);
+        // Variable with VRR on (DRM), else the refresh interval.
+        let refresh = self.backend.output_refresh(output);
         match outcome {
             FrameOutcome::Rendered => {
                 self.stats.rendered += 1;

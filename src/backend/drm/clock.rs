@@ -18,6 +18,25 @@
 //!
 //! The clock works on plain durations since the `CLOCK_MONOTONIC` epoch so
 //! that tests can feed it made-up timestamps.
+//!
+//! **Timestamps it does not believe** ([`check_stamp`]). Drivers have sent
+//! zero (NVIDIA's proprietary driver with realtime stamps, as niri found),
+//! stamps in another clock (`CLOCK_REALTIME`, decades ahead), stamps after
+//! the moment the event was read, and stamps that go backwards. Such a
+//! stamp is replaced by the time the event was read and marked estimated:
+//! it moves the clock's phase but measures no interval, and presentation
+//! feedback for it has no `HwClock` flag (`mod.rs`). Predictions stay in
+//! (now, now + one interval] whatever came before ([`FrameClock::next_vblank`]).
+//!
+//! **Variable refresh** ([`FrameClock::set_vrr`], from the CRTC's
+//! `VRR_ENABLED`). The monitor refreshes when a frame comes, no sooner than
+//! the mode's interval after the previous one. So once a whole interval has
+//! passed since the last flip, a frame is shown as soon as it is ready: it
+//! is drawn at once, aimed at no vblank, and motion is sampled at now
+//! (niri's rule, behaviour only). Within the interval the next refresh is
+//! last flip + interval, and frames are drawn late for it as with a fixed
+//! rate. The interval is the mode's (the fastest), never measured: flips
+//! come at the content's pace then, not the monitor's.
 
 use std::time::Duration;
 
@@ -36,6 +55,60 @@ pub struct FrameClock {
     sequence_high: u64,
     /// Frames that were shown later than the vblank after the previous one.
     pub missed: u64,
+    /// The last presentation's time was estimated, not the driver's
+    /// ([`check_stamp`]).
+    last_estimated: bool,
+    /// Variable refresh is on for the CRTC.
+    vrr: bool,
+    /// Stamps not believed so far.
+    pub estimated: u64,
+}
+
+/// A page-flip event's timestamp, checked ([`check_stamp`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stamp {
+    /// The driver's vblank time.
+    Trusted(Duration),
+    /// The driver's stamp was not believed; the time the event was read.
+    Estimated(Duration),
+}
+
+impl Stamp {
+    pub fn time(self) -> Duration {
+        match self {
+            Self::Trusted(t) | Self::Estimated(t) => t,
+        }
+    }
+
+    pub fn trusted(self) -> bool {
+        matches!(self, Self::Trusted(_))
+    }
+}
+
+/// How far after the moment an event was read its stamp may be (two reads
+/// of one clock in different places).
+const FUTURE_SLACK: Duration = Duration::from_millis(2);
+
+/// Checks the timestamp `stamp` of a page-flip event read at `now`
+/// (`CLOCK_MONOTONIC`), `last` being the previous presentation's time and
+/// `monotonic` whether the driver says its stamps are `CLOCK_MONOTONIC`:
+/// zero, from another clock, after `now` or not after `last` is not
+/// believed, and `now` stands in.
+pub fn check_stamp(
+    stamp: Duration,
+    now: Duration,
+    last: Option<Duration>,
+    monotonic: bool,
+) -> Stamp {
+    if !monotonic
+        || stamp.is_zero()
+        || stamp > now + FUTURE_SLACK
+        || last.is_some_and(|l| stamp <= l)
+    {
+        Stamp::Estimated(now)
+    } else {
+        Stamp::Trusted(stamp)
+    }
 }
 
 /// What a flip told the clock.
@@ -57,6 +130,9 @@ impl FrameClock {
             intervals: Vec::with_capacity(WINDOW),
             sequence_high: 0,
             missed: 0,
+            last_estimated: false,
+            vrr: false,
+            estimated: 0,
         }
     }
 
@@ -64,10 +140,24 @@ impl FrameClock {
         self.nominal
     }
 
+    /// Variable refresh on or off for the CRTC (its `VRR_ENABLED`).
+    pub fn set_vrr(&mut self, vrr: bool) {
+        if self.vrr != vrr {
+            self.vrr = vrr;
+            // Measured with the other pace.
+            self.intervals.clear();
+        }
+    }
+
+    pub fn vrr(&self) -> bool {
+        self.vrr
+    }
+
     /// The refresh interval: measured once a few flips came in, else the
-    /// mode's.
+    /// mode's. With variable refresh, the mode's: the shortest the monitor
+    /// waits between refreshes.
     pub fn interval(&self) -> Duration {
-        if self.intervals.len() < 4 {
+        if self.vrr || self.intervals.len() < 4 {
             return self.nominal;
         }
         let mut sorted = self.intervals.clone();
@@ -80,6 +170,8 @@ impl FrameClock {
     pub fn reset(&mut self, refresh_mhz: u32) {
         *self = Self {
             missed: self.missed,
+            vrr: self.vrr,
+            estimated: self.estimated,
             ..Self::new(refresh_mhz)
         };
     }
@@ -87,6 +179,27 @@ impl FrameClock {
     /// The last presentation, if any.
     pub fn last_presented(&self) -> Option<(Duration, u64)> {
         self.last
+    }
+
+    /// The last presentation, if its time is the driver's (not estimated).
+    pub fn last_presented_by_driver(&self) -> Option<(Duration, u64)> {
+        self.last.filter(|_| !self.last_estimated)
+    }
+
+    /// Records a completed flip with a checked stamp ([`check_stamp`]): an
+    /// estimated one measures no interval.
+    pub fn presented_at(&mut self, stamp: Stamp, frame: u32) -> Presented {
+        let estimated = !stamp.trusted() || self.last_estimated;
+        let keep = self.intervals.len();
+        let p = self.presented(stamp.time(), frame);
+        if estimated {
+            self.intervals.truncate(keep);
+        }
+        if !stamp.trusted() {
+            self.estimated += 1;
+        }
+        self.last_estimated = !stamp.trusted();
+        p
     }
 
     /// Records a completed flip: `time` is the event's timestamp, `frame`
@@ -105,8 +218,9 @@ impl FrameClock {
             Some((last_time, last_seq)) if sequence > last_seq && time > last_time => {
                 let vblanks = sequence - last_seq;
                 let per_vblank = (time - last_time) / vblanks.max(1) as u32;
-                // Ignore nonsense (a mode change, a counter reset).
-                if per_vblank > self.nominal / 2 && per_vblank < self.nominal * 2 {
+                // Ignore nonsense (a mode change, a counter reset), and
+                // the content's pace with variable refresh.
+                if !self.vrr && per_vblank > self.nominal / 2 && per_vblank < self.nominal * 2 {
                     if self.intervals.len() == WINDOW {
                         self.intervals.remove(0);
                     }
@@ -116,10 +230,13 @@ impl FrameClock {
             }
             _ => 1,
         };
-        if vblanks > 1 {
+        // With variable refresh the counter counts the monitor's
+        // refreshes, which follow the content: no frame is late by it.
+        if vblanks > 1 && !self.vrr {
             self.missed += 1;
         }
         self.last = Some((time, sequence));
+        self.last_estimated = false;
         Presented {
             time,
             sequence,
@@ -128,12 +245,17 @@ impl FrameClock {
     }
 
     /// The first vblank strictly after `now`, predicted from the last
-    /// presentation; `None` before the first flip.
+    /// presentation; `None` before the first flip. With variable refresh,
+    /// `now` itself once an interval has passed since the last flip (the
+    /// monitor refreshes when the frame comes).
     pub fn next_vblank(&self, now: Duration) -> Option<Duration> {
         let (last, _) = self.last?;
         let interval = self.interval();
         if interval.is_zero() {
             return None;
+        }
+        if self.shows_at_once(now) {
+            return Some(now);
         }
         if now < last {
             // A stamp after `now` (the event and the read raced): within
@@ -150,6 +272,27 @@ impl FrameClock {
             last.checked_add(Duration::from_nanos(ahead))
                 .unwrap_or(now + interval),
         )
+    }
+
+    /// Whether a frame ready at `now` is shown at once: variable refresh,
+    /// and a whole interval since the last flip.
+    pub fn shows_at_once(&self, now: Duration) -> bool {
+        self.vrr
+            && self
+                .last
+                .is_some_and(|(last, _)| now >= last.saturating_add(self.nominal))
+    }
+
+    /// The vblank a frame started at `now` is drawn for: the next one, or
+    /// none when it is shown as soon as it is done (variable refresh past
+    /// an interval) or nothing is known yet. Whether it made it is judged
+    /// by this (`pump::account_flip`), and an unchanged frame's successor
+    /// waits for it, or an interval without one (`pump::unchanged_wait`).
+    pub fn aim(&self, now: Duration) -> Option<Duration> {
+        if self.shows_at_once(now) {
+            return None;
+        }
+        self.next_vblank(now)
     }
 
     /// When to start drawing a frame asked for at `now` so that it makes
@@ -446,5 +589,156 @@ mod tests {
         assert_eq!(start, last + us(16_667) - us(5_000));
         // A budget that no longer fits: draw at once.
         assert_eq!(clock.render_deadline(last + us(15_000), us(5_000)), None);
+    }
+
+    /// Bad stamps: zero, from `CLOCK_REALTIME`, after the read, backwards,
+    /// equal; and a driver that says its stamps are not monotonic.
+    #[test]
+    fn stamps_that_cannot_be_right_are_estimated() {
+        let now = us(5_000_000);
+        let last = Some(us(4_990_000));
+        assert_eq!(
+            check_stamp(us(4_995_000), now, last, true),
+            Stamp::Trusted(us(4_995_000))
+        );
+        assert_eq!(check_stamp(us(0), now, last, true), Stamp::Estimated(now));
+        // A realtime stamp: 2026 in seconds since 1970.
+        let realtime = Duration::from_secs(1_795_000_000);
+        assert_eq!(
+            check_stamp(realtime, now, last, true),
+            Stamp::Estimated(now)
+        );
+        assert_eq!(
+            check_stamp(now + MS * 3, now, last, true),
+            Stamp::Estimated(now)
+        );
+        // Within the slack of two reads of the clock.
+        assert!(check_stamp(now + MS, now, last, true).trusted());
+        assert_eq!(
+            check_stamp(us(4_980_000), now, last, true),
+            Stamp::Estimated(now)
+        );
+        assert_eq!(
+            check_stamp(us(4_990_000), now, last, true),
+            Stamp::Estimated(now)
+        );
+        assert_eq!(
+            check_stamp(us(4_995_000), now, last, false),
+            Stamp::Estimated(now)
+        );
+        assert!(check_stamp(us(4_995_000), now, None, true).trusted());
+    }
+
+    /// A clock fed a sequence of bad stamps among good ones: its predictions
+    /// stay within one interval after now, never in the past, and the bad
+    /// ones measure nothing.
+    #[test]
+    fn bad_stamps_never_make_predictions_leave_the_next_interval() {
+        let interval = us(10_000);
+        let mut clock = FrameClock::new(100_000);
+        let mut last = None;
+        // Each event is read 0.3 ms after its vblank; `None` is the right
+        // stamp.
+        let mut vblank = us(1_000_000);
+        let mut feed = |clock: &mut FrameClock, stamp: Option<Duration>, frame: u32| {
+            vblank += interval;
+            let read = vblank + us(300);
+            let stamp = check_stamp(stamp.unwrap_or(vblank), read, last, true);
+            clock.presented_at(stamp, frame);
+            last = clock.last_presented().map(|(t, _)| t);
+            read
+        };
+        let bad = [
+            Some(Duration::ZERO),
+            Some(Duration::from_secs(1_795_000_000)),
+            Some(us(1)),
+            Some(us(999_999_999)),
+        ];
+        for frame in 0..40u32 {
+            let stamp = if frame % 3 == 1 {
+                bad[(frame as usize / 3) % bad.len()]
+            } else {
+                None
+            };
+            let now = feed(&mut clock, stamp, frame);
+            for later in [us(0), us(1), us(4_000), us(9_999), us(10_000), us(123_456)] {
+                let at = now + later;
+                let next = clock.next_vblank(at).unwrap();
+                assert!(next > at, "frame {frame}: {next:?} not after {at:?}");
+                assert!(
+                    next <= at + interval,
+                    "frame {frame}: {next:?} too far after {at:?}"
+                );
+            }
+        }
+        assert_eq!(clock.interval(), interval, "measured from good stamps only");
+        assert!(clock.estimated >= 13, "{}", clock.estimated);
+        assert_eq!(clock.missed, 0);
+        // A last presentation that was estimated is not the driver's.
+        feed(&mut clock, Some(Duration::ZERO), 41);
+        assert_eq!(clock.last_presented_by_driver(), None);
+        feed(&mut clock, None, 42);
+        assert!(clock.last_presented_by_driver().is_some());
+    }
+
+    /// Only zero stamps (NVIDIA with realtime stamps): the read time keeps
+    /// the clock going at the mode's interval.
+    #[test]
+    fn a_driver_with_only_zero_stamps_still_paces_frames() {
+        let mut clock = FrameClock::new(60_000);
+        let mut read = us(2_000_000);
+        for frame in 0..20u32 {
+            let stamp = check_stamp(
+                Duration::ZERO,
+                read,
+                clock.last_presented().map(|l| l.0),
+                true,
+            );
+            clock.presented_at(stamp, frame);
+            read += us(16_667) + us(frame as u64 % 3 * 200);
+        }
+        assert_eq!(clock.interval(), clock.nominal_interval());
+        let next = clock.next_vblank(read).unwrap();
+        assert!(next > read && next - read <= clock.interval());
+    }
+
+    /// Variable refresh: within an interval of the last flip the next
+    /// refresh is the earliest the monitor takes; past it, now. Frames
+    /// aimed "now" aim at no vblank; flips at the content's pace measure
+    /// nothing and miss nothing.
+    #[test]
+    fn variable_refresh_shows_a_late_frame_at_once() {
+        let mut clock = FrameClock::new(144_000);
+        let interval = clock.nominal_interval();
+        clock.set_vrr(true);
+        clock.presented(us(1_000_000), 1);
+        // 2 ms after the flip: the earliest next refresh.
+        let now = us(1_002_000);
+        assert_eq!(clock.next_vblank(now), Some(us(1_000_000) + interval));
+        assert_eq!(clock.aim(now), Some(us(1_000_000) + interval));
+        assert!(
+            clock.render_deadline(now, us(1_000)).is_some(),
+            "drawn late"
+        );
+        // A whole interval later (a game at 90 fps): at once.
+        let now = us(1_011_000);
+        assert!(clock.shows_at_once(now));
+        assert_eq!(clock.next_vblank(now), Some(now));
+        assert_eq!(clock.aim(now), None);
+        assert_eq!(clock.render_deadline(now, us(1_000)), None, "drawn at once");
+        // Flips at 90 fps: the interval stays the mode's, nothing missed.
+        let mut t = us(1_000_000);
+        for frame in 2..30u32 {
+            t += us(11_111);
+            clock.presented(t, frame);
+        }
+        assert_eq!(clock.interval(), interval);
+        assert_eq!(clock.missed, 0);
+        // Off again: the fixed rule.
+        clock.set_vrr(false);
+        let now = t + us(11_000);
+        assert!(!clock.shows_at_once(now));
+        let next = clock.next_vblank(now).unwrap();
+        assert!(next > now && next - now <= interval);
     }
 }

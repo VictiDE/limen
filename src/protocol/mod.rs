@@ -11,6 +11,8 @@
 //!   `wlr-randr`, `kanshi`, `wdisplays`
 //! - [`gamma`]: `wlr-gamma-control-unstable-v1`, for night light
 //!   (`wlsunset`, `gammastep`)
+//! - [`output_power`]: `wlr-output-power-management-unstable-v1`, monitors
+//!   powered off and on (the lock daemon's idle timeout, `wlopm`)
 //! - `layer`: wlr-layer-shell
 //! - [`wm`]: `limen_window_management_v1`, the window manager
 //! - [`materials`]: `limen_materials_v1` and `ext-background-effect-v1`
@@ -51,6 +53,7 @@ pub mod lock;
 pub mod materials;
 pub mod output;
 pub mod output_management;
+pub mod output_power;
 pub mod pointer_ext;
 mod popup;
 pub mod security;

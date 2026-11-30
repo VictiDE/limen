@@ -6,6 +6,10 @@
 //! modes, so a monitor plugged in gets an output, one unplugged loses it,
 //! and one whose modes changed is set up again; every other output is left
 //! alone. Which outputs then get a CRTC is `assign.rs`.
+//!
+//! A connector with the `non-desktop` property (a VR headset) is never an
+//! output: its picture is not a desktop's (niri skips them too and leases
+//! them to VR runtimes; limen offers no DRM lease yet).
 
 use super::{atomic::ObjectId, edid::Identity, mode::ModeInfo};
 
@@ -19,13 +23,15 @@ pub struct ConnectorState {
     pub modes: Vec<ModeInfo>,
     /// Make, model and serial number from the EDID, if it could be read.
     pub identity: Option<Identity>,
+    /// Its `non-desktop` property is set: a VR headset, not a monitor.
+    pub non_desktop: bool,
 }
 
 impl ConnectorState {
     /// Connected and with modes (a connector whose EDID could not be read
-    /// may say connected and list nothing).
+    /// may say connected and list nothing), and not a VR headset.
     pub fn usable(&self) -> bool {
-        self.connected && !self.modes.is_empty()
+        self.connected && !self.modes.is_empty() && !self.non_desktop
     }
 }
 
@@ -156,7 +162,25 @@ mod tests {
                 model: Some(format!("{name} monitor")),
                 serial: None,
             }),
+            non_desktop: false,
         }
+    }
+
+    /// A VR headset on DP-2 is no output, at start or plugged in later, and
+    /// not even when named by `--drm-connector`; a monitor next to it is.
+    #[test]
+    fn a_vr_headset_is_not_an_output() {
+        let mut headset = conn(3, "DP-2", true, 2880);
+        headset.non_desktop = true;
+        let list = [conn(2, "HDMI-A-1", true, 1920), headset.clone()];
+        let ids = |only| wanted(&list, only).map(|c| c.id).collect::<Vec<_>>();
+        assert_eq!(ids(None), vec![2]);
+        assert_eq!(ids(Some("DP-2")), Vec::<ObjectId>::new());
+        assert_eq!(plan(&[], &[], &list, None), vec![Action::Add(2)]);
+        let before = [conn(2, "HDMI-A-1", true, 1920), conn(3, "DP-2", false, 0)];
+        assert_eq!(plan(&[2], &before, &list, None), vec![]);
+        // Known as an output before (a property that came late): it goes.
+        assert_eq!(plan(&[2, 3], &list, &list, None), vec![Action::Remove(3)]);
     }
 
     #[test]

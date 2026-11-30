@@ -463,8 +463,29 @@ pub enum Translated {
         y: f64,
     },
     Event(InputEvent),
+    /// The laptop's lid closed (`true`) or opened (libinput's lid switch;
+    /// libinput also says it once when a lid switch device is added with
+    /// the lid closed).
+    Lid {
+        closed: bool,
+    },
     DeviceAdded,
     Other,
+}
+
+/// A switch toggled: the lid's says whether it is closed; others (tablet
+/// mode) are not used.
+pub fn translate_switch(
+    switch: Option<smithay::backend::input::Switch>,
+    state: smithay::backend::input::SwitchState,
+) -> Translated {
+    use smithay::backend::input::{Switch, SwitchState};
+    match switch {
+        Some(Switch::Lid) => Translated::Lid {
+            closed: state == SwitchState::On,
+        },
+        _ => Translated::Other,
+    }
 }
 
 /// Translates a smithay input event.
@@ -560,6 +581,10 @@ pub fn translate<B: InputBackend>(event: &Raw<B>) -> Translated {
             })
         }
         Raw::DeviceAdded { .. } => Translated::DeviceAdded,
+        Raw::SwitchToggle { event } => {
+            use smithay::backend::input::SwitchToggleEvent;
+            translate_switch(event.switch(), event.state())
+        }
         _ => Translated::Other,
     }
 }
@@ -609,6 +634,24 @@ pub fn move_pointer(pos: [f64; 2], delta: (f64, f64), area: (f64, f64, f64, f64)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_lid_switch_says_closed_and_open() {
+        use smithay::backend::input::{Switch, SwitchState};
+        assert_eq!(
+            translate_switch(Some(Switch::Lid), SwitchState::On),
+            Translated::Lid { closed: true }
+        );
+        assert_eq!(
+            translate_switch(Some(Switch::Lid), SwitchState::Off),
+            Translated::Lid { closed: false }
+        );
+        assert_eq!(
+            translate_switch(Some(Switch::TabletMode), SwitchState::On),
+            Translated::Other
+        );
+        assert_eq!(translate_switch(None, SwitchState::On), Translated::Other);
+    }
 
     #[test]
     fn switches_vts_and_swallows_the_keys() {

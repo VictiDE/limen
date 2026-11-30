@@ -97,6 +97,8 @@ The work is the same to the draw; the times are within the spread of the runs (G
 
 All of this is in `docs/architecture.md` (Damage and occlusion; Materials): per-surface damage from clients' buffer damage and from what moved; scissored compose, glass and present passes; buffer age for the output images; glass spreading damage exactly as far as the ladder reads; a kept capture drawn from or updated in place; occlusion culling; opaque quads written without blending; partial shm uploads; damage reported to capture clients and to the nested host; DRM frames drawn late (`docs/drm.md`); direct scan-out and the cursor plane behind flags.
 
+Powered-off outputs (`[lock] monitors_off_after`, `wlr-output-power-management`; `docs/drm.md`, Power) draw nothing and commit nothing; their surfaces' frame callbacks come from the once-a-second sweep, so clients that draw on callbacks idle too. With variable refresh, content slower than the monitor is shown at its own pace (drawn at once past a refresh interval) and nothing is drawn faster than the mode's rate (`docs/drm.md`, Variable refresh).
+
 ## Exact and approximate
 
 - **Exact, byte for byte** against a full repaint: everything above. `LIMEN_VERIFY_DAMAGE=1` renders every frame of every test a second time in full (no damage, nothing hidden skipped, no capture kept or updated) into images of its own and compares the working image (`Rgba16Float`) and the output image byte for byte; a difference panics with where it is. Every test target passes in that mode on lavapipe and on the RTX 4060, and `tests/perf/damage.rs` runs the benchmark's scenes, small, in that mode in the normal suite. A deliberately broken damage rule was caught by it (one test failed with the differing pixels).

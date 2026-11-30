@@ -16,7 +16,7 @@
 //! | `[cursor]` theme and size (`XCURSOR_THEME`/`XCURSOR_SIZE` win) | live |
 //! | `[[output]]` mode, scale, position, transform, enabled | live: the outputs are laid out again (`output::management`); `--drm-mode`, `--scale` and a headless spec's values win |
 //! | `[[output]]` primary (at most one entry; read by limen itself until `victi-config` has the key, see [`Extras`]) | live: where what belongs to no output goes from now on; nothing moves |
-//! | `[[output]]` vrr | live, DRM backend (`VRR_ENABLED` where the connector is `vrr_capable`); a no-op on the headless and nested backends; `"fullscreen"` counts as off for now (limen does not know which window the window manager made fullscreen) |
+//! | `[[output]]` vrr | live, DRM backend (`VRR_ENABLED` where the connector is `vrr_capable`); a no-op on the headless and nested backends; `"fullscreen"`: on while a full-screen window (the `fullscreen` state its client committed) is on the output, re-checked before every frame |
 //! | `[motion]` spring stiffness, damping, enabled | live, for motion that starts afterwards |
 //!
 //! From the shared `victi.toml` (`[appearance]`), read and watched in the
