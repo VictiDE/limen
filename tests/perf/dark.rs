@@ -90,7 +90,7 @@ fn shm_buffers(shm: &WlShm, qh: &QueueHandle<State>, size: i32) -> [WlBuffer; 2]
     let fd: OwnedFd = rustix::fs::memfd_create("limen-dark", rustix::fs::MemfdFlags::CLOEXEC)
         .expect("memfd_create");
     let mut bytes = vec![0u8; len];
-    for (i, px) in bytes.chunks_exact_mut(4).enumerate() {
+    for (i, px) in bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         // The first buffer red, the second blue: every commit changes the
         // picture.
         let first = i < (size * size) as usize;
@@ -171,7 +171,7 @@ impl Client {
             state.windows.push(Busy {
                 pacing,
                 surface,
-                xdg: xdg,
+                xdg,
                 _toplevel: toplevel,
                 buffers: shm_buffers(&shm, &qh, 64),
                 configured: false,
@@ -313,7 +313,10 @@ fn powered_off_monitors_throttle_clients_and_leave_limen_near_idle() {
     let mut client = Client::connect(&mut c);
     let shown = Instant::now();
     while c.state.scene.toplevels().filter(|n| n.is_visible()).count() < 2 {
-        assert!(shown.elapsed() < Duration::from_secs(30), "the windows never showed");
+        assert!(
+            shown.elapsed() < Duration::from_secs(30),
+            "the windows never showed"
+        );
         c.dispatch(Duration::from_millis(50));
         client.answer();
     }

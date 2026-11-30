@@ -45,7 +45,11 @@ fn bar_inside(frame: &RgbaImage) -> Vec<u8> {
 
 /// The largest difference of two pictures' bytes.
 fn max_difference(a: &[u8], b: &[u8]) -> u8 {
-    a.iter().zip(b).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0)
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| x.abs_diff(*y))
+        .max()
+        .unwrap_or(0)
 }
 
 /// The next frame drawn in full.
@@ -90,7 +94,10 @@ fn a_buffer_the_card_cannot_take_keeps_the_last_content() {
     let memory = &scene.c.state.renderer.memory;
     let refused = memory.refused_count(AllocClass::Import);
     // At the first try, and after 100 ms (the next is 500 ms later).
-    assert!((1..=3).contains(&refused), "tried {refused} times in 400 ms");
+    assert!(
+        (1..=3).contains(&refused),
+        "tried {refused} times in 400 ms"
+    );
     assert!(memory.short());
     assert!(!scene.c.state.renderer.is_quarantined(&terminal));
     let kept = scene.c.frame();
@@ -100,10 +107,18 @@ fn a_buffer_the_card_cannot_take_keeps_the_last_content() {
         "the terminal's last content did not stay"
     );
     // The card takes it again: the same buffer shows, by itself.
-    scene.c.state.renderer.memory.fail_next(AllocClass::Import, 0);
-    run_until(&mut scene, "the import tried again", Duration::from_secs(8), |s| {
-        terminal_of(&s.c.frame()) != terminal_of(&before) && s.c.state.frame_done()
-    });
+    scene
+        .c
+        .state
+        .renderer
+        .memory
+        .fail_next(AllocClass::Import, 0);
+    run_until(
+        &mut scene,
+        "the import tried again",
+        Duration::from_secs(8),
+        |s| terminal_of(&s.c.frame()) != terminal_of(&before) && s.c.state.frame_done(),
+    );
     assert_eq!(scene.c.state.renderer.gpu_errors.total, 0);
     assert_eq!(scene.c.state.stats.failed, 0);
 }
@@ -202,10 +217,22 @@ fn a_frame_the_card_cannot_take_keeps_the_last_one_and_backs_off() {
         submitted,
         "a frame was presented"
     );
-    assert_eq!(scene.c.frame().pixels, shown.pixels, "the last frame did not stay");
-    scene.c.state.renderer.memory.fail_next(AllocClass::Frame, 0);
-    run_until(&mut scene, "the frame drawn again", Duration::from_secs(4), |s| {
-        s.c.state.backend.frames_submitted(&output) > submitted
-    });
+    assert_eq!(
+        scene.c.frame().pixels,
+        shown.pixels,
+        "the last frame did not stay"
+    );
+    scene
+        .c
+        .state
+        .renderer
+        .memory
+        .fail_next(AllocClass::Frame, 0);
+    run_until(
+        &mut scene,
+        "the frame drawn again",
+        Duration::from_secs(4),
+        |s| s.c.state.backend.frames_submitted(&output) > submitted,
+    );
     assert_eq!(scene.c.state.renderer.gpu_errors.total, 0);
 }

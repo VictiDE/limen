@@ -445,7 +445,8 @@ impl TargetImporter {
         }
         // What the card had no memory for is not kept (`render::memory`):
         // every later capture into this buffer would use it.
-        let (made, oom) = crate::render::memory::catch_oom(&gpu.device, || self.create(gpu, dmabuf));
+        let (made, oom) =
+            crate::render::memory::catch_oom(&gpu.device, || self.create(gpu, dmabuf));
         if oom {
             return Err(TargetError::Other(OUT_OF_MEMORY.into()));
         }
@@ -1012,12 +1013,13 @@ impl<T> CaptureGpu<T> {
                         self.staging.insert(input.size, made);
                     }
                     if pooled.is_none() {
-                        self.readbacks.push(device.create_buffer(&wgpu::BufferDescriptor {
-                            label: Some("capture readback"),
-                            size,
-                            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                            mapped_at_creation: false,
-                        }));
+                        self.readbacks
+                            .push(device.create_buffer(&wgpu::BufferDescriptor {
+                                label: Some("capture readback"),
+                                size,
+                                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                                mapped_at_creation: false,
+                            }));
                     }
                 });
                 let fault = (!staged || pooled.is_none())

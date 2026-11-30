@@ -413,7 +413,9 @@ fn render(
             // (`Limen::output_due`).
             for error in &errors {
                 renderer.gpu_errors.total += 1;
-                renderer.gpu_errors.note(format!("frame ({attempt:?} attempt): {error}"));
+                renderer
+                    .gpu_errors
+                    .note(format!("frame ({attempt:?} attempt): {error}"));
             }
             renderer
                 .memory
@@ -671,12 +673,7 @@ fn render_attempt(
     let keys: Vec<&SurfaceKey> = prepared.iter().map(|p| &p.drawn.key).collect();
     // Lean while the card is short of memory: no glass capture
     // (`render::memory`).
-    let plan = material::plan_layers(
-        &dsts,
-        &glass,
-        size,
-        high_contrast || renderer.material.lean,
-    );
+    let plan = material::plan_layers(&dsts, &glass, size, high_contrast || renderer.material.lean);
     // Surfaces in both frames: (this frame, last frame).
     let matched: Vec<(usize, usize)> = match &previous_keys {
         Some(previous) => keys
@@ -1197,19 +1194,19 @@ fn prepare_surface(
                 *short.lock().unwrap() = None;
                 match imported {
                     Ok(texture) if errors.is_empty() => *slot = Some(texture),
-                Ok(_) => {
-                    let message = errors
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                    importer
-                        .import_errors
-                        .lock()
-                        .unwrap()
-                        .push(((id, commit), format!("importing a buffer: {message}")));
-                    return None;
-                }
+                    Ok(_) => {
+                        let message = errors
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        importer
+                            .import_errors
+                            .lock()
+                            .unwrap()
+                            .push(((id, commit), format!("importing a buffer: {message}")));
+                        return None;
+                    }
                     Err(err) => {
                         tracing::warn!(surface = ?surface.surface.id(), "cannot import buffer: {err}");
                         *refused.lock().unwrap() = Some(wanted);
