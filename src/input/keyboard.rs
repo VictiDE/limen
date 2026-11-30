@@ -38,6 +38,27 @@
 //! goes to the client in the current layout. The layout switch (Alt+Shift
 //! with `grp:alt_shift_toggle`) produces `ISO_Next_Group` on the Shift or
 //! Alt key and matches no binding on a letter.
+//!
+//! # Which bindings are matched at all
+//!
+//! Each binding has two switches, which revision 4 of the window-management
+//! protocol cannot set (its next revision is meant to; until then they keep
+//! the values below and [`Limen::set_key_binding_switches`] sets them for
+//! tests):
+//!
+//! - *when locked* (false): while the session is locked a binding is
+//!   matched only if it has it **and** [`may_take_from_the_lock`] lets it:
+//!   a chord with Ctrl, Alt or Super, or a key that types no character,
+//!   edits no text and is no modifier (the media, volume and backlight keys,
+//!   the function keys). The lock's password field gets every other key, so
+//!   no binding can take a letter of a password, whatever the window
+//!   manager asks (`docs/lock-security.md`, "Bindings at the lock screen").
+//! - *inhibitable* (true): while the surface with keyboard focus has an
+//!   active shortcuts inhibitor (a virtual machine, a remote desktop) only
+//!   the bindings without it are matched; the client gets every other key.
+//!
+//! With the defaults, nothing is matched while locked or inhibited, as
+//! before the switches existed.
 
 use std::collections::HashSet;
 
@@ -59,6 +80,68 @@ pub struct KeyBindingSpec {
     pub id: u64,
     pub keysym: u32,
     pub modifiers: u32,
+    /// Also matched while the session is locked (if
+    /// [`may_take_from_the_lock`] lets it).
+    pub when_locked: bool,
+    /// Not matched while a shortcuts inhibitor is active.
+    pub inhibitable: bool,
+}
+
+/// The modifiers no text is typed with: a chord with one of them takes no
+/// character from a password field.
+const COMMAND_MODIFIERS: u32 = 4 | 8 | 64;
+
+/// Keys a password field needs although they type no character: editing,
+/// moving the text cursor, submitting, and the modifier and level keys
+/// characters are typed with.
+fn edits_or_modifies(keysym: u32) -> bool {
+    matches!(
+        keysym,
+        // BackSpace, Tab, Linefeed, Clear, Return, Escape.
+        0xff08..=0xff0b | 0xff0d | 0xff1b
+        // Home, Left, Up, Right, Down, Prior, Next, End, Begin; Insert.
+        | 0xff50..=0xff58 | 0xff63
+        // Mode_switch, Num_Lock; KP_Tab, KP_Enter; KP_Home to KP_Delete.
+        | 0xff7e | 0xff7f | 0xff89 | 0xff8d | 0xff95..=0xff9f
+        // Shift_L to Hyper_R (Caps_Lock, Shift_Lock included); Delete.
+        | 0xffe1..=0xffee | 0xffff
+        // ISO_Lock to ISO_Last_Group_Lock (AltGr, latches, groups);
+        // ISO_Left_Tab.
+        | 0xfe01..=0xfe0f | 0xfe20
+    )
+}
+
+/// Whether a binding may take its key while the session is locked, if the
+/// window manager asks: never a key the lock's password field may need. A
+/// chord with Ctrl, Alt or Super types no text; without them only a key
+/// that types no character and is neither an editing key nor a modifier
+/// (the media, volume and backlight keys, the function keys, Print).
+pub fn may_take_from_the_lock(binding: &KeyBindingSpec) -> bool {
+    if binding.modifiers & COMMAND_MODIFIERS != 0 {
+        return true;
+    }
+    xkb::keysym_to_utf32(xkb::Keysym::new(binding.keysym)) == 0
+        && !edits_or_modifies(binding.keysym)
+}
+
+/// The bindings matched now: while locked, those that work at the lock
+/// screen and may take its keys; while a shortcuts inhibitor is active,
+/// those it cannot take; otherwise all.
+fn matched_now(
+    bindings: Vec<KeyBindingSpec>,
+    locked: bool,
+    inhibited: bool,
+) -> Vec<KeyBindingSpec> {
+    if locked {
+        bindings
+            .into_iter()
+            .filter(|b| b.when_locked && may_take_from_the_lock(b))
+            .collect()
+    } else if inhibited {
+        bindings.into_iter().filter(|b| !b.inhibitable).collect()
+    } else {
+        bindings
+    }
 }
 
 /// The binding (the one created last, if several) that a press of the key
@@ -324,13 +407,14 @@ impl Limen {
         // The serial is noted for the client that gets the press, where it
         // is delivered (`input::focus`).
         let time = self.input.time_ms();
-        // No binding triggers while the session is locked; a client that
-        // inhibits shortcuts gets every key.
-        let bindings = if self.scene.lock.is_locked() || self.shortcuts_inhibited() {
-            Vec::new()
-        } else {
-            self.wm_enabled_key_bindings()
-        };
+        // While locked only the bindings that work at the lock screen and
+        // take no key its password field needs; a client that inhibits
+        // shortcuts gets every key but those of the bindings it cannot take.
+        let bindings = matched_now(
+            self.wm_enabled_key_bindings(),
+            locked,
+            !locked && self.shortcuts_inhibited(),
+        );
         let swallowed = self.input.swallowed_keys.get(&code).copied();
         let action = keyboard.input(self, keycode, state, serial, time, |state, _, handle| {
             if locked && !state.lock_keyboard_clear() {
@@ -355,7 +439,11 @@ impl Limen {
             Some(KeyAction::Pressed(id)) => {
                 self.input.swallowed_keys.insert(code, Some(id));
                 self.wm_key_binding_pressed(id);
-                self.hold_input();
+                // What the window manager does with it cannot change where
+                // the lock's keys go: they are not held back for it.
+                if !locked {
+                    self.hold_input();
+                }
             }
             Some(KeyAction::Released(binding)) if !pressed => {
                 self.input.swallowed_keys.remove(&code);
@@ -434,6 +522,8 @@ mod tests {
             id: 1,
             keysym,
             modifiers,
+            when_locked: false,
+            inhibitable: true,
         };
         match_key(&[binding], keymap, &state, xkb::Keycode::new(code + 8)) == Some(1)
     }
@@ -562,5 +652,104 @@ mod tests {
             assert!(fires(&km, group, MOD4, KEY_KPENTER, KP_ENTER, MOD4));
             assert!(fires(&km, group, 0, KEY_SYSRQ, PRINT, 0));
         }
+    }
+
+    fn spec(
+        id: u64,
+        keysym: u32,
+        modifiers: u32,
+        when_locked: bool,
+        inhibitable: bool,
+    ) -> KeyBindingSpec {
+        KeyBindingSpec {
+            id,
+            keysym,
+            modifiers,
+            when_locked,
+            inhibitable,
+        }
+    }
+
+    /// The lock screen's rule: a binding the window manager lets work there
+    /// takes no key a password needs.
+    #[test]
+    fn only_keys_a_password_does_not_need_may_be_taken_from_the_lock() {
+        const CTRL: u32 = 4;
+        const VOLUME_UP: u32 = 0x1008_ff13;
+        const AUDIO_PLAY: u32 = 0x1008_ff14;
+        const BRIGHTNESS_UP: u32 = 0x1008_ff02;
+        const F5: u32 = 0xffc2;
+        const SPACE: u32 = 0x20;
+        let may =
+            |keysym, modifiers| may_take_from_the_lock(&spec(1, keysym, modifiers, true, true));
+        // Media, volume, backlight and function keys, Print: alone or not.
+        for keysym in [VOLUME_UP, AUDIO_PLAY, BRIGHTNESS_UP, F5, PRINT] {
+            assert!(may(keysym, 0), "{keysym:#x}");
+            assert!(may(keysym, SHIFT), "{keysym:#x}");
+        }
+        // A character, with no modifier, Shift or AltGr: never.
+        for keysym in [
+            S,
+            UPPER_S,
+            ONE,
+            EXCLAM,
+            SPACE,
+            CYRILLIC_ES,
+            PERIOD,
+            KP_ENTER,
+        ] {
+            for modifiers in [0, SHIFT, MOD5, SHIFT | MOD5] {
+                assert!(!may(keysym, modifiers), "{keysym:#x} with {modifiers}");
+            }
+        }
+        // Editing keys and the keys characters are typed with.
+        for keysym in [
+            0xff08, // BackSpace
+            0xff09, // Tab
+            0xff0d, // Return
+            0xff1b, // Escape
+            0xff51, // Left
+            0xff57, // End
+            0xffff, // Delete
+            SHIFT_L, 0xffe5, // Caps_Lock
+            0xfe03, // ISO_Level3_Shift (AltGr)
+            0xfe08, // ISO_Next_Group
+            0xfe20, // ISO_Left_Tab
+        ] {
+            assert!(!may(keysym, 0), "{keysym:#x}");
+            assert!(!may(keysym, SHIFT), "{keysym:#x}");
+        }
+        // Chords no text is typed with: Super, Ctrl, Alt.
+        assert!(may(S, MOD4));
+        assert!(may(SPACE, MOD4));
+        assert!(may(S, CTRL));
+        assert!(may(SHIFT_L, MOD1));
+        assert!(may(S, MOD4 | SHIFT));
+    }
+
+    /// While locked only the bindings that work there and pass the rule;
+    /// while inhibited only those an inhibitor cannot take; with the
+    /// switches' defaults (what revision 4 gives) nothing in either case.
+    #[test]
+    fn the_switches_choose_what_is_matched() {
+        const VOLUME_UP: u32 = 0x1008_ff13;
+        let all = vec![
+            spec(1, VOLUME_UP, 0, true, true),
+            spec(2, S, 0, true, true),
+            spec(3, S, MOD4, false, false),
+            spec(4, PRINT, 0, false, true),
+            spec(5, S, MOD4 | SHIFT, true, false),
+        ];
+        let ids = |v: Vec<KeyBindingSpec>| v.iter().map(|b| b.id).collect::<Vec<_>>();
+        assert_eq!(ids(matched_now(all.clone(), true, false)), [1, 5]);
+        assert_eq!(ids(matched_now(all.clone(), true, true)), [1, 5]);
+        assert_eq!(ids(matched_now(all.clone(), false, true)), [3, 5]);
+        assert_eq!(ids(matched_now(all.clone(), false, false)), [1, 2, 3, 4, 5]);
+        let defaults: Vec<KeyBindingSpec> = all
+            .iter()
+            .map(|b| spec(b.id, b.keysym, b.modifiers, false, true))
+            .collect();
+        assert!(matched_now(defaults.clone(), true, false).is_empty());
+        assert!(matched_now(defaults, false, true).is_empty());
     }
 }
