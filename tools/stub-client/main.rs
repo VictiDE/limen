@@ -36,9 +36,15 @@
 //!   the new buffer.
 //! - `--background-effect X,Y,W,H` sets an `ext-background-effect-v1` blur
 //!   region.
+//! - `--min-size WxH` and `--max-size WxH` set the window's size hints
+//!   (`xdg_toplevel.set_min_size`, `set_max_size`; 0 is no limit) with its
+//!   first commit. `--min-size-after SECONDS,WxH` sets a new minimum that
+//!   long after the window was first drawn, as an application that learns
+//!   what it shows does (`min-size APP W H`).
 //!
-//! Every window honours the configured size; a configure of 0x0 gets
-//! 400x300. `--subsurface` puts a 64x64 synchronized subsurface at (16, 16)
+//! Every window honours the configured size, within its own size hints as
+//! a toolkit keeps it (a configure below its minimum draws the minimum); a
+//! configure of 0x0 gets 400x300. `--subsurface` puts a 64x64 synchronized subsurface at (16, 16)
 //! of the first window, optionally moved by `wl_surface.offset`; `--popup`
 //! opens a 120x80 xdg popup anchored at (40, 200) of the first window's
 //! geometry once it is mapped.
@@ -388,6 +394,11 @@ struct WindowArgs {
     pattern: Option<Pattern>,
     materials: Vec<MaterialSpec>,
     background_effect: Option<(i32, i32, i32, i32)>,
+    /// `--min-size`, `--max-size` (0: no limit).
+    min_size: (i32, i32),
+    max_size: (i32, i32),
+    /// `--min-size-after`: a new minimum, this long after the first draw.
+    min_size_after: Option<(Duration, (i32, i32))>,
 }
 
 /// A layer surface to open.
@@ -494,6 +505,9 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                     pattern: None,
                     materials: Vec::new(),
                     background_effect: None,
+                    min_size: (0, 0),
+                    max_size: (0, 0),
+                    min_size_after: None,
                 });
             }
             "--pattern" => {
@@ -529,6 +543,31 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                     .last_mut()
                     .ok_or("--background-effect comes after a --window")?
                     .background_effect = Some((x, y, w, h));
+            }
+            option @ ("--min-size" | "--max-size") => {
+                let v = value(option)?;
+                let size =
+                    parse_pair::<i32>(&v, 'x').ok_or(format!("{option} wants WxH, got {v:?}"))?;
+                let window = out
+                    .windows
+                    .last_mut()
+                    .ok_or(format!("{option} comes after a --window"))?;
+                if option == "--min-size" {
+                    window.min_size = size;
+                } else {
+                    window.max_size = size;
+                }
+            }
+            "--min-size-after" => {
+                let v = value("--min-size-after")?;
+                let bad = || format!("--min-size-after wants SECONDS,WxH, got {v:?}");
+                let (secs, size) = v.split_once(',').ok_or_else(bad)?;
+                let secs: f64 = secs.trim().parse().map_err(|_| bad())?;
+                let size = parse_pair::<i32>(size.trim(), 'x').ok_or_else(bad)?;
+                out.windows
+                    .last_mut()
+                    .ok_or("--min-size-after comes after a --window")?
+                    .min_size_after = Some((Duration::from_secs_f64(secs), size));
             }
             "--subsurface" => out.subsurface = Some(Argb::parse(&value("--subsurface")?)?),
             "--subsurface-offset" => {
@@ -710,6 +749,12 @@ struct Window {
     size: Option<(i32, i32)>,
     mapped: bool,
     closed: bool,
+    /// Its size hints now (0: no limit).
+    min_size: (i32, i32),
+    max_size: (i32, i32),
+    /// `--min-size-after`: the new minimum, and when it is due once drawn.
+    min_size_after: Option<(Duration, (i32, i32))>,
+    min_size_at: Option<Instant>,
 }
 
 struct Layer {
@@ -918,6 +963,12 @@ fn run(args: Args) -> Result<(), String> {
             let toplevel = xdg_surface.get_toplevel(&qh, index);
             toplevel.set_app_id(app_id.clone());
             toplevel.set_title(format!("stub {app_id}"));
+            if window.min_size != (0, 0) {
+                toplevel.set_min_size(window.min_size.0, window.min_size.1);
+            }
+            if window.max_size != (0, 0) {
+                toplevel.set_max_size(window.max_size.0, window.max_size.1);
+            }
             let decoration = decorations.as_ref().map(|manager| {
                 let decoration = manager.get_toplevel_decoration(&toplevel, &qh, index);
                 decoration.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
@@ -940,6 +991,10 @@ fn run(args: Args) -> Result<(), String> {
                 size: None,
                 mapped: false,
                 closed: false,
+                min_size: window.min_size,
+                max_size: window.max_size,
+                min_size_after: window.min_size_after,
+                min_size_at: None,
             }
         })
         .collect();
@@ -1084,6 +1139,7 @@ fn run(args: Args) -> Result<(), String> {
             return Err(message);
         }
         app.remap_layers();
+        app.change_hints(&qh);
         queue
             .dispatch_pending(&mut app)
             .map_err(|e| format!("dispatch: {e}"))?;
@@ -1445,6 +1501,15 @@ impl App {
             (0, _) | (_, 0) => DEFAULT_SIZE,
             size => size,
         };
+        // Within its own hints, as a toolkit keeps a window.
+        let within = |v: i32, min: i32, max: i32| {
+            let v = if max > 0 { v.min(max) } else { v };
+            v.max(min)
+        };
+        let (w, h) = (
+            within(w, window.min_size.0, window.max_size.0),
+            within(h, window.min_size.1, window.max_size.1),
+        );
         if window.size == Some((w, h)) {
             // Same size: the old buffer still fits, only the ack is new.
             window.surface.commit();
@@ -1487,6 +1552,9 @@ impl App {
         }
         let first_map = !window.mapped;
         window.mapped = true;
+        if first_map && let Some((after, _)) = window.min_size_after {
+            window.min_size_at = Some(Instant::now() + after);
+        }
         if index == 0 && first_map {
             self.create_popup(qh);
         }
@@ -1738,6 +1806,27 @@ impl App {
                 popup.destroy();
                 say(format_args!("popup-closed {name}/{what}"));
             }
+        }
+    }
+
+    /// `--min-size-after`: sets the new minimum of the windows whose time
+    /// has come and draws them within it at once (an application that
+    /// learns what it shows grows before the compositor answers).
+    fn change_hints(&mut self, qh: &QueueHandle<App>) {
+        let now = Instant::now();
+        for index in 0..self.windows.len() {
+            let window = &mut self.windows[index];
+            if window.closed || !window.min_size_at.is_some_and(|t| t <= now) {
+                continue;
+            }
+            window.min_size_at = None;
+            let Some((_, (w, h))) = window.min_size_after.take() else {
+                continue;
+            };
+            window.min_size = (w, h);
+            window.toplevel.set_min_size(w, h);
+            say(format_args!("min-size {} {w} {h}", window.app_id));
+            self.draw_window(index, qh);
         }
     }
 
@@ -2757,5 +2846,31 @@ mod tests {
         assert!(parse_args(["--layer-menu", "ffffff"].map(String::from)).is_err());
         let bad = ["--layer", "a=ffffff", "--submenu-order", "sideways"];
         assert!(parse_args(bad.map(String::from)).is_err());
+    }
+
+    #[test]
+    fn size_hints_belong_to_the_latest_window() {
+        let args = parse_args(
+            [
+                "--window",
+                "a=ff0000",
+                "--min-size",
+                "800x600",
+                "--max-size",
+                "0x900",
+                "--min-size-after",
+                "1.5,1000x600",
+            ]
+            .map(String::from),
+        )
+        .unwrap();
+        let window = &args.windows[0];
+        assert_eq!((window.min_size, window.max_size), ((800, 600), (0, 900)));
+        assert_eq!(
+            window.min_size_after,
+            Some((Duration::from_millis(1500), (1000, 600)))
+        );
+        assert!(parse_args(["--min-size", "8x6"].map(String::from)).is_err());
+        assert!(parse_args(["--window", "a=ff0000", "--max-size", "8"].map(String::from)).is_err());
     }
 }
