@@ -17,6 +17,9 @@
 //!   callback;
 //! - `errors.rs`: frames the GPU rejects (`render::errors`): drawn again
 //!   without what caused it, never left on the screen stale;
+//! - `memory.rs`: the card out of memory for limen's own allocations
+//!   (`render::memory`): a client buffer keeps its last content, glass is
+//!   drawn without blur, a frame keeps the last one and backs off;
 //! - `dark.rs`: monitors powered off: busy clients throttled, limen's loop
 //!   near idle, a fresh frame at the wake.
 
@@ -38,4 +41,5 @@ mod cursor_plane;
 mod damage;
 mod dark;
 mod errors;
+mod memory;
 mod scenes;

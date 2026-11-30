@@ -387,12 +387,15 @@ fn fs_glass(in: VertexOutput) -> @location(0) vec4<f32> {
     return vec4<f32>(colour * coverage, coverage);
 }
 
-// High contrast: the region as an opaque fill of the high-contrast colour.
+// High contrast: the region as an opaque fill of the high-contrast colour
+// (its tint's alpha is 1). Lean (the card short of memory, no capture to
+// read): the region's tint over what is behind, at the tint's own amount,
+// in the region's shape: glass without blur.
 @fragment
 fn fs_fill(in: VertexOutput) -> @location(0) vec4<f32> {
     let shape = rounded_rect(in.position.xy, in.rect, in.radii);
     let coverage = clamp(0.5 - shape.x, 0.0, 1.0) * in.light.z
-        * clip_coverage(in.position.xy, in.clip_rect, in.clip_radii);
+        * clip_coverage(in.position.xy, in.clip_rect, in.clip_radii) * in.tint.a;
     if coverage <= 0.0 {
         discard;
     }

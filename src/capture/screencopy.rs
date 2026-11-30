@@ -213,7 +213,13 @@ impl Dispatch<ZwlrScreencopyFrameV1, u64> for Limen {
         let checked = state
             .capture
             .gpu
-            .target(&state.renderer.gpu, &buffer, size, full);
+            .target(
+                &state.renderer.gpu,
+                &state.renderer.memory,
+                &buffer,
+                size,
+                full,
+            );
         let frame = state.capture.wlr_frames.get_mut(id).unwrap();
         match checked {
             Ok(Target::Dmabuf(t)) if t.fourcc != Fourcc::Xrgb8888 => {
@@ -313,7 +319,9 @@ pub fn serve(
             time: info.time,
             damage,
         };
-        let target = match capture.gpu.target(&renderer.gpu, &buffer, size, full) {
+        let target = match capture
+            .gpu
+            .target(&renderer.gpu, &renderer.memory, &buffer, size, full) {
             Ok(target) => target,
             Err(err) => {
                 tracing::debug!("screencopy frame failed: {err}");

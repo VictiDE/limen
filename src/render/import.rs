@@ -47,7 +47,11 @@ use super::{
 };
 
 /// A client buffer on the GPU, ready to be sampled by the compose pass.
-#[derive(Debug)]
+///
+/// A clone shares the GPU objects and holds the client's dmabuf too: the
+/// buffer is released only when the last clone goes (the frame keeps one
+/// while it imports a newer buffer, to fall back on: `render::memory`).
+#[derive(Debug, Clone)]
 pub struct SurfaceTexture {
     kind: TextureKind,
     pub bind_group: wgpu::BindGroup,
@@ -63,7 +67,7 @@ pub struct SurfaceTexture {
     pub device: u64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum TextureKind {
     /// A copy of an shm buffer, ours.
     Shm(wgpu::Texture),
@@ -255,6 +259,8 @@ pub struct Importer<'a> {
     pub import_errors: &'a Mutex<Vec<(super::Quarantined, String)>>,
     /// The test hook `Renderer::inject_invalid_draw`.
     pub invalid_draw: &'a Mutex<Option<super::InvalidDraw>>,
+    /// The card out of memory (`render::memory`).
+    pub memory: &'a super::memory::CardMemory,
 }
 
 impl Importer<'_> {
