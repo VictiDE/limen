@@ -4,7 +4,7 @@
 //! alpha, content type, tearing, subsurfaces), the cursor, layer-shell
 //! arrangement, popups, the seat
 //! (selections, drag and drop, pointer constraints, input methods), shell
-//! extras, security contexts and Xwayland.
+//! extras, security contexts, gamma control (night light) and Xwayland.
 //!
 //! Pictures land in `target/scenarios/`.
 
@@ -23,6 +23,7 @@ mod watchdog;
 mod client;
 mod config;
 mod cursor;
+mod gamma;
 mod layer;
 mod lock;
 mod lock_attack;
