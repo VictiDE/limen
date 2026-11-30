@@ -16,7 +16,9 @@
 //!   cursor on a (made-up) cursor plane: no frame, no render, no frame
 //!   callback;
 //! - `errors.rs`: frames the GPU rejects (`render::errors`): drawn again
-//!   without what caused it, never left on the screen stale.
+//!   without what caused it, never left on the screen stale;
+//! - `dark.rs`: monitors powered off: busy clients throttled, limen's loop
+//!   near idle, a fresh frame at the wake.
 
 // The harness is shared with the scenario tests; not every helper is used
 // here.
@@ -34,5 +36,6 @@ mod ages;
 mod bench;
 mod cursor_plane;
 mod damage;
+mod dark;
 mod errors;
 mod scenes;
