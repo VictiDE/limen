@@ -1245,7 +1245,8 @@ impl DrmBackend {
         let i = self.index(output).ok_or(Fallback::NoPlane)?;
         let session_active = self.session_active;
         let o = &mut self.outputs[i];
-        let ready = !o.machine.needs_modeset;
+        // The CRTC shows limen's mode: a test means something.
+        let ready = !o.machine.needs_modeset && o.machine.power_on && o.machine.connected;
         let pipe = o
             .surface
             .as_ref()
@@ -1259,30 +1260,39 @@ impl DrmBackend {
         // The plane with the picture at its place (any buffer of the
         // right size: a test reads no pixels).
         let prepared = c.state.prepare();
-        let tested = planes::build_frame(
+        let request = match planes::build_frame(
             &self.kms.props,
             pipe,
             None,
             Some((c.state.plane, prepared.frame)),
             None,
-        )
-        .map_err(|e| std::io::Error::other(e.to_string()))
-        .and_then(|r| {
-            kms::commit(&self.card, &r, AtomicCommitFlags::TEST_ONLY)
-                .map_err(|e| std::io::Error::new(e.kind(), format!("{e}; {}", r.describe())))
-        });
-        match tested {
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(output = o.name, "cursor plane: {e}; the cursor is composed");
+                c.state.refuse(Fallback::Refused);
+                return Err(Fallback::Refused);
+            }
+        };
+        match kms::commit(&self.card, &request, AtomicCommitFlags::TEST_ONLY) {
             Ok(()) => {
                 c.state.tested = true;
                 Ok(())
             }
-            Err(e) => {
+            Err(e) if cursor::refuses_state(&e) => {
                 tracing::warn!(
                     output = o.name,
+                    request = request.describe(),
                     "the driver refuses the cursor plane ({e}); the cursor is composed"
                 );
                 c.state.refuse(Fallback::Refused);
                 Err(Fallback::Refused)
+            }
+            // Not about the plane (master lost around a VT switch): tested
+            // again with the next picture.
+            Err(e) => {
+                tracing::debug!(output = o.name, "cursor plane test: {e}");
+                Ok(())
             }
         }
     }
