@@ -201,6 +201,55 @@ pub fn count_objects(dh: &DisplayHandle, id: ClientId, requests: usize) {
     }
 }
 
+/// What one client holds in objects (`state`'s `clients` on the debug
+/// socket, tests, the soak tool).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientObjects {
+    pub client: ClientId,
+    /// From the socket's credentials (`SO_PEERCRED`).
+    pub pid: Option<i32>,
+    /// Every live object of the client, of any interface.
+    pub objects: usize,
+    /// The interfaces with the most objects, most first (then by name),
+    /// at most [`TOP_INTERFACES`].
+    pub interfaces: Vec<(&'static str, usize)>,
+}
+
+/// How many interfaces [`client_objects`] lists per client.
+pub const TOP_INTERFACES: usize = 10;
+
+/// The live objects of every client, counted now (a walk over all of
+/// them: on request only, not per frame).
+pub fn client_objects(dh: &DisplayHandle) -> Vec<ClientObjects> {
+    let handle = dh.backend_handle();
+    let mut clients = Vec::new();
+    handle.with_all_clients(|id| clients.push(id));
+    clients
+        .into_iter()
+        .map(|client| {
+            let mut by_interface: HashMap<&'static str, usize> = HashMap::new();
+            let mut objects = 0;
+            let _ = handle.with_all_objects_for(client.clone(), |id| {
+                objects += 1;
+                *by_interface.entry(id.interface().name).or_default() += 1;
+            });
+            let mut interfaces: Vec<(&'static str, usize)> = by_interface.into_iter().collect();
+            interfaces.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+            interfaces.truncate(TOP_INTERFACES);
+            let pid = handle
+                .get_client_credentials(client.clone())
+                .ok()
+                .map(|c| c.pid);
+            ClientObjects {
+                client,
+                pid,
+                objects,
+                interfaces,
+            }
+        })
+        .collect()
+}
+
 /// Counts one less.
 pub fn give_back(counter: &AtomicUsize) {
     let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));

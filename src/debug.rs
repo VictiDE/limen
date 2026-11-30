@@ -711,11 +711,42 @@ impl Limen {
             "layers": layers,
             "lock": self.lock_debug_state(),
             "capture": self.capture_json(),
+            "clients": self.clients_json(),
         })
     }
 }
 
 impl Limen {
+    /// Every client with its live objects: in all and by interface (the
+    /// ten with the most), counted now.
+    fn clients_json(&self) -> Value {
+        crate::protocol::limits::client_objects(&self.display_handle)
+            .into_iter()
+            .map(|c| {
+                let data = self
+                    .display_handle
+                    .backend_handle()
+                    .get_client_data(c.client.clone())
+                    .ok()
+                    .and_then(|d| d.downcast_arc::<crate::state::ClientState>().ok());
+                let role = match &data {
+                    Some(d) if d.privileged => "wm",
+                    Some(d) if d.locker => "lock",
+                    Some(d) if d.security_context.is_some() => "sandboxed",
+                    Some(_) => "client",
+                    None => "unknown",
+                };
+                json!({
+                    "id": format!("{:?}", c.client),
+                    "pid": c.pid,
+                    "role": role,
+                    "objects": c.objects,
+                    "interfaces": c.interfaces.iter().map(|(name, n)| json!([name, n])).collect::<Vec<_>>(),
+                })
+            })
+            .collect()
+    }
+
     /// One output in the debug state.
     fn output_json(&self, output: &smithay::output::Output) -> Value {
         let [make, model, serial] = self.backend.output_identity(output);
