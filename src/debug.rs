@@ -11,8 +11,9 @@
 //!
 //! | Request | Reply / effect |
 //! |---|---|
-//! | `state` | the scene: the outputs (name, area, scale, transform, mode, usable area, identity; `output` is the primary one), windows (with their decorations and the decorations' popups), shell surfaces, views, layers (with their output), focus, window manager, motion, live captures per output and window, the session lock (see [`state`]) |
+//! | `state` | the scene: the outputs (name, area, scale, transform, mode, usable area, identity; `output` is the primary one), windows (with their decorations and the decorations' popups), shell surfaces, views, layers (with their output), focus, window manager, motion, live captures per output and window, the gamma controls, the session lock (see [`state`]) |
 //! | `screenshot PATH [OUTPUT]` | writes the last rendered frame of the primary output (or of the output named OUTPUT) as PNG, in its mode's orientation |
+//! | `screenshot-displayed PATH [OUTPUT]` | as `screenshot`, through the output's gamma ramp (night light, `zwlr_gamma_control_v1`): what the monitor shows. Screenshots and captures leave the ramp out, as the display engine applies it after scan-out |
 //! | `screenshot-layout PATH [SCALE]` | writes the whole layout as one PNG: every output's last frame upright at its place, SCALE pixels per logical pixel (default 1) |
 //! | `output-add SPEC` | headless: plugs in an output (`WIDTHxHEIGHT[@SCALE][+X+Y][:key=value]...`, as `--output`) |
 //! | `output-remove NAME` | headless: unplugs the output |
@@ -94,7 +95,7 @@ impl Drop for DebugSocket {
 /// Whether the debug socket's test hooks are on (`LIMEN_TEST_HOOKS=1` in
 /// limen's environment): requests that break things on purpose, for tests
 /// of limen as a process.
-fn test_hooks() -> bool {
+pub(crate) fn test_hooks() -> bool {
     std::env::var_os("LIMEN_TEST_HOOKS").is_some_and(|v| v == "1")
 }
 
@@ -281,6 +282,19 @@ impl Limen {
                     .cloned()
                     .with_context(|| format!("no output named {name}"))?;
                 self.read_output_frame(&output)?.save_png(Path::new(path))?;
+                Ok(json!({ "path": path }))
+            }
+            // What the monitor shows: the frame through the output's gamma
+            // ramp (night light), which screenshots leave out.
+            ["screenshot-displayed", path, rest @ ..] => {
+                let output = match rest {
+                    [] => self.scene.primary_output().cloned(),
+                    [name] => self.scene.output_named(name).cloned(),
+                    _ => anyhow::bail!("usage: screenshot-displayed PATH [OUTPUT]"),
+                }
+                .context("no such output")?;
+                self.read_displayed_frame(&output)?
+                    .save_png(Path::new(path))?;
                 Ok(json!({ "path": path }))
             }
             ["screenshot-layout", path, rest @ ..] => {
@@ -489,6 +503,7 @@ impl Limen {
             [] => anyhow::bail!("empty request"),
             _ => anyhow::bail!(
                 "unknown request {line:?} (state, screenshot PATH [OUTPUT], \
+                 screenshot-displayed PATH [OUTPUT], \
                  screenshot-layout PATH [SCALE], dump DIR, \
                  key CODE press|release, pointer X Y, button CODE press|release, \
                  motion DX DY, scroll DX DY, axis ..., gesture KIND PHASE ..., layout N, \
@@ -711,6 +726,7 @@ impl Limen {
             "layers": layers,
             "lock": self.lock_debug_state(),
             "capture": self.capture_json(),
+            "gamma": self.gamma_json(),
             "clients": self.clients_json(),
         })
     }

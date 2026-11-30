@@ -251,6 +251,47 @@ impl Backend {
         }
     }
 
+    /// The size of `output`'s gamma ramps (`zwlr_gamma_control_v1`), or
+    /// `None` where ramps cannot be set: DRM, the CRTC's `GAMMA_LUT_SIZE`
+    /// (or its legacy gamma size) while the output is driven; headless, the
+    /// software path's size when it is on (`LIMEN_TEST_HOOKS=1`, tests);
+    /// nested, never (the host owns the display's ramps). See
+    /// `output::gamma`.
+    pub fn gamma_size(&self, output: &Output) -> Option<u32> {
+        match self {
+            Self::Drm(b) => b.gamma_size(output),
+            Self::Headless(b) => b.gamma_size(output),
+            Self::Nested(_) => None,
+        }
+    }
+
+    /// Sets `output`'s gamma ramp (`None`: none, the identity). The ramp
+    /// has [`Self::gamma_size`] entries per channel. An output that is gone
+    /// just has its ramp forgotten.
+    pub fn set_gamma(
+        &mut self,
+        output: &smithay::output::WeakOutput,
+        ramp: Option<crate::output::gamma::GammaRamp>,
+    ) -> anyhow::Result<()> {
+        match self {
+            Self::Drm(b) => b.set_gamma(output, ramp),
+            Self::Headless(b) => b.set_gamma(output, ramp),
+            Self::Nested(_) => {
+                anyhow::ensure!(ramp.is_none(), "no gamma ramps when nested");
+                Ok(())
+            }
+        }
+    }
+
+    /// The gamma ramp set on `output`, if any.
+    pub fn gamma_ramp(&self, output: &Output) -> Option<crate::output::gamma::GammaRamp> {
+        match self {
+            Self::Drm(b) => b.gamma_ramp(output),
+            Self::Headless(b) => b.gamma_ramp(output),
+            Self::Nested(_) => None,
+        }
+    }
+
     /// Motion time: a duration since an arbitrary start.
     pub fn now(&self) -> Duration {
         match self {

@@ -341,6 +341,8 @@ pub struct Limen {
     pub frame_callbacks: crate::protocol::frame_callbacks::FrameCallbacks,
     /// `wlr-output-management` (`protocol::output_management`).
     pub output_management: crate::protocol::output_management::OutputManagementState,
+    /// `wlr-gamma-control` (`protocol::gamma`): the live controls.
+    pub gamma: crate::protocol::gamma::GammaControls,
     /// Screen capture: its globals, sessions and copies (`crate::capture`).
     pub capture: crate::capture::CaptureState,
     /// Polls the GPU while client buffers wait for it (see
@@ -621,6 +623,7 @@ impl Limen {
             output_management: crate::protocol::output_management::OutputManagementState::new(
                 &display_handle_for_globals,
             ),
+            gamma: crate::protocol::gamma::GammaControls::new(&display_handle_for_globals),
             retire_timer: None,
             limits: Default::default(),
             frame_callbacks: Default::default(),
@@ -721,6 +724,7 @@ impl Limen {
         self.release_retired_buffers();
         self.capture_after_dispatch();
         self.output_management_refresh();
+        self.gamma_after_dispatch();
         if let Err(err) = self.display_handle.flush_clients() {
             tracing::warn!("flushing clients: {err}");
         }
@@ -1327,6 +1331,19 @@ impl Limen {
     /// orientation.
     pub fn read_output_frame(&self, output: &Output) -> anyhow::Result<RgbaImage> {
         self.backend.read_last_frame(&self.renderer.gpu, output)
+    }
+
+    /// What `output`'s monitor shows: its last frame through the gamma
+    /// ramp a client set (`zwlr_gamma_control_v1`), as the display engine
+    /// applies it after scan-out. Screenshots and captures are the frame
+    /// without the ramp ([`Self::read_output_frame`]), as on other
+    /// compositors.
+    pub fn read_displayed_frame(&self, output: &Output) -> anyhow::Result<RgbaImage> {
+        let mut image = self.read_output_frame(output)?;
+        if let Some(ramp) = self.backend.gamma_ramp(output) {
+            ramp.apply_rgba(&mut image);
+        }
+        Ok(image)
     }
 
     /// The whole layout as one picture at `scale` pixels per logical pixel:
