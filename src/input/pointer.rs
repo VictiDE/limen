@@ -134,22 +134,28 @@ impl Limen {
     /// restacking or hiding nodes; a frame of motion; outputs changing):
     /// picks the pointer's surface again, if that is due (see
     /// [`Self::repick_pointer`]). After every dispatch: at most once per
-    /// change of the scene, once per frame while something moves.
+    /// change of the scene, and once per frame while something moves (the
+    /// frame asks for it: [`Self::repick_after_motion`]).
     pub(crate) fn repick_pointer_if_due(&mut self) {
-        let moving = self.scene.is_moving();
         let due = std::mem::take(&mut self.input.repick_due)
-            || self.input.repicked_generation != self.generation
-            || moving
-            || self.input.repick_moving;
+            || self.input.repicked_generation != self.generation;
         if !due {
             return;
         }
         self.input.repicked_generation = self.generation;
-        self.input.repick_moving = moving;
         if self.repick_pointer() == Repick::HeldByConstraint {
             // Again after the next dispatch: the constraint may be gone.
             self.input.repick_due = true;
         }
+    }
+
+    /// A frame advanced motion: while anything moves, and once more for the
+    /// step that ended it, the pointer's surface is due to be picked again.
+    pub(crate) fn repick_after_motion(&mut self, moving: bool) {
+        if moving || self.input.repick_moving {
+            self.input.repick_due = true;
+        }
+        self.input.repick_moving = moving;
     }
 
     /// Picks the surface under the pointer again where the pointer is, as

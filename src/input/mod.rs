@@ -119,8 +119,9 @@ pub struct InputState {
     )>,
     /// The scene's generation when the pointer's surface was last picked
     /// again without input (`Limen::repick_pointer_if_due`), whether
-    /// anything moved then, and whether something asks for a pick anyway
-    /// (a button let go, a grab ended).
+    /// anything moved at the last frame, and whether something asks for a
+    /// pick anyway (a frame of motion, a button let go, a constraint that
+    /// held it).
     pub repicked_generation: u64,
     pub repick_moving: bool,
     pub repick_due: bool,
