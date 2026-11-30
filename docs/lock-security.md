@@ -38,7 +38,7 @@ A key, a `wl_keyboard.enter` or a `modifiers` event reaches a surface only if it
 ### 3. What is drawn: only lock surfaces, on black, and `locked` only once that is on the screen
 
 - **Choke point.** `Scene::visible_surfaces` (`scene/lock.rs`): only the newest live lock surface of each output and its subsurfaces; compose, glass captures, hit testing, screenshots and frame records all read that list. The background is black. Direct scan-out is off; the cursor plane shows theme shapes; a client cursor surface is drawn only if it belongs to the client with pointer focus (the lock); no drag icon. When the lock starts and ends, the renderer forgets its earlier frames (`Backend::forget_frames`).
-- **`locked`** is sent only when, for every output, the first frame submitted after the lock began has been presented: the DRM backend counts only page-flip events for this, not its one-second flip watchdog's guesses; the nested backend waits for the host's presentation feedback; an output that shows nothing (unplugged, DPMS off waits for its flip) counts as covered. A frame submitted before the lock may still be shown before `locked`; none after it shows the session. A failed DRM commit is retried until a frame is shown (`backend/drm/pump.rs`), and an output whose commits keep failing is turned off meanwhile, which counts as covered (its screen is black, not the session's last picture); a cursor-only commit is not a frame.
+- **`locked`** is sent only when, for every output, the first frame submitted after the lock began has been presented: the DRM backend counts only page-flip events for this, not its one-second flip watchdog's guesses; the nested backend waits for the host's presentation feedback; an output that shows nothing (unplugged; powered off, once its power-off commit is made: a DPMS off waits for a flip in flight) counts as covered, and its first frame when it is powered on again is drawn from the scene as it is then: a lock frame while locked. A frame submitted before the lock may still be shown before `locked`; none after it shows the session. A failed DRM commit is retried until a frame is shown (`backend/drm/pump.rs`), and an output whose commits keep failing is turned off meanwhile, which counts as covered (its screen is black, not the session's last picture); a cursor-only commit is not a frame.
 - **Tests:** `tests/lock/main.rs` reads back every frame rendered during each test and fails on any session pixel in a locked frame (`only_lock_surfaces_are_shown_in_every_frame`, `lock_with_two_outputs`, `output_unplugged_and_plugged_while_locked`); the nested target checks host frames.
 
 ### 4. What can be captured: only what is drawn
@@ -71,6 +71,7 @@ A key, a `wl_keyboard.enter` or a `modifiers` event reaches a surface only if it
 | press serials are per client | `ClientProtocols::is_press_for` (noted where presses are delivered) | `lock_attack::a_serial_of_another_clients_press_grabs_nothing` |
 | only lock surfaces drawn and hit | `Scene::visible_surfaces` (`scene/lock.rs`) | `tests/lock` frame read-back |
 | `locked` after a presented locked frame | `Limen::lock_try_confirm`, `Backend::frame_shown` | `tests/lock`, `tests/nested` |
+| a powered-off output wakes to the lock | `Backend::frame_shown` (powered off: covered), `output::power` (a modeset with a frame drawn anew) | `lock::monitors_off_while_locked_wake_to_the_lock`, `lock::a_lock_while_the_monitors_are_off_is_confirmed_and_wakes_to_the_lock` |
 | captures show only the lock | `Limen::capture_policy` | `tests/capture` |
 | who may lock | `protocol::lock::may_lock`, the launcher channel | `lock_attack.rs`, `shell.rs` |
 | held keys belong to the holder | `Limen::lock_holds_key` (`held_for`) | `lock_attack::keys_typed_after_the_lock_program_died_reach_no_one` |
@@ -87,7 +88,7 @@ What the Linux desktop model leaves open, and what limen does not try to close:
 - **Sandboxes without a security context** (snap, firejail, toolbox) and X clients through xwayland-satellite are ordinary clients: they see the input method, data control and capture globals.
 - **Debug builds** panic on a few integer overflows a client can cause with extreme coordinates (offsets, margins, regions near `i32::MAX`); release builds wrap. The hostile-client tests (`tests/robust`) cover them.
 - **GPU cost.** A client can make frames expensive (large blur regions, many surfaces); that slows the lock screen too but shows nothing of the session.
-- **DPMS.** An output powered off while a lock starts delays `locked` until it is on again.
+- **DPMS.** A monitor whose own power saving blanks it while limen still drives it (limen did not power it off) shows its last frame when it wakes by itself; limen does not know, and such an output counts as presenting. Outputs limen powers off (`output::power`) count as covered and wake to a newly drawn frame.
 
 ## What other programs must do
 
