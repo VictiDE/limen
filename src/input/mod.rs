@@ -99,6 +99,9 @@ pub struct InputState {
     /// The popup grab that holds the keyboard (and the pointer), if any
     /// (`protocol::popup`): ended by limen as soon as its popups are gone.
     pub popup_grab: Option<smithay::desktop::PopupGrab<crate::Limen>>,
+    /// The popup grab invariant (`Limen::popup_grab_consistent`) was found
+    /// broken after a dispatch and said; said again only after it held.
+    pub grab_invariant_said: bool,
     /// The window shown as activated: the focused one, mapped or not.
     pub activated: Option<NodeId>,
     /// Keys whose press went to a binding: the release goes there too. The
@@ -195,6 +198,9 @@ impl Limen {
             InputEvent::Gesture(gesture) => self.handle_gesture(gesture),
             InputEvent::Touch(touch) => self.handle_touch(touch),
         }
+        // A press outside a grab's popups dismisses them (smithay's pointer
+        // grab): the grab ends with the event, not after the dispatch.
+        self.popup_gone();
     }
 
     /// Queues the seat's further input until the update that reports the

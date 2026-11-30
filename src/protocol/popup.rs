@@ -275,7 +275,8 @@ impl Limen {
     /// only at the next key or pointer event, so until then the keyboard
     /// stayed grabbed by nothing, with its focus on a dead popup. While
     /// popups of the grab remain, the keyboard follows the topmost live one.
-    /// Called after every dispatch and before every key.
+    /// Called when a popup goes or input dismisses one ([`Self::popup_gone`]),
+    /// after every dispatch and before every key.
     pub(crate) fn popup_grab_check(&mut self) {
         let Some(grab) = self.input.popup_grab.clone() else {
             return;
@@ -307,6 +308,20 @@ impl Limen {
         }
         tracing::debug!("the popups of a grab are gone: the grab ends");
         self.end_popup_grab(grab);
+    }
+
+    /// A popup went or was dismissed (its role or surface destroyed, a
+    /// press outside the grab): the grab is checked at once, so that it
+    /// never outlives its last popup by a moment (found in a soak run: the
+    /// state read between a client's destruction of its menu and the end of
+    /// that dispatch, which a slow frame made last 150 ms, had the keyboard
+    /// grabbed by nothing). Cheap when no grab is held.
+    pub(crate) fn popup_gone(&mut self) {
+        if self.input.popup_grab.is_none() {
+            return;
+        }
+        self.popups.cleanup();
+        self.popup_grab_check();
     }
 
     /// Ends the popup grab `grab` holds now: the keyboard's and the
@@ -539,7 +554,9 @@ impl Limen {
                 && !(pointer.has_grab(serial)
                     || pointer.has_grab(grab.previous_serial().unwrap_or_else(|| grab.serial())))
             {
+                // The keyboard's grab (just set) goes with it.
                 grab.ungrab(PopupUngrabStrategy::All);
+                self.end_popup_grab(grab);
                 return;
             }
             pointer.set_grab(self, PopupPointerGrab::new(&grab), serial, Focus::Keep);

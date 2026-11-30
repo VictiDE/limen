@@ -566,6 +566,76 @@ fn a_popup_grab_ends_with_its_popups() {
     assert_grab_gone(&mut c, "the client went");
 }
 
+/// One turn of the compositor's loop without the work after a dispatch
+/// (where limen's own sweeps run): what a request left is what a debug
+/// state read in the same turn sees.
+fn turn_without_after_dispatch(c: &mut Compositor) {
+    c.event_loop
+        .dispatch(Some(std::time::Duration::from_millis(200)), &mut c.state)
+        .expect("dispatching the event loop");
+}
+
+/// Found in a soak run: the grab ends in the handling of whatever ends its
+/// last popup (the client destroying it, a press outside it), not at the end
+/// of the dispatch: a state read in the same turn (the debug socket's,
+/// whose requests are served in the same turn as the client's when a slow
+/// frame holds the loop) never sees the keyboard grabbed by nothing, and the
+/// invariant asserted after every dispatch is the one the state reports.
+#[test]
+fn a_popup_grab_ends_within_the_request_that_ends_it() {
+    let mut c = Compositor::start_fallback("popup-grab-request");
+    let mut client = TestClient::connect(&mut c);
+    let (seat, _pointer, _keyboard) = client.seat();
+    let window = client.window(&mut c, "owner", 0x303030);
+
+    // The client destroys its popup: role first, then the surface.
+    let popup = grabbing_popup(&mut client, &mut c, "owner", &window.xdg, &seat);
+    assert_eq!(keyboard_state(&c), (true, true, true, vec!["owner".into()]));
+    popup.popup.destroy();
+    client.conn.flush().unwrap();
+    turn_without_after_dispatch(&mut c);
+    let (grabbed, on_popup, consistent, _) = keyboard_state(&c);
+    assert_eq!(
+        (grabbed, on_popup, consistent),
+        (false, false, true),
+        "in the turn the popup's role was destroyed"
+    );
+    popup.xdg.destroy();
+    popup.surface.destroy();
+    client.roundtrip(&mut c).unwrap();
+    assert_grab_ended(&mut c, &mut client, "owner", "the popup destroyed");
+
+    // A client that goes: its objects die in any order, all in one turn.
+    let mut other = TestClient::connect(&mut c);
+    let (other_seat, _op, _ok) = other.seat();
+    let other_window = other.window(&mut c, "other", 0x909090);
+    let _popup = grabbing_popup(&mut other, &mut c, "other", &other_window.xdg, &other_seat);
+    other.die();
+    turn_without_after_dispatch(&mut c);
+    assert!(keyboard_state(&c).2, "in the turn the client went");
+    c.run_until("the other window to go", |c| {
+        c.state
+            .scene
+            .toplevels()
+            .all(|n| n.app_id().as_deref() != Some("other"))
+    });
+
+    // A press where no surface is dismisses the popup: the grab ends with
+    // the press.
+    let _popup = grabbing_popup(&mut client, &mut c, "owner", &window.xdg, &seat);
+    c.state.pointer_to(2.0, 2.0);
+    c.state.button(BTN_LEFT, true);
+    let (grabbed, on_popup, consistent, _) = keyboard_state(&c);
+    assert_eq!(
+        (grabbed, on_popup, consistent),
+        (false, false, true),
+        "after the press, before the dispatch ended"
+    );
+    c.state.button(BTN_LEFT, false);
+    client.roundtrip(&mut c).unwrap();
+    assert_grab_gone(&mut c, "a press where no surface is");
+}
+
 /// The same when the output under a grabbing popup goes: the popup's window
 /// moves to the other output and the keyboard ends up on a live surface.
 #[test]

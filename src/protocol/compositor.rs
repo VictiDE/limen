@@ -75,6 +75,9 @@ impl CompositorHandler for Limen {
                 crate::render::import::surface_destroyed(surface, &state.renderer.retirement);
                 // Its frame callbacks die with it (`protocol::frame_callbacks`).
                 super::frame_callbacks::surface_destroyed(state, surface);
+                // A grab whose last popup this was ends now (a client that
+                // goes destroys its objects in any order).
+                state.popup_gone();
             },
         );
         super::surface::add_subsurface_position_hook(surface);
