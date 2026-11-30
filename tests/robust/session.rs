@@ -53,6 +53,8 @@ pub struct Snapshot {
     pub gpu: [u64; 6],
     /// fds of the compositor that are a fuzz client's memfds.
     pub fuzz_fds: usize,
+    /// Live gamma controls and outputs with a gamma ramp.
+    pub gamma: (usize, usize),
 }
 
 impl Snapshot {
@@ -87,6 +89,14 @@ impl Snapshot {
                 counters.buffer_memory.read() as u64,
             ],
             fuzz_fds: fds_named(&format!("memfd:{memfds}")),
+            gamma: (
+                s.gamma.len(),
+                s.backend
+                    .outputs()
+                    .iter()
+                    .filter(|o| s.backend.gamma_ramp(o).is_some())
+                    .count(),
+            ),
         }
     }
 
@@ -135,6 +145,11 @@ impl Snapshot {
         for (i, n) in GPU_NAMES.iter().enumerate() {
             cmp(n, self.gpu[i].to_string(), base.gpu[i].to_string());
         }
+        cmp(
+            "gamma controls and ramps",
+            format!("{:?}", self.gamma),
+            format!("{:?}", base.gamma),
+        );
         cmp(
             "fuzz memfds held",
             self.fuzz_fds.to_string(),
@@ -501,6 +516,10 @@ impl Session {
         let mut c = Compositor::start_with(name, |o| {
             o.size = (1024, 640);
         });
+        // Gamma controls work (the software path), so that their tables
+        // are read.
+        c.state
+            .headless_software_gamma(Some(limen::backend::headless::SOFTWARE_GAMMA_SIZE));
         let wm = c.connect_wm();
         c.wm(wm).state.policy = Some(Box::new(|state, qh| {
             for i in 0..state.windows.len() {
@@ -974,6 +993,7 @@ impl Snapshot {
             retired: 0,
             gpu: [0; 6],
             fuzz_fds: 0,
+            gamma: (0, 0),
         }
     }
 }

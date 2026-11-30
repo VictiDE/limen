@@ -620,6 +620,63 @@ impl Fuzzer {
         }
     }
 
+    /// Gamma control (night light): a control of a random output (a live
+    /// one or a new one, which may fail: one per output), then a table of
+    /// the right size (the headless software path's), short, long, empty,
+    /// huge, in a pipe whose writer stays open (a blocking read would hang
+    /// the compositor), in a pipe whose writer is closed, or shrunk after
+    /// it was sent; sometimes destroyed after.
+    pub fn gamma_motif(&mut self, r: u32) {
+        let Some(manager) = self.global("zwlr_gamma_control_manager_v1") else {
+            return;
+        };
+        let Some(output) = self
+            .any_live("wl_output")
+            .or_else(|| self.global("wl_output"))
+        else {
+            return;
+        };
+        let control = match self.any_live("zwlr_gamma_control_v1") {
+            Some(c) if r.is_multiple_of(2) => Some(c),
+            _ => rq!(
+                self,
+                manager,
+                "get_gamma_control",
+                vec![Val::N(0), Val::O(output)]
+            ),
+        };
+        let Some(control) = control else {
+            return;
+        };
+        let right = u64::from(limen::backend::headless::SOFTWARE_GAMMA_SIZE) * 6;
+        let fd = match self.rng.below(8) {
+            0 | 1 => self.memfd(right),
+            2 => self.memfd(right - 2),
+            3 => self.memfd(right + 2),
+            4 => self.memfd(0),
+            5 => self.memfd(1 << 30),
+            6 => {
+                let (r, w) = rustix::pipe::pipe().expect("pipe");
+                let _ = rustix::io::write(&w, &[7u8; 64]);
+                if self.rng.chance(0.5) {
+                    self.kept.push(w);
+                }
+                r
+            }
+            _ => {
+                let fd = self.memfd(right);
+                let copy = fd.try_clone().expect("dup");
+                rq!(self, control, "set_gamma", vec![Val::H(fd)]);
+                let _ = rustix::fs::ftruncate(&copy, right / 2);
+                return;
+            }
+        };
+        rq!(self, control, "set_gamma", vec![Val::H(fd)]);
+        if r.is_multiple_of(5) {
+            rq!(self, control, "destroy", vec![]);
+        }
+    }
+
     /// A motif: a short sequence building state worth fuzzing.
     pub fn motif(&mut self, mix: Mix) {
         let n = self.rng.below(MOTIFS);
@@ -628,7 +685,7 @@ impl Fuzzer {
     }
 }
 
-pub const MOTIFS: usize = 30;
+pub const MOTIFS: usize = 31;
 
 impl Fuzzer {
     pub fn run_motif(&mut self, n: usize, mix: Mix) {
@@ -1716,6 +1773,7 @@ impl Fuzzer {
                     }
                 }
             }
+            29 => self.gamma_motif(r),
             _ => {
                 // Pointer constraints, cursor shapes, idle, inhibitors,
                 // presentation feedback, fractional scale, tearing: the

@@ -232,4 +232,7 @@ fn the_protocol_table_reads() {
     assert!(bind.untyped_new_id());
     assert!(p.get("limen_window_manager_v1").is_some());
     assert!(p.get("ext_image_copy_capture_manager_v1").is_some());
+    let gamma = p.get("zwlr_gamma_control_v1").unwrap();
+    assert!(gamma.request("set_gamma").is_some());
+    assert!(gamma.defines_error(1));
 }
