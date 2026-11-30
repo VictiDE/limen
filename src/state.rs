@@ -604,11 +604,29 @@ impl Limen {
         );
         let idle = Idle::new(&dh, loop_handle.clone());
         let capture = crate::capture::CaptureState::new(&dh, &renderer);
-        let clients = crate::protocol::clients::ClientProtocols::new(
+        let mut clients = crate::protocol::clients::ClientProtocols::new(
             &dh,
             &options.clients,
             matches!(backend, Backend::Drm(_)),
         );
+        // `--drm-cursor-plane`: as `LIMEN_CURSOR_PLANE=on` when that is not
+        // set. On DRM the plane is opt-in until it has been seen on a
+        // display (the supervised run of `docs/drm.md`): unset or `auto`
+        // is `off` there; the made-up plane of the headless backend (tests)
+        // keeps `auto`.
+        if options.drm.cursor_plane {
+            clients.cursor.plane.mode =
+                crate::cursor_plane::PlaneMode::from_env(crate::cursor_plane::PlaneMode::On);
+        }
+        if matches!(backend, Backend::Drm(_))
+            && clients.cursor.plane.mode == crate::cursor_plane::PlaneMode::Auto
+        {
+            tracing::info!(
+                "the cursor plane is off by default until it has run on a display; \
+                 LIMEN_CURSOR_PLANE=on or --drm-cursor-plane turns it on"
+            );
+            clients.cursor.plane.mode = crate::cursor_plane::PlaneMode::Off;
+        }
 
         let display_handle_for_globals = dh.clone();
         let mut state = Self {
@@ -804,6 +822,12 @@ impl Limen {
             .filter(|o| self.backend.output_presents(o))
             .all(|o| self.outputs.evaluated(o) == self.generation)
             && !self.backend.frame_pending()
+            && !self.clients.cursor.plane.motion_due()
+    }
+
+    /// Whether a change waits for a frame of `output`.
+    pub(crate) fn frame_due(&self, output: &Output) -> bool {
+        self.outputs.evaluated(output) != self.generation
     }
 
     /// Advances the headless backend's manual clock (see
@@ -976,56 +1000,9 @@ impl Limen {
         // A lost device draws nothing (`crate::gpu_loss`): the frame goes
         // on without drawing, for its frame callbacks.
         let lost = self.renderer.gpu.is_lost();
-        // The cursor plane (DRM, `--drm-cursor-plane`): the cursor is drawn
-        // into the plane's image when it changes, moved there, and left out
-        // of the frame.
-        let mut cursor_on_plane = false;
-        if !lost && let Backend::Drm(b) = &mut self.backend {
-            match cursors.as_slice() {
-                [c] if view.transform == smithay::utils::Transform::Normal => {
-                    let size = (
-                        (c.dst[2] * scale).ceil().max(1.0) as u32,
-                        (c.dst[3] * scale).ceil().max(1.0) as u32,
-                    );
-                    if let Some(redraw) = b.cursor_plane_takes(output, &c.contents, size) {
-                        let mut drawn = None;
-                        if redraw && let Some((target, state)) = b.cursor_plane_target(output) {
-                            state.reset_damage();
-                            let at = FrameView {
-                                origin: [c.dst[0], c.dst[1]],
-                                scale,
-                                transform: smithay::utils::Transform::Normal,
-                                pad: [0; 4],
-                            };
-                            let clear = crate::render::color::LinearRgba {
-                                r: 0.0,
-                                g: 0.0,
-                                b: 0.0,
-                                a: 0.0,
-                            };
-                            render_frame_with_cursor(
-                                &mut self.renderer,
-                                state,
-                                target,
-                                at,
-                                clear,
-                                &[],
-                                std::slice::from_ref(c),
-                            );
-                            drawn = Some((c.contents.clone(), size));
-                        }
-                        let position = (
-                            ((c.dst[0] - view.origin[0]) * scale).round() as i32,
-                            ((c.dst[1] - view.origin[1]) * scale).round() as i32,
-                        );
-                        b.cursor_plane_show(output, position, drawn);
-                        cursors.clear();
-                        cursor_on_plane = true;
-                    }
-                }
-                _ => b.cursor_plane_hide(output),
-            }
-        }
+        // The cursor plane (`crate::cursor_plane`): where the backend's
+        // plane takes the cursor, it is left out of the frame.
+        let cursor_on_plane = self.cursor_plane_frame(output, &mut cursors, lost);
         // Direct scan-out (DRM, `--drm-direct-scanout`): a full-screen
         // client buffer on the primary plane, nothing composed.
         let mut direct = false;
@@ -1150,10 +1127,9 @@ impl Limen {
             }
             FrameOutcome::Unchanged => {
                 self.stats.unchanged += 1;
-                // The pointer may have moved over an unchanged frame.
-                if cursor_on_plane && let Backend::Drm(b) = &mut self.backend {
-                    b.cursor_plane_commit(output);
-                }
+                // The pointer may have moved over an unchanged frame: the
+                // cursor plane alone is committed.
+                self.backend.cursor_plane_commit(output);
                 // What is on screen already shows these commits: when it
                 // was shown, where the backend knows it (DRM: the last
                 // flip's time and vblank sequence).
@@ -1349,7 +1325,12 @@ impl Limen {
     /// Reads `output`'s last rendered frame back, in its mode's
     /// orientation.
     pub fn read_output_frame(&self, output: &Output) -> anyhow::Result<RgbaImage> {
-        self.backend.read_last_frame(&self.renderer.gpu, output)
+        let mut frame = self.backend.read_last_frame(&self.renderer.gpu, output)?;
+        // The cursor on the plane, as the display engine lays it over.
+        if let Some(cursor) = self.cursor_plane_shown(output) {
+            crate::cursor_plane::blend_over(&mut frame, &cursor);
+        }
+        Ok(frame)
     }
 
     /// What `output`'s monitor shows: its last frame through the gamma

@@ -23,6 +23,7 @@ mod watchdog;
 mod client;
 mod config;
 mod cursor;
+mod cursor_plane;
 mod gamma;
 mod layer;
 mod lock;

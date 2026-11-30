@@ -80,8 +80,10 @@ DRM backend (see docs/drm.md):
                         before the vblank as the measured frame time allows
   --drm-direct-scanout  show an opaque full-screen client buffer on the primary plane
                         without composing (off until proven on a display)
-  --drm-cursor-plane    draw the cursor on the CRTC's cursor plane where it fits
-                        (off until proven on a display)
+  --drm-cursor-plane    as LIMEN_CURSOR_PLANE=on: the cursor plane, every fallback to
+                        the composed cursor a warning (off by default on DRM until it
+                        has run on a display; LIMEN_CURSOR_PLANE=off|on|auto, auto
+                        is off on DRM for now)
   --drm-keep-frame-on-exit  leave the last frame on the monitors when limen exits, for the
                         next compositor to take over without a blank (Linux 6.9; default
                         in kiosk mode); --drm-blank-on-exit turns it off

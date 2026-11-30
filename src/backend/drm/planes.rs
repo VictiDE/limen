@@ -1,7 +1,8 @@
 //! More than the primary plane: direct scan-out of a client's buffer and the
-//! cursor plane. Both are off unless asked for (`--drm-direct-scanout`,
-//! `--drm-cursor-plane`) until they are proven on a display
-//! (`docs/drm.md`).
+//! cursor plane's requests. Direct scan-out is off unless asked for
+//! (`--drm-direct-scanout`) until it is proven on a display (`docs/drm.md`);
+//! the cursor plane is switched by `LIMEN_CURSOR_PLANE` (`crate::cursor_plane`,
+//! its buffers and commits in `cursor.rs`).
 //!
 //! - **Direct scan-out.** When one surface covers the whole output with
 //!   nothing drawn over it (the cursor aside, when the cursor plane takes
@@ -16,15 +17,12 @@
 //!   is held (not released to the client) until a later frame is on the
 //!   screen. While the output is captured, nothing is scanned out
 //!   directly: captures read the composed frame.
-//! - **The cursor plane.** Where the CRTC has a cursor plane that takes
-//!   `ARGB8888` and the cursor image fits the driver's cursor size
-//!   (`DRM_CAP_CURSOR_WIDTH`/`HEIGHT`; 256x256 on NVIDIA's proprietary
-//!   driver, 64x64 on many others), the cursor is drawn there instead of as
-//!   the frame's last quad, and a pointer that only moves commits the
-//!   plane's position without drawing a frame. The plane blends the
-//!   premultiplied, sRGB-encoded image in the display engine; the composed
-//!   cursor blends in linear light, so the antialiased edge of the arrow
-//!   differs by a few levels (stated in `docs/performance.md`).
+//! - **The cursor plane.** Which plane ([`cursor_plane`]: a cursor plane of
+//!   the CRTC that takes `ARGB8888` linear) and the properties that show,
+//!   move or hide it ([`set_cursor`], [`build_frame`]). The plane blends the
+//!   premultiplied, sRGB-encoded picture in the display engine; the
+//!   composed cursor blends in linear light, so the antialiased edge of the
+//!   arrow differs (stated in `docs/performance.md`).
 //!
 //! Everything here is pure: decisions from descriptions, requests from a
 //! [`PropTable`], tested against made-up tables.
@@ -183,82 +181,6 @@ pub struct CursorFrame {
     pub position: (i32, i32),
 }
 
-/// The cursor plane's two images: which one is shown and what it holds,
-/// and a picture being drawn into the other one that the GPU has not
-/// finished yet (the loop used to wait for the GPU at every
-/// change of the cursor's picture, a frame at 240 Hz). While a drawing is
-/// in flight the plane goes on showing the current image (at the new
-/// position) and nothing more is drawn; once the GPU is done the other
-/// image is shown, and a picture that changed meanwhile is drawn then.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CursorImages<P> {
-    /// The image shown (or to be shown with the next commit).
-    pub current: usize,
-    /// What the current image holds.
-    pub drawn: Option<P>,
-    /// What the other image is being drawn with.
-    in_flight: Option<P>,
-}
-
-impl<P> Default for CursorImages<P> {
-    fn default() -> Self {
-        Self {
-            current: 0,
-            drawn: None,
-            in_flight: None,
-        }
-    }
-}
-
-impl<P: PartialEq> CursorImages<P> {
-    /// The image to draw into.
-    pub fn next(&self) -> usize {
-        1 - self.current
-    }
-
-    /// Whether `picture` is to be drawn now: not while a drawing is in
-    /// flight, nor when the current image holds it.
-    pub fn needs_draw(&self, picture: &P) -> bool {
-        self.in_flight.is_none() && self.drawn.as_ref() != Some(picture)
-    }
-
-    /// `picture` was drawn into [`Self::next`] and submitted.
-    pub fn drawing(&mut self, picture: P) {
-        self.in_flight = Some(picture);
-    }
-
-    pub fn in_flight(&self) -> bool {
-        self.in_flight.is_some()
-    }
-
-    /// The GPU finished the drawing in flight: that image is shown from
-    /// the next commit on. False if none was in flight.
-    pub fn finished(&mut self) -> bool {
-        let Some(picture) = self.in_flight.take() else {
-            return false;
-        };
-        self.current = self.next();
-        self.drawn = Some(picture);
-        true
-    }
-}
-
-/// Where the cursor image goes: its hotspot at `pointer` (frame pixels).
-pub fn cursor_position(pointer: [f64; 2], hotspot: (i32, i32)) -> (i32, i32) {
-    (
-        pointer[0].floor() as i32 - hotspot.0,
-        pointer[1].floor() as i32 - hotspot.1,
-    )
-}
-
-/// Whether a cursor image of `image` pixels fits a plane of the driver's
-/// cursor size `cap` (`DRM_CAP_CURSOR_WIDTH`/`HEIGHT`; drivers that do not
-/// say take 64x64).
-pub fn cursor_fits(image: (u32, u32), cap: Option<(u64, u64)>) -> bool {
-    let (w, h) = cap.unwrap_or((64, 64));
-    image.0 > 0 && image.1 > 0 && u64::from(image.0) <= w && u64::from(image.1) <= h
-}
-
 /// The cursor plane of a CRTC: a cursor plane that can serve it, takes
 /// `ARGB8888` linear (or with the implicit modifier) and is not one of
 /// `taken`. `planes`: (id, is a cursor plane, its CRTCs, its formats).
@@ -274,8 +196,11 @@ pub fn cursor_plane(
             *cursor
                 && crtcs.contains(&crtc)
                 && !taken.contains(id)
-                && (plane_takes(formats, argb, super::formats::MOD_LINEAR)
-                    || plane_takes(formats, argb, MOD_INVALID))
+                // A dumb or GBM cursor buffer is linear: the plane must
+                // list LINEAR, or take buffers without a modifier.
+                && formats.formats.get(&argb).is_some_and(|m| {
+                    m.contains(&super::formats::MOD_LINEAR) || m.contains(&MOD_INVALID)
+                })
         })
         .min_by_key(|(_, _, crtcs, _)| crtcs.len())
         .map(|(id, ..)| *id)
@@ -339,31 +264,6 @@ pub fn build_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A new cursor picture never waits for the GPU on the loop; the
-    /// plane keeps the old image until the drawing is done, and a picture
-    /// that changed meanwhile is drawn after.
-    #[test]
-    fn a_cursor_picture_is_swapped_in_once_the_gpu_drew_it() {
-        let mut images = CursorImages::default();
-        assert!(images.needs_draw(&"arrow"));
-        images.drawing("arrow");
-        assert!(images.in_flight());
-        assert_eq!(images.current, 0, "shown before it is drawn");
-        assert!(!images.needs_draw(&"arrow"));
-        assert!(!images.needs_draw(&"busy"), "drawn into while in flight");
-        assert!(images.finished());
-        assert_eq!((images.current, images.drawn), (1, Some("arrow")));
-        assert!(!images.finished());
-        assert!(!images.needs_draw(&"arrow"));
-        // The picture changed while the arrow was drawn: drawn now, into
-        // the image no longer shown.
-        assert!(images.needs_draw(&"busy"));
-        assert_eq!(images.next(), 0);
-        images.drawing("busy");
-        assert!(images.finished());
-        assert_eq!((images.current, images.drawn), (0, Some("busy")));
-    }
 
     const SIZE: (u32, u32) = (2560, 1440);
     const XR24: u32 = u32::from_le_bytes(*b"XR24");
@@ -530,11 +430,17 @@ mod tests {
         assert_eq!(cursor_plane(&planes, 1, &[]), Some(11));
         assert_eq!(cursor_plane(&planes, 2, &[12]), Some(11));
         assert_eq!(cursor_plane(&planes, 3, &[]), None);
-        assert!(cursor_fits((48, 48), Some((256, 256))));
-        assert!(!cursor_fits((96, 96), None));
-        assert!(cursor_fits((64, 64), None));
-        assert_eq!(cursor_position([100.7, 20.2], (4, 2)), (96, 18));
-        assert_eq!(cursor_position([1.0, 0.0], (4, 2)), (-3, -2));
+        // Taken by another output: none left for CRTC 1.
+        assert_eq!(cursor_plane(&planes, 1, &[11]), None);
+        // A cursor plane without modifiers (no `IN_FORMATS`, the implicit
+        // modifier) is taken too; one with only a tiled modifier is not.
+        let mut implicit = PlaneFormats::default();
+        implicit.formats.insert(AR24, vec![MOD_INVALID]);
+        let mut tiled = PlaneFormats::default();
+        tiled.formats.insert(AR24, vec![0x0100_0000_0000_0001]);
+        let planes = vec![(20, true, vec![5], implicit), (21, true, vec![6], tiled)];
+        assert_eq!(cursor_plane(&planes, 5, &[]), Some(20));
+        assert_eq!(cursor_plane(&planes, 6, &[]), None);
     }
 
     fn table() -> (PropTable, Pipe, ObjectId) {
