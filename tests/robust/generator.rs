@@ -853,6 +853,10 @@ impl Fuzzer {
                 if self.memfds.is_empty() {
                     self.shm_buffer(128, 128, 0);
                 }
+                // No pool could be made (wl_shm not bound yet).
+                if self.memfds.is_empty() {
+                    return;
+                }
                 let i = self.rng.below(self.memfds.len());
                 let size = *self.rng.pick(&[0u64, 1, 100, 4096]);
                 let _ = rustix::fs::ftruncate(self.memfds[i].0.as_fd(), size);
