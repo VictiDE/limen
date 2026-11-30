@@ -402,9 +402,7 @@ impl Limen {
         let locks = keyboard.with_xkb_state(self, |context| {
             let xkb = context.xkb().lock().unwrap();
             // SAFETY: the reference does not outlive the lock guard.
-            let state = unsafe { xkb.state() };
-            u32::from(state.led_name_is_active(xkb::LED_NAME_CAPS))
-                | u32::from(state.led_name_is_active(xkb::LED_NAME_NUM)) << 1
+            keyboard_locks(unsafe { xkb.state() })
         });
         self.input.keyboard_locks = locks;
     }
@@ -432,6 +430,20 @@ impl Limen {
             });
         }
     }
+}
+
+/// `limen_seat_v1.keyboard_locks` of a keyboard state: Caps Lock (1) and
+/// Num Lock (2) as its indicators show them; a keymap without such an
+/// indicator has it off, whatever the modifiers.
+pub fn keyboard_locks(state: &xkb::State) -> u32 {
+    // Not `led_name_is_active`: xkbcommon answers -1 for an indicator the
+    // keymap lacks, which the crate turns into `true`.
+    let keymap = state.get_keymap();
+    let on = |name: &str| {
+        let index = keymap.led_get_index(name);
+        index != xkb::LED_INVALID && state.led_index_is_active(index)
+    };
+    u32::from(on(xkb::LED_NAME_CAPS)) | (u32::from(on(xkb::LED_NAME_NUM)) << 1)
 }
 
 enum KeyAction {
@@ -757,6 +769,74 @@ mod tests {
             assert!(fires(&km, group, MOD4, KEY_KPENTER, KP_ENTER, MOD4));
             assert!(fires(&km, group, 0, KEY_SYSRQ, PRINT, 0));
         }
+    }
+
+    /// The locks are the indicators': with the usual keymap Caps Lock and
+    /// Num Lock light them; a keymap without the indicators reports both
+    /// off although the lock modifiers are locked.
+    #[test]
+    fn keyboard_locks_are_the_indicators() {
+        const KEY_CAPSLOCK: u32 = 58;
+        const KEY_NUMLOCK: u32 = 69;
+        let tap = |state: &mut xkb::State, code: u32| {
+            let key = xkb::Keycode::new(code + 8);
+            state.update_key(key, xkb::KeyDirection::Down);
+            state.update_key(key, xkb::KeyDirection::Up);
+        };
+        let km = keymap("us", "", "");
+        let mut state = xkb::State::new(&km);
+        assert_eq!(keyboard_locks(&state), 0);
+        tap(&mut state, KEY_CAPSLOCK);
+        assert_eq!(keyboard_locks(&state), 1);
+        tap(&mut state, KEY_NUMLOCK);
+        assert_eq!(keyboard_locks(&state), 3);
+        tap(&mut state, KEY_CAPSLOCK);
+        assert_eq!(keyboard_locks(&state), 2);
+
+        // The same keymap without its indicators.
+        let text = strip_indicator_blocks(&km.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1));
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let bare = xkb::Keymap::new_from_string(
+            &context,
+            text,
+            xkb::KEYMAP_FORMAT_TEXT_V1,
+            xkb::COMPILE_NO_FLAGS,
+        )
+        .expect("the keymap without indicators");
+        assert!(bare.led_get_index(xkb::LED_NAME_CAPS) == xkb::LED_INVALID);
+        let mut state = xkb::State::new(&bare);
+        tap(&mut state, KEY_CAPSLOCK);
+        tap(&mut state, KEY_NUMLOCK);
+        assert_ne!(
+            state.serialize_mods(xkb::STATE_MODS_LOCKED) & 2,
+            0,
+            "Caps Lock locked"
+        );
+        assert_eq!(keyboard_locks(&state), 0);
+    }
+
+    /// Removes the `indicator "..." { ... };` blocks of a keymap's text
+    /// (the compat section's and the keycodes' `indicator N = "...";`).
+    fn strip_indicator_blocks(text: &str) -> String {
+        let mut out = String::new();
+        let mut depth = 0usize;
+        for line in text.lines() {
+            let t = line.trim_start();
+            if depth > 0 {
+                depth += t.matches('{').count();
+                depth -= t.matches('}').count().min(depth);
+                continue;
+            }
+            if t.starts_with("indicator ") {
+                if t.contains('{') && !t.contains('}') {
+                    depth = 1;
+                }
+                continue;
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+        out
     }
 
     fn spec(
