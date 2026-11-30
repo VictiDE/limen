@@ -7,6 +7,7 @@ mod gestures;
 mod harness;
 mod kiosk;
 mod launcher;
+mod layer_popups;
 mod outputs;
 mod reference;
 mod scanout;

@@ -836,3 +836,215 @@ fn input_returns_after_the_client_closes_a_grabbing_popup() {
         client.state.log
     );
 }
+
+/// A 1280x40 panel of `client` on the top layer, anchored to `edge` and
+/// both sides, mapped; returns its surface and layer object.
+fn mapped_panel(
+    client: &mut TestClient,
+    c: &mut Compositor,
+    edge: LayerAnchor,
+    namespace: &str,
+) -> (WlSurface, ZwlrLayerSurfaceV1) {
+    let shell: ZwlrLayerShellV1 = client.bind(4);
+    let surface = client.surface();
+    let layer =
+        shell.get_layer_surface(&surface, None, Layer::Top, namespace.into(), &client.qh, ());
+    layer.set_anchor(edge | LayerAnchor::Left | LayerAnchor::Right);
+    layer.set_size(0, 40);
+    surface.commit();
+    let key = format!("layer-configure {}", pid(&layer));
+    client.pump_until(c, "the panel's configure", |s, _| {
+        s.values.contains_key(&key)
+    });
+    let serial: u32 = client.state.values[&key].parse().unwrap();
+    layer.ack_configure(serial);
+    let buffer = client.solid(1280, 40, 0x303030);
+    surface.attach(Some(&buffer), 0, 0);
+    surface.commit();
+    client.roundtrip(c).unwrap();
+    c.settle();
+    (surface, layer)
+}
+
+/// A panel's menu and its submenu, the submenu made first (before the
+/// menu is the panel's), the menu grabbing with `serial`; both committed.
+fn menus_grabbing(
+    client: &mut TestClient,
+    panel: &ZwlrLayerSurfaceV1,
+    seat: &wayland_client::protocol::wl_seat::WlSeat,
+    serial: u32,
+) -> [(WlSurface, XdgSurface, XdgPopup); 2] {
+    let wm_base: XdgWmBase = client.bind(6);
+    let make = |client: &mut TestClient, parent: Option<&XdgSurface>, size, at: (i32, i32)| {
+        let positioner = client.positioner(size, (at.0, at.1, 1, 1));
+        let surface = client.surface();
+        let xdg = wm_base.get_xdg_surface(&surface, &client.qh, ());
+        let popup = xdg.get_popup(parent, &positioner, &client.qh, ());
+        (surface, xdg, popup)
+    };
+    let menu = make(client, None, (160, 120), (20, 40));
+    let submenu = make(client, Some(&menu.1), (120, 80), (152, 10));
+    panel.get_popup(&menu.2);
+    menu.2.grab(seat, serial);
+    menu.0.commit();
+    submenu.0.commit();
+    [menu, submenu]
+}
+
+/// Under the session lock: a panel's menus that grabbed (the stub
+/// client's, nested) lose their grab to the lock, and the keys go to the
+/// lock alone; the menus a session client makes on its panel while locked,
+/// the submenu first, grab nothing (`popup_done`) and draw nothing, and so
+/// do the lock client's own on a panel of its own; nobody gets a protocol
+/// error. After the unlock a panel's nested menus grab again.
+#[test]
+fn layer_submenus_under_the_lock() {
+    let mut c = Compositor::start_fallback("popup-layer-lock");
+    let stub = c.spawn_client(&[
+        "--layer",
+        "top=303030",
+        "--layer-anchor",
+        "top,left,right",
+        "--layer-size",
+        "0x40",
+        "--layer-menu",
+        "4060a0",
+        "--layer-submenu",
+        "a06040",
+        "--menu-at",
+        "20,40",
+        "--menu-on-press",
+    ]);
+    c.run_until("the stub's panel", |c| {
+        c.client(stub).has_line("layer-configure top 1280 40")
+    });
+    c.settle();
+    for (x, y, what) in [(300.0, 20.0, "top/menu"), (60.0, 100.0, "top/submenu")] {
+        c.state.pointer_to(x, y);
+        c.state.button(BTN_LEFT, true);
+        c.state.button(BTN_LEFT, false);
+        let line = format!("keyboard-enter {what}");
+        c.run_until(&line, |c| c.client(stub).has_line(&line));
+        c.run_until("the popup drawn", |c| c.state.frame_is_current());
+        c.run_for(std::time::Duration::from_millis(50));
+    }
+    assert!(keyboard_state(&c).0, "the stub's menus did not grab");
+
+    // A session client with a panel at the bottom and a press of its own.
+    let mut session = TestClient::connect(&mut c);
+    let (seat, _pointer, _keyboard) = session.seat();
+    let (_panel_surface, panel) = mapped_panel(&mut session, &mut c, LayerAnchor::Bottom, "own");
+    c.state.pointer_to(300.0, 700.0);
+    c.state.button(BTN_LEFT, true);
+    session.roundtrip(&mut c).unwrap();
+    let serial = session.state.input_serial;
+    c.state.button(BTN_LEFT, false);
+    session.roundtrip(&mut c).unwrap();
+
+    let mut locker = crate::lock_attack::Locker::lock(&mut c);
+    c.settle();
+    let (grabbed, popup, consistent, _) = keyboard_state(&c);
+    assert_eq!((grabbed, popup, consistent), (false, false, true), "locked");
+    let stub_keys = c.client(stub).lines().len();
+    c.state.tap(KEY_A);
+    locker.client.roundtrip(&mut c).unwrap();
+    assert!(locker.client.state.has(&format!("key {KEY_A} released")));
+    c.run_for(std::time::Duration::from_millis(50));
+    assert!(
+        !c.client(stub).lines()[stub_keys..]
+            .iter()
+            .any(|l| l.starts_with("key ")),
+        "a key reached the stub's menus under the lock"
+    );
+
+    // The session client's menus, made while locked.
+    let [own_menu, _own_submenu] = menus_grabbing(&mut session, &panel, &seat, serial);
+    session.roundtrip(&mut c).unwrap();
+    assert!(
+        session
+            .state
+            .has(&format!("popup-done {}", pid(&own_menu.2))),
+        "a grab under the lock: {:?}",
+        session.state.log
+    );
+    // The lock client's own panel and menus, grabbing with a press on its
+    // lock surface.
+    let (_lock_panel_surface, lock_panel) =
+        mapped_panel(&mut locker.client, &mut c, LayerAnchor::Top, "lock-panel");
+    c.state.pointer_to(640.0, 360.0);
+    c.state.button(BTN_LEFT, true);
+    locker.client.roundtrip(&mut c).unwrap();
+    let lock_serial = locker.client.state.input_serial;
+    c.state.button(BTN_LEFT, false);
+    let (lock_seat, _lp, _lk) = locker.client.seat();
+    let [lock_menu, _lock_submenu] =
+        menus_grabbing(&mut locker.client, &lock_panel, &lock_seat, lock_serial);
+    locker.client.roundtrip(&mut c).unwrap();
+    assert!(
+        locker
+            .client
+            .state
+            .has(&format!("popup-done {}", pid(&lock_menu.2))),
+        "the lock's own popup grabbed: {:?}",
+        locker.client.state.log
+    );
+    session
+        .roundtrip(&mut c)
+        .expect("the session client was cut off");
+    locker
+        .client
+        .roundtrip(&mut c)
+        .expect("the lock client was cut off");
+    c.settle();
+    // Only the lock is drawn: no menu, no panel.
+    let frame = c.frame();
+    c.save(&frame, "locked");
+    for (x, y) in [(60, 100), (250, 100), (60, 650), (600, 20), (600, 700)] {
+        assert_pixel(&frame, x, y, rgb(0x0000ff), 1);
+    }
+    assert!(c.client(stub).try_wait().is_none(), "the stub ended");
+
+    locker.unlock(&mut c);
+    c.settle();
+    // After the unlock: the session client's new menus grab, nested.
+    c.state.pointer_to(300.0, 700.0);
+    c.state.button(BTN_LEFT, true);
+    session.roundtrip(&mut c).unwrap();
+    let serial = session.state.input_serial;
+    c.state.button(BTN_LEFT, false);
+    let positioner = session.positioner((160, 120), (20, -130, 1, 1));
+    positioner.set_anchor(Anchor::TopLeft);
+    positioner.set_gravity(Gravity::BottomRight);
+    let menu = session.popup(&mut c, None, &positioner, 0x4060a0, |p| {
+        panel.get_popup(p);
+        p.grab(&seat, serial)
+    });
+    assert!(
+        session
+            .state
+            .has(&format!("keyboard-enter {}", pid(&menu.surface))),
+        "{:?}",
+        session.state.log
+    );
+    // A press in the menu (at 20, 550 to 180, 670).
+    c.state.pointer_to(60.0, 600.0);
+    c.state.button(BTN_LEFT, true);
+    session.roundtrip(&mut c).unwrap();
+    let serial = session.state.input_serial;
+    c.state.button(BTN_LEFT, false);
+    let positioner = session.positioner((120, 80), (152, 10, 1, 1));
+    positioner.set_anchor(Anchor::TopLeft);
+    positioner.set_gravity(Gravity::BottomRight);
+    let submenu = session.popup(&mut c, Some(&menu.xdg), &positioner, 0xa06040, |p| {
+        p.grab(&seat, serial)
+    });
+    session.roundtrip(&mut c).unwrap();
+    assert!(
+        session
+            .state
+            .has(&format!("keyboard-enter {}", pid(&submenu.surface))),
+        "{:?}",
+        session.state.log
+    );
+    assert!(keyboard_state(&c).0);
+}
