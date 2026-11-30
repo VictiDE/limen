@@ -619,3 +619,92 @@ fn night_light_tints_the_cursor_on_the_plane() {
     }
     assert!(cursor_pixels > 20, "the plane's cursor is on the screen");
 }
+
+/// The pointer's surface picked again without motion
+/// (`Limen::repick_pointer`) hands the plane to the new surface's cursor:
+/// a bar that maps under the still pointer over a window with its own
+/// cursor surface gets the pointer, and the plane shows the theme's arrow
+/// (the default until the bar's client sets one), not the window's cursor;
+/// when the bar goes the window gets the pointer back and the arrow stays
+/// until its client sets its cursor again with the new enter's serial.
+#[test]
+fn a_repicked_pointer_hands_the_plane_to_the_new_surface() {
+    let mut c = start("plane-repick", "640x480", (64, 64));
+    let mut client = TestClient::connect(&mut c);
+    let (_seat, pointer, _keyboard) = client.seat();
+    client.window(&mut c, "own", 0x000000);
+    let g = c.window_geometry("own");
+    let at = (g.loc.x + 300, g.loc.y + 20);
+    c.state.pointer_to(f64::from(at.0), f64::from(at.1));
+    client.roundtrip(&mut c).unwrap();
+    c.settle();
+    let arrow = plane(&c, "HEADLESS-1").expect("the arrow on the plane");
+    let cursor = client.surface();
+    let magenta = client.solid(16, 16, 0xff00ff);
+    cursor.attach(Some(&magenta), 0, 0);
+    cursor.commit();
+    pointer.set_cursor(client.state.enter_serial, Some(&cursor), 0, 0);
+    client.roundtrip(&mut c).unwrap();
+    c.settle();
+    let own = plane(&c, "HEADLESS-1").unwrap();
+    assert_eq!(own.picture.size, (16, 16), "the window's cursor");
+
+    // A bar maps under the still pointer: picked again, the arrow.
+    let height = format!("0x{}", at.1 + 20);
+    let bar = c.spawn_client(&[
+        "--layer",
+        "bar=00ff00",
+        "--layer-anchor",
+        "top,left,right",
+        "--layer-size",
+        &height,
+        "--layer-layer",
+        "overlay",
+    ]);
+    let entered = format!("pointer-enter bar {} {}", at.0, at.1);
+    c.run_until("the bar to get the pointer", |c| {
+        c.client(bar).has_line(&entered)
+    });
+    c.settle();
+    let shown = plane(&c, "HEADLESS-1").expect("a cursor on the plane");
+    assert_eq!(shown.picture.size, arrow.picture.size);
+    assert_eq!(shown.picture.pixels, arrow.picture.pixels, "the arrow");
+    assert_eq!(shown.position, arrow.position);
+    client.roundtrip(&mut c).unwrap();
+    assert!(
+        client
+            .state
+            .log
+            .iter()
+            .any(|l| l.starts_with("pointer-leave")),
+        "{:?}",
+        client.state.log
+    );
+
+    // The bar goes: the window has the pointer again, with the arrow
+    // until its client sets its cursor for the new enter.
+    c.client(bar).terminate();
+    let enters = |client: &TestClient| {
+        client
+            .state
+            .log
+            .iter()
+            .filter(|l| l.starts_with("pointer-enter"))
+            .count()
+    };
+    let before = enters(&client);
+    c.run_until("the window to get the pointer back", |c| {
+        client.roundtrip(c).unwrap();
+        enters(&client) > before
+    });
+    c.settle();
+    let shown = plane(&c, "HEADLESS-1").unwrap();
+    assert_eq!(
+        shown.picture.pixels, arrow.picture.pixels,
+        "still the arrow"
+    );
+    pointer.set_cursor(client.state.enter_serial, Some(&cursor), 0, 0);
+    client.roundtrip(&mut c).unwrap();
+    c.settle();
+    assert_eq!(plane(&c, "HEADLESS-1").unwrap().picture.size, (16, 16));
+}

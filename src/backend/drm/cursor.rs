@@ -904,6 +904,94 @@ mod tests {
         );
     }
 
+    /// VRR pacing (`clock.rs`) with cursor-only commits, simulated in 1 ms
+    /// steps with the mouse moving every step: while a game's frames come
+    /// (60 fps on a 144 Hz monitor) they carry the cursor and no
+    /// cursor-only commit adds a refresh between them; once they stop the
+    /// cursor goes alone, never more than once a mode interval (a commit
+    /// waits for the previous flip); and each cursor-only flip, fed to the
+    /// frame clock as the backend does, holds the next frame a mode
+    /// interval after it.
+    #[test]
+    fn vrr_pacing_with_cursor_only_commits() {
+        use super::super::clock::{FrameClock, Stamp};
+        let mut clock = FrameClock::new(144_000);
+        clock.set_vrr(true);
+        let interval = clock.nominal_interval();
+        let mut s = PlaneState::new(CURSOR, PIPE.crtc, (64, 64), [11, 12]);
+        s.show(Some(&cursor(7, (0, 0)))).unwrap();
+        s.written(0, 7);
+        let game = Duration::from_micros(16_667);
+        let game_end = ms(1500);
+        let mut next_game = ms(1000);
+        // The pending commit's flip time, and every flip with whether it
+        // was a cursor-only one.
+        let mut pending: Option<Duration> = None;
+        let mut last_flip: Option<Duration> = None;
+        let mut flips: Vec<(Duration, bool)> = Vec::new();
+        let mut frame = 0;
+        for step in 1000..2000u64 {
+            let now = ms(step);
+            if let Some(at) = pending
+                && at <= now
+            {
+                pending = None;
+                last_flip = Some(at);
+                frame += 1;
+                clock.presented_at(Stamp::Trusted(at), frame);
+                if flips.last().is_some_and(|(_, alone)| *alone) {
+                    // The next frame is held a mode interval after a
+                    // cursor-only flip.
+                    let soon = at + ms(1);
+                    assert_eq!(clock.aim(soon), Some(at + interval), "at {soon:?}");
+                }
+            }
+            // The flip of a commit made now: at once if the monitor may
+            // refresh, else a mode interval after the last one.
+            let flip_at = |now: Duration| last_flip.map_or(now, |l| now.max(l + interval));
+            s.show(Some(&cursor(7, (step as i32 % 500, 0)))).unwrap();
+            if now < game_end && now >= next_game && pending.is_none() {
+                next_game += game;
+                let p = s.prepare();
+                s.taken(&p, now, true);
+                pending = Some(flip_at(now));
+                flips.push((pending.unwrap(), false));
+                continue;
+            }
+            match when_to_commit(s.facts(true, pending.is_some(), true, now)) {
+                CursorCommit::Now => {
+                    let p = s.prepare();
+                    s.taken(&p, now, false);
+                    pending = Some(flip_at(now));
+                    flips.push((pending.unwrap(), true));
+                }
+                CursorCommit::AfterFlip | CursorCommit::In(_) | CursorCommit::Nothing => {}
+            }
+        }
+        let during: Vec<_> = flips.iter().filter(|(t, _)| *t < game_end).collect();
+        assert!(during.len() >= 29, "{} game frames", during.len());
+        assert!(
+            during.iter().all(|(_, alone)| !alone),
+            "a cursor-only commit between the game's frames"
+        );
+        let after: Vec<_> = flips
+            .iter()
+            .filter(|(t, _)| *t >= game_end + VRR_FRAMES_COMING)
+            .collect();
+        assert!(
+            after.len() > 40,
+            "the idle desktop's cursor moves: {}",
+            after.len()
+        );
+        assert!(after.iter().all(|(_, alone)| *alone));
+        for pair in flips.windows(2) {
+            assert!(
+                pair[1].0 - pair[0].0 >= interval,
+                "{pair:?} outruns the mode"
+            );
+        }
+    }
+
     #[test]
     fn after_a_pause_the_plane_is_set_again() {
         let mut s = PlaneState::new(CURSOR, PIPE.crtc, (64, 64), [11, 12]);
