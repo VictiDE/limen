@@ -62,6 +62,26 @@
 //! commits again with a new one, so one is always outstanding
 //! (`layer-frame NAMESPACE` at the first `done`).
 //!
+//! `--layer-menu COLOR` gives the layer surface a menu: a 160x120 xdg
+//! popup made without a parent and handed to the layer surface with
+//! `zwlr_layer_surface_v1.get_popup`, anchored at `--menu-at X,Y` of the
+//! layer surface (default 0,0), opening down and right (flipped and slid to
+//! stay on the output). `--layer-submenu COLOR` gives the menu a submenu: a
+//! 120x80 popup of the menu's popup (nested), anchored 8 px inside the
+//! menu's right edge, 10 px down, opening right (flipped to the left at the
+//! output's edge). By default both open as soon as their parent is drawn,
+//! without grabs; `--submenu-order before|between|after` makes the
+//! submenu's popup before the menu is handed to the layer surface, after
+//! that but before the menu's first commit, or once the menu is drawn (the
+//! default). `--menu-on-press` opens them on presses instead, with grabs: a
+//! press on the layer surface opens the menu grabbing with that press, a
+//! press on the menu the submenu with a nested grab. Escape on either
+//! closes both, the submenu first (`--menu-parent-first`: the menu first,
+//! which xdg-shell forbids), Left the submenu alone; `popup_done` closes
+//! the popup it names. Their
+//! names in events are `NAMESPACE/menu` and `NAMESPACE/submenu`
+//! (`popup-configure NAME X Y W H`, `popup-done NAME`, `popup-closed NAME`).
+//!
 //! `--dmabuf` puts every buffer in GPU memory instead of wl_shm: a dmabuf
 //! allocated and filled with Vulkan on the high-performance GPU (see
 //! `gpu.rs`), with a modifier from the compositor's default
@@ -389,6 +409,31 @@ struct LayerArgs {
     remap: Option<Duration>,
     /// `--layer-frames`: always a frame callback outstanding.
     frames: bool,
+    /// `--layer-menu`, `--layer-submenu`: the colours of its menu and the
+    /// menu's submenu.
+    menu: Option<Argb>,
+    submenu: Option<Argb>,
+    /// `--menu-at`: where the menu is anchored on the layer surface.
+    menu_at: (i32, i32),
+    /// `--submenu-order`.
+    submenu_order: SubmenuOrder,
+    /// `--menu-on-press`: menus open on presses, with grabs.
+    menu_on_press: bool,
+    /// `--menu-parent-first`: Escape destroys the menu before its submenu.
+    menu_parent_first: bool,
+}
+
+/// When the submenu's popup is made, relative to the menu's adoption by
+/// the layer surface (`--submenu-order`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SubmenuOrder {
+    /// On the menu's popup before `get_popup` gives it its parent.
+    Before,
+    /// After `get_popup`, before the menu's first commit.
+    Between,
+    /// Once the menu is drawn.
+    #[default]
+    After,
 }
 
 #[derive(Debug, Default)]
@@ -522,7 +567,45 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                     output: None,
                     remap: None,
                     frames: false,
+                    menu: None,
+                    submenu: None,
+                    menu_at: (0, 0),
+                    submenu_order: SubmenuOrder::default(),
+                    menu_on_press: false,
+                    menu_parent_first: false,
                 });
+            }
+            option @ ("--menu-on-press" | "--menu-parent-first") => {
+                let layer = out
+                    .layers
+                    .last_mut()
+                    .ok_or(format!("{option} needs a --layer before it"))?;
+                match option {
+                    "--menu-on-press" => layer.menu_on_press = true,
+                    _ => layer.menu_parent_first = true,
+                }
+            }
+            option @ ("--layer-menu" | "--layer-submenu" | "--menu-at" | "--submenu-order") => {
+                let v = value(option)?;
+                let layer = out
+                    .layers
+                    .last_mut()
+                    .ok_or(format!("{option} needs a --layer before it"))?;
+                match option {
+                    "--layer-menu" => layer.menu = Some(Argb::parse(&v)?),
+                    "--layer-submenu" => layer.submenu = Some(Argb::parse(&v)?),
+                    "--menu-at" => {
+                        layer.menu_at = parse_pair(&v, ',').ok_or(format!("bad point {v:?}"))?;
+                    }
+                    _ => {
+                        layer.submenu_order = match v.as_str() {
+                            "before" => SubmenuOrder::Before,
+                            "between" => SubmenuOrder::Between,
+                            "after" => SubmenuOrder::After,
+                            other => return Err(format!("unknown submenu order {other:?}")),
+                        };
+                    }
+                }
             }
             "--layer-frames" => {
                 out.layers
@@ -642,7 +725,38 @@ struct Layer {
     remapped: bool,
     /// `--layer-frames`: a `done` was seen.
     framed: bool,
+    /// `--layer-menu` and `--layer-submenu`, while open.
+    menu: Option<MenuPopup>,
+    submenu: Option<MenuPopup>,
 }
+
+/// A menu or submenu of a layer surface.
+struct MenuPopup {
+    surface: WlSurface,
+    xdg_surface: XdgSurface,
+    popup: XdgPopup,
+    pending_size: (i32, i32),
+    size: Option<(i32, i32)>,
+}
+
+impl MenuPopup {
+    fn destroy(self) {
+        self.popup.destroy();
+        self.xdg_surface.destroy();
+        self.surface.destroy();
+    }
+}
+
+/// User data of a layer surface's menu objects: the layer's index and
+/// whether it is the submenu.
+#[derive(Debug, Clone, Copy)]
+struct MenuTag {
+    layer: usize,
+    sub: bool,
+}
+
+const MENU_SIZE: (i32, i32) = (160, 120);
+const SUBMENU_SIZE: (i32, i32) = (120, 80);
 
 struct Subsurface {
     _surface: WlSurface,
@@ -682,6 +796,8 @@ struct App {
     _pointer: Option<WlPointer>,
     /// Name of the surface under the pointer.
     pointer_focus: Option<String>,
+    /// The surface under the pointer.
+    pointer_surface: Option<WlSurface>,
     /// Axis values and wheel steps of the pointer frame being read.
     axis: [(f64, Option<i32>); 2],
     failed: Option<String>,
@@ -875,6 +991,8 @@ fn run(args: Args) -> Result<(), String> {
                 remap_at: None,
                 remapped: false,
                 framed: false,
+                menu: None,
+                submenu: None,
             }
         })
         .collect();
@@ -944,6 +1062,7 @@ fn run(args: Args) -> Result<(), String> {
         keyboard_focus: None,
         _pointer: pointer,
         pointer_focus: None,
+        pointer_surface: None,
         axis: [(0.0, None); 2],
         failed: None,
         gpu,
@@ -1457,6 +1576,169 @@ impl App {
         if let Some(count) = announce {
             say(format_args!("materials {} {count}", layer.args.namespace));
         }
+        let layer = &self.layers[index];
+        if layer.menu.is_none() && !layer.args.menu_on_press && layer.args.menu.is_some() {
+            self.open_menu(index, None, qh);
+        }
+    }
+
+    /// Opens the menu of layer `index` (`--layer-menu`), grabbing with
+    /// `grab` (a press's serial) if given; the submenu too, when
+    /// `--submenu-order` makes it before the menu's first commit.
+    fn open_menu(&mut self, index: usize, grab: Option<u32>, qh: &QueueHandle<App>) {
+        let args = self.layers[index].args.clone();
+        let positioner: XdgPositioner = self.wm_base.create_positioner(qh, ());
+        positioner.set_size(MENU_SIZE.0, MENU_SIZE.1);
+        positioner.set_anchor_rect(args.menu_at.0, args.menu_at.1, 1, 1);
+        positioner.set_anchor(xdg_positioner::Anchor::TopLeft);
+        positioner.set_gravity(xdg_positioner::Gravity::BottomRight);
+        positioner.set_constraint_adjustment(
+            xdg_positioner::ConstraintAdjustment::FlipY
+                | xdg_positioner::ConstraintAdjustment::SlideX
+                | xdg_positioner::ConstraintAdjustment::SlideY,
+        );
+        let tag = MenuTag {
+            layer: index,
+            sub: false,
+        };
+        let surface = self.compositor.create_surface(qh, ());
+        let xdg_surface = self.wm_base.get_xdg_surface(&surface, qh, tag);
+        let popup = xdg_surface.get_popup(None, &positioner, qh, tag);
+        positioner.destroy();
+        self.layers[index].menu = Some(MenuPopup {
+            surface,
+            xdg_surface,
+            popup,
+            pending_size: MENU_SIZE,
+            size: None,
+        });
+        let early = args.submenu.is_some() && !args.menu_on_press;
+        if early && args.submenu_order == SubmenuOrder::Before {
+            self.open_submenu(index, None, qh, false);
+        }
+        let layer = &self.layers[index];
+        let menu = layer.menu.as_ref().unwrap();
+        layer.layer_surface.get_popup(&menu.popup);
+        if let (Some(serial), Some(seat)) = (grab, &self.seat) {
+            menu.popup.grab(seat, serial);
+        }
+        if early && args.submenu_order == SubmenuOrder::Between {
+            self.open_submenu(index, None, qh, false);
+        }
+        self.layers[index].menu.as_ref().unwrap().surface.commit();
+        if let Some(submenu) = &self.layers[index].submenu {
+            submenu.surface.commit();
+        }
+    }
+
+    /// Opens the submenu of layer `index`'s menu, grabbing with `grab` if
+    /// given; committed now if `commit`.
+    fn open_submenu(
+        &mut self,
+        index: usize,
+        grab: Option<u32>,
+        qh: &QueueHandle<App>,
+        commit: bool,
+    ) {
+        let Some(menu) = &self.layers[index].menu else {
+            return;
+        };
+        let positioner: XdgPositioner = self.wm_base.create_positioner(qh, ());
+        positioner.set_size(SUBMENU_SIZE.0, SUBMENU_SIZE.1);
+        positioner.set_anchor_rect(MENU_SIZE.0 - 8, 10, 1, 1);
+        positioner.set_anchor(xdg_positioner::Anchor::TopLeft);
+        positioner.set_gravity(xdg_positioner::Gravity::BottomRight);
+        positioner.set_constraint_adjustment(
+            xdg_positioner::ConstraintAdjustment::FlipX
+                | xdg_positioner::ConstraintAdjustment::SlideY,
+        );
+        let tag = MenuTag {
+            layer: index,
+            sub: true,
+        };
+        let surface = self.compositor.create_surface(qh, ());
+        let xdg_surface = self.wm_base.get_xdg_surface(&surface, qh, tag);
+        let popup = xdg_surface.get_popup(Some(&menu.xdg_surface), &positioner, qh, tag);
+        positioner.destroy();
+        if let (Some(serial), Some(seat)) = (grab, &self.seat) {
+            popup.grab(seat, serial);
+        }
+        if commit {
+            surface.commit();
+        }
+        self.layers[index].submenu = Some(MenuPopup {
+            surface,
+            xdg_surface,
+            popup,
+            pending_size: SUBMENU_SIZE,
+            size: None,
+        });
+    }
+
+    /// Draws a menu or submenu at its configured size (or just acks).
+    fn draw_menu(&mut self, tag: MenuTag, qh: &QueueHandle<App>) {
+        let layer = &self.layers[tag.layer];
+        let (popup, colour) = if tag.sub {
+            (layer.submenu.as_ref(), layer.args.submenu)
+        } else {
+            (layer.menu.as_ref(), layer.args.menu)
+        };
+        let (Some(popup), Some(colour)) = (popup, colour) else {
+            return;
+        };
+        let size = popup.pending_size;
+        if popup.size == Some(size) {
+            popup.surface.commit();
+            return;
+        }
+        let buffer = match solid_buffer(self, qh, size, colour) {
+            Ok(buffer) => buffer,
+            Err(message) => {
+                self.failed = Some(message);
+                return;
+            }
+        };
+        let layer = &mut self.layers[tag.layer];
+        let popup = if tag.sub {
+            layer.submenu.as_mut()
+        } else {
+            layer.menu.as_mut()
+        }
+        .unwrap();
+        let first = popup.size.is_none();
+        popup.surface.attach(Some(&buffer), 0, 0);
+        popup.surface.damage_buffer(0, 0, size.0, size.1);
+        popup.surface.commit();
+        popup.size = Some(size);
+        let args = &layer.args;
+        if first
+            && !tag.sub
+            && layer.submenu.is_none()
+            && args.submenu.is_some()
+            && !args.menu_on_press
+            && args.submenu_order == SubmenuOrder::After
+        {
+            self.open_submenu(tag.layer, None, qh, true);
+        }
+    }
+
+    /// Closes the menus of layer `index`: the submenu first, unless
+    /// `--menu-parent-first` (`sub_only`: the submenu alone).
+    fn close_menus(&mut self, index: usize, sub_only: bool) {
+        let layer = &mut self.layers[index];
+        let name = layer.args.namespace.clone();
+        let submenu = layer.submenu.take();
+        let menu = if sub_only { None } else { layer.menu.take() };
+        let mut order = vec![(submenu, "submenu"), (menu, "menu")];
+        if layer.args.menu_parent_first {
+            order.reverse();
+        }
+        for (popup, what) in order {
+            if let Some(popup) = popup {
+                popup.destroy();
+                say(format_args!("popup-closed {name}/{what}"));
+            }
+        }
     }
 
     /// `--layer-remap`: unmaps the layer surfaces whose time has come and
@@ -1491,6 +1773,19 @@ impl App {
                     .iter()
                     .find(|l| &l.surface == surface)
                     .map(|l| l.args.namespace.clone())
+            })
+            .or_else(|| {
+                self.layers.iter().find_map(|l| {
+                    let is =
+                        |p: &Option<MenuPopup>| p.as_ref().is_some_and(|p| &p.surface == surface);
+                    if is(&l.menu) {
+                        Some(format!("{}/menu", l.args.namespace))
+                    } else if is(&l.submenu) {
+                        Some(format!("{}/submenu", l.args.namespace))
+                    } else {
+                        None
+                    }
+                })
             })
             .unwrap_or_else(|| "unknown".to_string())
     }
@@ -1755,6 +2050,62 @@ impl Dispatch<XdgPopup, PopupTag> for App {
     }
 }
 
+impl Dispatch<XdgSurface, MenuTag> for App {
+    fn event(
+        app: &mut Self,
+        xdg_surface: &XdgSurface,
+        event: xdg_surface::Event,
+        tag: &MenuTag,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            xdg_surface.ack_configure(serial);
+            app.draw_menu(*tag, qh);
+        }
+    }
+}
+
+impl Dispatch<XdgPopup, MenuTag> for App {
+    fn event(
+        app: &mut Self,
+        _: &XdgPopup,
+        event: xdg_popup::Event,
+        tag: &MenuTag,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let layer = &mut app.layers[tag.layer];
+        let what = if tag.sub { "submenu" } else { "menu" };
+        let name = format!("{}/{what}", layer.args.namespace);
+        match event {
+            xdg_popup::Event::Configure {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                let popup = if tag.sub {
+                    layer.submenu.as_mut()
+                } else {
+                    layer.menu.as_mut()
+                };
+                if let Some(popup) = popup {
+                    popup.pending_size = (width.max(1), height.max(1));
+                }
+                say(format_args!(
+                    "popup-configure {name} {x} {y} {width} {height}"
+                ));
+            }
+            xdg_popup::Event::PopupDone => {
+                say(format_args!("popup-done {name}"));
+                app.close_menus(tag.layer, tag.sub);
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Dispatch<WlCallback, usize> for App {
     fn event(
         app: &mut Self,
@@ -1943,15 +2294,49 @@ impl Dispatch<WlKeyboard, ()> for App {
                 app.keyboard_focus = None;
             }
             wl_keyboard::Event::Key { key, state, .. } => {
-                let state = match state {
-                    WEnum::Value(wl_keyboard::KeyState::Pressed) => "pressed",
-                    _ => "released",
-                };
-                let name = app.keyboard_focus.as_deref().unwrap_or("none");
+                let pressed = matches!(state, WEnum::Value(wl_keyboard::KeyState::Pressed));
+                let state = if pressed { "pressed" } else { "released" };
+                let name = app.keyboard_focus.clone().unwrap_or_else(|| "none".into());
                 say(format_args!("key {name} {key} {state}"));
+                // Escape on a menu closes the menus, Left the submenu.
+                const KEY_ESC: u32 = 1;
+                const KEY_LEFT: u32 = 105;
+                if (key == KEY_ESC || key == KEY_LEFT)
+                    && pressed
+                    && let Some(index) = app.layers.iter().position(|l| {
+                        name == format!("{}/menu", l.args.namespace)
+                            || name == format!("{}/submenu", l.args.namespace)
+                    })
+                {
+                    app.close_menus(index, key == KEY_LEFT);
+                }
             }
             // The keymap's file descriptor is closed when the event drops.
             _ => {}
+        }
+    }
+}
+
+impl App {
+    /// `--menu-on-press`: a press on a layer surface opens its menu, a
+    /// press on its menu the submenu, each grabbing with the press.
+    fn menu_press(&mut self, serial: u32, qh: &QueueHandle<App>) {
+        let Some(surface) = self.pointer_surface.clone() else {
+            return;
+        };
+        let Some(index) = self.layers.iter().position(|l| {
+            l.args.menu_on_press
+                && (l.surface == surface || l.menu.as_ref().is_some_and(|m| m.surface == surface))
+        }) else {
+            return;
+        };
+        let layer = &self.layers[index];
+        if layer.surface == surface {
+            if layer.menu.is_none() && layer.args.menu.is_some() {
+                self.open_menu(index, Some(serial), qh);
+            }
+        } else if layer.submenu.is_none() && layer.args.submenu.is_some() {
+            self.open_submenu(index, Some(serial), qh, true);
         }
     }
 }
@@ -1963,7 +2348,7 @@ impl Dispatch<WlPointer, ()> for App {
         event: wl_pointer::Event,
         _: &(),
         _: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
         let axis_index = |axis: WEnum<wl_pointer::Axis>| match axis {
             WEnum::Value(wl_pointer::Axis::HorizontalScroll) => 1,
@@ -1979,11 +2364,13 @@ impl Dispatch<WlPointer, ()> for App {
                 let name = app.surface_name(&surface);
                 say(format_args!("pointer-enter {name} {surface_x} {surface_y}"));
                 app.pointer_focus = Some(name);
+                app.pointer_surface = Some(surface);
             }
             wl_pointer::Event::Leave { surface, .. } => {
                 let name = app.surface_name(&surface);
                 say(format_args!("pointer-leave {name}"));
                 app.pointer_focus = None;
+                app.pointer_surface = None;
             }
             wl_pointer::Event::Motion {
                 surface_x,
@@ -1995,13 +2382,19 @@ impl Dispatch<WlPointer, ()> for App {
                     "pointer-motion {name} {surface_x} {surface_y}"
                 ));
             }
-            wl_pointer::Event::Button { button, state, .. } => {
-                let state = match state {
-                    WEnum::Value(wl_pointer::ButtonState::Pressed) => "pressed",
-                    _ => "released",
-                };
+            wl_pointer::Event::Button {
+                serial,
+                button,
+                state,
+                ..
+            } => {
+                let pressed = matches!(state, WEnum::Value(wl_pointer::ButtonState::Pressed));
+                let state = if pressed { "pressed" } else { "released" };
                 let name = app.pointer_focus.as_deref().unwrap_or("none");
                 say(format_args!("button {name} {button} {state}"));
+                if pressed {
+                    app.menu_press(serial, qh);
+                }
             }
             wl_pointer::Event::Axis { axis, value, .. } => {
                 app.axis[axis_index(axis)].0 += value;
@@ -2334,5 +2727,35 @@ mod tests {
         assert_eq!(layer.materials[0].rect, (0.0, 0.0, 1280.0, 32.0));
         assert_eq!(args.windows[0].materials.len(), 1);
         assert!(parse_args(["--layer-size", "1x1"].map(String::from)).is_err());
+    }
+
+    #[test]
+    fn parses_layer_menus() {
+        let args = parse_args(
+            [
+                "--layer",
+                "panel=303030",
+                "--layer-menu",
+                "4060a0",
+                "--layer-submenu",
+                "a06040",
+                "--menu-at",
+                "20,30",
+                "--submenu-order",
+                "before",
+                "--menu-on-press",
+            ]
+            .map(String::from),
+        )
+        .unwrap();
+        let layer = &args.layers[0];
+        assert_eq!(layer.menu, Some(Argb::parse("4060a0").unwrap()));
+        assert_eq!(layer.submenu, Some(Argb::parse("a06040").unwrap()));
+        assert_eq!(layer.menu_at, (20, 30));
+        assert_eq!(layer.submenu_order, SubmenuOrder::Before);
+        assert!(layer.menu_on_press && !layer.menu_parent_first);
+        assert!(parse_args(["--layer-menu", "ffffff"].map(String::from)).is_err());
+        let bad = ["--layer", "a=ffffff", "--submenu-order", "sideways"];
+        assert!(parse_args(bad.map(String::from)).is_err());
     }
 }

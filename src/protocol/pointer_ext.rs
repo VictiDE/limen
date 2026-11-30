@@ -137,6 +137,15 @@ impl Limen {
         self.seat.get_pointer()
     }
 
+    /// Whether a pointer constraint (lock or confinement) of `surface` is
+    /// active.
+    pub(crate) fn pointer_constrained(&self, surface: &WlSurface) -> bool {
+        let Some(pointer) = self.pointer_handle() else {
+            return false;
+        };
+        with_pointer_constraint(surface, &pointer, |c| c.is_some_and(|c| c.is_active()))
+    }
+
     /// The constraint of the surface with pointer focus, if active.
     fn active_constraint(&self) -> Active {
         let (Some(pointer), Some(surface)) = (self.pointer_handle(), &self.input.pointer_focus)

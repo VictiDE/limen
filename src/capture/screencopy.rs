@@ -52,7 +52,7 @@ impl GlobalDispatch<ZwlrScreencopyManagerV1, ()> for Limen {
 
     /// Not for sandboxed clients (`protocol::security`).
     fn can_view(client: smithay::reexports::wayland_server::Client, _global_data: &()) -> bool {
-        !crate::protocol::security::is_restricted(&client)
+        crate::protocol::security::may_see(&client, "zwlr_screencopy_manager_v1")
     }
 }
 

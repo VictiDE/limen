@@ -64,7 +64,7 @@ use smithay::{
     },
 };
 
-use super::security::is_restricted;
+use super::security::{is_restricted, may_see};
 use crate::Limen;
 
 /// The globals of this module.
@@ -83,10 +83,10 @@ impl KeyboardGlobals {
         Self {
             text_input: TextInputManagerState::new::<Limen>(dh),
             input_method: InputMethodManagerState::new::<Limen, _>(dh, |client| {
-                !is_restricted(client)
+                may_see(client, "zwp_input_method_manager_v2")
             }),
             virtual_keyboard: VirtualKeyboardManagerState::new::<Limen, _>(dh, |client| {
-                !is_restricted(client)
+                may_see(client, "zwp_virtual_keyboard_manager_v1")
             }),
             shortcuts_inhibit: KeyboardShortcutsInhibitState::new::<Limen>(dh),
             inhibiting: None,

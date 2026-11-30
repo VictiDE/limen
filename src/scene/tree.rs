@@ -860,7 +860,7 @@ impl Scene {
         for s in &mut out[start..] {
             s.bounds = bounds;
         }
-        for (popup, popup_offset) in PopupManager::popups_for_surface(node.wl_surface()) {
+        for (popup, popup_offset) in popups_back_to_front(node.wl_surface()) {
             let popup_origin = popup_offset - popup.geometry().loc;
             push_surface_tree(
                 out,
@@ -874,7 +874,7 @@ impl Scene {
         // Popups of the window manager's decorations (`get_popup`), above
         // everything of the window, relative to their decoration.
         for d in &node.decorations {
-            for (popup, popup_offset) in PopupManager::popups_for_surface(&d.surface) {
+            for (popup, popup_offset) in popups_back_to_front(&d.surface) {
                 let popup_origin = d.offset + popup_offset - popup.geometry().loc;
                 push_surface_tree(
                     out,
@@ -924,7 +924,7 @@ impl Scene {
             let owner = Owner::Layer(node.id);
             let surface = node.surface.wl_surface();
             push_surface_tree(out, surface, Point::default(), &transform, None, owner);
-            for (popup, popup_offset) in PopupManager::popups_for_surface(surface) {
+            for (popup, popup_offset) in popups_back_to_front(surface) {
                 let popup_origin = popup_offset - popup.geometry().loc;
                 push_surface_tree(
                     out,
@@ -982,7 +982,7 @@ impl Scene {
                     s.bounds = bounds;
                 }
                 // Its popups (`get_popup`), above it, not clipped.
-                for (popup, popup_offset) in PopupManager::popups_for_surface(&shell.surface) {
+                for (popup, popup_offset) in popups_back_to_front(&shell.surface) {
                     let popup_origin = popup_offset - popup.geometry().loc;
                     push_surface_tree(
                         &mut out,
@@ -1102,6 +1102,43 @@ impl Scene {
                 accepts_input(&s.surface, local).then_some((s, local))
             })
     }
+}
+
+/// The popups of `root` with their offsets (as smithay's
+/// `PopupManager::popups_for_surface` gives them), back to front: each
+/// popup before its own popups, siblings in the order they were made.
+/// smithay lists them front to back for its renderer (children first, the
+/// newer sibling's tree after the older), so a submenu drawn in that order
+/// went under its menu where they overlap.
+pub fn popups_back_to_front(
+    root: &WlSurface,
+) -> Vec<(smithay::desktop::PopupKind, Point<i32, Logical>)> {
+    let all: Vec<_> = PopupManager::popups_for_surface(root).collect();
+    let mut out = Vec::with_capacity(all.len());
+    fn emit(
+        parent: &WlSurface,
+        all: &[(smithay::desktop::PopupKind, Point<i32, Logical>)],
+        out: &mut Vec<(smithay::desktop::PopupKind, Point<i32, Logical>)>,
+        depth: usize,
+    ) {
+        if depth > crate::protocol::popup::MAX_POPUP_DEPTH {
+            return;
+        }
+        for (popup, offset) in all {
+            let of = match popup {
+                smithay::desktop::PopupKind::Xdg(p) => p.get_parent_surface(),
+                smithay::desktop::PopupKind::InputMethod(p) => {
+                    p.get_parent().map(|parent| parent.surface.clone())
+                }
+            };
+            if of.as_ref() == Some(parent) {
+                out.push((popup.clone(), *offset));
+                emit(popup.wl_surface(), all, out, depth + 1);
+            }
+        }
+    }
+    emit(root, &all, &mut out, 0);
+    out
 }
 
 /// A group's offset now (not sampled ahead).

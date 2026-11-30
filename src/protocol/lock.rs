@@ -129,7 +129,9 @@ pub fn may_lock(client: &Client, trusted_only: bool) -> bool {
     let Some(data) = client.get_data::<crate::state::ClientState>() else {
         return false;
     };
-    if data.security_context.is_some() {
+    if data.security_context.is_some()
+        || super::security::withheld(client, "ext_session_lock_manager_v1")
+    {
         return false;
     }
     data.locker || !trusted_only

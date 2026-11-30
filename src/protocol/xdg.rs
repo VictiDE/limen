@@ -3,12 +3,12 @@
 
 use smithay::{
     delegate_xdg_decoration,
-    desktop::{PopupKind, Window},
+    desktop::Window,
     reexports::{
         wayland_protocols::xdg::{
             decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode,
             shell::server::{
-                xdg_popup::XdgPopup,
+                xdg_popup::{self, XdgPopup},
                 xdg_positioner::{self, XdgPositioner},
                 xdg_surface::{self, XdgSurface},
                 xdg_toplevel::{self, XdgToplevel},
@@ -23,11 +23,10 @@ use smithay::{
     },
     utils::Serial,
     wayland::{
-        compositor::{add_pre_commit_hook, get_role, with_states},
+        compositor::{add_pre_commit_hook, with_states},
         shell::xdg::{
-            PopupSurface, PositionerState, ToplevelSurface, XDG_POPUP_ROLE, XDG_TOPLEVEL_ROLE,
-            XdgPopupSurfaceData, XdgPositionerUserData, XdgShellHandler, XdgShellState,
-            XdgShellSurfaceUserData, XdgSurfaceUserData, XdgWmBaseUserData,
+            PopupSurface, PositionerState, ToplevelSurface, XdgPositionerUserData, XdgShellHandler,
+            XdgShellState, XdgShellSurfaceUserData, XdgSurfaceUserData, XdgWmBaseUserData,
             decoration::XdgDecorationHandler,
         },
     },
@@ -171,8 +170,13 @@ impl XdgShellHandler for Limen {
     fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
         // smithay takes any xdg_surface as the parent, also the popup's own
         // or one without a role yet (which may become a popup of this one):
-        // walking up such a chain to the root never ends.
-        if let Err(why) = popup_parent_problem(&surface) {
+        // walking up such a chain to the root never ends. A chain that
+        // reaches a popup without a parent yet is judged at the first
+        // commit (`get_popup` of a layer surface or of the window manager
+        // gives that popup its parent later).
+        if let super::popup::PopupChain::Invalid(why) =
+            super::popup::popup_chain(surface.wl_surface())
+        {
             post_on_wm_base(
                 &self.display_handle,
                 surface.wl_surface(),
@@ -186,9 +190,7 @@ impl XdgShellHandler for Limen {
             state.positioner = positioner;
         });
         self.unconstrain_popup(&surface);
-        if let Err(err) = self.popups.track_popup(PopupKind::Xdg(surface)) {
-            tracing::warn!("cannot track popup: {err}");
-        }
+        self.track_xdg_popup(surface);
     }
 
     fn reposition_request(
@@ -277,48 +279,10 @@ impl Limen {
     }
 }
 
-/// The deepest chain of popups: far more than any menu has.
-pub const MAX_POPUP_DEPTH: usize = 64;
-
-/// Why a popup's parent cannot be one: the popup itself, a surface that is
-/// no toplevel or popup (yet), or a chain of parents that loops or does not
-/// end within [`MAX_POPUP_DEPTH`]. A parent's role is fixed once it has
-/// one, so with this rule the parents of popups always lead to a root.
-fn popup_parent_problem(popup: &PopupSurface) -> Result<(), &'static str> {
-    let Some(parent) = popup.get_parent_surface() else {
-        return Ok(());
-    };
-    if &parent == popup.wl_surface() {
-        return Err("a popup cannot be its own parent");
-    }
-    let mut at = parent;
-    for _ in 0..MAX_POPUP_DEPTH {
-        match get_role(&at) {
-            Some(XDG_TOPLEVEL_ROLE) => return Ok(()),
-            Some(XDG_POPUP_ROLE) => {}
-            _ => return Err("the parent of a popup must be a toplevel or a popup"),
-        }
-        let next = with_states(&at, |states| {
-            states
-                .data_map
-                .get::<XdgPopupSurfaceData>()
-                .and_then(|d| d.lock().unwrap().parent.clone())
-        });
-        match next {
-            None => return Ok(()),
-            Some(next) if &next == popup.wl_surface() => {
-                return Err("the parents of the popup form a loop");
-            }
-            Some(next) => at = next,
-        }
-    }
-    Err("popups nested too deep")
-}
-
 /// Posts an `xdg_wm_base` error for the client of `surface` (smithay keeps
 /// which xdg_wm_base an xdg_surface came from to itself; any of the
 /// client's will do: the error ends the client).
-fn post_on_wm_base(
+pub(crate) fn post_on_wm_base(
     dh: &DisplayHandle,
     surface: &WlSurface,
     error: xdg_wm_base::Error,
@@ -501,9 +465,49 @@ impl Dispatch<XdgToplevel, XdgShellSurfaceUserData> for Limen {
     }
 }
 
-// smithay's `delegate_xdg_shell!`, without the positioner, xdg_surface and
-// xdg_toplevel (above).
+/// `xdg_popup.destroy` of a popup that still has popups of its own is
+/// `xdg_wm_base.not_the_topmost_popup`: children go first (smithay drops
+/// them from its tree with their parent and leaves their grab in place).
+impl Dispatch<XdgPopup, XdgShellSurfaceUserData> for Limen {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        resource: &XdgPopup,
+        request: xdg_popup::Request,
+        data: &XdgShellSurfaceUserData,
+        dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let xdg_popup::Request::Destroy = request
+            && let Some(popup) = state.xdg_shell_state.get_popup(resource)
+            && state.has_live_child_popup(popup.wl_surface())
+        {
+            post_on_wm_base(
+                dh,
+                popup.wl_surface(),
+                xdg_wm_base::Error::NotTheTopmostPopup,
+                "xdg_popup was destroyed while it was not the topmost popup",
+            );
+        }
+        <XdgShellState as Dispatch<XdgPopup, XdgShellSurfaceUserData, Self>>::request(
+            state, client, resource, request, data, dh, data_init,
+        );
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        client: smithay::reexports::wayland_server::backend::ClientId,
+        resource: &XdgPopup,
+        data: &XdgShellSurfaceUserData,
+    ) {
+        <XdgShellState as Dispatch<XdgPopup, XdgShellSurfaceUserData, Self>>::destroyed(
+            state, client, resource, data,
+        );
+    }
+}
+
+// smithay's `delegate_xdg_shell!`, without the positioner, xdg_surface,
+// xdg_toplevel and xdg_popup (above).
 delegate_global_dispatch!(Limen: [XdgWmBase: ()] => XdgShellState);
 delegate_dispatch!(Limen: [XdgWmBase: XdgWmBaseUserData] => XdgShellState);
-delegate_dispatch!(Limen: [XdgPopup: XdgShellSurfaceUserData] => XdgShellState);
 delegate_xdg_decoration!(Limen);

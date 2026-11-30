@@ -52,7 +52,7 @@ impl GlobalDispatch<ExtOutputImageCaptureSourceManagerV1, ()> for Limen {
 
     /// Not for sandboxed clients (`protocol::security`).
     fn can_view(client: smithay::reexports::wayland_server::Client, _global_data: &()) -> bool {
-        !crate::protocol::security::is_restricted(&client)
+        crate::protocol::security::may_see(&client, "ext_output_image_capture_source_manager_v1")
     }
 }
 
@@ -96,7 +96,10 @@ impl GlobalDispatch<ExtForeignToplevelImageCaptureSourceManagerV1, ()> for Limen
 
     /// Not for sandboxed clients (`protocol::security`).
     fn can_view(client: smithay::reexports::wayland_server::Client, _global_data: &()) -> bool {
-        !crate::protocol::security::is_restricted(&client)
+        crate::protocol::security::may_see(
+            &client,
+            "ext_foreign_toplevel_image_capture_source_manager_v1",
+        )
     }
 }
 

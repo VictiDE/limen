@@ -502,6 +502,135 @@ impl Fuzzer {
         self.send_opcode(id, opcode as u16, args);
     }
 
+    /// A positioner for a menu of `w`x`h` at (`x`, `y`) of its parent,
+    /// with the generator's constraint adjustment.
+    fn menu_positioner(&mut self, w: i32, h: i32, x: i32, y: i32) -> Option<u32> {
+        let wm_base = self.global("xdg_wm_base")?;
+        let p = self.req(wm_base, "create_positioner", vec![Val::N(0)])?;
+        self.req(p, "set_size", vec![Val::I(w), Val::I(h)]);
+        self.req(
+            p,
+            "set_anchor_rect",
+            vec![Val::I(x), Val::I(y), Val::I(1), Val::I(1)],
+        );
+        let adjust = self.rng.range(0, 64) as u32;
+        self.req(p, "set_constraint_adjustment", vec![Val::U(adjust)]);
+        Some(p)
+    }
+
+    /// A popup (surface, xdg_surface, xdg_popup) of `parent` (0: none
+    /// yet), grabbing with the latest serial sometimes.
+    fn chain_popup(&mut self, parent: u32, grab: bool) -> Option<(u32, u32, u32)> {
+        let wm_base = self.global("xdg_wm_base")?;
+        let (w, h) = (
+            *self.rng.pick(&[1, 120, 160]),
+            *self.rng.pick(&[1, 80, 120]),
+        );
+        let (x, y) = (
+            self.rng.range(-20, 200) as i32,
+            self.rng.range(-20, 60) as i32,
+        );
+        let p = self.menu_positioner(w, h, x, y)?;
+        let surface = self.surface()?;
+        let xdg = self.req(wm_base, "get_xdg_surface", vec![Val::N(0), Val::O(surface)])?;
+        let popup = self.req(xdg, "get_popup", vec![Val::N(0), Val::O(parent), Val::O(p)])?;
+        if grab {
+            let serial = self.serials.back().copied().unwrap_or(0);
+            let seat = self.global("wl_seat").unwrap_or(0);
+            self.req(popup, "grab", vec![Val::O(seat), Val::U(serial)]);
+        }
+        Some((surface, xdg, popup))
+    }
+
+    /// A chain of popups on a layer surface, as a panel's menu and its
+    /// submenus: the menu made without a parent and handed over with
+    /// `get_popup` (sometimes never, sometimes twice), a submenu made on it
+    /// before that, between that and the menu's first commit, or after;
+    /// sometimes a third level; grabs; then the chain taken down children
+    /// first, parents first, with the layer surface, or not at all.
+    fn layer_popup_chain(&mut self, r: u32) {
+        let Some(shell) = self.global("zwlr_layer_shell_v1") else {
+            return;
+        };
+        let layer = match self.any_live("zwlr_layer_surface_v1") {
+            Some(l) if r.is_multiple_of(2) => l,
+            _ => {
+                let Some(surface) = self.surface() else {
+                    return;
+                };
+                let Some(ls) = self.req(
+                    shell,
+                    "get_layer_surface",
+                    vec![
+                        Val::N(0),
+                        Val::O(surface),
+                        Val::O(0),
+                        Val::U(2),
+                        Val::S(Some(b"fuzz-panel".to_vec())),
+                    ],
+                ) else {
+                    return;
+                };
+                self.req(ls, "set_size", vec![Val::U(300), Val::U(40)]);
+                self.req(ls, "set_anchor", vec![Val::U(1)]);
+                self.req(surface, "commit", vec![]);
+                ls
+            }
+        };
+        let order = (r / 2) % 4;
+        let grabs = r.is_multiple_of(3);
+        let Some((menu, menu_xdg, menu_popup)) = self.chain_popup(0, false) else {
+            return;
+        };
+        let mut chain = vec![(menu, menu_xdg, menu_popup)];
+        if order == 0 {
+            chain.extend(self.chain_popup(menu_xdg, false));
+        }
+        if order != 3 {
+            self.req(layer, "get_popup", vec![Val::O(menu_popup)]);
+        }
+        if r.is_multiple_of(7) {
+            self.req(layer, "get_popup", vec![Val::O(menu_popup)]);
+        }
+        if grabs {
+            let serial = self.serials.back().copied().unwrap_or(0);
+            let seat = self.global("wl_seat").unwrap_or(0);
+            self.req(menu_popup, "grab", vec![Val::O(seat), Val::U(serial)]);
+        }
+        if order == 1 {
+            chain.extend(self.chain_popup(menu_xdg, grabs));
+        }
+        self.req(menu, "commit", vec![]);
+        if order >= 2 {
+            chain.extend(self.chain_popup(menu_xdg, grabs));
+        }
+        if r.is_multiple_of(5)
+            && let Some(&(_, child_xdg, _)) = chain.get(1)
+        {
+            chain.extend(self.chain_popup(child_xdg, grabs));
+        }
+        for &(surface, _, _) in &chain[1..] {
+            self.req(surface, "commit", vec![]);
+        }
+        match (r / 8) % 4 {
+            0 => {
+                for &(surface, xdg, popup) in chain.iter().rev() {
+                    self.req(popup, "destroy", vec![]);
+                    self.req(xdg, "destroy", vec![]);
+                    self.req(surface, "destroy", vec![]);
+                }
+            }
+            1 => {
+                let (_, _, popup) = chain[0];
+                self.req(popup, "destroy", vec![]);
+            }
+            2 => {
+                self.req(layer, "destroy", vec![]);
+            }
+            _ => {}
+        }
+    }
+
     /// What a well-behaved client does next: acks configures with the
     /// right serial and commits a buffer of the configured size.
     pub fn autopilot(&mut self) {
@@ -685,7 +814,7 @@ impl Fuzzer {
     }
 }
 
-pub const MOTIFS: usize = 31;
+pub const MOTIFS: usize = 32;
 
 impl Fuzzer {
     pub fn run_motif(&mut self, n: usize, mix: Mix) {
@@ -1774,6 +1903,7 @@ impl Fuzzer {
                 }
             }
             29 => self.gamma_motif(r),
+            30 => self.layer_popup_chain(r),
             _ => {
                 // Pointer constraints, cursor shapes, idle, inhibitors,
                 // presentation feedback, fractional scale, tearing: the

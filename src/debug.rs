@@ -322,6 +322,27 @@ impl Limen {
                 self.mark_changed();
                 Ok(json!({}))
             }
+            // Test hook: a privileged global withheld from the clients
+            // that connect from now on (`on`), or shown to them again
+            // (`off`); clients already connected keep what they saw.
+            ["test-withhold-global", name, switch @ ("on" | "off")] if test_hooks() => {
+                anyhow::ensure!(
+                    crate::protocol::security::WITHHOLDABLE.contains(name),
+                    "{name} cannot be withheld (only {})",
+                    crate::protocol::security::WITHHOLDABLE.join(", ")
+                );
+                let mut withheld: Vec<String> = self
+                    .withheld_globals
+                    .iter()
+                    .filter(|w| w != name)
+                    .cloned()
+                    .collect();
+                if *switch == "on" {
+                    withheld.push(name.to_string());
+                }
+                self.withheld_globals = std::sync::Arc::new(withheld);
+                Ok(json!({ "withheld": *self.withheld_globals }))
+            }
             // Test hook: a panic outside any client's requests, which ends
             // limen (status 3 while the session is locked).
             ["test-panic"] if test_hooks() => {
@@ -569,9 +590,9 @@ impl Limen {
             .and_then(|k| k.current_focus())
             .map(|f| f.0);
         let focus_root = real_focus.as_ref().map(|s| {
-            self.popups
-                .find_popup(s)
-                .and_then(|p| smithay::desktop::find_popup_root_surface(&p).ok())
+            self.popup_known(s)
+                .then(|| crate::protocol::popup::popup_root(s))
+                .flatten()
                 .unwrap_or_else(|| s.clone())
         });
         let has_focus = |surface: &WlSurface| focus_root.as_ref() == Some(surface);
@@ -740,7 +761,7 @@ impl Limen {
                 "grabbed": self.seat.get_keyboard().is_some_and(|k| k.is_grabbed()),
                 // A popup grab that holds the keyboard has a live popup.
                 "grab_consistent": self.popup_grab_consistent(),
-                "popup": real_focus.as_ref().is_some_and(|s| self.popups.find_popup(s).is_some()),
+                "popup": real_focus.as_ref().is_some_and(|s| self.popup_known(s)),
                 "layouts": self.keyboard_layouts().0,
                 "active": self.keyboard_layouts().1,
                 "keymap_source": self.clients.keymap_source,

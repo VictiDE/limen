@@ -96,6 +96,8 @@
 
 mod objects;
 
+pub(crate) use objects::{DECORATION_ROLE, SHELL_SURFACE_ROLE};
+
 use std::{
     os::fd::AsFd,
     sync::{
@@ -864,6 +866,7 @@ impl Limen {
             let data = ClientState {
                 privileged: true,
                 gone: Some(Arc::clone(&self.clients.selection.client_gone)),
+                withheld: Arc::clone(&self.withheld_globals),
                 ..ClientState::default()
             };
             match self.display_handle.insert_client(stream, Arc::new(data)) {

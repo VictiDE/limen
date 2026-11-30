@@ -388,6 +388,7 @@ impl Limen {
             locker,
             trusted: true,
             gone: Some(Arc::clone(&self.clients.selection.client_gone)),
+            withheld: Arc::clone(&self.withheld_globals),
             ..ClientState::default()
         };
         match self

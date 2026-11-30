@@ -199,7 +199,7 @@ impl GlobalDispatch<ZwlrGammaControlManagerV1, ()> for Limen {
     }
 
     fn can_view(client: Client, _: &()) -> bool {
-        !super::security::is_restricted(&client)
+        super::security::may_see(&client, "zwlr_gamma_control_manager_v1")
     }
 }
 
