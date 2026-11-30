@@ -1338,3 +1338,55 @@ fn foreign_parent_of_itself() {
     assert!(!has_parent(&c), "the parent stayed after its export went");
     assert!(f.seen.contains_key(&("zxdg_imported_v2", "destroyed")));
 }
+
+/// The lock client draws its lock surface and is cut off (a protocol
+/// error) in the same dispatch, a window of its own still there: cleaning
+/// up its connection destroys its lock object before its window and lock
+/// surface, and the window destroyed in between asked for the keyboard's
+/// focus while locked, which took the lock surface (drawn, live) of a lock
+/// no longer held: the lock's keyboard invariant (a debug assertion, a
+/// panic the guard caught). Found by the fuzzer on the GPU (seed 1000).
+#[test]
+fn a_lock_client_cut_off_with_a_window_hands_the_keyboard_to_no_one() {
+    let (mut c, mut lock) = start("regress-lock-goes-with-window");
+    let manager = lock.global("ext_session_lock_manager_v1").unwrap();
+    let output = lock.global("wl_output").unwrap();
+    let seat = lock.global("wl_seat").unwrap();
+    let wm = lock.global("xdg_wm_base").unwrap();
+    lock.req(seat, "get_keyboard", vec![new()]);
+    mapped_toplevel(&mut c, &mut lock, 100, 100);
+    let l = lock.req(manager, "lock", vec![new()]).unwrap();
+    let surface = lock.surface().unwrap();
+    let lock_surface = lock
+        .req(l, "get_lock_surface", vec![new(), O(surface), O(output)])
+        .unwrap();
+    sync(&mut c, &mut lock);
+    let serial = lock.info(lock_surface).configure.unwrap();
+    let (w, h) = lock.info(lock_surface).size.unwrap();
+    let caught = c.state.guard.caught;
+    // In one go: the lock surface drawn, then a popup that is its own
+    // parent (xdg_wm_base.invalid_popup_parent).
+    lock.req(lock_surface, "ack_configure", vec![U(serial)]);
+    let buffer = lock.shm_buffer(w, h, 1).unwrap();
+    lock.req(surface, "attach", vec![O(buffer), I(0), I(0)]);
+    lock.req(surface, "commit", vec![]);
+    let s = lock.surface().unwrap();
+    let x = lock.req(wm, "get_xdg_surface", vec![new(), O(s)]).unwrap();
+    let p = positioner(&mut lock);
+    lock.req(x, "get_popup", vec![new(), O(x), O(p)]);
+    lock.roundtrip(&mut c, std::time::Duration::from_secs(30));
+    c.run_until("the lock client to go", |c| {
+        c.state.scene.toplevels().count() == 0
+    });
+    c.settle();
+    assert_eq!(
+        c.state.guard.caught, caught,
+        "a panic while the lock client went ({:?})",
+        c.state.guard.last
+    );
+    assert!(c.state.scene.lock.is_locked(), "the session unlocked");
+    assert!(
+        c.state.input.keyboard_focus.is_none(),
+        "a surface has the keyboard with no lock holding the session"
+    );
+}
