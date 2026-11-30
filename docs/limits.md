@@ -24,6 +24,7 @@ Where the protocol has no way to refuse, a client that goes beyond a limit is di
 | toplevel icon image side | 512 px (`shell_ext::ICON_MAX_EDGE`) | `xdg_toplevel_icon_v1.invalid_buffer` |
 | images per toplevel icon | 16 (`ICON_MAX_IMAGES`) | further images are ignored |
 | virtual keyboard keymap | 1 MiB, and no larger than its file | `zwp_virtual_keyboard_v1.no_keymap` |
+| a gamma table (`wlr-gamma-control`) | exactly `3 × gamma_size` `u16`s (`gamma_size` at most 65536, `output::gamma::MAX_SIZE`: 384 KiB), a regular file read with `pread`, never mapped | another size: `zwlr_gamma_control_v1.invalid_gamma`; not a regular file or unreadable: `failed` |
 | popup nesting | 64 popups deep | `xdg_wm_base.invalid_popup_parent` |
 | configures a toplevel leaves unacked | 64 | requests that ask for one (maximize, fullscreen and their opposites) get none |
 | events queued for the window manager during an update (bells, move, maximize, bindings) | 4096 | further ones are dropped |

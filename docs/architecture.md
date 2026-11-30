@@ -44,11 +44,12 @@ limen/
   · mod.rs             the backend enum: outputs, frame scheduling and frame targets per output
   ·   drm/             real session: libseat, KMS (atomic), scan-out images, page flips, libinput,
                        hand-over between compositors (docs/drm.md);
-                       pump.rs: retries, fences, render time, what is on screen, tested on a fake display
+                       pump.rs: retries, fences, render time, what is on screen, tested on a fake display;
+                       gamma.rs: night light ramps as GAMMA_LUT in the output's commits
   ·   nested/          a window inside another Wayland compositor: host connection, WSI or shm presentation,
                        frame callbacks as the clock, size and scale, host input and the grab (docs/nested.md)
   · headless.rs        outputs that paint into offscreen textures (tests; --outputs); a simulated swapchain
-                       with real buffer ages (LIMEN_TEST_SWAPCHAIN)
+                       with real buffer ages (LIMEN_TEST_SWAPCHAIN); gamma ramps applied on readback (tests)
     render/
   · device.rs          wgpu instance, adapter, device (opened through wgpu-hal); noticing a lost device
   · errors.rs          wgpu errors caught in scopes, counted; fatal in tests (docs/gpu-errors.md)
@@ -85,6 +86,7 @@ limen/
   · xdg.rs             xdg-shell, xdg-decoration (mode chosen by the WM)
   · output.rs          wl_output, xdg-output, wp_presentation
   · output_management.rs  wlr-output-management (wlr-randr, kanshi, wdisplays)
+  · gamma.rs           wlr-gamma-control: night light ramps (wlsunset, gammastep; docs/color.md)
   · layer.rs           wlr-layer-shell
   · activation.rs      xdg-activation-v1, reported to the WM
   · clients.rs         the client protocols below, held in one field; their per-frame work
@@ -118,6 +120,7 @@ limen/
   · mod.rs             an output's area (mode / scale, rotated by its transform), transforms
   · layout.rs          where outputs go: configured positions, the rest left to right (pure)
   · spec.rs            headless output specs (--outputs, --output, the debug socket)
+  · gamma.rs           gamma ramps as the display applies them after the frame (night light)
   · management.rs      what each output is set to (wlr-output-management, command line, limen.toml)
                        and applying it: outputs joining and leaving the layout
       color.rs
@@ -414,6 +417,7 @@ Everything a program talks to besides the window manager. smithay implements mos
 | `zwp_linux_dmabuf_v1`, `wp_linux_drm_syncobj_manager_v1` | 5, 1 | on a GPU with a DRM node (see Client buffers) |
 | `wl_output`, `zxdg_output_manager_v1`, `wp_presentation` | 4, 3, 2 | one global per output of the layout, coming and going with it |
 | `zwlr_output_manager_v1` | 4 | every output the backend has, enabled or not; configurations applied live (see Outputs); not for sandboxed clients |
+| `zwlr_gamma_control_manager_v1` | 1 | night light: one control per output, the ramp to the CRTC's `GAMMA_LUT` (DRM; headless only through the tests' software path, nested never), kept across modesets, gone with its client or output; not for sandboxed clients ([color.md](color.md#night-light-gamma-ramps-after-the-encoding)) |
 | `wl_seat` (keyboard, pointer, touch) | 9 | keymap and repeat from the settings |
 | `xdg_wm_base` | 6 | popups: constraints against the usable area, grabs, nested popups, reposition |
 | `zxdg_decoration_manager_v1` | 1 | the window manager decides |
@@ -449,7 +453,7 @@ Everything a program talks to besides the window manager. smithay implements mos
 - **Selections** (`protocol/selection.rs`). The selections follow keyboard focus. smithay notices a dead source only when it sends the selection again, so after any client disconnects limen moves the selection focus away and back: the focused client and clipboard managers hear at once that the selection is gone. The drag icon is drawn at the pointer (moved by its `wl_surface.offset`) until the drop. smithay sends no `target` event to a drag source on `accept`.
 - **Pointer** (`protocol/pointer_ext.rs`). Mice and touchpads send relative motion (`InputEvent::PointerRelative`; the DRM backend passes libinput's accelerated and raw deltas): the client under the pointer gets `relative_motion`, then the pointer moves unless a lock holds it still or a confinement keeps it in its region. A constraint activates when its surface has the pointer inside the region; a lock's position hint moves the pointer when the lock ends. Gestures and touch go through smithay's pointer and touch handles.
 - **Input methods** (`protocol/keyboard_ext.rs`). smithay connects the focused client's text input with the input method (fcitx5 works: activation, keyboard grab, keys forwarded through its virtual keyboard, commit strings); candidate popups are tracked as popups of the focused window. A shortcut inhibitor makes the window manager's bindings reach the client while it has focus.
-- **Privilege** (`protocol/security.rs`). `is_restricted(client)` is true for clients that connected through a `wp_security_context_v1` listener (Flatpak). The session lock manager, layer-shell, data control, the input method, the virtual keyboard, output management (`zwlr_output_manager_v1`), the security-context manager and screen capture (image-copy-capture, both capture source managers, wlr-screencopy, the foreign toplevel list) filter on it: a sandboxed client does not see those globals at all. A client with no client data (one limen did not accept itself) counts as restricted. The window manager's global is visible only on its own socket.
+- **Privilege** (`protocol/security.rs`). `is_restricted(client)` is true for clients that connected through a `wp_security_context_v1` listener (Flatpak). The session lock manager, layer-shell, data control, the input method, the virtual keyboard, output management (`zwlr_output_manager_v1`), gamma control (`zwlr_gamma_control_manager_v1`), the security-context manager and screen capture (image-copy-capture, both capture source managers, wlr-screencopy, the foreign toplevel list) filter on it: a sandboxed client does not see those globals at all. A client with no client data (one limen did not accept itself) counts as restricted. The window manager's global is visible only on its own socket.
 - **What a sandboxed client sees.** Every global, and whether a client of a security context sees it:
 
   | Global | Sandboxed? | Why |
@@ -473,6 +477,7 @@ Everything a program talks to besides the window manager. smithay implements mos
   | `zwp_input_method_manager_v2`, `zwp_virtual_keyboard_manager_v1` | **no** | read and type into every window |
   | `ext_image_copy_capture_manager_v1`, both capture source managers, `zwlr_screencopy_manager_v1`, `ext_foreign_toplevel_list_v1` | **no** | screen capture and the list of every window |
   | `zwlr_output_manager_v1` | **no** | changes the outputs |
+  | `zwlr_gamma_control_manager_v1` | **no** | a gamma ramp can black out the screen |
   | `wp_security_context_manager_v1` | **no** | no nesting |
   | `limen_window_manager_v1` | **no** | the window manager only (see Window management) |
 

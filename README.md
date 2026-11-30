@@ -10,7 +10,7 @@ The VictiDE compositor: a Wayland compositor in Rust with its own wgpu renderer.
 
 Milestone 1: the window-manager protocol, motion, layer-shell and materials, on the headless, nested and DRM backends.
 
-- Several outputs in one logical space, each with its own mode, fractional scale, transform (all eight), position, usable area, frame clock and render state; surfaces on several outputs drawn on each at its scale; glass across a seam; motion sampled at each output's presentation time; `[[output]]` settings applied live, outputs without a position placed left to right; `wlr-output-management` for `wlr-randr`, `kanshi`, `wdisplays`. See [docs/architecture.md](docs/architecture.md#outputs).
+- Several outputs in one logical space, each with its own mode, fractional scale, transform (all eight), position, usable area, frame clock and render state; surfaces on several outputs drawn on each at its scale; glass across a seam; motion sampled at each output's presentation time; `[[output]]` settings applied live, outputs without a position placed left to right; `wlr-output-management` for `wlr-randr`, `kanshi`, `wdisplays`; `wlr-gamma-control` for night light (`wlsunset`, `gammastep`: the ramp goes to the CRTC's `GAMMA_LUT`, kept across modesets and VT switches, left out of screenshots and captures; see [docs/color.md](docs/color.md#night-light-gamma-ramps-after-the-encoding)). See [docs/architecture.md](docs/architecture.md#outputs).
 - Headless backend: one or more outputs (`--outputs 1280x720,1920x1080@1.5`; default one of 1280x720, scale 1) rendered into offscreen textures, added, removed and changed while running from tests and the debug socket, frames on demand, the last frame readable as RGBA and as PNG; a manual clock and injected keyboard and pointer events for tests.
 - wgpu (Vulkan) renderer: shm import (`Argb8888`, `Xrgb8888`), compose in linear light into `Rgba16Float` with per-node position, box fitting, scale, opacity and rounded clip, present to 8-bit sRGB, no frame when nothing changed.
 - Damage tracking: a frame repaints only the pixels that changed (per surface, from clients' buffer damage and from what moved), glass spreading it exactly as far as its blur reaches, what opaque surfaces hide skipped, glass captures kept or updated where their backdrop changed, captures and the nested host told what changed; byte for byte what a full repaint gives (`LIMEN_VERIFY_DAMAGE=1` checks every frame). Numbers and how to measure them: [docs/performance.md](docs/performance.md).
@@ -38,6 +38,7 @@ Milestone 1: the window-manager protocol, motion, layer-shell and materials, on 
 | `zwp_linux_dmabuf_v1` / `wp_linux_drm_syncobj_manager_v1` (GPU with a DRM node) | 5 / 1 |
 | `wl_output` (one per output) / `zxdg_output_manager_v1` / `wp_presentation` | 4 / 3 / 2 |
 | `zwlr_output_manager_v1` (not for sandboxed clients) | 4 |
+| `zwlr_gamma_control_manager_v1` (night light; not for sandboxed clients) | 1 |
 | `wl_seat` (keyboard, pointer, touch) | 9 |
 | `xdg_wm_base` / `zxdg_decoration_manager_v1` | 6 / 1 |
 | `zwlr_layer_shell_v1` | 4 |
