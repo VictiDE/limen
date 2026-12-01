@@ -24,6 +24,7 @@
 //! | `button CODE press\|release` | a pointer button by Linux code (`BTN_LEFT` = 272) |
 //! | `motion DX DY` | moves the pointer by a delta, as a mouse does (relative motion, constraints) |
 //! | `scroll DX DY` | scrolls by DX, DY logical pixels (a finger on a touchpad) |
+//! | `scroll stop` | the fingers lifted (`axis_stop` on both axes, source finger: where a client's kinetic scrolling begins) |
 //! | `axis vertical\|horizontal VALUE [v120 N]` | a mouse wheel: VALUE logical pixels on one axis, with N 120ths of a notch (default: 120 per 15 pixels, rounded) |
 //! | `power off\|on [OUTPUT]` | powers every output (or the one named) off until the next input, or on again (`output::power`); `state`'s `power` says which are off |
 //! | `switch lid closed\|open`, `switch tablet-mode on\|off` | with `LIMEN_TEST_HOOKS=1` only: the laptop lid's or a convertible's tablet-mode switch, as libinput sends it |
@@ -423,6 +424,16 @@ impl Limen {
                 });
                 Ok(json!({}))
             }
+            ["scroll", "stop"] => {
+                self.inject(InputEvent::PointerAxis {
+                    source: smithay::backend::input::AxisSource::Finger,
+                    horizontal: 0.0,
+                    vertical: 0.0,
+                    v120: (None, None),
+                    stop: true,
+                });
+                Ok(json!({}))
+            }
             ["scroll", dx, dy] => {
                 self.inject(InputEvent::PointerAxis {
                     source: smithay::backend::input::AxisSource::Finger,
@@ -601,7 +612,7 @@ impl Limen {
                  screenshot-displayed PATH [OUTPUT], \
                  screenshot-layout PATH [SCALE], dump DIR, \
                  key CODE press|release, pointer X Y, button CODE press|release, \
-                 motion DX DY, scroll DX DY, axis ..., gesture KIND PHASE ..., layout N, \
+                 motion DX DY, scroll DX DY, scroll stop, axis ..., gesture KIND PHASE ..., layout N, \
                  output-add SPEC, output-remove NAME, output-set NAME SPEC, \
                  power off|on [OUTPUT], record-frames, recorded-frames DIR, memory [trim])"
             ),
