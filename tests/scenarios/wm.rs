@@ -1899,12 +1899,18 @@ fn pointer_regions_report_entry_exit_and_what_holds_the_pointer() {
     c.state.button(0x110, true);
     c.state.button(0x110, false);
     c.run_for(Duration::from_millis(50));
-    assert_eq!(c.wm(wm).state.updates, updates, "motion and a click outside start nothing");
+    assert_eq!(
+        c.wm(wm).state.updates,
+        updates,
+        "motion and a click outside start nothing"
+    );
     assert!(c.wm(wm).state.seats[0].pointer_regions.is_empty());
 
     // Into the corner: region 1, nothing holds it, in an update.
     c.state.pointer_to(1.0, 2.0);
-    c.run_until("the corner", |c| c.wm(wm).state.seats[0].pointer_regions.len() == 1);
+    c.run_until("the corner", |c| {
+        c.wm(wm).state.seats[0].pointer_regions.len() == 1
+    });
     assert!(c.wm(wm).state.updates > updates);
     assert_eq!(c.wm(wm).state.seats[0].pointer_regions[0], (1, 0));
     // Within it: nothing.
@@ -1914,19 +1920,27 @@ fn pointer_regions_report_entry_exit_and_what_holds_the_pointer() {
     assert_eq!(c.wm(wm).state.updates, updates);
     // A button held there, then let go.
     c.state.button(0x110, true);
-    c.run_until("the button", |c| c.wm(wm).state.seats[0].pointer_regions.len() == 2);
+    c.run_until("the button", |c| {
+        c.wm(wm).state.seats[0].pointer_regions.len() == 2
+    });
     let buttons = limen_seat_v1::PointerRegionBlock::Buttons.bits();
     assert_eq!(c.wm(wm).state.seats[0].pointer_regions[1].0, 1);
     assert_ne!(c.wm(wm).state.seats[0].pointer_regions[1].1 & buttons, 0);
     c.state.button(0x110, false);
-    c.run_until("the release", |c| c.wm(wm).state.seats[0].pointer_regions.len() == 3);
+    c.run_until("the release", |c| {
+        c.wm(wm).state.seats[0].pointer_regions.len() == 3
+    });
     assert_eq!(c.wm(wm).state.seats[0].pointer_regions[2], (1, 0));
     // Out of it, then into the second.
     c.state.pointer_to(500.0, 100.0);
-    c.run_until("out", |c| c.wm(wm).state.seats[0].pointer_regions.len() == 4);
+    c.run_until("out", |c| {
+        c.wm(wm).state.seats[0].pointer_regions.len() == 4
+    });
     assert_eq!(c.wm(wm).state.seats[0].pointer_regions[3], (0, 0));
     c.state.pointer_to(1002.0, 1.0);
-    c.run_until("the second", |c| c.wm(wm).state.seats[0].pointer_regions.len() == 5);
+    c.run_until("the second", |c| {
+        c.wm(wm).state.seats[0].pointer_regions.len() == 5
+    });
     assert_eq!(c.wm(wm).state.seats[0].pointer_regions[4], (2, 0));
     assert!(c.wm(wm).conn.protocol_error().is_none());
 }
