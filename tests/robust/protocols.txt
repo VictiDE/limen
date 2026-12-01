@@ -955,7 +955,7 @@ E session_locked 1 0
 E session_unlocked 1 0
 E bell 1 0 window:o:limen_window_v1:?
 N error 0 0:already_bound 1:sequence_order 2:role 3:unresponsive 4:revision
-N capabilities 1 0:none 1:nested_popups
+N capabilities 1 0:none 1:nested_popups 2:pointer_regions
 I limen_window_v1 6
 R destroy 1 1
 R set_decoration_mode 1 0 mode:u:=decoration_mode
@@ -1075,6 +1075,7 @@ R toggle_shortcuts_inhibitor 1 0
 R set_keyboard_layout 1 0 index:u
 R start_pointer_op 1 0
 R end_pointer_op 1 0
+R set_pointer_regions 1 0 regions:a
 E removed 1 0
 E wl_seat 1 0 name:u
 E focused_window 1 0 window:o:limen_window_v1:?
@@ -1090,12 +1091,14 @@ E switch_toggled 1 0 kind:u:=switch_kind state:u:=switch_state
 E pointer_op_started 1 0 x:f y:f
 E pointer_op_motion 1 0 dx:f dy:f
 E pointer_op_release 1 0 velocity_x:f velocity_y:f
+E pointer_region 1 0 region:u block:u:=pointer_region_block
 N modifiers 1 0:none 1:shift 4:ctrl 8:mod1 32:mod3 64:mod4 128:mod5
 N pointer_tracking 0 0:none 1:windows
 N gesture_kind 0 0:swipe 1:pinch 2:hold
 N keyboard_locks 1 0:none 1:caps_lock 2:num_lock
 N switch_kind 0 1:lid 2:tablet_mode
 N switch_state 0 0:off 1:on
+N pointer_region_block 1 0:none 1:buttons 2:grab 4:constraint 8:locked
 I limen_key_binding_v1 6
 R destroy 1 1
 R enable 1 0

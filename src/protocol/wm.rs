@@ -218,7 +218,45 @@ fn revision_message(bound: u32) -> String {
 /// and the same bits through `limen_material_manager_v1.capabilities`):
 /// popups of popups whatever the chain's root (`popup::popup_chain`).
 pub(crate) const CAPABILITIES: limen_window_manager_v1::Capabilities =
-    limen_window_manager_v1::Capabilities::NestedPopups;
+    limen_window_manager_v1::Capabilities::NestedPopups
+        .union(limen_window_manager_v1::Capabilities::PointerRegions);
+
+/// The most regions `limen_seat_v1.set_pointer_regions` takes.
+pub(crate) const MAX_POINTER_REGIONS: usize = 64;
+
+/// The regions of `limen_seat_v1.set_pointer_regions`: four native-endian
+/// int32 each, those of no size left out, at most [`MAX_POINTER_REGIONS`].
+/// `None` (the request is ignored) for an array whose length is not a
+/// multiple of 16 bytes.
+pub(crate) fn pointer_regions(bytes: &[u8]) -> Option<Vec<[i32; 4]>> {
+    if bytes.len() % 16 != 0 {
+        return None;
+    }
+    let int = |b: &[u8]| i32::from_ne_bytes([b[0], b[1], b[2], b[3]]);
+    Some(
+        bytes
+            .chunks_exact(16)
+            .map(|r| [int(&r[0..4]), int(&r[4..8]), int(&r[8..12]), int(&r[12..16])])
+            .filter(|r| r[2] > 0 && r[3] > 0)
+            .take(MAX_POINTER_REGIONS)
+            .collect(),
+    )
+}
+
+/// The region (from 1; 0 for none) of `regions` that holds `point`: the
+/// first one, where they overlap.
+pub(crate) fn region_at(regions: &[[i32; 4]], point: [f64; 2]) -> u32 {
+    regions
+        .iter()
+        .position(|&[x, y, w, h]| {
+            let (x, y) = (f64::from(x), f64::from(y));
+            point[0] >= x
+                && point[1] >= y
+                && point[0] < x + f64::from(w)
+                && point[1] < y + f64::from(h)
+        })
+        .map_or(0, |i| i as u32 + 1)
+}
 
 /// The name of a global as the registry advertises it.
 ///
@@ -477,6 +515,11 @@ pub struct WmSession {
     /// The window last reported with `pointer_window` (`None`: nothing
     /// reported since tracking was switched on).
     reported_pointer_window: Option<Option<NodeId>>,
+    /// The regions of `set_pointer_regions` (none: nothing is checked).
+    pointer_regions: Vec<[i32; 4]>,
+    /// The region and block last reported with `pointer_region` (or
+    /// counted as such: none once regions are declared).
+    reported_pointer_region: (u32, u32),
 }
 
 impl WmSession {
@@ -733,6 +776,8 @@ impl GlobalDispatch<LimenWindowManagerV1, ()> for Limen {
             next_binding: 1,
             pointer_tracking: false,
             reported_pointer_window: None,
+            pointer_regions: Vec::new(),
+            reported_pointer_region: (0, 0),
         });
     }
 
@@ -1905,6 +1950,58 @@ impl Limen {
             // Switched on: the window under the pointer is reported anew.
             session.reported_pointer_window = None;
         }
+        if let Some(regions) = applied.pointer_regions
+            && let Some(session) = &mut self.wm.session
+        {
+            session.pointer_regions = regions;
+            // The pointer counts as in none of the new regions until the
+            // next update says otherwise.
+            session.reported_pointer_region = (0, 0);
+        }
+    }
+
+    /// The declared region the pointer is in (from 1; 0 for none) and what
+    /// holds it there (`pointer_region_block`; none outside every region).
+    /// `None` while no region is declared: nothing is checked then.
+    fn pointer_region_now(&self) -> Option<(u32, u32)> {
+        use limen_seat_v1::PointerRegionBlock as Block;
+        let session = self.wm.session.as_ref()?;
+        if session.pointer_regions.is_empty() || session.seat_destroyed {
+            return None;
+        }
+        let region = region_at(&session.pointer_regions, self.input.pointer);
+        if region == 0 {
+            return Some((0, 0));
+        }
+        let mut block = Block::None;
+        if !self.input.pressed_buttons.is_empty() || self.input.pointer_op.is_some() {
+            block |= Block::Buttons;
+        }
+        // The surface with pointer focus is one of the overlay layer (a
+        // launcher, a menu of the shell's over everything).
+        let overlay = || {
+            self.input.pointer_focus.as_ref().is_some_and(|focus| {
+                self.scene
+                    .layers()
+                    .any(|l| l.surface.layer() == Layer::Overlay && l.surface.wl_surface() == focus)
+            })
+        };
+        let grabbed = self.seat.get_pointer().is_some_and(|p| p.is_grabbed());
+        if grabbed || overlay() {
+            block |= Block::Grab;
+        }
+        if self
+            .input
+            .pointer_focus
+            .as_ref()
+            .is_some_and(|surface| self.pointer_constrained(surface))
+        {
+            block |= Block::Constraint;
+        }
+        if self.scene.lock.is_locked() {
+            block |= Block::Locked;
+        }
+        Some((region, block.bits()))
     }
 
     /// The window under the pointer as the window manager may be told it:
@@ -2044,6 +2141,12 @@ impl Limen {
         {
             return true;
         }
+        if self
+            .pointer_region_now()
+            .is_some_and(|now| now != session.reported_pointer_region)
+        {
+            return true;
+        }
         // Outputs that came, went or changed.
         let outputs = self.scene.outputs();
         let output_changed =
@@ -2154,6 +2257,8 @@ impl Limen {
             _ => None,
         };
         let under_pointer = self.window_under_pointer();
+        // The declared region under the pointer (hot corners).
+        let pointer_region = self.pointer_region_now();
         // Paused during a pointer operation, and while locked (the pointer
         // is the lock's).
         let tracking_paused = self.input.pointer_op.is_some() || self.scene.lock.is_locked();
@@ -2352,6 +2457,15 @@ impl Limen {
             }
             if pointer_changed {
                 seat.pointer_position(pointer[0], pointer[1]);
+            }
+            if let Some(now) = pointer_region
+                && now != session.reported_pointer_region
+            {
+                seat.pointer_region(
+                    now.0,
+                    limen_seat_v1::PointerRegionBlock::from_bits_truncate(now.1),
+                );
+                session.reported_pointer_region = now;
             }
             for [x, y] in started {
                 seat.pointer_op_started(x, y);

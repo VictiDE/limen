@@ -730,7 +730,11 @@ fn a_window_manager_of_an_earlier_revision_is_refused() {
     assert_eq!(state.log.first().map(String::as_str), Some("capabilities"));
     assert_eq!(
         state.capabilities,
-        Some(limen_window_manager_v1::Capabilities::NestedPopups.bits())
+        Some(
+            (limen_window_manager_v1::Capabilities::NestedPopups
+                | limen_window_manager_v1::Capabilities::PointerRegions)
+                .bits()
+        )
     );
     assert!(c.state.wm.is_bound());
 }
@@ -1858,6 +1862,72 @@ fn pointer_tracking_reports_the_window_under_the_pointer() {
         c.wm(wm).state.seats[0].pointer_windows[2].as_ref(),
         Some(&blue)
     );
+    assert!(c.wm(wm).conn.protocol_error().is_none());
+}
+
+/// Pointer regions (hot corners): once declared, entering one, leaving it,
+/// and a button pressed and let go inside it are each reported, each in an
+/// update of its own; motion inside it or outside every region reports
+/// nothing and starts no update; a button pressed outside reports nothing.
+#[test]
+fn pointer_regions_report_entry_exit_and_what_holds_the_pointer() {
+    let mut c = Compositor::start("wm-pointer-regions");
+    let wm = c.connect_wm();
+    let declare = Rc::new(Cell::new(false));
+    let policy_declare = declare.clone();
+    c.wm(wm).state.policy = Some(Box::new(move |wm, qh| {
+        wm.place("red", qh, (300, 300, 200, 200));
+        if policy_declare.replace(false) {
+            // The top-left corner, 4 x 4, and one at the right edge.
+            let regions: Vec<u8> = [0i32, 0, 4, 4, 1000, 0, 4, 4]
+                .iter()
+                .flat_map(|v| v.to_ne_bytes())
+                .collect();
+            wm.seats[0].object.set_pointer_regions(regions);
+        }
+    }));
+    c.spawn_client(&["--window", "red=ff0000"]);
+    c.wait_for_windows(&["red"]);
+    c.state.pointer_to(100.0, 100.0);
+    declare.set(true);
+    c.wm(wm).request_update();
+    c.run_for(Duration::from_millis(50));
+    // Outside both: nothing said, nothing started.
+    assert!(c.wm(wm).state.seats[0].pointer_regions.is_empty());
+    let updates = c.wm(wm).state.updates;
+    c.state.pointer_to(150.0, 120.0);
+    c.state.button(0x110, true);
+    c.state.button(0x110, false);
+    c.run_for(Duration::from_millis(50));
+    assert_eq!(c.wm(wm).state.updates, updates, "motion and a click outside start nothing");
+    assert!(c.wm(wm).state.seats[0].pointer_regions.is_empty());
+
+    // Into the corner: region 1, nothing holds it, in an update.
+    c.state.pointer_to(1.0, 2.0);
+    c.run_until("the corner", |c| c.wm(wm).state.seats[0].pointer_regions.len() == 1);
+    assert!(c.wm(wm).state.updates > updates);
+    assert_eq!(c.wm(wm).state.seats[0].pointer_regions[0], (1, 0));
+    // Within it: nothing.
+    let updates = c.wm(wm).state.updates;
+    c.state.pointer_to(3.0, 0.0);
+    c.run_for(Duration::from_millis(50));
+    assert_eq!(c.wm(wm).state.updates, updates);
+    // A button held there, then let go.
+    c.state.button(0x110, true);
+    c.run_until("the button", |c| c.wm(wm).state.seats[0].pointer_regions.len() == 2);
+    let buttons = limen_seat_v1::PointerRegionBlock::Buttons.bits();
+    assert_eq!(c.wm(wm).state.seats[0].pointer_regions[1].0, 1);
+    assert_ne!(c.wm(wm).state.seats[0].pointer_regions[1].1 & buttons, 0);
+    c.state.button(0x110, false);
+    c.run_until("the release", |c| c.wm(wm).state.seats[0].pointer_regions.len() == 3);
+    assert_eq!(c.wm(wm).state.seats[0].pointer_regions[2], (1, 0));
+    // Out of it, then into the second.
+    c.state.pointer_to(500.0, 100.0);
+    c.run_until("out", |c| c.wm(wm).state.seats[0].pointer_regions.len() == 4);
+    assert_eq!(c.wm(wm).state.seats[0].pointer_regions[3], (0, 0));
+    c.state.pointer_to(1002.0, 1.0);
+    c.run_until("the second", |c| c.wm(wm).state.seats[0].pointer_regions.len() == 5);
+    assert_eq!(c.wm(wm).state.seats[0].pointer_regions[4], (2, 0));
     assert!(c.wm(wm).conn.protocol_error().is_none());
 }
 
