@@ -21,7 +21,10 @@
 //!   (`render::memory`): a client buffer keeps its last content, glass is
 //!   drawn without blur, a frame keeps the last one and backs off;
 //! - `dark.rs`: monitors powered off: busy clients throttled, limen's loop
-//!   near idle, a fresh frame at the wake.
+//!   near idle, a fresh frame at the wake;
+//! - `idle.rs`: a still desktop after mixed use (outputs, windows, glass,
+//!   gamma, dmabufs, power) leaves the loop as idle as a fresh one, and what
+//!   a frame costs in wake-ups of the process's threads (found in a soak run).
 
 // The harness is shared with the scenario tests; not every helper is used
 // here.
@@ -41,5 +44,6 @@ mod cursor_plane;
 mod damage;
 mod dark;
 mod errors;
+mod idle;
 mod memory;
 mod scenes;
