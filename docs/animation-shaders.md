@@ -1,0 +1,339 @@
+# Window animation shaders
+
+Opening, closing and resizing a window drawn through a WGSL function the
+user writes (`[motion.shaders]` in `limen.toml`), instead of only the
+springs limen has. This file was written before the code (the estimate,
+"Phase 1"); the sections marked *Built* say what the code does now.
+
+## What there is today (read from the code, main 18712d2)
+
+**Who animates.** limen does. metator only chooses the motion: it gives
+every window node the window spring (`metator/src/motion.rs`, stiffness
+800, damping 1) and sets targets (position, size by proposal, scale,
+opacity, clip) through `limen_window_management_v1` revision 6; limen
+moves each `Animated` value (`motion/target.rs`: closed-form springs,
+cubic Béziers, direct mode) and samples it at each output's presentation
+time. `[motion]` in `limen.toml` (`enabled`, `spring_stiffness`,
+`damping_ratio`) is the default motion of new targets
+(`config::motion`); `reduced_motion` in `victi.toml` turns it into a cut.
+
+**Opening.** There is no open animation. A new window is held hidden by
+metator until its frame (a decoration made by metator's embedded scaena
+scene) has its first picture at the window's size, then shown in one
+update (`metator/docs/architecture.md`, "A new window shows with its
+frame"). A node's first position and size apply without motion
+(`Animated::set_target` on an uninitialised value), so the window simply
+appears.
+
+**Closing.** There is no close animation and no snapshot. On
+`xdg_toplevel.destroy` (`protocol/xdg.rs`, `toplevel_destroyed`) the node
+is removed from the scene with its decorations; the next frame does not
+draw it. Its client buffers are not freed early: the surface's texture
+goes to the `Retirement` and is released once the GPU finished the frames
+already submitted, so a window closing while a frame is in
+flight is safe, but nothing keeps its picture for later. A client that
+dies has its objects destroyed in id order: the `wl_surface` before its
+`xdg_toplevel`, so the surface's destruction hook
+(`render::import::surface_destroyed`) retires the texture first. A
+window unmapped by a null buffer loses its texture in the commit
+(`render::import::surface_committed`).
+
+**Resizing.** A commit with a new content size is held (a smithay commit
+blocker, `wm::window_pre_commit`) until metator's update that reports it,
+so the old buffer stays on screen; at `update_finish` it applies and the
+node's box springs from the old size to the new one, the new buffer
+stretched into the moving box ("box fitting", `Scene::transform`). The
+old picture is gone at that moment: the commit retires its texture. The
+only moment both are known is the window's pre-commit hook: the commit's
+pending state is the new picture, the current state is still the old
+one, whole (subsurfaces, decorations, glass state included).
+
+**How a window is drawn.** `Scene::visible_surfaces` lists surfaces back
+to front; a window node gives, contiguously: decorations below (metator's
+frame, its glass, its shadow), the content and its subsurfaces (the
+node's clip applies to these only), decorations above, the popups of the
+content and of the decorations. Each is one quad (`frame::prepare_surface`:
+its texture, rectangle, UV map, opacity, clip, glass regions mapped like
+the surface). `material::plan_layers` cuts the list into compose steps,
+backdrop captures and glass draws; `plan_repaint` limits each to the
+damaged pixels and drops what opaque quads cover; `encode_layers` records
+it into the output's linear `Rgba16Float` working image (premultiplied
+alpha, linear light: client pixels are sRGB-encoded and decoded in the
+compose shader); `present` writes the output's format. A window is
+therefore never one picture: node opacity multiplies each surface
+(`architecture.md`, last "Open" item), and glass reads a capture of the
+working image below its surface.
+
+**Direct scan-out** (`--drm-direct-scanout`, off by default) puts one
+full-screen client buffer on the primary plane when the frame's quads
+allow it (`backend::drm::planes::direct_scanout`).
+
+## What niri does (public documentation)
+
+niri's `window-open`, `window-close` and `window-resize` animations take
+a `custom-shader`: a GLSL function (`open_color(coords_geo, size_geo)`,
+`close_color(...)`, `resize_color(coords_curr_geo, size_curr_geo)`)
+whose coordinates are in the window geometry (0 to 1 across it), with the
+window drawn into an offscreen texture (`niri_tex`), a matrix from
+geometry to texture coordinates, the progress clamped and not, a random
+seed, and for resize the previous and next textures with their own
+matrices. That is the idea taken here; the interface below is our own,
+in WGSL and in linear light, and nothing of niri's code is used.
+
+## Design
+
+### Who triggers, who owns the timeline
+
+limen, without a protocol change. Every trigger is something limen
+already sees:
+
+| Animation | Starts when | Picture | Timeline |
+|---|---|---|---|
+| open | a window is drawn for the first time (placed, mapped, not hidden; again after an unmap and a new map) | the live window, drawn every frame | `open_duration` along `open_curve` (or the `[motion]` spring) |
+| close | the toplevel is destroyed, its root surface is destroyed (a client that dies), or it unmaps (null buffer) while it was shown | a snapshot taken right then | `close_duration` along `close_curve` |
+| resize | a commit with a new content size, of a shown window whose box then moves to the new size | old: a snapshot taken in the pre-commit hook; new: the live window | the node's own size motion: progress is how far the box went from the old size to the new one |
+
+metator keeps owning placement and springs, and needs no change: it
+holds a new window hidden until its frame is drawn, which is exactly when
+the open animation should start, and a frame (a decoration) is part of
+the window's picture. A window manager cannot yet ask limen to skip an
+animation for one window (a launcher's popup-like window, say); if that
+is ever needed it is the smallest addition: one request on
+`limen_node_v1` in a new revision ("since 7", `set_effects(mask)`). It is
+not added now.
+
+Not during an interactive resize (a pointer operation under way): every
+commit would start a new animation.
+
+### The picture: one image per animated window
+
+During an animation a window is drawn as one picture: everything its
+node draws (decorations below and above, content, subsurfaces, popups,
+their glass) goes into an offscreen *layer* instead of the working image,
+and the user's shader then draws the layer into the working image at the
+window's place in the stacking order, premultiplied over what is there.
+
+- **Layers** are `Rgba16Float` images the size of the output's working
+  image (two: the picture, and for resize the old picture), made when a
+  frame on that output has an animation and dropped by the first frame
+  without one. Animations in one frame run one after the other in
+  stacking order, so two layers serve any number of them (each is
+  cleared before the next). At 1920 × 1080: 2 × 16.6 MB while something
+  animates, nothing at rest.
+- **Glass is right**: a glass region of the window draws into the layer
+  from a capture of the working image, which at that point holds exactly
+  what is behind the window, so the picture is the window as it would be
+  on screen, frosted backdrop included; the shader moves or fades that.
+  The one thing that differs: glass of the window that lies over the
+  window's own lower surfaces does not see them during the animation
+  (they are in the layer, not in the working image).
+- **Frames with an animation repaint in full**, with opaque-cover culling
+  off, and so does the first frame after; the damage tracker is not
+  taught effects. This keeps every frame exact (`LIMEN_VERIFY_DAMAGE`
+  holds) for the third of a second an animation lasts.
+- **Direct scan-out** is not used on an output while it has an
+  animation; at rest nothing changes.
+- **Idle cost**: no layer, no snapshot, no pipeline work; one check of
+  an empty list per frame, and no frames are made at rest anyway.
+
+### Snapshots (close, and the old picture of a resize)
+
+A snapshot is the window's surfaces as they are at that moment, kept as
+what the renderer needs to draw them again without the client: for each
+surface, a clone of its `SurfaceTexture` (shared GPU objects; for a
+dmabuf it also holds the client's buffer, so the client does not get the
+buffer back before the snapshot goes), its rectangle relative to the
+node's content corner, its UV map, alpha modifier, whether the node's
+clip and confinement apply, and its material regions. No pixels are
+copied and nothing is rendered at the moment of the snapshot.
+
+- Close: placed where the window was drawn (frozen: position, box,
+  scale, opacity, clip), at its place in the stacking order (below the
+  node that was above it, else above every window).
+- Resize: drawn with the node's moving box like the live window, so the
+  old and new pictures are both stretched to the current box.
+- **Bounded**: at most 4 closing snapshots (a fifth drops the oldest),
+  one per resizing window; each goes when its animation ends, on device
+  loss, when its output goes, and at `finish_motions` (motion nobody sees,
+  the dark).
+- **Never taken** when the kind has no shader, motion is off
+  (`[motion] enabled = false`) or `reduced_motion` is on.
+- A client that dies: its root surface's destruction hook takes the
+  snapshot before it retires the texture; if the texture is gone already
+  (a surface never drawn), there is no close animation.
+
+### The interface
+
+The user writes one function per animation, in WGSL:
+
+```wgsl
+fn open_color(coords: vec2<f32>, anim: WindowAnim) -> vec4<f32>
+fn close_color(coords: vec2<f32>, anim: WindowAnim) -> vec4<f32>
+fn resize_color(coords: vec2<f32>, anim: WindowAnim) -> vec4<f32>
+```
+
+limen adds, after the user's code (WGSL declarations may come in any
+order, so line numbers in messages are the user's own):
+
+```wgsl
+struct WindowAnim {
+    progress: f32,      // 0 → 1 along the curve, clamped
+    progress_raw: f32,  // the same before clamping (springs and curves that overshoot)
+    time: f32,          // seconds since the animation started
+    seed: f32,          // a random number in [0, 1) per animation
+    size: vec2<f32>,    // the window's geometry now, logical pixels
+    size_from: vec2<f32>, // resize: the size before; else = size
+    size_to: vec2<f32>,   // resize: the size after; else = size
+    scale: f32,         // output pixels per logical pixel
+}
+fn window_picture(coords: vec2<f32>) -> vec4<f32>       // the picture (resize: the new one)
+fn window_prev_picture(coords: vec2<f32>) -> vec4<f32>  // resize: the old one; else transparent
+```
+
+- `coords` is the pixel's position in the window geometry as drawn now:
+  (0, 0) its top-left corner, (1, 1) its bottom-right. The function runs
+  over the whole picture (frame, shadow, popups) and a margin of a
+  quarter of the geometry on every side, so `coords` goes beyond 0..1.
+  `window_picture(coords)` is the window as it would be drawn there,
+  filtered bilinearly, transparent outside the picture.
+- **Colour**: linear light (not sRGB-encoded), premultiplied alpha,
+  0..1: what the pictures give and what the function returns. limen
+  draws the result with `One, OneMinusSrcAlpha` over what is below, then
+  encodes for the output as for everything else. A result that is NaN is
+  drawn as transparent; alpha is clamped to 0..1 and colour to ≥ 0.
+- **progress**: open 0 → 1 as the window appears, close 0 → 1 as it goes
+  (so `close_color` at 0 shows the window whole), resize 0 → 1 from the
+  old size to the new one.
+- **Resize**: both pictures are stretched to the current geometry. The
+  old one at its own size, anchored at the top-left corner, is
+  `window_prev_picture(coords * anim.size / anim.size_from)`.
+- Reserved names: `WindowAnim`, `window_picture`, `window_prev_picture`
+  and everything starting with `limen_`.
+
+### Checking a shader
+
+At config load (and when a file changed, below), before it is ever used
+on screen:
+
+1. the user's source alone is limited to 64 KiB and must not declare
+   entry points (`@vertex`, `@fragment`, `@compute`) or resources
+   (`@group`/`@binding`, `var<uniform>`, `var<storage>`,
+   `var<workgroup>`); `override` declarations are refused too;
+2. it is parsed with limen's own declarations (naga's WGSL front end, the
+   version wgpu uses), and the function for its kind must exist with the
+   signature above;
+3. the whole shader is validated (naga's validator, all checks);
+4. the pipeline is created inside a wgpu error scope.
+
+Any failure: the built-in behaviour is used for that kind (no shader:
+open and close as today, resize as today), and **one** message is logged
+at error level (`limen: [motion.shaders] open: open.wgsl:12:5: ...`),
+once per change of the source, not per animation. Bounds checks stay on
+(naga's defaults); a shader that loops forever hangs the GPU like any
+shader would: that is the user's to fix, and a GPU reset then is device
+loss, which limen survives (`docs/gpu-errors.md`).
+
+**Where the session shows it.** limen has no channel to the shell for
+configuration errors: the manual says errors of the four files go to the
+logs and "no message appears on screen", and victi-settings shows a
+banner only for files it reads itself. So limen writes the state of each
+shader to a small file next to its lock state file,
+`$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY.shaders` (one line per kind:
+`open ok`, `close error MESSAGE`, `resize none`), rewritten when it
+changes; victi-settings reads it and shows the last error under the
+shader's row.
+
+**Live reload.** A path's file is read again when its modification time
+or size changed, checked when an animation of its kind is about to start
+and when `limen.toml` changes: an edited shader is used from the next
+animation. No file watcher.
+
+**Device loss**: pipelines live in the renderer, which is made again on
+a new device; they are made again from the checked sources at the next
+animation. Snapshots of the lost device are dropped.
+
+### Configuration
+
+`limen.toml` (victi-config's `MotionConfig` gains a `shaders` table;
+default: none, so nothing changes for anyone who does not write it):
+
+```toml
+[motion.shaders]
+open = "shaders/open.wgsl"     # a path (relative to the config dir, or ~/, or absolute)
+close = """                    # or WGSL inline: any value with a newline or a '{'
+fn close_color(coords: vec2<f32>, anim: WindowAnim) -> vec4<f32> {
+    return window_picture(coords) * (1.0 - anim.progress);
+}"""
+resize = "shaders/resize.wgsl"
+open_duration = 250            # ms, 50 to 5000
+close_duration = 200
+open_curve = "ease-out"        # linear, ease, ease-in, ease-out, ease-in-out,
+close_curve = [0.3, 0.0, 0.8, 0.15]   # a cubic Bézier, or "spring" ([motion]'s)
+```
+
+`MotionConfig` stops being `Copy` (it holds strings now).
+
+### Robustness, each with a test
+
+| What | How |
+|---|---|
+| a shader that does not parse, has the wrong signature, declares entry points or bindings | refused at load; the built-in look; one error line; status `error` |
+| a shader that validates but the GPU rejects the frame with it | the frame's retries draw without animations; that kind is switched off until its source changes, and reported |
+| a broken file at start or on reload | as above; the rest of `limen.toml` applies |
+| a file that changes | used from the next animation of its kind |
+| reduced motion, `[motion] enabled = false` | no shader, no snapshot, no layer |
+| device loss | pipelines made again; snapshots dropped |
+| nothing animating | no layer exists (the debug state and stats count them) |
+
+### Tests
+
+- Unit (`render::effects::shader`): a good shader; a syntax error with
+  its line; a missing function; a wrong signature; an entry point, a
+  binding, an `override`; the three example shaders.
+- Pictures (`tests/scenarios/effects.rs`, headless, manual clock, the
+  stub client, fallback placement): open with an alpha ramp: the
+  window's pixels at progress 0.25, 0.5, 0.75 have the expected mix with
+  the background (within 2/255); close keeps drawing the window after
+  the client destroyed it, fading, and is gone after the duration; resize
+  blends the old colour into the new one; a broken shader: the window
+  opens as without one, one error in the log and the status file; no
+  layer at rest, before and after an animation; reduced motion takes no
+  snapshot.
+- Examples shipped in `examples/shaders/` (fade and scale, a glassy
+  dissolve, a directional wipe), compiled by a unit test.
+
+### Sizes (estimate)
+
+| Part | Lines |
+|---|---|
+| victi-config: schema, curve parsing, defaults, docs, tests | ~300 |
+| limen `render/effects/`: wrapping and checking (naga), pipelines, the effect pass | ~700 |
+| limen scene: effects, snapshots, triggers, timeline | ~500 |
+| limen frame: layers in `encode_layers`, ghosts as quads | ~300 |
+| limen config, status file, debug state | ~200 |
+| limen tests | ~600 |
+| victi-settings section, victi-session manual | ~250 |
+
+### Risks
+
+- `encode_layers` and the repaint plan are the most tuned code of the
+  renderer; effects go through them with full repaints only, so the
+  partial-repaint logic stays as it is, but the layer targets are a new
+  path through every glass step.
+- Snapshot of a dying client: depends on destruction order (root surface
+  first); covered by the root surface's destruction hook.
+- Holding a dmabuf snapshot delays `wl_buffer.release` to a live client
+  for the animation's length (bounded: the duration, at most 5 s).
+- lavapipe only here: picture tests run on software Vulkan; the look and
+  the cost on the RTX 4060 need eyes.
+- Two full-size layers per output while animating; a 4K output: 2 ×
+  66 MB for a quarter of a second.
+
+### Not in this pass
+
+- Animations of layer surfaces, popups alone, shell surfaces, workspace
+  switches.
+- A window manager choosing per window (no protocol change, above).
+- Damage tracking inside an animation (frames with one repaint in full).
+- An open that is interrupted by a close starts the close from the whole
+  picture (the close does not know the open's progress).
