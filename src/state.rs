@@ -190,7 +190,7 @@ fn place_window(
     });
     // The initial configure is sent in reply to the initial commit.
     if toplevel.is_initial_configure_sent() {
-        toplevel.send_pending_configure();
+        crate::protocol::wm::proposals::send_pending_configure(&toplevel);
     }
 }
 

@@ -269,6 +269,7 @@ impl Scene {
             initial_commit: false,
             mapped: false,
             latest_size: None,
+            dimensions_serial: 0,
             proposed_size: None,
             decoration_hint: 0,
             urgent: false,

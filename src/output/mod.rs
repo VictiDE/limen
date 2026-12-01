@@ -48,6 +48,25 @@ pub fn detached_output() -> Output {
     )
 }
 
+/// The denominator of every output scale: limen keeps scales multiples of
+/// 1/120, the unit of `wp_fractional_scale_v1` (what clients are told to
+/// draw at), so the scale limen draws an output at is the one clients draw
+/// at and the one the window manager is told exactly
+/// (`limen_output_v1.scale`, in 120ths).
+pub const SCALE_DENOMINATOR: f64 = 120.0;
+
+/// `scale` rounded to the nearest multiple of 1/120 (at least 1/120): a
+/// configured 1.33 becomes 160/120, and 1.1015625 (1.1 as `wl_fixed`, from
+/// wlr-output-management) becomes 1.1.
+pub fn snap_scale(scale: f64) -> f64 {
+    f64::from(scale_120(scale)) / SCALE_DENOMINATOR
+}
+
+/// `scale` in 120ths, rounded to the nearest (at least 1).
+pub fn scale_120(scale: f64) -> u32 {
+    (scale * SCALE_DENOMINATOR).round().max(1.0) as u32
+}
+
 /// The output's area in the global logical space.
 pub fn logical_area(output: &Output) -> Rectangle<i32, Logical> {
     Rectangle::new(output.current_location(), logical_size(output))
@@ -258,6 +277,25 @@ pub fn inverse(t: Transform) -> Transform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scales_snap_to_120ths() {
+        assert_eq!(scale_120(1.25), 150);
+        assert_eq!(scale_120(1.1), 132);
+        assert_eq!(scale_120(1.33), 160);
+        // 1.1 as wl_fixed (wlr-output-management), 282/256.
+        assert_eq!(scale_120(1.1015625), 132);
+        assert_eq!(scale_120(2.0), 240);
+        assert_eq!(scale_120(0.001), 1);
+        assert_eq!(snap_scale(1.1015625), 1.1);
+        assert_eq!(snap_scale(1.33), 160.0 / 120.0);
+        assert_eq!(snap_scale(1.5), 1.5);
+        // Snapping is idempotent.
+        for n in 1..=960 {
+            let s = f64::from(n) / 120.0;
+            assert_eq!(scale_120(snap_scale(s)), n);
+        }
+    }
 
     #[test]
     fn logical_size_divides_rounds_and_rotates() {

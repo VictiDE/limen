@@ -157,7 +157,7 @@ impl Limen {
             // update that announces the window.
             if !self.hold_initial_configure(id) {
                 self.apply_decoration_mode(id);
-                toplevel.send_configure();
+                crate::protocol::wm::proposals::send_configure(&toplevel);
             }
         }
         let has_buffer =

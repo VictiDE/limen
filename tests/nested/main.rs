@@ -704,7 +704,7 @@ fn frames_follow_the_host() {
         let fresh = wm.windows[index].node.is_none();
         let node = wm.node(index, qh);
         if fresh {
-            wm.windows[index].object.propose_size(200, 150);
+            wm.propose(index, 200, 150);
         } else {
             // A linear motion of a second and a half.
             node.set_motion_timed(Property::Position, 1500, 0.0, 0.0, 1.0, 1.0);
@@ -1199,7 +1199,7 @@ fn place_titled(
     let index = titled(wm, title)?;
     let node = wm.node(index, qh);
     node.set_position(rect.0, rect.1);
-    wm.windows[index].object.propose_size(rect.2, rect.3);
+    wm.propose(index, rect.2, rect.3);
     Some(index)
 }
 
@@ -1743,7 +1743,7 @@ fn frames_follow_each_host_window() {
             let fresh = wm.windows[index].node.is_none();
             let node = wm.node(index, qh);
             if fresh {
-                wm.windows[index].object.propose_size(200, 150);
+                wm.propose(index, 200, 150);
             } else {
                 node.set_motion_timed(Property::Position, 1500, 0.0, 0.0, 1.0, 1.0);
             }

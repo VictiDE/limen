@@ -153,13 +153,16 @@ impl ClientProtocols {
     }
 }
 
-/// Sets an output's scale (fractional values become `Scale::Fractional`).
+/// Sets an output's scale, snapped to a multiple of 1/120
+/// (`output::snap_scale`; whole values become `Scale::Integer`, the others
+/// `Scale::Fractional`).
 pub fn set_output_scale(output: &Output, scale: f64) {
     use smithay::output::Scale;
-    let scale = if scale.fract() == 0.0 && scale >= 1.0 {
-        Scale::Integer(scale as i32)
+    let n = crate::output::scale_120(scale);
+    let scale = if n.is_multiple_of(120) {
+        Scale::Integer((n / 120) as i32)
     } else {
-        Scale::Fractional(scale)
+        Scale::Fractional(f64::from(n) / crate::output::SCALE_DENOMINATOR)
     };
     output.change_current_state(None, None, Some(scale), None);
 }

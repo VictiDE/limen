@@ -96,6 +96,45 @@ fn outputs_are_laid_out_and_announced() {
     assert_eq!(debug["layout"], serde_json::json!([-800, 0, 3360, 720]));
 }
 
+/// Output scales are multiples of 1/120 and the window manager is told
+/// them exactly, in 120ths: 1.1 as 132, a configured 1.33 snapped to 4/3
+/// (160), 1.25 as 150.
+#[test]
+fn output_scales_are_told_in_120ths() {
+    let mut c = Compositor::start_with("outputs-scale-120", |o| {
+        o.outputs = specs("1100x700@1.1,1330x700@1.33,1000x800@1.25");
+    });
+    let wm = c.connect_wm();
+    c.run_until("three outputs announced", |c| {
+        let s = &c.wm(wm).state;
+        s.outputs.len() == 3 && s.outputs.iter().all(|o| o.scale_120.is_some())
+    });
+    let told = |c: &mut Compositor, name: &str| {
+        c.wm(wm)
+            .state
+            .outputs
+            .iter()
+            .find(|o| o.name.as_deref() == Some(name))
+            .and_then(|o| o.scale_120)
+    };
+    assert_eq!(told(&mut c, "HEADLESS-1"), Some(132));
+    assert_eq!(told(&mut c, "HEADLESS-2"), Some(160));
+    assert_eq!(told(&mut c, "HEADLESS-3"), Some(150));
+    let scale = |c: &Compositor, name: &str| {
+        c.state
+            .scene
+            .output_named(name)
+            .unwrap()
+            .current_scale()
+            .fractional_scale()
+    };
+    assert_eq!(scale(&c, "HEADLESS-1"), 1.1);
+    assert_eq!(scale(&c, "HEADLESS-2"), 160.0 / 120.0);
+    // Logical sizes follow the snapped scale: 1100 / 1.1, 1330 / (4/3).
+    assert_eq!(area(&c, "HEADLESS-1").2, 1000);
+    assert_eq!(area(&c, "HEADLESS-2").2, 998);
+}
+
 /// A window across the seam between an output of scale 1 and one of scale
 /// 1.5 is drawn on both, each part at its output's scale.
 #[test]
@@ -622,7 +661,7 @@ fn mover_wm(c: &mut Compositor, moves: &Moves) -> usize {
             let node = wm.node(index, qh);
             let ((x, y), ms) = moves.get()[i];
             if fresh {
-                wm.windows[index].object.propose_size(40, 40);
+                wm.propose(index, 40, 40);
             } else {
                 node.set_motion_timed(Property::Position, ms, 0.0, 0.0, 1.0, 1.0);
             }

@@ -537,29 +537,34 @@ impl Limen {
                 return;
             }
         };
-        if let Some(keyboard) = seat.get_keyboard() {
-            if keyboard.is_grabbed()
-                && !(keyboard.has_grab(serial)
-                    || keyboard.has_grab(grab.previous_serial().unwrap_or(serial)))
-            {
-                grab.ungrab(PopupUngrabStrategy::All);
-                return;
-            }
+        // The seat's current grabs must be this chain's (or the press's).
+        let previous = grab.previous_serial().unwrap_or(serial);
+        let keyboard = seat.get_keyboard();
+        let pointer = seat.get_pointer();
+        let foreign_keyboard = keyboard
+            .as_ref()
+            .is_some_and(|k| k.is_grabbed() && !(k.has_grab(serial) || k.has_grab(previous)));
+        let foreign_pointer = pointer
+            .as_ref()
+            .is_some_and(|p| p.is_grabbed() && !(p.has_grab(serial) || p.has_grab(previous)));
+        if foreign_keyboard || foreign_pointer {
+            grab.ungrab(PopupUngrabStrategy::All);
+            return;
+        }
+        // The pointer's grab first: the popup pointer grab it replaces (the
+        // parent's, for a nested grab) lets go of the keyboard grab of its
+        // serial when it is unset (smithay's `PopupPointerGrab::unset`). A
+        // nested grab asked with the same serial as its parent's (a submenu
+        // opened by a hover, asked with the press that opened the menu) then
+        // lost the keyboard grab just set: the whole chain was left without
+        // a grab while its popups stayed open.
+        if let Some(pointer) = pointer {
+            pointer.set_grab(self, PopupPointerGrab::new(&grab), serial, Focus::Keep);
+        }
+        if let Some(keyboard) = keyboard {
             keyboard.set_focus(self, grab.current_grab(), serial);
             keyboard.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
             self.input.popup_grab = Some(grab.clone());
-        }
-        if let Some(pointer) = seat.get_pointer() {
-            if pointer.is_grabbed()
-                && !(pointer.has_grab(serial)
-                    || pointer.has_grab(grab.previous_serial().unwrap_or_else(|| grab.serial())))
-            {
-                // The keyboard's grab (just set) goes with it.
-                grab.ungrab(PopupUngrabStrategy::All);
-                self.end_popup_grab(grab);
-                return;
-            }
-            pointer.set_grab(self, PopupPointerGrab::new(&grab), serial, Focus::Keep);
         }
     }
 }

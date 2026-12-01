@@ -401,7 +401,7 @@ impl Limen {
             if let Some(node) = self.scene.node(id) {
                 let toplevel = node.toplevel();
                 if toplevel.is_initial_configure_sent() && toplevel.alive() {
-                    toplevel.send_pending_configure();
+                    crate::protocol::wm::proposals::send_pending_configure(toplevel);
                 }
             }
         }
