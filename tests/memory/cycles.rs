@@ -128,6 +128,33 @@ fn quiet(c: &mut Compositor, for_: Duration) {
     }
 }
 
+/// Brings limen to rest before a reading: the frame current, every
+/// submission to the GPU finished and cleaned up (the driver lets go of what
+/// a submission holds, its command buffers and the rasterizer's bins, and
+/// wgpu resets its encoder's pool, only once it is done), then malloc's free
+/// pages given back. Says whether work was still in flight when the quiet
+/// time ended: under load lavapipe runs seconds behind (frames 6.5 to 7 s
+/// late at a load of 15 to 27 in a soak run), and a reading taken then
+/// counted what the last frames held (+4.8 MB once,
+/// in a full parallel run). A failure with nothing in flight
+/// is memory kept, not memory on its way.
+fn at_rest(c: &mut Compositor) -> bool {
+    c.settle();
+    let device = c.state.renderer.gpu.device.clone();
+    let in_flight = !device
+        .poll(wgpu::PollType::Poll)
+        .is_ok_and(|status| status.is_queue_empty());
+    limen::render::device::wait_for_gpu(&device, None, Duration::from_secs(60))
+        .expect("the GPU finishing its work");
+    // What finished is cleaned up at the next poll, and the frame loop goes
+    // on from there.
+    c.state.renderer.gpu.poll();
+    c.dispatch(Duration::from_millis(5));
+    c.settle();
+    limen::heap::trim();
+    in_flight
+}
+
 /// One cycle: an output plugged in, three windows opened and shown,
 /// closed (their clients gone), the output unplugged.
 fn cycle(c: &mut Compositor, n: usize) {
@@ -166,7 +193,7 @@ fn windows_and_outputs_coming_and_going_leave_nothing_behind() {
     // The retired output globals go (`protocol::output::REMOVE_AFTER`).
     let settle_for = limen::protocol::output::REMOVE_AFTER + Duration::from_secs(1);
     quiet(&mut c, settle_for);
-    limen::heap::trim();
+    let busy_at_base = at_rest(&mut c);
     let base = Held::take(&c);
     crate::trace::arm();
     let total = cycles();
@@ -184,7 +211,7 @@ fn windows_and_outputs_coming_and_going_leave_nothing_behind() {
         }
     }
     quiet(&mut c, settle_for);
-    limen::heap::trim();
+    let busy_at_end = at_rest(&mut c);
     let now = Held::take(&c);
     crate::trace::report();
     eprintln!(
@@ -201,6 +228,12 @@ fn windows_and_outputs_coming_and_going_leave_nothing_behind() {
         now.gpu,
         base.fds,
         now.fds
+    );
+    eprintln!(
+        "read at rest; the GPU still had work in flight after the quiet time: {} at the \
+         baseline, {} at the end",
+        if busy_at_base { "yes" } else { "no" },
+        if busy_at_end { "yes" } else { "no" }
     );
     if crate::trace::wanted() {
         // The tracer's own bookkeeping is counted too: no bound holds.
