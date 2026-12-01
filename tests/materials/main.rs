@@ -20,6 +20,7 @@ mod watchdog;
 
 mod bench;
 mod dmabuf;
+mod groups;
 mod pictures;
 mod protocol;
 mod showcase;

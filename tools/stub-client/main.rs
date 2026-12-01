@@ -30,7 +30,9 @@
 //!   `rect=X,Y,W,H` or `inset=N` (one is required; fractions allowed),
 //!   `radius=R` or `radius=TL,TR,BR,BL`, `opacity=A`, `blur=SIGMA`,
 //!   `refraction=DEPTH,WIDTH`, `frost=AMOUNT`, `tint=COLOR,AMOUNT`,
-//!   `rim=INTENSITY,WIDTH`. `inset=N`
+//!   `rim=INTENSITY,WIDTH`, `group=G,FILLET` (version 4: the region joins
+//!   the window's group number G with that fillet; groups are made in the
+//!   order their numbers first appear). `inset=N`
 //!   covers the whole surface but N pixels at each side, and follows the
 //!   surface's size: a new size sends the new shape in the same commit as
 //!   the new buffer.
@@ -149,6 +151,7 @@ use std::{
 };
 
 use limen_protocols::materials::client::{
+    limen_material_group_v1::LimenMaterialGroupV1,
     limen_material_manager_v1::{self, LimenMaterialManagerV1},
     limen_material_region_v1::LimenMaterialRegionV1,
     limen_surface_materials_v1::LimenSurfaceMaterialsV1,
@@ -297,6 +300,8 @@ struct MaterialSpec {
     frost: f64,
     tint: Option<(Argb, f64)>,
     rim: (f64, f64),
+    /// The window's group number and the fillet (version 4).
+    group: Option<(u32, f64)>,
 }
 
 impl MaterialSpec {
@@ -317,6 +322,7 @@ impl MaterialSpec {
             frost: 0.0,
             tint: None,
             rim: (0.0, 0.0),
+            group: None,
         };
         let mut has_rect = false;
         for pair in spec.split(';').filter(|p| !p.trim().is_empty()) {
@@ -355,6 +361,12 @@ impl MaterialSpec {
                         return Err(bad("rim"));
                     };
                     out.rim = (i, w);
+                }
+                "group" => {
+                    let [g, fillet] = numbers(value, "group")?[..] else {
+                        return Err(bad("group"));
+                    };
+                    out.group = Some((g as u32, fillet));
                 }
                 "tint" => {
                     let (colour, amount) = value.split_once(',').ok_or_else(|| bad("tint"))?;
@@ -928,7 +940,17 @@ fn run(args: Args) -> Result<(), String> {
         .map_err(bind_err("xdg_wm_base"))?;
     let subcompositor: Option<WlSubcompositor> = globals.bind(&qh, 1..=1, ()).ok();
     let decorations: Option<ZxdgDecorationManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
-    let material_manager: Option<LimenMaterialManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
+    // Version 4 only for groups: the rest of the tests see a client of the
+    // first version.
+    let wants_groups = args
+        .windows
+        .iter()
+        .flat_map(|w| &w.materials)
+        .chain(args.layers.iter().flat_map(|l| &l.materials))
+        .any(|m| m.group.is_some());
+    let material_manager: Option<LimenMaterialManagerV1> = globals
+        .bind(&qh, if wants_groups { 4..=4 } else { 1..=1 }, ())
+        .ok();
     let effect_manager: Option<ExtBackgroundEffectManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
     let wants_materials = args.windows.iter().any(|w| !w.materials.is_empty())
         || args.layers.iter().any(|l| !l.materials.is_empty());
@@ -1992,6 +2014,7 @@ fn create_regions(
 ) -> (LimenSurfaceMaterialsV1, Vec<LimenMaterialRegionV1>) {
     let materials = manager.get_surface_materials(surface, qh, ());
     let channel = |c: u8| u32::from(c) * 0x0101_0101;
+    let mut groups: Vec<(u32, LimenMaterialGroupV1)> = Vec::new();
     let regions = specs
         .iter()
         .map(|spec| {
@@ -2013,6 +2036,17 @@ fn create_regions(
                 );
             }
             region.set_rim_light(spec.rim.0, spec.rim.1);
+            if let Some((number, fillet)) = spec.group {
+                let group = match groups.iter().find(|(n, _)| *n == number) {
+                    Some((_, g)) => g.clone(),
+                    None => {
+                        let g = materials.get_group(qh, ());
+                        groups.push((number, g.clone()));
+                        g
+                    }
+                };
+                region.set_group(Some(&group), fillet);
+            }
             region
         })
         .collect();
@@ -2608,6 +2642,7 @@ delegate_noop!(App: ignore ExtBackgroundEffectManagerV1);
 delegate_noop!(App: ExtBackgroundEffectSurfaceV1);
 delegate_noop!(App: LimenSurfaceMaterialsV1);
 delegate_noop!(App: LimenMaterialRegionV1);
+delegate_noop!(App: LimenMaterialGroupV1);
 delegate_noop!(App: ignore WlSurface);
 delegate_noop!(App: ignore WlShm);
 delegate_noop!(App: ignore WlShmPool);

@@ -15,7 +15,13 @@ use std::time::Instant;
 use crate::{SceneWindow, glass_scene, harness::Compositor, rect};
 
 const SIZE: (u32, u32) = (1920, 1080);
-const FRAMES: u32 = 300;
+/// `LIMEN_BENCH_FRAMES` overrides it (fewer on a software renderer).
+fn frames() -> u32 {
+    std::env::var("LIMEN_BENCH_FRAMES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(300)
+}
 
 /// Milliseconds per frame: wall time (encode, submit, wait for the GPU) and
 /// the CPU's share (building and encoding the frame).
@@ -39,8 +45,8 @@ fn time_frames(compositor: &mut Compositor) -> (f64, f64) {
     };
     run(20);
     let start = Instant::now();
-    let cpu = run(FRAMES);
-    let per_frame = |t: f64| t * 1000.0 / f64::from(FRAMES);
+    let cpu = run(frames());
+    let per_frame = |t: f64| t * 1000.0 / f64::from(frames());
     (per_frame(start.elapsed().as_secs_f64()), per_frame(cpu))
 }
 
@@ -78,9 +84,55 @@ fn bench_glass_frame() {
     let stats = showcase.state.renderer.material_stats();
     let showcase_ms = time_frames(&mut showcase);
     let after = showcase.state.renderer.material_stats();
-    let captures = (after.captures - stats.captures) as f64 / f64::from(FRAMES + 20);
-    let passes = (after.blur_passes - stats.blur_passes) as f64 / f64::from(FRAMES + 20);
+    let captures = (after.captures - stats.captures) as f64 / f64::from(frames() + 20);
+    let passes = (after.blur_passes - stats.blur_passes) as f64 / f64::from(frames() + 20);
     drop(showcase);
+
+    // A drop: an island, a neck and a sheet, as one group and as three
+    // regions on their own, and a group of eight pieces over the same box.
+    let drop = |grouped: bool, pieces: usize| -> Vec<String> {
+        let glass = "blur=12;refraction=6,14;rim=0.6,2;tint=ffffff,0.1";
+        let group = |fillet: f64| {
+            if grouped {
+                format!(";group=1,{fillet}")
+            } else {
+                String::new()
+            }
+        };
+        let mut materials = vec![
+            format!("rect=760,8,400,36;radius=12;{glass}{}", group(0.0)),
+            format!("rect=800,44,320,14;{glass}{}", group(10.0)),
+            format!("rect=700,58,520,420;radius=20;{glass}{}", group(10.0)),
+        ];
+        // More pieces: strips across the sheet, each melting in.
+        for i in 3..pieces {
+            let y = 80 + 50 * (i - 3);
+            materials.push(format!(
+                "rect=720,{y},480,30;radius=8;{glass}{}",
+                group(10.0)
+            ));
+        }
+        materials
+    };
+    let mut drops = Vec::new();
+    for (label, grouped, pieces) in [
+        ("drop, three regions:", false, 3),
+        ("drop, one group of 3:", true, 3),
+        ("drop, one group of 8:", true, 8),
+    ] {
+        let materials = drop(grouped, pieces);
+        let refs: Vec<&str> = materials.iter().map(String::as_str).collect();
+        let mut scene = glass_scene(
+            "bench-drop",
+            SIZE,
+            |_| {},
+            &[
+                SceneWindow::backdrop("showcase", SIZE),
+                SceneWindow::glass("drop", rect(0, 0, 1920, 1080), &refs),
+            ],
+        );
+        drops.push((label, time_frames(&mut scene)));
+    }
 
     let mut contrast = glass_scene(
         "bench-high-contrast",
@@ -92,8 +144,10 @@ fn bench_glass_frame() {
     let adapter = contrast.state.renderer.gpu.info.name.clone();
 
     eprintln!(
-        "adapter: {adapter}, {}x{}, {FRAMES} frames each",
-        SIZE.0, SIZE.1
+        "adapter: {adapter}, {}x{}, {} frames each",
+        SIZE.0,
+        SIZE.1,
+        frames()
     );
     let line = |name: &str, (wall, cpu): (f64, f64)| {
         eprintln!(
@@ -106,4 +160,7 @@ fn bench_glass_frame() {
     line("showcase (9 regions, 2 surfaces):", showcase_ms);
     eprintln!("    showcase: {captures:.0} captures, {passes:.0} blur passes per frame");
     line("showcase in high contrast:", contrast_ms);
+    for (label, ms) in drops {
+        line(label, ms);
+    }
 }
