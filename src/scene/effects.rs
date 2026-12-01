@@ -196,6 +196,7 @@ impl Scene {
             return false;
         };
         let Some(snapshot) = Snapshot::take(&local, content, device) else {
+            tracing::debug!(surfaces = local.len(), "no snapshot of a closing window");
             return false;
         };
         let props = self.sampled(&node.props);

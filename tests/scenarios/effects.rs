@@ -186,6 +186,10 @@ fn closing_keeps_the_picture_after_the_client_is_gone() {
         ),
     );
     let mut c = start("effects-close", &dir);
+    assert_eq!(
+        c.state.effect_shaders.status(EffectKind::Close),
+        &ShaderStatus::Ok
+    );
     let client = c.spawn_client(&["--window", "red=ff0000"]);
     c.wait_for_windows_shown(&["red"]);
     let at = centre_of(&c, "red");

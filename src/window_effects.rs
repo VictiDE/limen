@@ -330,6 +330,8 @@ impl Limen {
         let device = self.renderer.gpu.id;
         if self.scene.start_close(id, now, timing, device) {
             self.mark_changed();
+        } else {
+            tracing::debug!(?id, "a closing window left nothing to animate");
         }
     }
 
