@@ -99,6 +99,20 @@ All of this is in `docs/architecture.md` (Damage and occlusion; Materials): per-
 
 Powered-off outputs (`[lock] monitors_off_after`, `wlr-output-power-management`; `docs/drm.md`, Power) draw nothing and commit nothing; their surfaces' frame callbacks come from the once-a-second sweep, so clients that draw on callbacks idle too. With variable refresh, content slower than the monitor is shown at its own pace (drawn at once past a refresh interval) and nothing is drawn faster than the mode's rate (`docs/drm.md`, Variable refresh).
 
+## Groups (materials version 4)
+
+`bench_glass_frame` (`tests/materials/bench.rs`) has three drop scenes at 1920x1080 over the showcase wallpaper, every frame repainted in full: an island (400x36), a neck (320x14) and a sheet (520x420) as three regions on their own; the same as one group of three; and a group of eight (five strips across the sheet melting in). Each region or group: σ 12, refraction 6 over 14, rim light, tint. On lavapipe (llvmpipe, 256-bit), debug build, `LIMEN_BENCH_FRAMES=40`, 2026-12-01, on a host with a load average of about 40 from other builds (so the absolute figures are inflated and noisy; only the comparison within one run means anything):
+
+| Scene | ms/frame | over no glass | CPU encoding |
+|---|---|---|---|
+| no glass | 30.2 | | 1.5 |
+| one bar (σ 22) | 141.9 | +111.7 | 6.5 |
+| drop, three regions | 108.7 | +78.5 | 5.3 |
+| drop, one group of 3 | 97.5 | +67.3 | 5.2 |
+| drop, one group of 8 | 91.0 | +60.7 | 4.8 |
+
+A group is one instance over the members' bounding box instead of one per region, and the three regions overlap (the neck's top and bottom are drawn twice), so the group of three is no dearer than the regions; within the noise of this host, eight members cost no more than three. What a member adds per pixel of the box is two rounded-rectangle distances and two smooth minima (a few dozen ALU operations), against the eight to thirty bilinear fetches every glass pixel makes for the blur, the bend and the frost; on a software renderer it does not show next to them. Where the box is much larger than the union (members far apart), the pixels outside still pay the distances before they are discarded. Not measured on a GPU.
+
 ## Exact and approximate
 
 - **Exact, byte for byte** against a full repaint: everything above. `LIMEN_VERIFY_DAMAGE=1` renders every frame of every test a second time in full (no damage, nothing hidden skipped, no capture kept or updated) into images of its own and compares the working image (`Rgba16Float`) and the output image byte for byte; a difference panics with where it is. Every test target passes in that mode on lavapipe and on the RTX 4060, and `tests/perf/damage.rs` runs the benchmark's scenes, small, in that mode in the normal suite. A deliberately broken damage rule was caught by it (one test failed with the differing pixels).
