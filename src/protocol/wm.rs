@@ -615,6 +615,13 @@ struct Hold {
     deferred: bool,
     /// When it was added (the commit).
     added: Instant,
+    /// The window's first picture: held until the update that reports it
+    /// finishes, at most [`HOLD_CAP`] buffer hold times from the commit, not
+    /// the buffer hold time from that update's start. The window is not on
+    /// screen yet, and keeping it back costs nothing on screen; shown in the
+    /// middle of an update that is still drawing its frame (a frame wait on
+    /// a loaded machine), it was shown without it.
+    first: bool,
 }
 
 /// A window's new buffer is held for the buffer hold time from the update
@@ -1163,6 +1170,7 @@ impl Limen {
             ready: super::dmabuf::commit_readiness(surface),
             deferred: false,
             added: Instant::now(),
+            first: false,
         });
     }
 
@@ -1216,7 +1224,7 @@ impl Limen {
             return;
         };
         let left = (buffer * HOLD_CAP).saturating_sub(hold.added.elapsed());
-        let timeout = buffer.min(left);
+        let timeout = if hold.first { left } else { buffer.min(left) };
         self.loop_handle.remove(old);
         let timer = self.hold_timer(id, timeout);
         if let Some(hold) = self.wm.holds.iter_mut().find(|h| h.id == id) {
@@ -1288,6 +1296,7 @@ impl Limen {
         // Which proposal this commit answers (0: none, a size of its own).
         let serial = proposals::answered(surface);
         let node = self.scene.node_mut(id).unwrap();
+        let first = node.latest_size.is_none();
         if node.latest_size == Some(size) {
             // The same size: reported (without holding the buffer) when it
             // answers a proposal newer than the one reported, so a proposal
@@ -1319,6 +1328,9 @@ impl Limen {
             surface,
             Some(id),
         );
+        if let Some(hold) = self.wm.holds.last_mut() {
+            hold.first = first;
+        }
     }
 
     /// Called before a decoration or shell surface commit is applied: the
