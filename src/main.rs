@@ -295,7 +295,12 @@ fn log_filter() -> tracing_subscriber::EnvFilter {
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(format!("info,{QUIET}")))
 }
 
+/// Counts what Rust holds, for the debug state's `memory` (`heap`).
+#[global_allocator]
+static ALLOCATOR: limen::heap::CountingAlloc = limen::heap::CountingAlloc;
+
 fn main() -> ExitCode {
+    limen::heap::CountingAlloc::installed();
     tracing_subscriber::fmt()
         .with_env_filter(log_filter())
         .with_writer(std::io::stderr)
