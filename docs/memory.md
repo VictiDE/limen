@@ -53,6 +53,27 @@ Measured (lavapipe, debug build, 200 cycles, 21 to 28 s each):
 | before the fixes (main 2661d90 + the test), 4 runs | +115.3 to +116.1 KB | +151 to +320 KB | flat | **fails** (bound 41 KB) |
 | after, 4 runs | +22.0 to +26.0 KB | +55 to +192 KB | flat | passes |
 
+**Read at rest** (2026-12-01). With the parts tested together the
+test failed once in a full parallel run (malloc's blocks in use +4.8 MB,
+bound 4 MB) and passed alone. The readings were taken after a quiet time
+(the output globals' removal and a second, 6 s) but nothing made sure the
+GPU had finished: on lavapipe under load the last frames' work may still be
+running seconds later (a soak run saw frames 6.5 to 7 s late at a load
+of 15 to 27), and what a submission holds in the driver (its command
+buffers, the rasterizer's bins for outputs up to 1920 × 1080 at scale 2) is
+let go of only once it is done. Both readings are now taken at rest
+(`cycles::at_rest`: the frame current, every submission finished and
+cleaned up, `poll(Wait)`, then the trim), and the test says whether work
+was still in flight when the quiet time ended, so a failure with nothing in
+flight is memory kept. Nine runs to find out, each with the reading
+sampled every half second for 4 to 12 s afterwards: inside a full parallel
+run of limen's tests (+52 to +192 KB), the same under twelve busy loops at a
+load of 17 to 24 (+180 to +218 KB), and with lavapipe on one thread under
+sixteen at a load of 25 (+43 to +316 KB, 80 s a run): never near the bound,
+and no reading moved by more than 3 KB afterwards, so none of them caught
+work in flight and none showed memory kept under load. The +4.8 MB was not
+reproduced; the bound stays 4 MB.
+
 ## What was found
 
 Three things of limen's own grew without end; each is fixed.
