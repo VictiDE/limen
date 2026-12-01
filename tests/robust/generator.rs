@@ -276,7 +276,9 @@ impl Fuzzer {
         }
         let r = &mut self.rng;
         let v: f64 = match name {
-            "opacity" | "amount" | "intensity" | "alpha" => *r.pick(&[0.0, 0.5, 1.0, 2.0, -1.0]),
+            "opacity" | "amount" | "intensity" | "alpha" | "saturation" | "vibrance" => {
+                *r.pick(&[0.0, 0.5, 1.0, 2.0, -1.0])
+            }
             "scale" => *r.pick(&[1.0, 0.5, 2.0, 0.0, -1.0, 100.0]),
             "x" | "y" | "dx" | "dy" => *r.pick(&[0.0, 10.5, -10.5, 1000.0, -1e5]),
             "width" | "height" => *r.pick(&[0.0, 1.0, 64.0, 100.5, -1.0, 1e5]),
