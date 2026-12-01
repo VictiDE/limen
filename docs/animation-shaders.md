@@ -2,8 +2,8 @@
 
 Opening, closing and resizing a window drawn through a WGSL function the
 user writes (`[motion.shaders]` in `limen.toml`), instead of only the
-springs limen has. This file was written before the code (the estimate,
-"Phase 1"); the sections marked *Built* say what the code does now.
+springs limen has. This file was written before the code (the estimate);
+"Built" at the end says what the code does and where it differs.
 
 ## What there is today (read from the code, main 4f0e099)
 
@@ -337,3 +337,51 @@ close_curve = [0.3, 0.0, 0.8, 0.15]   # a cubic Bézier, or "spring" ([motion]'s
 - Damage tracking inside an animation (frames with one repaint in full).
 - An open that is interrupted by a close starts the close from the whole
   picture (the close does not know the open's progress).
+
+## Built
+
+The design above, with these differences and details:
+
+- **Code**: `src/render/effects/shader.rs` (wrapping and checking, with
+  naga 30, the version wgpu 30 uses), `src/render/effects/mod.rs`
+  (`EffectPass`: pipelines, uniforms, the draw; `EffectLayers`;
+  `Snapshot`; `FrameEffect`), `src/scene/effects.rs` (the animations under
+  way and what a frame draws of them), `src/window_effects.rs` (the
+  configuration, reloading, reporting, the triggers), `render/frame.rs`
+  (snapshot quads, which quads go to a layer, full repaints) and
+  `passes/material.rs` (`encode_layers` sends compose and glass steps to
+  their target and runs a window's shader after its last quad).
+- **Snapshots of a dying client.** A `WlSurface` handle keeps its state
+  after its client is gone, so a snapshot is taken from whatever is still
+  there, whichever of the `wl_surface` and the `xdg_toplevel` is destroyed
+  first; a surface whose texture was already retired is left out.
+- **The canvas** is the window's picture (every quad of it, glass
+  included) united with the geometry grown by a quarter on each side, cut
+  to the working image.
+- **A resize** starts only when a snapshot was taken in the pre-commit hook
+  of a commit of another size and the node's box then moves (not with an
+  explicit box, an instant motion, a pointer operation, or while the
+  window is still opening).
+- **The GPU rejecting a frame** with animations: the frame is tried again
+  without them (`render::frame::render`, the first retry); if that one is
+  accepted, the kinds drawn are switched off (`EffectPass::rejected`) until
+  their source changes, and `Limen::effect_ready` reports it once.
+- **Status file**: `<socket>.shaders` next to the socket, one line per
+  kind (`open ok`, `close error MESSAGE`, `resize none`), rewritten when a
+  status changes; the debug state's `effects` has the same text, the counts
+  of animations, snapshots and layers, and how many were drawn.
+- **Examples**: `examples/shaders/fade-scale.wgsl`, `glass-melt.wgsl`,
+  `wipe.wgsl` (open and close) and `crossfade.wgsl` (resize), compiled by
+  `render::effects::shader::tests::the_examples_compile`.
+
+Left out of this pass, beyond "Not in this pass" above: per-window choice
+by the window manager (no protocol change was needed for the rest), a
+curve or duration per animation for resize (it follows the spring), and a
+watcher on shader files (a changed file is read before the next animation
+of its kind, not when it is saved).
+
+Needs eyes on the real GPU (RTX 4060), not done here: the look of the
+three examples, the cost of the full repaints and the two layers at the
+monitor's resolution and refresh rate, a dmabuf client's snapshot (a
+closing game or browser), and direct scan-out coming back after an
+animation of a full-screen window.
