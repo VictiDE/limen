@@ -411,8 +411,10 @@ impl Limen {
             .cursor
             .set_theme(&config.cursor.theme, config.cursor.size);
         // Motion for what starts moving from now on.
-        self.clients.motion = config.motion;
+        self.clients.motion = config.motion.clone();
         crate::motion::set_default_motion(motion(&config.motion, &self.clients.appearance));
+        // Window animation shaders: read and checked again.
+        self.apply_effect_config(&config.motion);
         // Glass.
         self.renderer.max_blur_sigma = config.render.max_blur_radius.map(|r| r as f32);
         // Outputs: settings and layout. Changes a tool made through

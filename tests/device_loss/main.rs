@@ -222,3 +222,30 @@ fn a_device_that_cannot_be_replaced_leaves_the_session_running() {
     });
     assert_eq!(scene.c.state.stats.rendered, rendered);
 }
+
+/// Window animation shaders (`render::effects`): their pipelines are made
+/// again on the new device, from the sources the lost one had.
+#[test]
+fn animation_shaders_are_made_again_on_a_new_device() {
+    use limen::render::effects::EffectKind;
+    let _turn = one_at_a_time();
+    let mut scene = scene("loss-shaders");
+    scene.frame();
+    let mut config = limen::config::LimenConfig::default();
+    config.motion.shaders.open = Some(
+        "fn open_color(coords: vec2<f32>, anim: WindowAnim) -> vec4<f32> {\n    return window_picture(coords) * anim.progress;\n}\n"
+            .into(),
+    );
+    scene.c.state.apply_config(&config);
+    assert!(scene.c.state.renderer.effects.has(EffectKind::Open));
+    assert!(!scene.c.state.renderer.effects.has(EffectKind::Close));
+    let old = scene.c.state.renderer.gpu.id;
+    scene.c.state.renderer.gpu.lose_for_test();
+    frames_until_recovered(&mut scene, 1);
+    assert_ne!(scene.c.state.renderer.gpu.id, old, "a new device");
+    assert!(
+        scene.c.state.renderer.effects.has(EffectKind::Open),
+        "the open shader on the new device"
+    );
+    assert!(!scene.c.state.renderer.effects.has(EffectKind::Close));
+}

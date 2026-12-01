@@ -53,6 +53,16 @@ impl CompositorHandler for Limen {
             .compositor_state
     }
 
+    /// Called before the surface's destruction hooks and before smithay
+    /// takes it out of its tree: a window's surface that goes before its
+    /// toplevel (a client that dies) is still whole here, for the picture
+    /// of its close animation (`crate::window_effects`).
+    fn destroyed(&mut self, surface: &WlSurface) {
+        if let Some(id) = self.scene.node_for_surface(surface) {
+            self.start_close_effect(id);
+        }
+    }
+
     fn new_surface(&mut self, surface: &WlSurface) {
         if let Some(client) = surface.client()
             && let Some(counts) = limits::of(&client)
@@ -168,6 +178,7 @@ impl Limen {
             node.mapped = has_buffer;
             if !has_buffer {
                 node.latest_size = None;
+                node.opened = false;
             }
             tracing::debug!(
                 app_id = node.app_id().unwrap_or_default(),
@@ -181,6 +192,8 @@ impl Limen {
                 node.latest_size = Some(content);
             }
             node.props.retarget_size(content, now);
+            // A resize whose old picture was kept starts with the box.
+            self.scene.start_resize(id, now);
         }
         if mapped_changed {
             if !has_buffer {

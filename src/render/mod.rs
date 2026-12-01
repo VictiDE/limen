@@ -9,6 +9,7 @@ pub mod color;
 pub mod damage;
 pub mod device;
 pub mod dmabuf;
+pub mod effects;
 pub mod errors;
 pub mod frame;
 pub mod import;
@@ -92,6 +93,8 @@ pub struct Renderer {
     pub(crate) present: PresentPass,
     pub(crate) backdrop: BackdropPass,
     pub(crate) material: MaterialPass,
+    /// Window animations drawn through the user's shaders.
+    pub effects: effects::EffectPass,
     /// dmabuf import, when the device can do it (see [`dmabuf`]).
     pub dmabuf: Option<DmabufImporter>,
     /// Client buffers waiting for the GPU before they are released.
@@ -166,6 +169,7 @@ impl Renderer {
         );
         let backdrop = BackdropPass::new(&gpu.device);
         let material = MaterialPass::new(&gpu.device);
+        let effects = effects::EffectPass::new(&gpu.device);
         let dmabuf = if dmabuf {
             match DmabufSupport::query(&gpu) {
                 Ok(support) => {
@@ -195,6 +199,7 @@ impl Renderer {
             present,
             backdrop,
             material,
+            effects,
             dmabuf,
             retirement: Retirement::default(),
             max_blur_sigma: None,
