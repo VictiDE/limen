@@ -53,6 +53,16 @@ impl CompositorHandler for Limen {
             .compositor_state
     }
 
+    /// Called before the surface's destruction hooks and before smithay
+    /// takes it out of its tree: a window's surface that goes before its
+    /// toplevel (a client that dies) is still whole here, for the picture
+    /// of its close animation (`crate::window_effects`).
+    fn destroyed(&mut self, surface: &WlSurface) {
+        if let Some(id) = self.scene.node_for_surface(surface) {
+            self.start_close_effect(id);
+        }
+    }
+
     fn new_surface(&mut self, surface: &WlSurface) {
         if let Some(client) = surface.client()
             && let Some(counts) = limits::of(&client)
@@ -72,11 +82,6 @@ impl CompositorHandler for Limen {
         smithay::wayland::compositor::add_destruction_hook::<Limen, _>(
             surface,
             |state, surface| {
-                // A window's surface that goes before its toplevel (a client
-                // that dies): its picture for the close animation first.
-                if let Some(id) = state.scene.node_for_surface(surface) {
-                    state.start_close_effect(id);
-                }
                 crate::render::import::surface_destroyed(surface, &state.renderer.retirement);
                 // Its frame callbacks die with it (`protocol::frame_callbacks`).
                 super::frame_callbacks::surface_destroyed(state, surface);
