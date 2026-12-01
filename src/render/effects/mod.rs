@@ -112,9 +112,10 @@ impl Snapshot {
     /// `device` are left out; `None` if nothing is left.
     ///
     /// A surface whose client is gone still has its state here (the handle
-    /// keeps it): a client that dies has its objects destroyed in any
-    /// order, and its window is taken whole unless a surface's texture was
-    /// retired already.
+    /// keeps it): a client that dies has its objects destroyed in id order,
+    /// and its window is taken from `CompositorHandler::destroyed` of its
+    /// root surface (before smithay empties its tree) or from
+    /// `toplevel_destroyed`, whichever comes first.
     pub fn take(local: &[SceneSurface], content: [f64; 2], device: u64) -> Option<Self> {
         let mut surfaces = Vec::with_capacity(local.len());
         for s in local {
