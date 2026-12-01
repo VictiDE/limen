@@ -169,7 +169,7 @@ fn glass_bar_shows_the_window_moving_under_it() {
         let node = wm.node(index, qh);
         node.set_motion_spring(Property::Position, 400.0, 1.0);
         node.set_position(policy_target.get(), 0);
-        wm.windows[index].object.propose_size(400, 300);
+        wm.propose(index, 400, 300);
     }));
     let client = c.spawn_client(&[
         "--layer",
@@ -280,7 +280,7 @@ fn framed_window_policy(
         let node = wm.node(index, qh);
         node.set_motion_spring(Property::Position, 400.0, 1.0);
         node.set_position(x.get(), 100);
-        wm.windows[index].object.propose_size(400, 200);
+        wm.propose(index, 400, 200);
         if policy_frame.borrow().is_none() {
             *policy_frame.borrow_mut() = Some(glass_frame(wm, qh, index, (400, 200), 24, glass));
         }
@@ -611,7 +611,7 @@ fn glass_bar_over_a_glass_frame_captures_again() {
             return;
         };
         wm.node(index, qh).set_position(200, policy_y.get());
-        wm.windows[index].object.propose_size(300, 200);
+        wm.propose(index, 300, 200);
         if policy_keep.borrow().is_empty() {
             let frame = glass_frame(wm, qh, index, (300, 200), 24, Glass::new((0, 0, 0, 0), 8.0));
             policy_keep.borrow_mut().push(Box::new(frame));

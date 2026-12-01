@@ -150,7 +150,7 @@ fn retarget_animates_with_a_spring() {
         let node = wm.node(index, qh);
         node.set_motion_spring(Property::Position, 400.0, 1.0);
         node.set_position(policy_target.get(), 100);
-        wm.windows[index].object.propose_size(300, 200);
+        wm.propose(index, 300, 200);
     }));
     c.spawn_client(&["--window", "red=ff0000"]);
     c.wait_for_windows_shown(&["red"]);
@@ -243,7 +243,7 @@ fn an_update_applies_atomically() {
                 let node = wm.node(index, qh);
                 node.set_motion_spring(Property::Position, 300.0, 1.0);
                 node.set_position(0, y);
-                wm.windows[index].object.propose_size(300, 200);
+                wm.propose(index, 300, 200);
             }
         }
     }));
@@ -696,6 +696,45 @@ fn second_window_manager_is_refused() {
     assert!(c.wm(first).has_global("limen_window_manager_v1"));
 }
 
+/// The sixth revision tells revisions apart at bind: a window manager of an
+/// earlier one binds version 1 and is refused with `revision`, whose message
+/// names both, before it is sent anything else; limen goes on and takes a
+/// window manager of its own revision, whose first event is `capabilities`.
+#[test]
+fn a_window_manager_of_an_earlier_revision_is_refused() {
+    let mut c = Compositor::start("wm-revision");
+    let path = c.state.wm_socket_path.clone();
+    let mut old = crate::support::wm::TestWm::connect_at_version(&path, 1).unwrap();
+    let deadline = std::time::Instant::now() + crate::harness::TIMEOUT;
+    while old.conn.protocol_error().is_none() {
+        assert!(std::time::Instant::now() < deadline, "no protocol error");
+        c.dispatch(Duration::from_millis(5));
+        let _ = old.pump();
+    }
+    let error = old.conn.protocol_error().unwrap();
+    assert_eq!(error.code, limen_window_manager_v1::Error::Revision as u32);
+    assert_eq!(error.object_interface, "limen_window_manager_v1");
+    // The message (`wm::revision_message`, tested there) is not readable
+    // through libwayland's client, which only prints it.
+    if !error.message.is_empty() {
+        assert!(error.message.contains("revision 6"), "{}", error.message);
+    }
+    assert!(old.state.capabilities.is_none());
+    assert!(old.state.windows.is_empty() && old.state.updates == 0);
+    assert!(!c.state.wm.is_bound());
+    drop(old);
+
+    let wm = c.connect_wm();
+    c.run_until("the first update", |c| c.wm(wm).state.updates >= 1);
+    let state = &c.wm(wm).state;
+    assert_eq!(state.log.first().map(String::as_str), Some("capabilities"));
+    assert_eq!(
+        state.capabilities,
+        Some(limen_window_manager_v1::Capabilities::NestedPopups.bits())
+    );
+    assert!(c.state.wm.is_bound());
+}
+
 /// The window manager's socket serves one process at a time: a program of
 /// another process that connects while the window manager runs is not
 /// served (it cannot even read the registry) until the window manager is
@@ -737,19 +776,19 @@ fn opacity_scale_and_clip_render() {
             let node = wm.node(index, qh);
             node.set_position(100, 100);
             node.set_opacity(0.5);
-            wm.windows[index].object.propose_size(400, 200);
+            wm.propose(index, 400, 200);
         }
         if let Some(index) = wm.window_index("small") {
             let node = wm.node(index, qh);
             node.set_position(600, 100);
             node.set_scale(0.5);
-            wm.windows[index].object.propose_size(400, 200);
+            wm.propose(index, 400, 200);
         }
         if let Some(index) = wm.window_index("round") {
             let node = wm.node(index, qh);
             node.set_position(100, 400);
             node.set_clip(0, 0, 400, 200, 50.0, 50.0, 0.0, 20.0);
-            wm.windows[index].object.propose_size(400, 200);
+            wm.propose(index, 400, 200);
         }
     }));
     c.spawn_client(&[
@@ -1201,7 +1240,7 @@ fn motion_that_shows_nothing_ends() {
         // Soft: it would take minutes to settle 10000 px away.
         node.set_motion_spring(Property::Position, 0.5, 1.0);
         node.set_position(policy_target.get(), 100);
-        wm.windows[index].object.propose_size(300, 200);
+        wm.propose(index, 300, 200);
     }));
     c.spawn_client(&["--window", "red=ff0000"]);
     c.wait_for_windows_shown(&["red"]);
@@ -1237,7 +1276,7 @@ fn interrupted_moves_come_to_rest() {
                 node.set_motion_spring(Property::Position, 20.0, 1.0);
                 let y = if app_id == "red" { 100 } else { 400 };
                 node.set_position(x.get(), y);
-                wm.windows[index].object.propose_size(300, 200);
+                wm.propose(index, 300, 200);
             }
             if drag && wm.pointer_bindings.is_empty() {
                 let object = wm.seats[0].object.get_pointer_binding(
