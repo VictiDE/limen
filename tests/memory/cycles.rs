@@ -41,10 +41,14 @@ const APP_IDS: [&str; 3] = ["mem-plain", "mem-glass", "mem-sub"];
 /// renderer's caches and the driver's shader variants made.
 const WARMUP: usize = 20;
 
-/// How far the bytes Rust holds may be above the baseline after the cycles
-/// (a leak of 2.5 KB a cycle fails over 200; the measured spread is in
-/// `docs/memory.md`).
-const RUST_BOUND: usize = 512 << 10;
+/// What each cycle may keep for good: the name of its output's global,
+/// held by a tombstone global in the registry so that it is never given to
+/// another output (`protocol::output`, by design; about 110 bytes).
+const KEPT_PER_CYCLE: usize = 128;
+
+/// What the bytes Rust holds may vary by besides (`docs/memory.md`: 22 to
+/// 25 KB over 200 cycles in all with the fixes, 116 KB before them).
+const RUST_SLACK: usize = 16 << 10;
 
 /// How far malloc's blocks in use (Rust's and the C libraries': the
 /// Vulkan driver, libwayland) may be above the baseline.
@@ -204,9 +208,10 @@ fn windows_and_outputs_coming_and_going_leave_nothing_behind() {
         return;
     }
 
+    let rust_bound = RUST_SLACK + KEPT_PER_CYCLE * total;
     assert!(
-        now.rust <= base.rust + RUST_BOUND,
-        "the bytes Rust holds grew by {} over {total} cycles (bound {RUST_BOUND}): {} -> {}",
+        now.rust <= base.rust + rust_bound,
+        "the bytes Rust holds grew by {} over {total} cycles (bound {rust_bound}): {} -> {}",
         now.rust as i64 - base.rust as i64,
         base.rust,
         now.rust
