@@ -61,7 +61,7 @@
 
 use std::{
     io::{self, BufRead, BufReader, Write},
-    os::unix::net::{UnixListener, UnixStream},
+    os::unix::net::UnixStream,
     path::{Path, PathBuf},
 };
 
@@ -146,14 +146,15 @@ pub fn listen(handle: &LoopHandle<'static, Limen>, name: &str) -> anyhow::Result
     // answers belongs to a live one.
     if path.exists() {
         anyhow::ensure!(
-            UnixStream::connect(&path).is_err(),
+            crate::sockpath::connect(&path).is_err(),
             "the debug socket {} is in use",
             path.display()
         );
         std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
     }
+    // However long the runtime directory (`sockpath`).
     let listener =
-        UnixListener::bind(&path).with_context(|| format!("binding {}", path.display()))?;
+        crate::sockpath::bind(&path).with_context(|| format!("binding {}", path.display()))?;
     listener.set_nonblocking(true)?;
     {
         use std::os::unix::fs::PermissionsExt;
@@ -959,8 +960,8 @@ fn box_json(position: [f64; 2], size: [f64; 2], scale: f64) -> Value {
 /// Returns whether the reply said ok.
 pub fn call(name: &str, request: &str) -> anyhow::Result<bool> {
     let path = socket_path(name)?;
-    let mut stream =
-        UnixStream::connect(&path).with_context(|| format!("connecting to {}", path.display()))?;
+    let mut stream = crate::sockpath::connect(&path)
+        .with_context(|| format!("connecting to {}", path.display()))?;
     writeln!(stream, "{request}")?;
     let mut reply = String::new();
     BufReader::new(&stream).read_line(&mut reply)?;
