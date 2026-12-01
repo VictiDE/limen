@@ -105,7 +105,7 @@ pub struct Renderer {
     /// borrow of the renderer); added into `frame_stats` by every frame.
     pub(crate) uploaded: std::sync::atomic::AtomicU64,
     /// Memory shm pixels are copied through on their way to the GPU.
-    pub(crate) upload_scratch: std::sync::Mutex<Vec<u8>>,
+    pub(crate) upload_scratch: std::sync::Mutex<import::UploadScratch>,
     /// GPU time per frame, when a benchmark asked for it.
     pub gpu_timer: Option<GpuTimer>,
     /// Render every frame a second time in full and compare
@@ -200,7 +200,7 @@ impl Renderer {
             max_blur_sigma: None,
             frame_stats: FrameStats::default(),
             uploaded: std::sync::atomic::AtomicU64::new(0),
-            upload_scratch: std::sync::Mutex::new(Vec::new()),
+            upload_scratch: std::sync::Mutex::new(import::UploadScratch::default()),
             gpu_timer: None,
             verify_damage: verify::enabled_from_env(),
             reference: false,
@@ -253,6 +253,12 @@ impl Renderer {
     }
 
     /// The work counters, with the uploads made so far.
+    /// The bytes shm pixels are copied through, kept between uploads
+    /// (`import::UploadScratch`).
+    pub fn upload_scratch_bytes(&self) -> usize {
+        self.upload_scratch.lock().unwrap().capacity()
+    }
+
     pub fn stats(&self) -> FrameStats {
         let mut stats = self.frame_stats;
         stats.upload_bytes = self.uploaded.load(std::sync::atomic::Ordering::Relaxed);

@@ -242,6 +242,46 @@ pub enum ImportError {
 }
 
 /// The pieces of the renderer import needs.
+/// Memory shm pixels are copied through on their way to the GPU, kept
+/// between uploads so that a client drawing every frame does not have it
+/// made anew each time. It grows to the largest upload; once uploads have
+/// stayed under a quarter of it for [`Self::SMALL_FOR`] imports in a row,
+/// a scratch larger than [`Self::KEEP`] is given back (before, one large
+/// window, a 4K one at 33 MB, kept that much for the rest of the session).
+#[derive(Debug, Default)]
+pub struct UploadScratch {
+    pub bytes: Vec<u8>,
+    /// Imports in a row that used under a quarter of it.
+    small: u32,
+}
+
+impl UploadScratch {
+    /// What is kept whatever the uploads.
+    pub const KEEP: usize = 4 << 20;
+    /// Small imports in a row after which a larger scratch goes (two
+    /// seconds of a client drawing at 60 Hz).
+    pub const SMALL_FOR: u32 = 120;
+
+    /// An import copied at most `used` bytes through it at a time.
+    pub fn used(&mut self, used: usize) {
+        let capacity = self.bytes.capacity();
+        if capacity <= Self::KEEP || used.saturating_mul(4) > capacity {
+            self.small = 0;
+            return;
+        }
+        self.small += 1;
+        if self.small >= Self::SMALL_FOR {
+            self.bytes = Vec::new();
+            self.small = 0;
+        }
+    }
+
+    /// The bytes it holds.
+    pub fn capacity(&self) -> usize {
+        self.bytes.capacity()
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Importer<'a> {
     pub gpu: &'a GpuDevice,
@@ -252,7 +292,7 @@ pub struct Importer<'a> {
     /// Counts the bytes uploaded (`Renderer::stats`).
     pub uploaded: &'a AtomicU64,
     /// Memory the shm pixels are copied through, kept between uploads.
-    pub scratch: &'a Mutex<Vec<u8>>,
+    pub scratch: &'a Mutex<UploadScratch>,
     /// Surface commits not to draw (their draw made the GPU reject a frame,
     /// see `render::errors`), and imports that raised a GPU error now.
     pub quarantine: &'a Mutex<Vec<super::Quarantined>>,
@@ -478,12 +518,15 @@ impl Importer<'_> {
             None => (self.create_texture(size), None),
         };
         let mut scratch = self.scratch.lock().unwrap();
+        let mut largest = 0;
         for rect in rects {
             with_buffer_contents(buffer, |ptr, len, data| {
-                copy_shm_rect(ptr, len, data, rect, &mut scratch)
+                copy_shm_rect(ptr, len, data, rect, &mut scratch.bytes)
             })??;
-            self.write(&texture, &scratch, rect, rect[2] * 4);
+            largest = largest.max(scratch.bytes.len());
+            self.write(&texture, &scratch.bytes, rect, rect[2] * 4);
         }
+        scratch.used(largest);
         drop(scratch);
         Ok(self.shm_texture(texture, bind_group, size, opaque, source))
     }
@@ -555,4 +598,46 @@ fn copy_shm_rect(
     // SAFETY: every byte up to `row * h` was written by the loop.
     unsafe { out.set_len(row * h) };
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UploadScratch;
+
+    #[test]
+    fn a_large_upload_scratch_goes_once_uploads_stay_small() {
+        let mut s = UploadScratch::default();
+        // A full-screen 4K buffer once.
+        s.bytes.reserve(3840 * 2160 * 4);
+        s.used(3840 * 2160 * 4);
+        let large = s.capacity();
+        // A blinking cursor's rectangles from then on.
+        for _ in 0..UploadScratch::SMALL_FOR - 1 {
+            s.used(16 * 20 * 4);
+        }
+        assert_eq!(s.capacity(), large, "kept while it may still be needed");
+        // A large one in between starts over.
+        s.used(large / 2);
+        for _ in 0..UploadScratch::SMALL_FOR - 1 {
+            s.used(16 * 20 * 4);
+        }
+        assert_eq!(s.capacity(), large, "the streak started over");
+        s.used(16 * 20 * 4);
+        assert_eq!(
+            s.capacity(),
+            0,
+            "given back after a streak of small uploads"
+        );
+    }
+
+    #[test]
+    fn a_scratch_under_the_kept_size_stays() {
+        let mut s = UploadScratch::default();
+        s.bytes.reserve(UploadScratch::KEEP);
+        let kept = s.capacity();
+        for _ in 0..UploadScratch::SMALL_FOR * 2 {
+            s.used(64);
+        }
+        assert_eq!(s.capacity(), kept);
+    }
 }
