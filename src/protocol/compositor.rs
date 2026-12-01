@@ -75,7 +75,7 @@ impl CompositorHandler for Limen {
                 // A window's surface that goes before its toplevel (a client
                 // that dies): its picture for the close animation first.
                 if let Some(id) = state.scene.node_for_surface(surface) {
-                    state.start_close_effect(id, Some(surface));
+                    state.start_close_effect(id);
                 }
                 crate::render::import::surface_destroyed(surface, &state.renderer.retirement);
                 // Its frame callbacks die with it (`protocol::frame_callbacks`).

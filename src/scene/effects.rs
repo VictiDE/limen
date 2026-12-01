@@ -184,16 +184,8 @@ impl Scene {
 
     /// Window `id`, shown now, closes: its snapshot is drawn where it is
     /// for `timing`. Returns false (nothing kept) if it was not shown or
-    /// nothing of it is on the GPU. `dying`: a surface of it in its
-    /// destruction hook.
-    pub fn start_close(
-        &mut self,
-        id: NodeId,
-        now: Duration,
-        timing: Timing,
-        device: u64,
-        dying: Option<&smithay::reexports::wayland_server::backend::ObjectId>,
-    ) -> bool {
+    /// nothing of it is on the GPU.
+    pub fn start_close(&mut self, id: NodeId, now: Duration, timing: Timing, device: u64) -> bool {
         let Some(node) = self.node(id) else {
             return false;
         };
@@ -203,7 +195,7 @@ impl Scene {
         let Some((local, content)) = self.window_local_surfaces(id) else {
             return false;
         };
-        let Some(snapshot) = Snapshot::take(&local, content, device, dying) else {
+        let Some(snapshot) = Snapshot::take(&local, content, device) else {
             return false;
         };
         let props = self.sampled(&node.props);
@@ -257,7 +249,7 @@ impl Scene {
         let Some((local, content)) = self.window_local_surfaces(id) else {
             return;
         };
-        if let Some(snapshot) = Snapshot::take(&local, content, device, None) {
+        if let Some(snapshot) = Snapshot::take(&local, content, device) {
             self.effects.pending_resize.push((id, snapshot));
         }
     }
