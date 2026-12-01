@@ -56,7 +56,8 @@ use super::{
 };
 use crate::{
     protocol::materials::{
-        HIGH_CONTRAST_FILL, MAX_BLUR, MaterialRegion, SurfaceBackgroundEffect, SurfaceMaterials,
+        HIGH_CONTRAST_FILL, MAX_BLUR, MAX_SATURATION, MaterialRegion, SurfaceBackgroundEffect,
+        SurfaceMaterials,
     },
     render::{
         Renderer, WORKING_FORMAT,
@@ -135,6 +136,27 @@ fn high_contrast_fill() -> [f32; 3] {
     HIGH_CONTRAST_FILL.map(|c| srgb_to_linear(f32::from(c) / 255.0))
 }
 
+/// The backdrop's tone that leaves it as it is (`limen_materials_v1`
+/// version 3): saturation 1, vibrance 0, luminance floor 0 and ceiling 1.
+/// The shader skips each part whose values are these exactly.
+pub const NEUTRAL_TONE: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
+
+/// A region's tone as the shader takes it: saturation (clamped to
+/// [`MAX_SATURATION`]), vibrance, and the luminance floor and ceiling, grey
+/// levels sRGB-encoded as the protocol gives them (the curve works on that
+/// lightness), the floor at most the ceiling. Black and white stay exactly
+/// 0 and 1, so a default range is skipped.
+fn tone(saturation: (f64, f64), range: (f64, f64)) -> [f32; 4] {
+    let ceiling = range.1.clamp(0.0, 1.0) as f32;
+    let floor = (range.0.clamp(0.0, 1.0) as f32).min(ceiling);
+    [
+        saturation.0.clamp(0.0, MAX_SATURATION) as f32,
+        saturation.1.clamp(0.0, 1.0) as f32,
+        floor,
+        ceiling,
+    ]
+}
+
 /// One region ready to draw, in output pixels. Compared between frames by
 /// the damage tracker.
 #[derive(Debug, Clone, PartialEq)]
@@ -159,6 +181,9 @@ pub struct GlassRegion {
     pub tint: [f32; 4],
     /// Rim light intensity and width.
     pub rim: [f32; 2],
+    /// The backdrop's tone: saturation, vibrance, luminance floor and
+    /// ceiling sRGB-encoded ([`NEUTRAL_TONE`]: as it is).
+    pub tone: [f32; 4],
     /// The node's opacity times the region's: multiplies the coverage.
     pub opacity: f32,
     /// The node's rounded clip in output pixels, if it clips the surface;
@@ -396,6 +421,7 @@ pub fn surface_glass(
             band: 0.0,
             tint: [0.0; 4],
             rim: [0.0; 2],
+            tone: NEUTRAL_TONE,
             opacity,
             clip: node_clip,
             scale,
@@ -446,6 +472,7 @@ pub fn surface_glass(
                 region.rim_light.0.clamp(0.0, 1.0) as f32,
                 region.rim_light.1 as f32 * scale,
             ],
+            tone: tone(region.saturation, region.luminance_range),
             opacity: region_opacity,
             clip: node_clip,
             scale,
@@ -578,6 +605,7 @@ struct Instance {
     frost: [f32; 4],
     clip_rect: [f32; 4],
     clip_radii: [f32; 4],
+    tone: [f32; 4],
 }
 
 impl Instance {
@@ -599,6 +627,12 @@ impl Instance {
             // A width of 0 means no clip.
             clip_rect: r.clip.map(|c| c.rect).unwrap_or_default(),
             clip_radii: r.clip.map(|c| c.radii).unwrap_or_default(),
+            // A fill has no backdrop to tone.
+            tone: if r.fill.is_some() {
+                NEUTRAL_TONE
+            } else {
+                r.tone
+            },
         }
     }
 }
@@ -740,6 +774,7 @@ impl MaterialPass {
                             7 => Float32x4,
                             8 => Float32x4,
                             9 => Float32x4,
+                            10 => Float32x4,
                         ],
                     })],
                 },
@@ -1483,6 +1518,7 @@ mod tests {
             band: 0.0,
             tint: [0.0; 4],
             rim: [0.0; 2],
+            tone: NEUTRAL_TONE,
             opacity: 1.0,
             clip: None,
             scale: 1.0,
@@ -1866,6 +1902,15 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn the_default_tone_is_exactly_neutral() {
+        assert_eq!(tone((1.0, 0.0), (0.0, 1.0)), NEUTRAL_TONE);
+        // Saturation is clamped to its limit, the floor to the ceiling.
+        let t = tone((3.0, 0.5), (0.5, 0.25));
+        assert_eq!(t, [2.0, 0.5, 0.25, 0.25]);
+        assert_eq!(tone((1.0, 0.0), (0.0, 0.0))[3], 0.0);
     }
 
     #[test]
