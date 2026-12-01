@@ -1555,7 +1555,9 @@ fn a_new_windows_first_picture_waits_for_its_update_to_finish() {
     );
     c.wm(wm).finish_update();
     c.wm(wm).state.auto_finish = true;
-    c.run_until("the window shown", |c| c.state.scene.node(id).unwrap().mapped);
+    c.run_until("the window shown", |c| {
+        c.state.scene.node(id).unwrap().mapped
+    });
 }
 
 /// A held buffer is shown after the hold timeout even if the window manager
