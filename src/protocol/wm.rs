@@ -229,13 +229,14 @@ pub(crate) const MAX_POINTER_REGIONS: usize = 64;
 /// `None` (the request is ignored) for an array whose length is not a
 /// multiple of 16 bytes.
 pub(crate) fn pointer_regions(bytes: &[u8]) -> Option<Vec<[i32; 4]>> {
-    if bytes.len() % 16 != 0 {
+    if !bytes.len().is_multiple_of(16) {
         return None;
     }
     let int = |b: &[u8]| i32::from_ne_bytes([b[0], b[1], b[2], b[3]]);
+    let (regions, _) = bytes.as_chunks::<16>();
     Some(
-        bytes
-            .chunks_exact(16)
+        regions
+            .iter()
             .map(|r| {
                 [
                     int(&r[0..4]),
