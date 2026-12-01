@@ -684,6 +684,7 @@ dependencies = [
  "drm-fourcc",
  "libc",
  "limen-protocols",
+ "naga",
  "png",
  "pollster",
  "rustix 1.1.6",
