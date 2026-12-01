@@ -466,6 +466,13 @@ impl Limen {
         out.extend(self.wm_output_entries());
         out.extend(self.output_management_entries());
         out.extend(self.lock_output_entries());
+        out.extend(
+            self.clients
+                .cursor
+                .plane
+                .output_names()
+                .map(|name| ("cursor plane", name.clone())),
+        );
         out
     }
 
@@ -490,6 +497,9 @@ impl Limen {
             crate::protocol::surface::leave_output_tree(&root, output);
         }
         self.capture_output_removed(output);
+        // Its cursor plane's state goes too (one entry per output that
+        // ever was, before).
+        self.clients.cursor.plane.forget_output(&output.name());
         self.refresh_keyboard_focus();
     }
 
