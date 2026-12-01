@@ -19,9 +19,8 @@ use limen::{
     state::DEFAULT_BACKGROUND,
     window_effects::ShaderStatus,
 };
-use limen_protocols::window_management::client::limen_node_v1::Property;
 
-use crate::harness::Compositor;
+use crate::{harness::Compositor, support::wm::Property};
 
 /// Open: the picture's alpha is the progress.
 const ALPHA_RAMP: &str = "fn open_color(coords: vec2<f32>, anim: WindowAnim) -> vec4<f32> {\n    return window_picture(coords) * anim.progress;\n}\n";
