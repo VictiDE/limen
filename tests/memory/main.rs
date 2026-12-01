@@ -7,7 +7,8 @@
 //! renderer's GPU objects, the clients' objects and the descriptors must
 //! stay where they were.
 //!
-//! One test in this binary, so that nothing else allocates in the process
+//! The only test of this binary besides `support`'s own quick ones, which
+//! are over before the warm-up is: nothing else allocates in the process
 //! meanwhile. `LIMEN_MEMORY_CYCLES=N` runs N cycles after the warm-up
 //! (default 200); `LIMEN_MEMORY_TRACE=1` says where what Rust still holds
 //! after them was allocated (slow).
