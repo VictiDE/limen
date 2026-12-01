@@ -433,6 +433,9 @@ where
 #[derive(Debug, Default)]
 pub struct Limits {
     paused: Vec<(RegistrationToken, Rc<Cell<bool>>)>,
+    /// The back-off timer: armed only while a listener is paused (it
+    /// re-armed itself every 250 ms for the life of limen before, four
+    /// wake-ups a second on an idle desktop).
     timer: Option<RegistrationToken>,
     /// Live connections by process (untrusted ones).
     by_process: HashMap<i32, Vec<ClientId>>,
@@ -444,17 +447,27 @@ pub struct Limits {
 
 impl Limen {
     /// Watches a [`Resilient`] source (or a listener that sets `paused`
-    /// and disables itself): it is enabled again after a back-off.
+    /// and disables itself): once it pauses, it is enabled again after a
+    /// back-off ([`Self::listeners_after_dispatch`] arms the timer).
     pub(crate) fn watch_paused(&mut self, token: RegistrationToken, paused: Rc<Cell<bool>>) {
         // Sources gone since (a security context closed) hold the only
         // other reference to their flag.
         self.limits.paused.retain(|(_, p)| Rc::strong_count(p) > 1);
         self.limits.paused.push((token, paused));
-        if self.limits.timer.is_some() {
+        self.listeners_after_dispatch();
+    }
+
+    /// After each turn of the loop: a listener that paused in it gets the
+    /// back-off timer, which enables every paused listener again once and
+    /// goes. Nothing is armed while none is paused, so an idle limen is not
+    /// woken for it.
+    pub(crate) fn listeners_after_dispatch(&mut self) {
+        if self.limits.timer.is_some() || !self.limits.paused.iter().any(|(_, p)| p.get()) {
             return;
         }
         let timer = Timer::from_duration(LISTENER_BACKOFF);
         let inserted = self.loop_handle.insert_source(timer, |_, _, state| {
+            state.limits.timer = None;
             state.limits.paused.retain(|(_, p)| Rc::strong_count(p) > 1);
             for (token, paused) in &state.limits.paused {
                 if paused.replace(false)
@@ -463,12 +476,19 @@ impl Limen {
                     tracing::warn!("cannot enable a listener again: {err}");
                 }
             }
-            TimeoutAction::ToDuration(LISTENER_BACKOFF)
+            // One that fails again pauses again, and the next turn arms
+            // a new timer.
+            TimeoutAction::Drop
         });
         match inserted {
             Ok(token) => self.limits.timer = Some(token),
             Err(err) => tracing::error!("cannot insert the listener back-off timer: {err}"),
         }
+    }
+
+    /// Whether the listener back-off timer is armed (tests).
+    pub fn listener_backoff_armed(&self) -> bool {
+        self.limits.timer.is_some()
     }
 
     /// Adds a connection accepted on a listening socket (the main one, a
