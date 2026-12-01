@@ -161,6 +161,7 @@ impl Limen {
                     scale_pinned.then_some(self.clients.default_scale)
                 })
                 .or_else(|| config.map(|c| c.scale))
+                .map(super::snap_scale)
                 .unwrap_or(1.0),
             transform: over
                 .transform

@@ -237,7 +237,10 @@ pub struct MaterialsState {
 impl MaterialsState {
     pub fn new(dh: &DisplayHandle, high_contrast: bool) -> Self {
         Self {
-            _manager_global: dh.create_global::<Limen, LimenMaterialManagerV1, ()>(1, ()),
+            _manager_global: dh.create_global::<Limen, LimenMaterialManagerV1, ()>(
+                limen_protocols::materials::VERSION,
+                (),
+            ),
             _background_effect_global: dh
                 .create_global::<Limen, ExtBackgroundEffectManagerV1, ()>(1, ()),
             managers: Vec::new(),
@@ -375,6 +378,14 @@ impl GlobalDispatch<LimenMaterialManagerV1, ()> for Limen {
         init: &mut DataInit<'_, Self>,
     ) {
         let manager = init.init(resource, ());
+        // Version 2: the optional features, the window manager's bits,
+        // before the contrast (a client of version 1 hears none).
+        if manager.version() >= 2 {
+            let bits = crate::protocol::wm::CAPABILITIES.bits();
+            manager.capabilities(limen_material_manager_v1::Capabilities::from_bits_truncate(
+                bits,
+            ));
+        }
         state.materials.send_contrast(&manager);
         state.materials.managers.push(manager);
     }

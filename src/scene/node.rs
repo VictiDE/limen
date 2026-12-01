@@ -251,6 +251,10 @@ pub struct ToplevelNode {
     pub mapped: bool,
     /// The content size of the latest commit, applied or held back.
     pub latest_size: Option<Size<i32, Logical>>,
+    /// The window manager's serial of the proposal the latest commit with a
+    /// buffer answered (`limen_window_v1.dimensions`), 0 for none; kept
+    /// through commits of the same size that answer nothing new.
+    pub dimensions_serial: u32,
     /// The last size asked of the client, if any.
     pub proposed_size: Option<Size<i32, Logical>>,
     /// What the client said about decorations (`limen_window_v1.decoration_hint`).

@@ -49,7 +49,7 @@ fn reply_configure(surface: &ToplevelSurface) {
             .map_or(0, |d| d.lock().unwrap().pending_configures().len())
     });
     if pending < super::limits::MAX_PENDING_CONFIGURES {
-        surface.send_configure();
+        super::wm::proposals::send_configure(surface);
     }
 }
 
@@ -277,7 +277,7 @@ impl Limen {
         self.scene.node_mut(id).unwrap().decoration_hint = hint;
         self.apply_decoration_mode(id);
         if toplevel.is_initial_configure_sent() {
-            toplevel.send_pending_configure();
+            super::wm::proposals::send_pending_configure(toplevel);
         }
     }
 }
