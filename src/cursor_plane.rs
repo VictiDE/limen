@@ -269,6 +269,11 @@ impl PlaneCursors {
         self.outputs.remove(output);
     }
 
+    /// The outputs it keeps a state for.
+    pub fn output_names(&self) -> impl Iterator<Item = &String> {
+        self.outputs.keys()
+    }
+
     /// The cursor is composed on `output` for `reason`: counted; logged
     /// when the output's reason changes (`on`: a warning each time;
     /// `auto`: once per reason). A missing plane is the backend's to say
