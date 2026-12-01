@@ -936,7 +936,7 @@ E buffer_done 3 0
 N error 0 0:already_used 1:invalid_buffer
 N flags 1 1:y_invert
 P limen_window_management_v1
-I limen_window_manager_v1 1
+I limen_window_manager_v1 6
 R stop 1 0
 R destroy 1 1
 R update_finish 1 0
@@ -944,6 +944,7 @@ R update_dirty 1 0
 R get_shell_surface 1 0 id:n:limen_shell_surface_v1 surface:o:wl_surface
 R get_group 1 0 id:n:limen_node_v1
 R exit_session 1 0
+E capabilities 1 0 capabilities:u:=capabilities
 E finished 1 0
 E update_start 1 0
 E window 1 0 id:n:limen_window_v1
@@ -953,12 +954,13 @@ E layer 1 0 id:n:limen_layer_v1
 E session_locked 1 0
 E session_unlocked 1 0
 E bell 1 0 window:o:limen_window_v1:?
-N error 0 0:already_bound 1:sequence_order 2:role 3:unresponsive
-I limen_window_v1 1
+N error 0 0:already_bound 1:sequence_order 2:role 3:unresponsive 4:revision
+N capabilities 1 0:none 1:nested_popups
+I limen_window_v1 6
 R destroy 1 1
 R set_decoration_mode 1 0 mode:u:=decoration_mode
 R close 1 0
-R propose_size 1 0 width:i height:i
+R propose_size 1 0 width:i height:i serial:u
 R set_states 1 0 states:u:=states
 R get_node 1 0 id:n:limen_node_v1
 R get_decoration 1 0 id:n:limen_decoration_v1 surface:o:wl_surface placement:u:=limen_decoration_v1.placement
@@ -971,7 +973,7 @@ E app_id 1 0 app_id:s:?
 E title 1 0 title:s:?
 E parent 1 0 parent:o:limen_window_v1:?
 E size_hints 1 0 min_width:i min_height:i max_width:i max_height:i
-E dimensions 1 0 width:i height:i
+E dimensions 1 0 width:i height:i serial:u
 E decoration_hint 1 0 hint:u:=decoration_hint
 E current_node 1 0 x:i y:i width:i height:i scale:f opacity:f shown:u
 E current_clip 1 0 x:i y:i width:i height:i radius_top_left:f radius_top_right:f radius_bottom_right:f radius_bottom_left:f
@@ -993,7 +995,7 @@ N decoration_hint 0 0:only_client 1:prefers_client 2:prefers_server 3:no_prefere
 N decoration_mode 0 0:client 1:server
 N states 1 0:none 1:maximized 2:fullscreen 4:resizing 8:tiled_left 16:tiled_right 32:tiled_top 64:tiled_bottom
 N edges 1 0:none 1:top 2:bottom 4:left 8:right
-I limen_node_v1 1
+I limen_node_v1 6
 R destroy 1 1
 R set_position 1 0 x:i y:i
 R set_size 1 0 width:i height:i
@@ -1018,34 +1020,34 @@ E direct_started 1 0 x:f y:f
 N error 0 0:invalid_size 1:invalid_scale 2:invalid_opacity 3:invalid_clip 4:invalid_motion 5:direct_state 6:invalid_group
 N property 1 1:position 2:size 4:scale 8:opacity 16:clip
 N confine_area 0 0:output 1:usable_area
-I limen_decoration_v1 1
+I limen_decoration_v1 6
 R destroy 1 1
 R set_offset 1 0 x:i y:i
 R get_popup 1 0 popup:o:xdg_popup
 R sync_next_commit 1 0
 N error 0 0:no_commit 1:invalid_popup
 N placement 0 0:below 1:above
-I limen_shell_surface_v1 1
+I limen_shell_surface_v1 6
 R destroy 1 1
 R get_node 1 0 id:n:limen_node_v1
 R get_popup 1 0 popup:o:xdg_popup
 R sync_next_commit 1 0
 N error 0 0:node_exists 1:no_commit 2:invalid_popup
-I limen_view_v1 1
+I limen_view_v1 6
 R destroy 1 1
 R get_node 1 0 id:n:limen_node_v1
 N error 0 0:node_exists
-I limen_output_v1 1
+I limen_output_v1 6
 R destroy 1 1
 E removed 1 0
 E wl_output 1 0 name:u
 E name 1 0 name:s
 E identity 1 0 make:s:? model:s:? serial_number:s:?
 E geometry 1 0 x:i y:i width:i height:i
-E scale 1 0 scale:f
+E scale 1 0 scale:u
 E primary 1 0 primary:u
 E usable_area 1 0 x:i y:i width:i height:i
-I limen_layer_v1 1
+I limen_layer_v1 6
 R destroy 1 1
 R set_position 1 0 x:i y:i
 R clear_position 1 0
@@ -1059,7 +1061,7 @@ E keyboard_interactivity 1 0 interactivity:u:=keyboard_interactivity
 E geometry 1 0 x:i y:i width:i height:i
 N layer 0 0:background 1:bottom 2:top 3:overlay
 N keyboard_interactivity 0 0:none 1:exclusive 2:on_demand
-I limen_seat_v1 1
+I limen_seat_v1 6
 R destroy 1 1
 R focus_window 1 0 window:o:limen_window_v1
 R focus_shell_surface 1 0 shell_surface:o:limen_shell_surface_v1
@@ -1094,7 +1096,7 @@ N gesture_kind 0 0:swipe 1:pinch 2:hold
 N keyboard_locks 1 0:none 1:caps_lock 2:num_lock
 N switch_kind 0 1:lid 2:tablet_mode
 N switch_state 0 0:off 1:on
-I limen_key_binding_v1 1
+I limen_key_binding_v1 6
 R destroy 1 1
 R enable 1 0
 R disable 1 0
@@ -1102,13 +1104,13 @@ R set_switches 1 0 flags:u:=switches
 E pressed 1 0
 E released 1 0
 N switches 1 0:none 1:when_locked 2:not_inhibitable
-I limen_pointer_binding_v1 1
+I limen_pointer_binding_v1 6
 R destroy 1 1
 R enable 1 0
 R disable 1 0
 E pressed 1 0 window:o:limen_window_v1:? x:f y:f
 E released 1 0
-I limen_gesture_binding_v1 1
+I limen_gesture_binding_v1 6
 R destroy 1 1
 R enable 1 0
 R disable 1 0
@@ -1116,16 +1118,18 @@ E begin 1 0 window:o:limen_window_v1:? x:f y:f
 E update 1 0 dx:f dy:f dx_unaccelerated:f dy_unaccelerated:f scale:f rotation:f
 E end 1 0 cancelled:u velocity_x:f velocity_y:f
 P limen_materials_v1
-I limen_material_manager_v1 1
+I limen_material_manager_v1 2
 R destroy 1 1
 R get_surface_materials 1 0 id:n:limen_surface_materials_v1 surface:o:wl_surface
 E contrast 1 0 contrast:u:=contrast fill_red:u fill_green:u fill_blue:u
+E capabilities 2 0 capabilities:u:=capabilities
 N error 0 0:already_exists
 N contrast 0 0:normal 1:high
-I limen_surface_materials_v1 1
+N capabilities 1 0:none 1:nested_popups
+I limen_surface_materials_v1 2
 R destroy 1 1
 R get_region 1 0 id:n:limen_material_region_v1
-I limen_material_region_v1 1
+I limen_material_region_v1 2
 R destroy 1 1
 R set_rounded_rect 1 0 x:f y:f width:f height:f radius_top_left:f radius_top_right:f radius_bottom_right:f radius_bottom_left:f
 R set_opacity 1 0 opacity:f
