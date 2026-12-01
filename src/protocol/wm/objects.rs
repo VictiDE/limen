@@ -257,11 +257,15 @@ impl Dispatch<LimenWindowV1, ObjectData> for Limen {
                     state.wm_push(session, Op::Close(id));
                 }
             }
-            Request::ProposeSize { width, height } => {
+            Request::ProposeSize {
+                width,
+                height,
+                serial,
+            } => {
                 if width < 0 || height < 0 {
                     window.post_error(limen_window_v1::Error::InvalidSize, "negative size");
                 } else if state.wm_check_update(session) {
-                    state.wm_push(session, Op::ProposeSize(id, [width, height]));
+                    state.wm_push(session, Op::ProposeSize(id, [width, height], serial));
                 }
             }
             Request::SetStates { states } => {

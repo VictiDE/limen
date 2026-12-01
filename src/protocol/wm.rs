@@ -95,6 +95,7 @@
 //! manager: its entry stays, marked closed, until the thing itself is gone.
 
 mod objects;
+pub(crate) mod proposals;
 
 pub(crate) use objects::{DECORATION_ROLE, SHELL_SURFACE_ROLE};
 
@@ -193,8 +194,31 @@ impl Default for HoldTimeouts {
     }
 }
 
-/// The global's version.
-const VERSION: u32 = 1;
+/// The global's version: the protocol's revision (from the sixth on, the
+/// interfaces' version is the revision; the five before all had 1). A
+/// window manager that binds another is refused with `revision`.
+const VERSION: u32 = limen_protocols::window_management::REVISION;
+
+/// What a window manager that bound version `bound` of the global is told
+/// (the `revision` error) and what limen logs.
+fn revision_message(bound: u32) -> String {
+    let which = if bound < VERSION {
+        format!("version {bound} (revision 5 or earlier)")
+    } else {
+        format!("version {bound} (a later revision)")
+    };
+    format!(
+        "limen speaks revision {VERSION} of limen_window_management_v1; this window manager \
+         bound {which}: limen and the window manager must come from the same release; \
+         restart the session after upgrading"
+    )
+}
+
+/// The optional features limen has (`limen_window_manager_v1.capabilities`,
+/// and the same bits through `limen_material_manager_v1.capabilities`):
+/// popups of popups whatever the chain's root (`popup::popup_chain`).
+pub(crate) const CAPABILITIES: limen_window_manager_v1::Capabilities =
+    limen_window_manager_v1::Capabilities::NestedPopups;
 
 /// The name of a global as the registry advertises it.
 ///
@@ -217,7 +241,8 @@ pub(crate) struct WindowReport {
     title: Option<String>,
     parent: Option<NodeId>,
     size_hints: [i32; 4],
-    dimensions: Option<(i32, i32)>,
+    /// Width, height and the serial of the proposal they answer.
+    dimensions: Option<(i32, i32, u32)>,
     decoration_hint: u32,
     urgent: bool,
     modal: bool,
@@ -227,7 +252,9 @@ pub(crate) struct WindowReport {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct OutputReport {
     geometry: Rectangle<i32, Logical>,
-    scale: f64,
+    /// In 120ths, as `limen_output_v1.scale` says it (exact: output scales
+    /// are multiples of 1/120, `output::snap_scale`).
+    scale: u32,
     usable_area: Rectangle<i32, Logical>,
     primary: bool,
 }
@@ -631,18 +658,42 @@ impl GlobalDispatch<LimenWindowManagerV1, ()> for Limen {
         _global_data: &(),
         data_init: &mut DataInit<'_, Self>,
     ) {
-        if state.wm.session.is_some() {
-            let manager = data_init.init(resource, ManagerData { session: 0 });
+        // An id of its own even for a bind refused below, so a refused
+        // manager's requests never match a later session.
+        let id = state.wm.next_session;
+        state.wm.next_session += 1;
+        let already = state.wm.session.is_some();
+        let manager = data_init.init(
+            resource,
+            ManagerData {
+                session: if already { 0 } else { id },
+            },
+        );
+        let bound = manager.version();
+        if bound != VERSION {
+            // Another revision: it would read our messages as its own. Told
+            // before anything else is sent, and it does not become the WM.
+            let message = revision_message(bound);
+            tracing::warn!("{message}");
+            manager.post_error(limen_window_manager_v1::Error::Revision, message);
+            return;
+        }
+        if already {
             manager.post_error(
                 limen_window_manager_v1::Error::AlreadyBound,
                 "a window manager is already bound",
             );
             return;
         }
-        let id = state.wm.next_session;
-        state.wm.next_session += 1;
-        let manager = data_init.init(resource, ManagerData { session: id });
         tracing::info!(session = id, "a window manager bound");
+        // The first event: what limen has beyond the revision's text.
+        manager.capabilities(CAPABILITIES);
+        // Serials are this window manager's: what an earlier one proposed
+        // counts as none.
+        for node in state.scene.toplevels_mut() {
+            node.dimensions_serial = 0;
+            proposals::forget(node.toplevel().wl_surface());
+        }
         _handle
             .backend_handle()
             .set_client_max_buffer_size(client.id(), WM_BUFFER_SIZE);
@@ -1140,11 +1191,21 @@ impl Limen {
         let Some(size) = pending_content_size(surface) else {
             return;
         };
+        // Which proposal this commit answers (0: none, a size of its own).
+        let serial = proposals::answered(surface);
         let node = self.scene.node_mut(id).unwrap();
         if node.latest_size == Some(size) {
+            // The same size: reported (without holding the buffer) when it
+            // answers a proposal newer than the one reported, so a proposal
+            // the window could not take is answered too.
+            if serial != 0 && serial != node.dimensions_serial {
+                node.dimensions_serial = serial;
+                self.mark_changed();
+            }
             return;
         }
         node.latest_size = Some(size);
+        node.dimensions_serial = serial;
         if self.wm.session.is_none() {
             return;
         }
@@ -1284,7 +1345,7 @@ impl Limen {
             let toplevel = node.toplevel();
             if toplevel.alive() && !toplevel.is_initial_configure_sent() {
                 self.apply_decoration_mode(window);
-                self.scene.node(window).unwrap().toplevel().send_configure();
+                proposals::send_configure(self.scene.node(window).unwrap().toplevel());
             }
         }
     }
@@ -1882,7 +1943,7 @@ impl Limen {
             title: node.title(),
             parent,
             size_hints: [min.w, min.h, max.w, max.h],
-            dimensions: node.latest_size.map(|s| (s.w, s.h)),
+            dimensions: node.latest_size.map(|s| (s.w, s.h, node.dimensions_serial)),
             decoration_hint: node.decoration_hint,
             urgent: node.urgent,
             modal: super::shell_ext::window_extras(toplevel.wl_surface()).modal,
@@ -1893,7 +1954,7 @@ impl Limen {
     fn output_report(&self, output: &smithay::output::Output) -> OutputReport {
         OutputReport {
             geometry: crate::output::logical_area(output),
-            scale: output.current_scale().fractional_scale(),
+            scale: crate::output::scale_120(output.current_scale().fractional_scale()),
             usable_area: self.scene.usable_area_of(output),
             primary: self.scene.primary_output() == Some(output),
         }
@@ -2185,7 +2246,7 @@ impl Limen {
             };
             let first = entry.reported.is_none();
             let old = entry.reported.clone().unwrap_or(OutputReport {
-                scale: -1.0,
+                scale: 0,
                 ..OutputReport::default()
             });
             let object = &entry.object;
@@ -2393,10 +2454,10 @@ impl Limen {
                 let [a, b, c, d] = report.size_hints;
                 object.size_hints(a, b, c, d);
             }
-            if let Some((w, h)) = report.dimensions
+            if let Some((w, h, serial)) = report.dimensions
                 && old.dimensions != report.dimensions
             {
-                object.dimensions(w, h);
+                object.dimensions(w, h, serial);
             }
             if first || old.decoration_hint != report.decoration_hint {
                 use limen_window_v1::DecorationHint;
@@ -2691,6 +2752,20 @@ fn window_credentials(dh: &DisplayHandle, surface: &WlSurface) -> Option<(i32, u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_revision_message_names_both_revisions() {
+        let earlier = revision_message(1);
+        assert!(
+            earlier.contains("revision 6 of limen_window_management_v1"),
+            "{earlier}"
+        );
+        assert!(
+            earlier.contains("bound version 1 (revision 5 or earlier)"),
+            "{earlier}"
+        );
+        assert!(revision_message(7).contains("bound version 7 (a later revision)"));
+    }
 
     #[test]
     fn reads_global_names_from_the_debug_form() {

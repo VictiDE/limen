@@ -44,7 +44,8 @@ pub enum Op {
     Group(NodeId, Option<NodeId>),
     /// `limen_node_v1.set_output`: confined to an output, or not.
     Confine(NodeId, Option<super::node::Confine>),
-    ProposeSize(NodeId, [i32; 2]),
+    /// A proposed size and the window manager's serial for it.
+    ProposeSize(NodeId, [i32; 2], u32),
     States(NodeId, u32),
     DecorationMode(NodeId, u32),
     Close(NodeId),
@@ -248,12 +249,16 @@ impl Limen {
                         props.confine = confine;
                     }
                 }
-                Op::ProposeSize(id, [w, h]) => {
+                Op::ProposeSize(id, [w, h], serial) => {
                     if let Some(node) = self.scene.node_mut(id) {
                         let size = (w > 0 || h > 0).then(|| (w, h).into());
                         node.proposed_size = size;
                         node.toplevel()
                             .with_pending_state(|state| state.size = size);
+                        crate::protocol::wm::proposals::proposed(
+                            node.toplevel().wl_surface(),
+                            serial,
+                        );
                         configure.push(id);
                     }
                 }
@@ -334,7 +339,7 @@ impl Limen {
             if let Some(node) = self.scene.node(id) {
                 let toplevel = node.toplevel();
                 if toplevel.is_initial_configure_sent() && toplevel.alive() {
-                    toplevel.send_pending_configure();
+                    crate::protocol::wm::proposals::send_pending_configure(toplevel);
                 }
             }
         }
