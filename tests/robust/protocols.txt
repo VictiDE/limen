@@ -1118,7 +1118,7 @@ E begin 1 0 window:o:limen_window_v1:? x:f y:f
 E update 1 0 dx:f dy:f dx_unaccelerated:f dy_unaccelerated:f scale:f rotation:f
 E end 1 0 cancelled:u velocity_x:f velocity_y:f
 P limen_materials_v1
-I limen_material_manager_v1 2
+I limen_material_manager_v1 3
 R destroy 1 1
 R get_surface_materials 1 0 id:n:limen_surface_materials_v1 surface:o:wl_surface
 E contrast 1 0 contrast:u:=contrast fill_red:u fill_green:u fill_blue:u
@@ -1126,10 +1126,10 @@ E capabilities 2 0 capabilities:u:=capabilities
 N error 0 0:already_exists
 N contrast 0 0:normal 1:high
 N capabilities 1 0:none 1:nested_popups
-I limen_surface_materials_v1 2
+I limen_surface_materials_v1 3
 R destroy 1 1
 R get_region 1 0 id:n:limen_material_region_v1
-I limen_material_region_v1 2
+I limen_material_region_v1 3
 R destroy 1 1
 R set_rounded_rect 1 0 x:f y:f width:f height:f radius_top_left:f radius_top_right:f radius_bottom_right:f radius_bottom_left:f
 R set_opacity 1 0 opacity:f
@@ -1138,4 +1138,6 @@ R set_refraction 1 0 depth:f width:f
 R set_frost 1 0 amount:f
 R set_tint 1 0 red:u green:u blue:u alpha:u amount:f
 R set_rim_light 1 0 intensity:f width:f
+R set_saturation 3 0 saturation:f vibrance:f
+R set_luminance_range 3 0 floor:u ceiling:u
 N error 0 0:invalid_shape 1:invalid_value

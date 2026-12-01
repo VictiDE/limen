@@ -280,6 +280,10 @@ fn debug_socket_reports_the_scene_and_takes_input() {
     assert!(debug(&["axis", "horizontal", "-30", "v120", "-240"]).0);
     assert!(!debug(&["axis", "diagonal", "15"]).0);
     assert!(!debug(&["axis", "vertical", "15", "v120"]).0);
+    // A touchpad's fingers, and their lifting.
+    assert!(debug(&["scroll", "0", "12.5"]).0);
+    assert!(debug(&["scroll", "stop"]).0);
+    assert!(!debug(&["scroll", "lift"]).0);
 
     let (ok, reply) = debug(&["frobnicate"]);
     assert!(!ok);

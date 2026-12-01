@@ -36,6 +36,22 @@
 //!   that leads to the popup itself, to a surface without a role or deeper
 //!   than [`MAX_POPUP_DEPTH`] is refused when the popup is made (smithay
 //!   would walk it for ever).
+//! - **X11 windows that place themselves.** xwayland-satellite makes an
+//!   override-redirect X window a popup of the X window under the pointer
+//!   or with focus, anchored at that window's top-left corner as it is in
+//!   X, which is its output's top-left corner (the satellite puts every
+//!   toplevel there; xdg-shell tells a client nothing of where its windows
+//!   are). A menu or a tooltip is placed relative to its window, and that
+//!   is right; a notification placed by the screen's corner (an
+//!   override-redirect toast) then landed shifted by wherever its "parent"
+//!   really is, and slid back onto that parent's output. So a popup of the
+//!   satellite's whose rectangle keeps more than [`X11_NEAR`] pixels away
+//!   from its parent's X rectangle (the anchor rectangle) is placed where
+//!   it asked in X: the parent's output's corner plus the offset, kept on
+//!   the output under it (never slid onto the parent's), followed when it
+//!   moves (`reposition`). Which output the satellite counts the parent on
+//!   is the last one it entered; limen takes the one showing most of it,
+//!   which is the same unless the parent spans two outputs.
 //! - **Tracking.** smithay's popup manager keeps a tree of popups per root,
 //!   from which they are drawn, hit and dismissed, children first. A popup
 //!   of a popup goes into it under its parent once that parent is in the
@@ -69,6 +85,11 @@ use crate::Limen;
 
 /// The deepest chain of popups: far more than any menu has.
 pub const MAX_POPUP_DEPTH: usize = 64;
+
+/// How near its X parent's rectangle a popup of xwayland-satellite must be
+/// to be placed from its parent (a menu, a tooltip): farther, it is placed
+/// where it asked in X (see the module documentation).
+pub const X11_NEAR: i32 = 32;
 
 /// The roles of surfaces popups belong to: toplevels, layer surfaces
 /// (`get_popup`), the window manager's decorations and shell surfaces (its
@@ -418,12 +439,76 @@ impl Limen {
     /// Places a popup inside its constraint rectangle; see the module
     /// documentation.
     pub(crate) fn unconstrain_popup(&self, popup: &PopupSurface) {
+        if let Some(geometry) = self.x11_detached_popup(popup) {
+            popup.with_pending_state(|state| state.geometry = geometry);
+            return;
+        }
         let Some(target) = self.popup_constraint(popup) else {
             return;
         };
         popup.with_pending_state(|state| {
             state.geometry = state.positioner.get_unconstrained_geometry(target);
         });
+    }
+
+    /// Where an X11 window that places itself goes, when xwayland-satellite
+    /// made it a popup (see the module documentation): the geometry of the
+    /// popup relative to its parent, or `None` for every other popup.
+    fn x11_detached_popup(&self, popup: &PopupSurface) -> Option<Rectangle<i32, Logical>> {
+        let satellite = self.clients.xwayland.as_ref()?.pid()?;
+        let client = popup.wl_surface().client()?;
+        if client.get_credentials(&self.display_handle).ok()?.pid != satellite as i32 {
+            return None;
+        }
+        let parent = popup.get_parent_surface()?;
+        if get_role(&parent) != Some(XDG_TOPLEVEL_ROLE) {
+            return None;
+        }
+        let node = self
+            .scene
+            .node_for_surface(&parent)
+            .and_then(|id| self.scene.node(id))?;
+        let positioner = popup.with_pending_state(|state| state.positioner);
+        // The satellite anchors at its parent's top-left corner in X, with
+        // the parent's X size as the anchor rectangle: an offset that keeps
+        // the popup near that rectangle is a menu, a tooltip, a list.
+        let wanted = Rectangle::new(positioner.offset, positioner.rect_size);
+        let mut near = positioner.anchor_rect;
+        near.loc -= (X11_NEAR, X11_NEAR).into();
+        near.size += (2 * X11_NEAR, 2 * X11_NEAR).into();
+        if wanted.overlaps(near) {
+            return None;
+        }
+        // In X the parent is at the corner of its output.
+        let parent_output = self
+            .scene
+            .output_for_rect(crate::state::node_rect(&self.scene, node))
+            .or_else(|| self.scene.primary_output())?;
+        let at = crate::output::logical_area(parent_output).loc + positioner.offset;
+        let size = positioner.rect_size;
+        let rect = [
+            f64::from(at.x),
+            f64::from(at.y),
+            f64::from(size.w),
+            f64::from(size.h),
+        ];
+        let output = self.scene.output_for_rect(rect).unwrap_or(parent_output);
+        let area = crate::output::logical_area(output);
+        let x = at.x.clamp(
+            area.loc.x,
+            (area.loc.x + area.size.w - size.w).max(area.loc.x),
+        );
+        let y = at.y.clamp(
+            area.loc.y,
+            (area.loc.y + area.size.h - size.h).max(area.loc.y),
+        );
+        let mut loc = smithay::utils::Point::<i32, Logical>::from((x, y));
+        loc -= self.drawn_origin(node);
+        loc -= get_popup_toplevel_coords(&PopupKind::Xdg(popup.clone()));
+        tracing::debug!(
+            "an X11 popup away from its parent: at {x},{y} as it asked, not from its parent"
+        );
+        Some(Rectangle::new(loc, size))
     }
 
     /// The constraint rectangle of a popup, relative to its parent's window

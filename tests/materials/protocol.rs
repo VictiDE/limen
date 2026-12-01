@@ -533,6 +533,73 @@ fn capabilities_come_before_the_contrast_at_version_2() {
     assert!(old.state.material_capabilities.is_empty());
 }
 
+/// Version 3: the backdrop's tone (saturation and vibrance, the luminance
+/// range) is double-buffered like the rest of a region, starts at the values
+/// that leave the backdrop as it is, and takes values beyond the
+/// saturation's limit (the renderer clamps them); a saturation or vibrance
+/// outside its valid range is a protocol error (the luminance range is two
+/// grey levels, always valid).
+#[test]
+fn the_tone_applies_on_commit_at_version_3() {
+    let mut compositor = Compositor::start("materials-tone");
+    let mut client = TestClient::connect(&mut compositor);
+    let (window, server) = toplevel(&mut client, &mut compositor, "proto");
+    let manager: LimenMaterialManagerV1 = client.bind(3);
+    assert_eq!(manager.version(), 3);
+    let materials = manager.get_surface_materials(&window.surface, &client.qh, ());
+    let region = materials.get_region(&client.qh, ());
+    assert_eq!(region.version(), 3);
+    region.set_blur(4.0);
+    window.surface.commit();
+    client.roundtrip(&mut compositor).unwrap();
+    let r = &current_regions(&server)[0];
+    assert_eq!(r.saturation, (1.0, 0.0));
+    assert_eq!(r.luminance_range, (0.0, 1.0));
+
+    region.set_saturation(2.5, 0.25);
+    region.set_luminance_range(0x2000_0000, 0x7705_4d63);
+    client.roundtrip(&mut compositor).unwrap();
+    assert_eq!(current_regions(&server)[0].saturation, (1.0, 0.0));
+    window.surface.commit();
+    client.roundtrip(&mut compositor).unwrap();
+    let r = &current_regions(&server)[0];
+    assert_eq!(r.saturation, (2.5, 0.25));
+    assert!((r.luminance_range.0 - 0.125).abs() < 1e-6);
+    assert!((r.luminance_range.1 - 0.465).abs() < 1e-4);
+    assert_eq!(r.blur, 4.0);
+
+    // A floor above the ceiling is no error (it is drawn as the ceiling).
+    region.set_luminance_range(u32::MAX, 0);
+    window.surface.commit();
+    client.roundtrip(&mut compositor).unwrap();
+    assert_eq!(current_regions(&server)[0].luminance_range, (1.0, 0.0));
+
+    let value_error = limen_material_region_v1::Error::InvalidValue as u32;
+    type Case<'a> = &'a dyn Fn(&LimenMaterialRegionV1);
+    let cases: [Case<'_>; 3] = [
+        &|r| r.set_saturation(-0.25, 0.0),
+        &|r| r.set_saturation(1.0, 1.5),
+        &|r| r.set_saturation(1.0, -0.5),
+    ];
+    for act in cases {
+        let mut client = TestClient::connect(&mut compositor);
+        let wl_compositor: WlCompositor = client.bind(6);
+        let manager: LimenMaterialManagerV1 = client.bind(3);
+        let surface = wl_compositor.create_surface(&client.qh, ());
+        let region = manager
+            .get_surface_materials(&surface, &client.qh, ())
+            .get_region(&client.qh, ());
+        act(&region);
+        assert!(
+            client.roundtrip(&mut compositor).is_err(),
+            "no protocol error"
+        );
+        let error = client.conn.protocol_error().expect("a protocol error");
+        assert_eq!(error.object_interface, "limen_material_region_v1");
+        assert_eq!(error.code, value_error);
+    }
+}
+
 /// The `--high-contrast` option starts the compositor in high contrast.
 #[test]
 fn high_contrast_option() {
