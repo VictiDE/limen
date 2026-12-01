@@ -124,6 +124,8 @@ Ctrl+Alt+F1..F12 switch VTs, Ctrl+Alt+Backspace stops limen (not while the sessi
 | `pointer X Y`, `button CODE press\|release` | the pointer, likewise |
 | `motion DX DY` | moves the pointer by a delta, as a mouse does (relative motion, pointer constraints) |
 | `scroll DX DY` | scrolls by DX, DY logical pixels (a finger on a touchpad) |
+| `scroll stop` | the fingers lifted: `axis_stop` on both axes, source finger (where a client's kinetic scrolling begins) |
+| `axis vertical\|horizontal VALUE [v120 N]` | a mouse wheel: VALUE logical pixels on one axis, with N 120ths of a notch (default: 120 per 15 pixels, rounded) |
 | `memory [trim]` | the process's heap (`state`'s `memory`): malloc's bytes in use, free in its arenas, mapped on their own, the arenas' total and count, the bytes Rust holds (`rust_live`, apart from the Vulkan driver's and other C libraries'), and the shm upload buffer among them; with `trim`, after giving malloc's free pages back ([docs/memory.md](docs/memory.md)) |
 | `record-frames`, `recorded-frames DIR` | from now on keep every rendered frame (read back; slow); write the kept ones as PNGs with whether each was made while locked (tests of the lock) |
 | `test-lose-gpu now\|submit`, `test-panic`, `switch lid closed\|open`, `switch tablet-mode on\|off` | only with `LIMEN_TEST_HOOKS=1` in limen's environment: the GPU device is lost now or at its next submission (tests of device loss, `docs/gpu-errors.md`; `state`'s `gpu` shows the recovery); limen panics outside any client's requests (tests of its exit status); the laptop lid's or a convertible's tablet-mode switch, as libinput sends it (the window manager hears it) |
