@@ -1545,7 +1545,10 @@ fn a_new_windows_first_picture_waits_for_its_update_to_finish() {
     }));
     c.spawn_client(&["--window", "red=ff0000"]);
     c.run_until("the update that reports the first picture", |c| {
-        c.wm(wm).state.window("red").dimensions.is_some() && c.wm(wm).state.in_update
+        let st = &c.wm(wm).state;
+        st.window_index("red")
+            .is_some_and(|i| st.windows[i].dimensions.is_some())
+            && st.in_update
     });
     let id = c.window_id("red");
     c.run_for(Duration::from_millis(500));

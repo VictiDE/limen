@@ -1680,7 +1680,10 @@ mod socket_tests {
                 runtime_dir: Some(dir.clone()),
                 ..Options::default()
             };
-            let error = format!("{:#}", bind_socket(&options).err().expect("refused"));
+            let error = match bind_socket(&options) {
+                Ok(_) => panic!("a socket bound at {}", dir.display()),
+                Err(e) => format!("{e:#}"),
+            };
             assert!(error.contains(&dir.display().to_string()), "{error}");
             assert!(error.contains("107"), "{error}");
             assert!(!error.contains("no free"), "{error}");
