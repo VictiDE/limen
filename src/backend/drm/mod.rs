@@ -2520,6 +2520,9 @@ impl DrmBackend {
 
         let mut first_untested: Option<Surface> = None;
         let mut errors = Vec::new();
+        // The first refusal for memory, kept as it came: the output is
+        // then tried again by itself (`left_waiting`).
+        let mut memory_error = None;
         for choice in &choices {
             for &allocator in &allocators {
                 let swapchain = match oom::with_memory_freed(
@@ -2536,6 +2539,9 @@ impl DrmBackend {
                             "cannot make scan-out buffers: {e:#}"
                         );
                         errors.push(format!("{} {allocator:?}: {e:#}", choice.format.fourcc));
+                        if memory_error.is_none() && oom::is_out_of_memory(&e) {
+                            memory_error = Some(e);
+                        }
                         continue;
                     }
                 };
@@ -2588,7 +2594,7 @@ impl DrmBackend {
             }
             None => {
                 kms::destroy_blob(&self.card, mode_blob);
-                anyhow::bail!("no scan-out buffers: {}", errors.join("; "))
+                Err(oom::no_buffers(&errors, memory_error))
             }
         }
     }
