@@ -20,6 +20,9 @@ pub mod output;
 pub mod protocol;
 pub mod render;
 pub mod scene;
+// The same file in every VictiDE part: never reformatted here (see its head).
+#[rustfmt::skip]
+pub mod sockpath;
 pub mod state;
 pub mod window_effects;
 pub mod xwayland;
