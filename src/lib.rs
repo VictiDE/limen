@@ -21,6 +21,7 @@ pub mod protocol;
 pub mod render;
 pub mod scene;
 pub mod state;
+pub mod window_effects;
 pub mod xwayland;
 
 pub use backend::BackendKind;

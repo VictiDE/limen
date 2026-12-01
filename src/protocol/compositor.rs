@@ -72,6 +72,11 @@ impl CompositorHandler for Limen {
         smithay::wayland::compositor::add_destruction_hook::<Limen, _>(
             surface,
             |state, surface| {
+                // A window's surface that goes before its toplevel (a client
+                // that dies): its picture for the close animation first.
+                if let Some(id) = state.scene.node_for_surface(surface) {
+                    state.start_close_effect(id, Some(surface));
+                }
                 crate::render::import::surface_destroyed(surface, &state.renderer.retirement);
                 // Its frame callbacks die with it (`protocol::frame_callbacks`).
                 super::frame_callbacks::surface_destroyed(state, surface);
@@ -168,6 +173,7 @@ impl Limen {
             node.mapped = has_buffer;
             if !has_buffer {
                 node.latest_size = None;
+                node.opened = false;
             }
             tracing::debug!(
                 app_id = node.app_id().unwrap_or_default(),
@@ -181,6 +187,8 @@ impl Limen {
                 node.latest_size = Some(content);
             }
             node.props.retarget_size(content, now);
+            // A resize whose old picture was kept starts with the box.
+            self.scene.start_resize(id, now);
         }
         if mapped_changed {
             if !has_buffer {

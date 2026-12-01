@@ -863,7 +863,7 @@ fn process_cpu_time(dh: &DisplayHandle, client: &Client) -> Option<u64> {
 /// windows) was reported at its buffer's size, the scale times too large;
 /// a window manager that takes the client's size proposed that back, and
 /// the window grew by the scale with every configure (found in a soak run).
-fn pending_content_size(surface: &WlSurface) -> Option<Size<i32, Logical>> {
+pub(crate) fn pending_content_size(surface: &WlSurface) -> Option<Size<i32, Logical>> {
     use smithay::wayland::viewporter::ViewportCachedState;
     with_states(surface, |states| {
         let mut attributes = states.cached_state.get::<SurfaceAttributes>();
