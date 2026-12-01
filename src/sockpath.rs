@@ -16,9 +16,10 @@
 //! `/proc`, a name too long by itself) the error names the path, its length
 //! and the limit.
 //!
-//! VictiDE's parts share no crate for this: the same file is in limen,
-//! metator, scaena, victi-shell (supervisor and lock) and victi-session
-//! (launcher), and victi-session's `just check` compares the copies. Change
+//! VictiDE's parts share no crate for this: the same file is in every part
+//! that binds or reaches a socket of the session (limen, metator, scaena,
+//! victi-shell's supervisor and lock, victi-settings, victi-session's
+//! launcher), and victi-session's `just check` compares the copies. Change
 //! them together.
 
 use std::io;
