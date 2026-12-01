@@ -23,6 +23,7 @@ mod dmabuf;
 mod pictures;
 mod protocol;
 mod showcase;
+mod tone;
 mod wm;
 
 use harness::Compositor;

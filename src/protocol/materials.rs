@@ -60,6 +60,10 @@ pub const HIGH_CONTRAST_FILL: [u8; 3] = [0x20, 0x20, 0x20];
 /// clamped to it (`set_blur`).
 pub const MAX_BLUR: f64 = 64.0;
 
+/// The largest backdrop saturation a region gets; larger values are clamped
+/// to it (`set_saturation`).
+pub const MAX_SATURATION: f64 = 2.0;
+
 /// A rounded rectangle in surface-local logical coordinates, fractional
 /// (`wl_fixed`). Radii are as the client sent them; the renderer clamps
 /// them to fit.
@@ -99,6 +103,12 @@ pub struct MaterialRegion {
     pub tint: Tint,
     /// Intensity (0..1) and width in logical pixels.
     pub rim_light: (f64, f64),
+    /// The backdrop's saturation (0.., the renderer clamps it to
+    /// [`MAX_SATURATION`]) and vibrance (0..1); version 3.
+    pub saturation: (f64, f64),
+    /// The backdrop's luminance floor and ceiling: grey levels, sRGB-encoded,
+    /// as fractions from 0 to 1 (the protocol's 32-bit values); version 3.
+    pub luminance_range: (f64, f64),
 }
 
 impl MaterialRegion {
@@ -112,6 +122,8 @@ impl MaterialRegion {
             frost: 0.0,
             tint: Tint::default(),
             rim_light: (0.0, 0.0),
+            saturation: (1.0, 0.0),
+            luminance_range: (0.0, 1.0),
         }
     }
 }
@@ -556,6 +568,12 @@ impl Dispatch<LimenMaterialRegionV1, RegionObject> for Limen {
             Request::SetRimLight { intensity, width } if !unit(*intensity) || *width < 0.0 => {
                 return invalid("the rim light intensity or width");
             }
+            Request::SetSaturation {
+                saturation,
+                vibrance,
+            } if *saturation < 0.0 || !unit(*vibrance) => {
+                return invalid("the saturation or vibrance");
+            }
             _ => {}
         }
 
@@ -613,6 +631,17 @@ impl Dispatch<LimenMaterialRegionV1, RegionObject> for Limen {
             }),
             Request::SetRimLight { intensity, width } => {
                 with_pending_region(&surface, data.id, |r| r.rim_light = (intensity, width));
+            }
+            Request::SetSaturation {
+                saturation,
+                vibrance,
+            } => with_pending_region(&surface, data.id, |r| {
+                r.saturation = (saturation, vibrance);
+            }),
+            Request::SetLuminanceRange { floor, ceiling } => {
+                with_pending_region(&surface, data.id, |r| {
+                    r.luminance_range = (channel(floor), channel(ceiling));
+                });
             }
             Request::Destroy => with_states(&surface, |states| {
                 states

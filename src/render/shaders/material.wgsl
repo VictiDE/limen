@@ -22,10 +22,13 @@
 //    neighbouring ladder steps, mixed to the requested variance, each read
 //    with a cubic B-spline;
 // 3. frost: more blur plus a wide, soft scattering halo, both noise-free;
-// 4. tint: mixed over in linear light;
-// 5. rim light: a thin highlight along the inside of the edge, brighter
+// 4. tone (limen_materials_v1 version 3, `backdrop_tone`): the backdrop's
+//    saturation and vibrance, then its luminance brought between a floor
+//    and a ceiling, per pixel;
+// 5. tint: mixed over in linear light;
+// 6. rim light: a thin highlight along the inside of the edge, brighter
 //    where the edge faces the light (from above, slightly left);
-// 6. a static dither of under one 8-bit step (in the output's sRGB
+// 7. a static dither of under one 8-bit step (in the output's sRGB
 //    encoding), so smooth dark gradients do not band.
 //
 // Everything is premultiplied: the glass is opaque inside the shape and its
@@ -68,6 +71,9 @@ struct Region {
     @location(8) clip_rect: vec4<f32>,
     // ...and its radii, top left, top right, bottom right, bottom left.
     @location(9) clip_radii: vec4<f32>,
+    // The backdrop's tone: saturation, vibrance, luminance floor and
+    // ceiling sRGB-encoded; (1, 0, 0, 1) leaves it as it is.
+    @location(10) tone: vec4<f32>,
 }
 
 struct VertexOutput {
@@ -81,6 +87,7 @@ struct VertexOutput {
     @location(6) @interpolate(flat) frost: vec4<f32>,
     @location(7) @interpolate(flat) clip_rect: vec4<f32>,
     @location(8) @interpolate(flat) clip_radii: vec4<f32>,
+    @location(9) @interpolate(flat) tone: vec4<f32>,
 }
 
 @vertex
@@ -103,6 +110,7 @@ fn vs_main(@builtin(vertex_index) index: u32, region: Region) -> VertexOutput {
     out.frost = region.frost;
     out.clip_rect = region.clip_rect;
     out.clip_radii = region.clip_radii;
+    out.tone = region.tone;
     return out;
 }
 
@@ -312,6 +320,74 @@ fn dither(c: vec3<f32>, pixel: vec2<f32>) -> vec3<f32> {
     return max(c + n * lsb * 0.75, vec3<f32>(0.0));
 }
 
+// ---- Tone (limen_materials_v1 version 3) ---------------------------------
+//
+// set_saturation and set_luminance_range, on the backdrop as blurred, bent
+// and frosted, before the tint. `tone` is saturation, vibrance, and the
+// luminance floor and ceiling sRGB-encoded. Each part is skipped when its
+// values leave the backdrop as it is, so a region without them is drawn
+// bit for bit as before version 3. The curve is the protocol's, word for
+// word (limen-protocols docs/materials.md, "Backdrop tone").
+
+// Relative luminance of linear BT.709/sRGB.
+const LUMA: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
+
+fn srgb_encode1(x: f32) -> f32 {
+    return linear_to_srgb(vec3<f32>(clamp(x, 0.0, 1.0))).x;
+}
+
+fn srgb_decode1(x: f32) -> f32 {
+    return srgb_to_linear(vec3<f32>(clamp(x, 0.0, 1.0))).x;
+}
+
+fn backdrop_tone(c: vec3<f32>, tone: vec4<f32>) -> vec3<f32> {
+    var colour = c;
+    let saturation = tone.x;
+    let vibrance = tone.y;
+    if saturation != 1.0 || vibrance != 0.0 {
+        // Around the colour's own grey, so the luminance stays; vibrance
+        // lifts muted colours (low chroma in the encoded values) more.
+        let y = dot(colour, LUMA);
+        let hi = max(colour.r, max(colour.g, colour.b));
+        let lo = min(colour.r, min(colour.g, colour.b));
+        let chroma = srgb_encode1(hi) - srgb_encode1(lo);
+        let factor = saturation * (1.0 + vibrance * (1.0 - chroma));
+        colour = max(vec3<f32>(y) + (colour - vec3<f32>(y)) * factor, vec3<f32>(0.0));
+    }
+
+    let floor_e = tone.z;
+    let ceiling_e = tone.w;
+    if ceiling_e < 1.0 || floor_e > 0.0 {
+        let y = dot(colour, LUMA);
+        let l = srgb_encode1(y);
+        // The ceiling: a soft minimum of the lightness and the ceiling,
+        // white to exactly the ceiling. A ceiling of 0 is black.
+        let c_e = max(ceiling_e, 1e-3);
+        var l2 = l;
+        if ceiling_e < 1.0 {
+            let k = 1.0 / (c_e * c_e * c_e) - 1.0;
+            l2 = l * pow(1.0 + k * l * l * l, -1.0 / 3.0);
+        }
+        // The floor: black to exactly the floor, the ceiling kept.
+        if floor_e > 0.0 {
+            let r = floor_e / c_e;
+            l2 = pow(floor_e * floor_e * floor_e + l2 * l2 * l2 * (1.0 - r * r * r), 1.0 / 3.0);
+        }
+        var y2 = srgb_decode1(l2);
+        if ceiling_e <= 0.0 {
+            y2 = 0.0;
+        }
+        if y2 <= y {
+            // Darker: the colour kept.
+            colour = colour * select(0.0, y2 / y, y > 0.0);
+        } else {
+            // Lighter: a veil of white light.
+            colour = colour + (vec3<f32>(1.0) - colour) * ((y2 - y) / max(1.0 - y, 1e-6));
+        }
+    }
+    return colour;
+}
+
 // ---- Fragment ------------------------------------------------------------
 
 const LIGHT: vec2<f32> = vec2<f32>(-0.371391, -0.928477);
@@ -371,6 +447,8 @@ fn fs_glass(in: VertexOutput) -> @location(0) vec4<f32> {
         colour = mix(colour, halo, halo_mix);
     }
 
+    colour = backdrop_tone(colour, in.tone);
+
     colour = mix(colour, in.tint.rgb, in.tint.a);
 
     let rim_intensity = in.light.x;
@@ -390,12 +468,25 @@ fn fs_glass(in: VertexOutput) -> @location(0) vec4<f32> {
 // High contrast: the region as an opaque fill of the high-contrast colour
 // (its tint's alpha is 1). Lean (the card short of memory, no capture to
 // read): the region's tint over what is behind, at the tint's own amount,
-// in the region's shape: glass without blur.
+// in the region's shape: glass without blur. A luminance ceiling still
+// holds there, as a hard one: what is behind shows at `ceiling` of its
+// strength (linear), so white comes to the ceiling as on real glass and
+// everything darker comes down in proportion. Saturation and the floor
+// need the backdrop and are left out.
 @fragment
 fn fs_fill(in: VertexOutput) -> @location(0) vec4<f32> {
     let shape = rounded_rect(in.position.xy, in.rect, in.radii);
-    let coverage = clamp(0.5 - shape.x, 0.0, 1.0) * in.light.z
-        * clip_coverage(in.position.xy, in.clip_rect, in.clip_radii) * in.tint.a;
+    let cover = clamp(0.5 - shape.x, 0.0, 1.0) * in.light.z
+        * clip_coverage(in.position.xy, in.clip_rect, in.clip_radii);
+    if in.tone.w < 1.0 {
+        let behind = srgb_decode1(in.tone.w) * (1.0 - in.tint.a);
+        let alpha = cover * (1.0 - behind);
+        if alpha <= 0.0 {
+            discard;
+        }
+        return vec4<f32>(in.tint.rgb * cover * in.tint.a, alpha);
+    }
+    let coverage = cover * in.tint.a;
     if coverage <= 0.0 {
         discard;
     }
