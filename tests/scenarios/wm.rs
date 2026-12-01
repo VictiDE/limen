@@ -1519,6 +1519,45 @@ fn an_initial_configure_waits_for_its_update_also_after_a_busy_one() {
     wait_for_line(&mut c, client, "configure red 640 360");
 }
 
+/// A new window's first picture waits for the update that reports it to
+/// finish, past the buffer hold time (here 500 ms of a window manager
+/// drawing the window's frame on a loaded machine, against 300): the window
+/// is not on screen yet, and shown in the middle of that update it was
+/// shown without the frame the window manager was still drawing (metator's
+/// invariant I-T4). It still goes on screen
+/// once the update finishes, and at most four hold times after its commit
+/// for a window manager stuck in it.
+#[test]
+fn a_new_windows_first_picture_waits_for_its_update_to_finish() {
+    let mut c = Compositor::start_with("wm-first-picture", |o| {
+        o.hold_timeouts.buffer = Duration::from_millis(300);
+    });
+    let wm = c.connect_wm();
+    c.wm(wm).state.policy = Some(Box::new(|wm, qh| {
+        wm.place("red", qh, (0, 0, 640, 360));
+        let reported = wm
+            .window_index("red")
+            .and_then(|i| wm.windows[i].dimensions);
+        if reported.is_some() {
+            // The window manager takes its time with this one.
+            wm.auto_finish = false;
+        }
+    }));
+    c.spawn_client(&["--window", "red=ff0000"]);
+    c.run_until("the update that reports the first picture", |c| {
+        c.wm(wm).state.window("red").dimensions.is_some() && c.wm(wm).state.in_update
+    });
+    let id = c.window_id("red");
+    c.run_for(Duration::from_millis(500));
+    assert!(
+        !c.state.scene.node(id).unwrap().mapped,
+        "the first picture was shown before its update was finished"
+    );
+    c.wm(wm).finish_update();
+    c.wm(wm).state.auto_finish = true;
+    c.run_until("the window shown", |c| c.state.scene.node(id).unwrap().mapped);
+}
+
 /// A held buffer is shown after the hold timeout even if the window manager
 /// never finishes the update that reported it.
 #[test]
