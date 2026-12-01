@@ -80,6 +80,17 @@ pub fn with_memory_freed<C, T>(
     }
 }
 
+/// The error of an output for which no format and allocator gave buffers
+/// (`errors`, one line each): it keeps the first refusal for memory in its
+/// chain, if there was one, so that [`is_out_of_memory`] still says so.
+pub fn no_buffers(errors: &[String], memory_error: Option<anyhow::Error>) -> anyhow::Error {
+    let what = format!("no scan-out buffers: {}", errors.join("; "));
+    match memory_error {
+        Some(e) => e.context(what),
+        None => anyhow::anyhow!(what),
+    }
+}
+
 /// When to try again the outputs left without buffers for memory: the
 /// waits of [`RETRY_AFTER`] in turn, from the first again once one was
 /// driven.
@@ -205,6 +216,21 @@ mod tests {
         .unwrap_err();
         assert_eq!(tries, 2, "tried once more, not again and again");
         assert!(is_out_of_memory(&err));
+    }
+
+    #[test]
+    fn an_output_without_buffers_says_whether_memory_was_short() {
+        let errors = vec![
+            "XR30 Vulkan: vkAllocateMemory: ERROR_OUT_OF_DEVICE_MEMORY".to_string(),
+            "XR24 Gbm: ADDFB2: Invalid argument".to_string(),
+        ];
+        let short = no_buffers(
+            &errors,
+            Some(vk_error(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)),
+        );
+        assert!(is_out_of_memory(&short));
+        assert!(format!("{short:#}").contains("ADDFB2: Invalid argument"));
+        assert!(!is_out_of_memory(&no_buffers(&errors[1..], None)));
     }
 
     #[test]
