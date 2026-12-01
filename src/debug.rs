@@ -11,7 +11,7 @@
 //!
 //! | Request | Reply / effect |
 //! |---|---|
-//! | `state` | the scene: the outputs (name, area, scale, transform, mode, usable area, identity; `output` is the primary one), windows (with their decorations and the decorations' popups), shell surfaces, views, layers (with their output), focus, window manager, motion, live captures per output and window, the gamma controls, the session lock (see [`state`]) |
+//! | `state` | the scene: the outputs (name, area, scale, transform, mode, usable area, identity; `output` is the primary one), windows (with their own popups, their decorations and the decorations' popups), shell surfaces, views, layers (with their output), focus, window manager, motion, live captures per output and window, the gamma controls, the session lock (see [`state`]) |
 //! | `screenshot PATH [OUTPUT]` | writes the last rendered frame of the primary output (or of the output named OUTPUT) as PNG, in its mode's orientation |
 //! | `screenshot-displayed PATH [OUTPUT]` | as `screenshot`, through the output's gamma ramp (night light, `zwlr_gamma_control_v1`): what the monitor shows. Screenshots and captures leave the ramp out, as the display engine applies it after scan-out |
 //! | `screenshot-layout PATH [SCALE]` | writes the whole layout as one PNG: every output's last frame upright at its place, SCALE pixels per logical pixel (default 1) |
@@ -673,6 +673,15 @@ impl Limen {
                     "icon": crate::protocol::shell_ext::window_extras(node.wl_surface()).icon_name,
                     "parent": node.toplevel().parent().and_then(|p| self.scene.node_for_surface(&p)).map(|id| id.0),
                     "glass": glass_json(node.wl_surface()),
+                    // The window's own xdg_popups (menus, X11 popups through the
+                    // satellite): where from the window's content origin, and
+                    // how large.
+                    "popups": smithay::desktop::PopupManager::popups_for_surface(node.wl_surface())
+                        .map(|(p, at)| json!({
+                            "at": [at.x, at.y],
+                            "size": size_json(surface_size(p.wl_surface())),
+                        }))
+                        .collect::<Vec<_>>(),
                     "decorations": node.decorations.iter().map(|d| json!({
                         "offset": [d.offset.x, d.offset.y],
                         "above": d.above,
