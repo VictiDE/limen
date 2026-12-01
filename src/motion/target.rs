@@ -128,8 +128,16 @@ impl<const N: usize> Animated<N> {
         self.initialized = true;
     }
 
-    /// Ends any motion by jumping to the target.
+    /// Ends any motion by jumping to the target. A value that has none yet
+    /// stays so: its first target is still applied at once. Before, a node
+    /// hidden before its first picture (a window manager keeping a new
+    /// window back until its frame is drawn) had its box size finished at
+    /// 0 × 0, and the first picture's size then grew out of nothing, the
+    /// window drawn without its frame meanwhile.
     pub fn finish(&mut self) {
+        if !self.initialized {
+            return;
+        }
         let target = self.target;
         self.jump(target);
     }
@@ -311,6 +319,26 @@ mod tests {
         a.set_motion(Motion::Spring(Spring::DEFAULT));
         a.set_target([100.0, 50.0], at(3));
         assert_eq!(a.value(), [100.0, 50.0]);
+        assert!(!a.is_moving());
+    }
+
+    /// Finishing a value that has no target yet (a node hidden before its
+    /// first picture) leaves it so: the first target is still applied at
+    /// once, not reached from nothing.
+    #[test]
+    fn finishing_before_the_first_target_leaves_it_at_once() {
+        let mut a = Animated::<2>::new(Tolerance::PIXELS);
+        a.set_motion(Motion::Spring(Spring::DEFAULT));
+        a.finish();
+        assert!(!a.is_initialized());
+        a.set_target([624.0, 700.0], at(3));
+        assert_eq!(a.value(), [624.0, 700.0]);
+        assert!(!a.is_moving());
+        // Once it has one, finishing ends a motion under way on its target.
+        a.set_target([300.0, 200.0], at(4));
+        assert!(a.is_moving());
+        a.finish();
+        assert_eq!(a.value(), [300.0, 200.0]);
         assert!(!a.is_moving());
     }
 
