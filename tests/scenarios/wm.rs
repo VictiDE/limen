@@ -1121,6 +1121,8 @@ fn unresponsive_window_manager_is_disconnected() {
     c.wait_for_windows(&["red"]);
     c.wm(wm).state.auto_finish = false;
     c.wm(wm).request_update();
+    c.run_until("the update to start", |c| c.wm(wm).state.in_update);
+    let started = std::time::Instant::now();
     c.run_until("the protocol error", |c| {
         c.wm(wm).conn.protocol_error().is_some()
     });
@@ -1128,6 +1130,12 @@ fn unresponsive_window_manager_is_disconnected() {
     assert_eq!(
         error.code,
         limen_window_manager_v1::Error::Unresponsive as u32
+    );
+    // The first look, halfway, only warns.
+    assert!(
+        started.elapsed() >= Duration::from_millis(200),
+        "ended after {:?}, before the timeout",
+        started.elapsed()
     );
     assert!(!c.state.wm.is_bound());
     c.settle();
