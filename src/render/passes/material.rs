@@ -82,6 +82,7 @@ use crate::{
         Renderer, WORKING_FORMAT,
         color::{LinearRgba, srgb_to_linear},
         damage::{Changes, Rect, Region, SurfaceKey},
+        effects::EffectEncode,
         profile::FrameStats,
     },
 };
@@ -400,6 +401,18 @@ pub fn surface_glass(
     } else {
         Vec::new()
     };
+    glass_of(&regions, &effect, mapping, high_contrast)
+}
+
+/// [`surface_glass`] from a surface's regions and background-effect blur
+/// rectangles kept elsewhere (a window's snapshot, `render::effects`).
+pub fn glass_of(
+    regions: &[MaterialRegion],
+    effect: &[smithay::utils::Rectangle<i32, smithay::utils::Logical>],
+    mapping: SurfaceMapping,
+    high_contrast: bool,
+) -> Vec<GlassRegion> {
+    let effect = if high_contrast { &[][..] } else { effect };
     let [dx, dy, dw, dh] = mapping.dst;
     let [lw, lh] = mapping.logical;
     if (regions.is_empty() && effect.is_empty())
@@ -744,6 +757,8 @@ pub struct LayerPlan {
     pub regions: Vec<GlassRegion>,
     /// For each region, the capture it reads (none in high contrast).
     pub region_capture: Vec<Option<usize>>,
+    /// For each region, the quad it is under.
+    pub region_quad: Vec<usize>,
 }
 
 /// Plans a frame: where the compose pass pauses for glass, and which
@@ -816,6 +831,8 @@ pub fn plan_layers(
 
         let start = plan.regions.len() as u32;
         plan.regions.extend(regions.iter().cloned());
+        plan.region_quad
+            .extend(std::iter::repeat_n(i, regions.len()));
         plan.region_capture.extend(std::iter::repeat_n(
             current.filter(|_| !high_contrast),
             regions.len(),
@@ -1659,6 +1676,7 @@ pub fn encode_layers(
     quads: &[Quad<'_>],
     plan: &LayerPlan,
     repaint: &Repaint,
+    effects: Option<&EffectEncode<'_>>,
 ) {
     let high_contrast = renderer.material.high_contrast;
     let device = &renderer.gpu.device;
@@ -1762,6 +1780,16 @@ pub fn encode_layers(
     if !plan.regions.is_empty() {
         stats.frames += 1;
     }
+    // Animations (`render::effects`): their windows' quads and glass go
+    // into the layers, which start transparent; after a window's last quad
+    // its shader draws the layers into the working image, and they are
+    // cleared for the next one.
+    let mut effects_left = effects.map_or(0, |e| e.ends.iter().flatten().count());
+    if let Some(e) = effects {
+        renderer
+            .effects
+            .clear_layers(encoder, e.layers, &mut renderer.frame_stats);
+    }
     for step in &plan.steps {
         match step {
             PlanStep::Compose(range) => {
@@ -1777,17 +1805,73 @@ pub fn encode_layers(
                 } else {
                     &[]
                 };
-                renderer.compose.draw(
-                    encoder,
-                    working.view,
-                    working.size,
-                    clear,
-                    fill,
-                    range.clone(),
-                    quads,
-                    &repaint.quads,
-                    &mut renderer.frame_stats,
-                );
+                let Some(e) = effects else {
+                    renderer.compose.draw(
+                        encoder,
+                        working.view,
+                        working.size,
+                        clear,
+                        fill,
+                        range.clone(),
+                        quads,
+                        &repaint.quads,
+                        &mut renderer.frame_stats,
+                    );
+                    continue;
+                };
+                if first {
+                    renderer.compose.draw(
+                        encoder,
+                        working.view,
+                        working.size,
+                        clear,
+                        fill,
+                        0..0,
+                        quads,
+                        &repaint.quads,
+                        &mut renderer.frame_stats,
+                    );
+                }
+                // Runs of quads with one target, cut after a window's last
+                // quad.
+                let mut a = range.start;
+                while a < range.end {
+                    let target = e.targets[a];
+                    let mut b = a + 1;
+                    while b < range.end && e.targets[b] == target && e.ends[b - 1].is_none() {
+                        b += 1;
+                    }
+                    renderer.compose.draw(
+                        encoder,
+                        e.view(target).unwrap_or(working.view),
+                        working.size,
+                        None,
+                        &[],
+                        a..b,
+                        quads,
+                        &repaint.quads,
+                        &mut renderer.frame_stats,
+                    );
+                    if let Some(k) = e.ends[b - 1] {
+                        renderer.effects.draw(
+                            encoder,
+                            working.view,
+                            working.size,
+                            e.layers,
+                            &e.draws[k],
+                            &mut renderer.frame_stats,
+                        );
+                        effects_left -= 1;
+                        if effects_left > 0 {
+                            renderer.effects.clear_layers(
+                                encoder,
+                                e.layers,
+                                &mut renderer.frame_stats,
+                            );
+                        }
+                    }
+                    a = b;
+                }
             }
             PlanStep::Capture(_) if lean => {}
             PlanStep::Capture(c) => match repaint.modes[*c] {
@@ -1826,9 +1910,14 @@ pub fn encode_layers(
                 } else {
                     continue;
                 };
+                // Glass of an animated window goes into its layer.
+                let view = effects
+                    .zip(plan.region_quad.get(range.start as usize))
+                    .and_then(|(e, &q)| e.view(e.targets[q]))
+                    .unwrap_or(working.view);
                 let drawn = renderer.material.draw(
                     encoder,
-                    working.view,
+                    view,
                     group,
                     fill,
                     range.clone(),

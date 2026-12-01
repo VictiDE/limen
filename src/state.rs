@@ -402,6 +402,9 @@ pub struct Limen {
     /// Where the lock state is written for whoever started limen
     /// (`protocol::lock`, `--state-file`).
     pub state_file: Option<crate::protocol::lock::StateFile>,
+    /// The window animation shaders of `[motion.shaders]`
+    /// (`crate::window_effects`).
+    pub effect_shaders: crate::window_effects::EffectShaders,
 
     /// Bumped by every change that can alter the picture; each output
     /// records the generation its last frame looked at
@@ -700,6 +703,7 @@ impl Limen {
             fallback_dirty: false,
             launcher: None,
             state_file: None,
+            effect_shaders: Default::default(),
             generation: 1,
             keep_until_display_gone,
         };
@@ -717,6 +721,12 @@ impl Limen {
             options.runtime_dir.as_deref(),
             &state.socket_path,
         );
+        // The shaders' status, next to it (`crate::window_effects`).
+        if state.socket_path.is_absolute() {
+            let mut path = state.socket_path.as_os_str().to_owned();
+            path.push(".shaders");
+            state.effect_shaders.status_path = Some(path.into());
+        }
         if let Some(fd) = options.launcher_fd {
             // SAFETY: the caller hands limen this descriptor (`--launcher-fd`,
             // or a test's socket pair end) and does not use it again.
@@ -1021,6 +1031,8 @@ impl Limen {
         self.vrr_follow_fullscreen(output);
         let frame_time = self.clock.now();
         let now = self.backend.now();
+        // Windows shown for the first time open (`crate::window_effects`).
+        self.start_open_effects(now);
         let moving = self.scene.advance(now);
         self.repick_after_motion(moving);
         let sample = self.backend.presentation_time(output);
@@ -1036,6 +1048,8 @@ impl Limen {
             .filter(|s| crate::output::overlap(s.drawn(), reach) > 0.0)
             .collect();
         let nodes = self.frame_log.is_some().then(|| self.scene.node_boxes());
+        // Window animations drawn through shaders, at the frame's time.
+        let effects = self.scene.frame_effects(&surfaces, sample.max(now));
         self.scene.sample_time = None;
         let scale = view.scale;
         let mut cursors = self.frame_overlays(&mut surfaces, output, scale);
@@ -1094,6 +1108,8 @@ impl Limen {
             && !locked
             && !self.renderer.verify_damage
             && !self.capture_counts().outputs.contains_key(&output.name())
+            // An animation is composed: no scan-out while one runs.
+            && effects.is_empty()
             && let Some((formats, size)) = b.primary_plane_formats(output)
         {
             let quads =
@@ -1140,6 +1156,7 @@ impl Limen {
                     background,
                     &surfaces,
                     &cursors,
+                    &effects,
                 )
             };
             if outcome == FrameOutcome::Rendered && self.renderer.gpu.is_lost() {
