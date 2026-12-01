@@ -4,7 +4,77 @@
 //! On another libc every function here does nothing and the counts are
 //! `None`.
 
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+
 use serde_json::{Value, json};
+
+/// The system allocator, counting the bytes Rust holds: what limen's own
+/// code (and the Rust crates it uses: smithay, wgpu) has allocated and not
+/// freed, apart from what the C libraries in the process hold (the Vulkan
+/// driver, libwayland, Mesa's shader compiler), which malloc's counts
+/// include. The binary installs it (`main.rs`); so do the memory tests.
+/// One relaxed atomic addition per allocation and per free.
+pub struct CountingAlloc;
+
+static RUST_LIVE: AtomicUsize = AtomicUsize::new(0);
+static COUNTING: AtomicBool = AtomicBool::new(false);
+
+// SAFETY: every call is passed on to the system allocator unchanged; only
+// the count is kept beside it.
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller's contract, passed on.
+        let p = unsafe { System.alloc(layout) };
+        if !p.is_null() {
+            RUST_LIVE.fetch_add(layout.size(), Ordering::Relaxed);
+        }
+        p
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller's contract, passed on.
+        let p = unsafe { System.alloc_zeroed(layout) };
+        if !p.is_null() {
+            RUST_LIVE.fetch_add(layout.size(), Ordering::Relaxed);
+        }
+        p
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: the caller's contract, passed on.
+        unsafe { System.dealloc(ptr, layout) };
+        RUST_LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: the caller's contract, passed on.
+        let p = unsafe { System.realloc(ptr, layout, new_size) };
+        if !p.is_null() {
+            RUST_LIVE.fetch_add(new_size, Ordering::Relaxed);
+            RUST_LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
+        }
+        p
+    }
+}
+
+impl CountingAlloc {
+    /// Says that this allocator is the process's (counted from its first
+    /// allocation on); call first thing in `main`.
+    pub fn installed() {
+        COUNTING.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The bytes Rust holds now ([`CountingAlloc`]); `None` when the process
+/// does not count.
+pub fn rust_live() -> Option<usize> {
+    COUNTING
+        .load(Ordering::Relaxed)
+        .then(|| RUST_LIVE.load(Ordering::Relaxed))
+}
 
 /// What malloc holds now: in use, free but kept, mapped on its own, the
 /// arenas' total from the system, and how many arenas there are (glibc's
@@ -86,9 +156,12 @@ pub fn trim() {
     }
 }
 
-/// The debug state's `memory`: malloc's counts (null with another libc).
+/// The debug state's `memory`: malloc's counts (null with another libc)
+/// and the bytes Rust holds (`rust_live`, null when not counted).
 pub fn debug_json() -> Value {
-    malloc_counts().map_or(Value::Null, |c| c.json())
+    let mut value = malloc_counts().map_or_else(|| json!({}), |c| c.json());
+    value["rust_live"] = json!(rust_live());
+    value
 }
 
 #[cfg(test)]
