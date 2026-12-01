@@ -28,6 +28,7 @@
 //! | `power off\|on [OUTPUT]` | powers every output (or the one named) off until the next input, or on again (`output::power`); `state`'s `power` says which are off |
 //! | `switch lid closed\|open`, `switch tablet-mode on\|off` | with `LIMEN_TEST_HOOKS=1` only: the laptop lid's or a convertible's tablet-mode switch, as libinput sends it |
 //! | `test-alloc-fail import\|blur\|frame\|capture N` | with `LIMEN_TEST_HOOKS=1` only: the next N allocations of that class report that the card is out of memory (`render::memory`; 0 ends it); `state`'s `gpu.memory` counts what was refused |
+//! | `memory [trim]` | malloc's counts (`state`'s `memory`: bytes in use, free in the arenas, mapped on their own, the arenas' total, how many arenas; `heap`); with `trim`, after giving malloc's free pages back |
 //! | `record-frames` | from now on every rendered frame is read back and kept (slow; tests) |
 //! | `recorded-frames DIR` | writes the kept frames as `DIR/frame-N.png` and forgets them; the reply lists each with `number`, `locked` and `confirmed` |
 //!
@@ -586,6 +587,14 @@ impl Limen {
                 }
                 Ok(json!({ "frames": list }))
             }
+            ["memory"] => Ok(json!({ "memory": crate::heap::debug_json() })),
+            ["memory", "trim"] => {
+                // What the GPU device let go of is freed first (wgpu
+                // destroys what was dropped when it is next polled).
+                self.renderer.gpu.poll();
+                crate::heap::trim();
+                Ok(json!({ "memory": crate::heap::debug_json() }))
+            }
             [] => anyhow::bail!("empty request"),
             _ => anyhow::bail!(
                 "unknown request {line:?} (state, screenshot PATH [OUTPUT], \
@@ -594,7 +603,7 @@ impl Limen {
                  key CODE press|release, pointer X Y, button CODE press|release, \
                  motion DX DY, scroll DX DY, axis ..., gesture KIND PHASE ..., layout N, \
                  output-add SPEC, output-remove NAME, output-set NAME SPEC, \
-                 power off|on [OUTPUT], record-frames, recorded-frames DIR)"
+                 power off|on [OUTPUT], record-frames, recorded-frames DIR, memory [trim])"
             ),
         }
     }
@@ -780,6 +789,8 @@ impl Limen {
                 // limen's own GPU objects and the allocator's blocks.
                 "objects": self.renderer.gpu.objects_json(),
             }),
+            // The process's heap: malloc's counts (`heap`).
+            "memory": crate::heap::debug_json(),
             "high_contrast": self.high_contrast(),
             "output": self.scene.primary_output().map(|o| self.output_json(o)),
             "outputs": self.scene.outputs().iter().map(|o| self.output_json(o)).collect::<Vec<_>>(),
