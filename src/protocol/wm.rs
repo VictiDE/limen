@@ -236,7 +236,14 @@ pub(crate) fn pointer_regions(bytes: &[u8]) -> Option<Vec<[i32; 4]>> {
     Some(
         bytes
             .chunks_exact(16)
-            .map(|r| [int(&r[0..4]), int(&r[4..8]), int(&r[8..12]), int(&r[12..16])])
+            .map(|r| {
+                [
+                    int(&r[0..4]),
+                    int(&r[4..8]),
+                    int(&r[8..12]),
+                    int(&r[12..16]),
+                ]
+            })
             .filter(|r| r[2] > 0 && r[3] > 0)
             .take(MAX_POINTER_REGIONS)
             .collect(),
