@@ -28,6 +28,14 @@
 // 6. a static dither of under one 8-bit step (in the output's sRGB
 //    encoding), so smooth dark gradients do not band.
 //
+// A group (limen_material_group_v1) is one instance whose outline is its
+// members' rounded rectangles folded with the protocol's smooth minimum
+// (`melt`); the distance and its gradient then stand for the one rectangle
+// everywhere above, so the bevel, the bend and the rim follow the united
+// outline. Where a fillet turns concave, the bend is held back: there the
+// view fans out along the edge, and a full bend would stretch the backdrop
+// into streaks.
+//
 // Everything is premultiplied: the glass is opaque inside the shape and its
 // coverage fades the edge over what is below. The coverage is also
 // multiplied by the node's opacity and cut by the node's rounded clip, as
@@ -46,6 +54,17 @@ struct Globals {
 @group(0) @binding(2) var base: texture_2d<f32>;
 @group(0) @binding(3) var chain_a: texture_2d<f32>;
 @group(0) @binding(4) var chain_b: texture_2d<f32>;
+
+// A group's member, in output pixels (see material.rs, `GroupMember`).
+struct Member {
+    rect: vec4<f32>,
+    radii: vec4<f32>,
+    bevel_radii: vec4<f32>,
+    // x: the fillet (the smooth minimum's width) with the members before it.
+    extra: vec4<f32>,
+}
+
+@group(0) @binding(5) var<storage, read> members: array<Member>;
 
 struct Region {
     // x, y, width, height in output pixels.
@@ -68,6 +87,8 @@ struct Region {
     @location(8) clip_rect: vec4<f32>,
     // ...and its radii, top left, top right, bottom right, bottom left.
     @location(9) clip_radii: vec4<f32>,
+    // x: the group's first member, y: how many (0: a plain region).
+    @location(10) group: vec4<f32>,
 }
 
 struct VertexOutput {
@@ -81,6 +102,7 @@ struct VertexOutput {
     @location(6) @interpolate(flat) frost: vec4<f32>,
     @location(7) @interpolate(flat) clip_rect: vec4<f32>,
     @location(8) @interpolate(flat) clip_radii: vec4<f32>,
+    @location(9) @interpolate(flat) group: vec4<f32>,
 }
 
 @vertex
@@ -103,6 +125,7 @@ fn vs_main(@builtin(vertex_index) index: u32, region: Region) -> VertexOutput {
     out.frost = region.frost;
     out.clip_rect = region.clip_rect;
     out.clip_radii = region.clip_radii;
+    out.group = region.group;
     return out;
 }
 
@@ -154,6 +177,76 @@ fn rounded_rect(p: vec2<f32>, rect: vec4<f32>, r: vec4<f32>) -> vec3<f32> {
         g = vec2<f32>(0.0, 1.0);
     }
     return vec3<f32>(d, g);
+}
+
+// The protocol's smooth union of two fields (distance, gradient):
+// min(a, b) − h²k/4 with h = max(k − |a − b|, 0)/k, and its gradient, the
+// two gradients mixed with h/2 for the farther one. w is h: 1 where the two
+// are equally far, 0 where the fillet does not reach. k 0 is the plain
+// union.
+fn melt(a: vec3<f32>, b: vec3<f32>, k: f32) -> vec4<f32> {
+    let near = select(b, a, a.x <= b.x);
+    let far = select(a, b, a.x <= b.x);
+    if k <= 0.0 {
+        return vec4<f32>(near, 0.0);
+    }
+    let h = max(k - abs(a.x - b.x), 0.0) / k;
+    if h <= 0.0 {
+        return vec4<f32>(near, 0.0);
+    }
+    var g = mix(near.yz, far.yz, 0.5 * h);
+    let l = length(g);
+    if l > 1e-4 {
+        g = g / l;
+    } else {
+        g = near.yz;
+    }
+    return vec4<f32>(near.x - h * h * k * 0.25, g, h);
+}
+
+// The outline at `p`: the region's rounded rectangle, or a group's members
+// folded in drawing order. `shape` and `bevel` are distance and gradient of
+// the outline and of the bevel's rounder outline; `fillet` is how strongly
+// a fillet shapes the pixel (0 to 1) and `width` that fillet's width.
+struct Outline {
+    shape: vec3<f32>,
+    bevel: vec3<f32>,
+    fillet: f32,
+    width: f32,
+}
+
+fn outline(p: vec2<f32>, rect: vec4<f32>, radii: vec4<f32>, bevel_radii: vec4<f32>, group: vec4<f32>, bevel: bool) -> Outline {
+    var o: Outline;
+    o.fillet = 0.0;
+    o.width = 0.0;
+    let count = u32(group.y);
+    if count == 0u {
+        o.shape = rounded_rect(p, rect, radii);
+        if bevel {
+            o.bevel = rounded_rect(p, rect, bevel_radii);
+        }
+        return o;
+    }
+    let first = u32(group.x);
+    let m0 = members[first];
+    o.shape = rounded_rect(p, m0.rect, m0.radii);
+    if bevel {
+        o.bevel = rounded_rect(p, m0.rect, m0.bevel_radii);
+    }
+    for (var i = 1u; i < count; i++) {
+        let m = members[first + i];
+        let k = m.extra.x;
+        let s = melt(o.shape, rounded_rect(p, m.rect, m.radii), k);
+        o.shape = s.xyz;
+        if bevel {
+            o.bevel = melt(o.bevel, rounded_rect(p, m.rect, m.bevel_radii), k).xyz;
+        }
+        if s.w > o.fillet {
+            o.fillet = s.w;
+            o.width = k;
+        }
+    }
+    return o;
 }
 
 // How much of the pixel centred at `p` the node's clip lets through: the
@@ -320,7 +413,8 @@ const RIM_GAIN: f32 = 0.55;
 @fragment
 fn fs_glass(in: VertexOutput) -> @location(0) vec4<f32> {
     let p = in.position.xy;
-    let shape = rounded_rect(p, in.rect, in.radii);
+    let o = outline(p, in.rect, in.radii, in.bevel_radii, in.group, in.optics.z > 0.0 && in.optics.w > 0.0);
+    let shape = o.shape;
     let coverage = clamp(0.5 - shape.x, 0.0, 1.0) * in.light.z
         * clip_coverage(p, in.clip_rect, in.clip_radii);
     if coverage <= 0.0 {
@@ -337,7 +431,7 @@ fn fs_glass(in: VertexOutput) -> @location(0) vec4<f32> {
     var shift = vec3<f32>(0.0);
     var squeeze = 0.0;
     if depth > 0.0 && band > 0.0 {
-        let bevel_field = rounded_rect(p, in.rect, in.bevel_radii);
+        let bevel_field = o.bevel;
         // 1 at the edge (and in the corners beyond the bevel's own shape),
         // 0 at the inner side of the band and further in.
         let u = clamp(1.0 + bevel_field.x / band, 0.0, 1.0);
@@ -349,6 +443,13 @@ fn fs_glass(in: VertexOutput) -> @location(0) vec4<f32> {
             // edge: past 1, neighbouring pixels skip backdrop texels.
             let stretch = abs(1.0 - depth * bevel_slope(u, tilt) / band);
             squeeze = min(0.5 * sqrt(max(stretch * stretch - 1.0, 0.0)), depth);
+        }
+        // In a concave fillet of width k the inward directions fan out: a
+        // sample s further in than a pixel at depth t is stretched along the
+        // edge by about 1 + s / (k + t). It is kept under 1.8 there.
+        if o.fillet > 0.0 && shift.g > 0.0 {
+            let room = 0.8 * (o.width + max(-shape.x, 0.0));
+            shift *= mix(1.0, min(1.0, room / shift.g), o.fillet);
         }
     }
 
@@ -393,7 +494,7 @@ fn fs_glass(in: VertexOutput) -> @location(0) vec4<f32> {
 // in the region's shape: glass without blur.
 @fragment
 fn fs_fill(in: VertexOutput) -> @location(0) vec4<f32> {
-    let shape = rounded_rect(in.position.xy, in.rect, in.radii);
+    let shape = outline(in.position.xy, in.rect, in.radii, in.bevel_radii, in.group, false).shape;
     let coverage = clamp(0.5 - shape.x, 0.0, 1.0) * in.light.z
         * clip_coverage(in.position.xy, in.clip_rect, in.clip_radii) * in.tint.a;
     if coverage <= 0.0 {

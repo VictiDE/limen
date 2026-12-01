@@ -15,6 +15,12 @@
 //!   they become inert, and so do both when the wl_surface goes away (the
 //!   surface's state, regions included, goes with it).
 //!
+//! Groups (version 4) are a membership kept on each region
+//! ([`MaterialRegion::group`]), double-buffered like the rest; the group
+//! objects only hand out ids and check that a region joins a group of its
+//! own materials object. The renderer turns the members into one piece of
+//! glass (`render::passes::material`).
+//!
 //! High contrast is a compositor setting ([`Options::high_contrast`],
 //! `--high-contrast`), switched live with [`Limen::set_high_contrast`]. In
 //! it every region is filled with [`HIGH_CONTRAST_FILL`], which the
@@ -28,6 +34,7 @@ use std::sync::{
 };
 
 use limen_protocols::materials::server::{
+    limen_material_group_v1::{self, LimenMaterialGroupV1},
     limen_material_manager_v1::{self, LimenMaterialManagerV1},
     limen_material_region_v1::{self, LimenMaterialRegionV1},
     limen_surface_materials_v1::{self, LimenSurfaceMaterialsV1},
@@ -59,6 +66,14 @@ pub const HIGH_CONTRAST_FILL: [u8; 3] = [0x20, 0x20, 0x20];
 /// The largest blur σ a region gets, in logical pixels; larger values are
 /// clamped to it (`set_blur`).
 pub const MAX_BLUR: f64 = 64.0;
+
+/// The largest fillet of a group member, in logical pixels; larger values
+/// are clamped to it (`set_group`).
+pub const MAX_FILLET: f64 = 64.0;
+
+/// The most members drawn as one group; later members in drawing order are
+/// drawn as regions of their own (`limen_material_group_v1`).
+pub const MAX_GROUP_MEMBERS: usize = 8;
 
 /// A rounded rectangle in surface-local logical coordinates, fractional
 /// (`wl_fixed`). Radii are as the client sent them; the renderer clamps
@@ -99,6 +114,11 @@ pub struct MaterialRegion {
     pub tint: Tint,
     /// Intensity (0..1) and width in logical pixels.
     pub rim_light: (f64, f64),
+    /// The group it is a member of (version 4), by the group's id.
+    pub group: Option<u64>,
+    /// The width of the smooth union with the members before it, logical
+    /// pixels, as sent (the renderer clamps it to [`MAX_FILLET`]).
+    pub fillet: f64,
 }
 
 impl MaterialRegion {
@@ -112,6 +132,8 @@ impl MaterialRegion {
             frost: 0.0,
             tint: Tint::default(),
             rim_light: (0.0, 0.0),
+            group: None,
+            fillet: 0.0,
         }
     }
 }
@@ -222,7 +244,15 @@ pub struct EffectObject {
     alive: AtomicBool,
 }
 
+/// User data of a `limen_material_group_v1`.
+#[derive(Debug)]
+pub struct GroupObject {
+    id: u64,
+    parent: Arc<MaterialsObject>,
+}
+
 static NEXT_REGION_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_GROUP_ID: AtomicU64 = AtomicU64::new(1);
 
 /// The globals and the compositor-side switches of both protocols.
 #[derive(Debug)]
@@ -483,6 +513,15 @@ impl Dispatch<LimenSurfaceMaterialsV1, Arc<MaterialsObject>> for Limen {
                     });
                 }
             }
+            limen_surface_materials_v1::Request::GetGroup { id } => {
+                init.init(
+                    id,
+                    GroupObject {
+                        id: NEXT_GROUP_ID.fetch_add(1, Ordering::Relaxed),
+                        parent: data.clone(),
+                    },
+                );
+            }
             limen_surface_materials_v1::Request::Destroy => release_materials_object(data),
             _ => {}
         }
@@ -556,6 +595,23 @@ impl Dispatch<LimenMaterialRegionV1, RegionObject> for Limen {
             Request::SetRimLight { intensity, width } if !unit(*intensity) || *width < 0.0 => {
                 return invalid("the rim light intensity or width");
             }
+            Request::SetGroup { fillet, .. } if *fillet < 0.0 => {
+                return invalid("the fillet");
+            }
+            Request::SetGroup {
+                group: Some(group), ..
+            } => {
+                let same = group
+                    .data::<GroupObject>()
+                    .is_some_and(|g| Arc::ptr_eq(&g.parent, &data.parent));
+                if !same {
+                    region.post_error(
+                        Error::InvalidGroup,
+                        "the group was made by another limen_surface_materials_v1",
+                    );
+                    return;
+                }
+            }
             _ => {}
         }
 
@@ -614,6 +670,13 @@ impl Dispatch<LimenMaterialRegionV1, RegionObject> for Limen {
             Request::SetRimLight { intensity, width } => {
                 with_pending_region(&surface, data.id, |r| r.rim_light = (intensity, width));
             }
+            Request::SetGroup { group, fillet } => {
+                let group = group.and_then(|g| g.data::<GroupObject>().map(|g| g.id));
+                with_pending_region(&surface, data.id, |r| {
+                    r.group = group;
+                    r.fillet = fillet;
+                });
+            }
             Request::Destroy => with_states(&surface, |states| {
                 states
                     .cached_state
@@ -625,6 +688,53 @@ impl Dispatch<LimenMaterialRegionV1, RegionObject> for Limen {
             _ => {}
         }
     }
+}
+
+impl Dispatch<LimenMaterialGroupV1, GroupObject> for Limen {
+    fn request(
+        _state: &mut Self,
+        _client: &Client,
+        _resource: &LimenMaterialGroupV1,
+        request: limen_material_group_v1::Request,
+        data: &GroupObject,
+        _dh: &DisplayHandle,
+        _init: &mut DataInit<'_, Self>,
+    ) {
+        if let limen_material_group_v1::Request::Destroy = request {
+            dissolve_group(data);
+        }
+    }
+
+    fn destroyed(
+        _state: &mut Self,
+        _client: ClientId,
+        _resource: &LimenMaterialGroupV1,
+        data: &GroupObject,
+    ) {
+        // A client that goes away takes its surfaces with it; a group
+        // destroyed with its client needs nothing more. Dissolving it again
+        // after `destroy` finds no members.
+        dissolve_group(data);
+    }
+}
+
+/// Its members leave the group with the next commit.
+fn dissolve_group(group: &GroupObject) {
+    let Some(surface) = group.parent.surface() else {
+        return;
+    };
+    with_states(&surface, |states| {
+        for r in states
+            .cached_state
+            .get::<SurfaceMaterials>()
+            .pending()
+            .regions
+            .iter_mut()
+            .filter(|r| r.group == Some(group.id))
+        {
+            r.group = None;
+        }
+    });
 }
 
 impl GlobalDispatch<ExtBackgroundEffectManagerV1, ()> for Limen {

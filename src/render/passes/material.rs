@@ -39,6 +39,25 @@
 //! opacity) and are cut by the node's clip; a node that is not drawn has no
 //! glass.
 //!
+//! # Groups
+//!
+//! The members of a group (`limen_material_group_v1`, version 4) are drawn
+//! as one instance, at the place of the first member, with its material.
+//! The members' rounded rectangles go to a storage buffer; the shader folds
+//! their signed distances with the protocol's smooth minimum
+//! (`smin(a, b, k) = min(a, b) − h²k/4`, `h = max(k − |a − b|, 0)/k`) and
+//! takes the gradient of the fold as the edge's direction, so the bevel,
+//! the refraction and the rim light follow the united outline. A side of a
+//! member that lies on another member's opposite side, within it, is joined
+//! on the CPU ([`group_members`]): the member is extended on into the other
+//! with square corners there, so the shared side is not an edge in the
+//! field and draws no seam. The instance covers the members'
+//! bounding box (a concave fillet lies inside it; a flush bulge reaches at
+//! most k/4 beyond it). Cost per pixel of the box: two rounded-rectangle
+//! distances (the outline and the bevel's) and two smooth minima per member,
+//! next to one distance of each for a plain region; the backdrop reads are
+//! the same.
+//!
 //! # High contrast
 //!
 //! Every region is an opaque fill of the one high-contrast colour
@@ -56,7 +75,8 @@ use super::{
 };
 use crate::{
     protocol::materials::{
-        HIGH_CONTRAST_FILL, MAX_BLUR, MaterialRegion, SurfaceBackgroundEffect, SurfaceMaterials,
+        HIGH_CONTRAST_FILL, MAX_BLUR, MAX_FILLET, MAX_GROUP_MEMBERS, MaterialRegion,
+        SurfaceBackgroundEffect, SurfaceMaterials,
     },
     render::{
         Renderer, WORKING_FORMAT,
@@ -168,6 +188,24 @@ pub struct GlassRegion {
     pub scale: f32,
     /// Draw an opaque fill of this linear colour instead of glass.
     pub fill: Option<[f32; 3]>,
+    /// A group's members, in drawing order (empty for a plain region; then
+    /// `rect` and the radii are the shape). For a group, `rect` is the
+    /// members' bounding box.
+    pub members: Vec<GroupMember>,
+}
+
+/// One member of a group, in output pixels, as the shader folds it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GroupMember {
+    /// x, y, width, height, extended across joined sides.
+    pub rect: [f32; 4],
+    /// Clamped radii; 0 at the corners of joined sides.
+    pub radii: [f32; 4],
+    /// Radii of the bevel's field.
+    pub bevel_radii: [f32; 4],
+    /// Width of the smooth union with the members before it (0: a plain
+    /// union; not used for the first member).
+    pub fillet: f32,
 }
 
 impl GlassRegion {
@@ -400,17 +438,34 @@ pub fn surface_glass(
             clip: node_clip,
             scale,
             fill: None,
+            members: Vec::new(),
         });
     }
 
-    for region in regions {
-        let Some(shape) = region.shape else {
+    // The members drawn as each group, in drawing order: those with a
+    // shape, at most `MAX_GROUP_MEMBERS`; a later one is drawn on its own.
+    let mut groups: Vec<(u64, Vec<usize>)> = Vec::new();
+    let mut member_of: Vec<Option<usize>> = vec![None; regions.len()];
+    for (i, region) in regions.iter().enumerate() {
+        let (Some(id), Some(shape)) = (region.group, region.shape) else {
             continue;
         };
-        let region_opacity = opacity * region.opacity.clamp(0.0, 1.0) as f32;
-        if !(shape.width > 0.0 && shape.height > 0.0) || region_opacity <= 0.0 {
+        if !(shape.width > 0.0 && shape.height > 0.0) {
             continue;
         }
+        let g = match groups.iter().position(|(gid, _)| *gid == id) {
+            Some(g) => g,
+            None => {
+                groups.push((id, Vec::new()));
+                groups.len() - 1
+            }
+        };
+        if groups[g].1.len() < MAX_GROUP_MEMBERS {
+            groups[g].1.push(i);
+            member_of[i] = Some(g);
+        }
+    }
+    let to_output = |shape: &crate::protocol::materials::RoundedRect| {
         let rect = [
             ox + shape.x as f32 * sx,
             oy + shape.y as f32 * sy,
@@ -418,8 +473,47 @@ pub fn surface_glass(
             shape.height as f32 * sy,
         ];
         let radii = clamp_radii(shape.radii.map(|r| r as f32 * scale), rect[2], rect[3]);
-        // Depth and band are each at most half the smaller side.
-        let half = 0.5 * rect[2].min(rect[3]);
+        (rect, radii)
+    };
+
+    for (i, region) in regions.iter().enumerate() {
+        let Some(shape) = region.shape else {
+            continue;
+        };
+        let region_opacity = opacity * region.opacity.clamp(0.0, 1.0) as f32;
+        if !(shape.width > 0.0 && shape.height > 0.0) || region_opacity <= 0.0 {
+            continue;
+        }
+        // A group is drawn at its first member, with that one's material;
+        // the other members only lend it their shapes.
+        let group = member_of[i].map(|g| &groups[g].1);
+        if group.is_some_and(|m| m[0] != i) {
+            continue;
+        }
+        let shapes: Vec<_> = match group {
+            Some(m) => m
+                .iter()
+                .map(|&j| {
+                    let s = regions[j].shape.expect("members have shapes");
+                    let fillet = if j == i { 0.0 } else { regions[j].fillet };
+                    let fillet = if fillet < 0.5 {
+                        0.0
+                    } else {
+                        fillet.min(MAX_FILLET) as f32 * scale
+                    };
+                    (to_output(&s), fillet)
+                })
+                .collect(),
+            None => vec![(to_output(&shape), 0.0)],
+        };
+        let ((rect, radii), _) = shapes[0];
+        // Depth and band are each at most half the smaller side (of a
+        // group's largest member).
+        let half = 0.5
+            * shapes
+                .iter()
+                .map(|((r, _), _)| r[2].min(r[3]))
+                .fold(0.0, f32::max);
         let (mut depth, mut band) = (
             (region.refraction.0 as f32 * scale).min(half),
             (region.refraction.1 as f32 * scale).min(half),
@@ -428,11 +522,38 @@ pub fn surface_glass(
             (depth, band) = (0.0, 0.0);
         }
         let bevel_radii = clamp_radii(radii.map(|r| r.max(band)), rect[2], rect[3]);
+        let (rect, radii, bevel_radii, members, reach) = if group.is_some() {
+            let members = group_members(&shapes, band, scale);
+            let bbox = shapes
+                .iter()
+                .fold(None, |b: Option<[f32; 4]>, ((r, _), _)| {
+                    let e = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
+                    Some(b.map_or(e, |b| union(b, e)))
+                });
+            let [x0, y0, x1, y1] = bbox.expect("a group has a member");
+            // A flush join bulges by up to a quarter of the fillet.
+            let bulge = 0.25 * members.iter().map(|m| m.fillet).fold(0.0, f32::max);
+            (
+                [x0, y0, x1 - x0, y1 - y0],
+                [0.0; 4],
+                [0.0; 4],
+                members,
+                bulge,
+            )
+        } else {
+            (rect, radii, bevel_radii, Vec::new(), 0.0)
+        };
         let tint = region.tint;
         let rgb = srgb_colour([tint.rgba[0], tint.rgba[1], tint.rgba[2]]);
         let factor = (tint.rgba[3] * tint.amount).clamp(0.0, 1.0) as f32;
         let fill = high_contrast.then(high_contrast_fill);
-        push(rect, &|rect, bounds| GlassRegion {
+        let reached = [
+            rect[0] - reach,
+            rect[1] - reach,
+            rect[2] + 2.0 * reach,
+            rect[3] + 2.0 * reach,
+        ];
+        push(reached, &|_, bounds| GlassRegion {
             rect,
             bounds,
             radii,
@@ -450,9 +571,129 @@ pub fn surface_glass(
             clip: node_clip,
             scale,
             fill,
+            members: members.clone(),
         });
     }
     out
+}
+
+/// A group member as drawn: its box (x, y, width, height) and radii, and its
+/// fillet, in output pixels.
+pub type MemberShape = (([f32; 4], [f32; 4]), f32);
+
+/// The members of a group as the shader folds them: each one's rounded
+/// rectangle (output pixels, radii clamped) and fillet, in drawing order.
+///
+/// Joined sides: where a member's side lies on the opposite side of another
+/// member (within 1/256 of a logical pixel) and does not reach past that
+/// side's ends, the member is extended into the other and its two corners
+/// on that side become square. The union is the same (but for the notches
+/// rounded corners left there), and the shared side is no longer an edge of
+/// either distance field, so the glass has no seam there.
+///
+/// How far: through the other but for a margin, so that the two fields do
+/// not run flush at the other's far side (the smooth union would bulge
+/// there) and the extended corners stay inside the other's rounded ones.
+/// The margin is the pair's fillet or the radius of a far corner the member
+/// reaches, whichever is larger; at least half the other's depth is taken
+/// when that fits inside it. Between the extended side and the shared one
+/// the field is then about half the remaining depth deep, beyond any band
+/// of a piece thicker than twice its band.
+pub fn group_members(shapes: &[MemberShape], band: f32, scale: f32) -> Vec<GroupMember> {
+    let eps = (scale / 256.0).max(1e-3);
+    let near = |a: f32, b: f32| (a - b).abs() <= eps;
+    // Whether [a0, a1] lies within [b0, b1].
+    let within = |a0: f32, a1: f32, b0: f32, b1: f32| a0 >= b0 - eps && a1 <= b1 + eps;
+    // How far into another member of `depth` to reach, with `fillet` the
+    // pair's and `corner` the radius of a far corner the reach would meet.
+    let reach = |depth: f32, fillet: f32, corner: f32| {
+        let margin = fillet.max(corner);
+        (depth - margin)
+            .max(0.5 * depth)
+            .min(depth - corner)
+            .max(0.0)
+    };
+    // The radius of the far corners [a, b] of `radii` that the span [s0, s1]
+    // comes within reach of, on a side running from `o0` to `o1`.
+    let far = |radii: [f32; 4], a: usize, b: usize, s0: f32, s1: f32, o0: f32, o1: f32| {
+        let mut r: f32 = 0.0;
+        if s0 < o0 + radii[a] + eps {
+            r = r.max(radii[a]);
+        }
+        if s1 > o1 - radii[b] - eps {
+            r = r.max(radii[b]);
+        }
+        r
+    };
+    shapes
+        .iter()
+        .enumerate()
+        .map(|(i, &((r, radii), fillet))| {
+            let [x, y, w, h] = r;
+            let (mut x0, mut y0, mut x1, mut y1) = (x, y, x + w, y + h);
+            // Top left, top right, bottom right, bottom left.
+            // The corners at the end of an extension, with how far it went
+            // (the least, for a corner two extensions share).
+            let mut ends: [Option<f32>; 4] = [None; 4];
+            let mut end =
+                |c: usize, by: f32| ends[c] = Some(ends[c].map_or(by, |e: f32| e.min(by)));
+            for (j, &((o, or), ofillet)) in shapes.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                // The fillet the fold melts the later of the two with.
+                let pair = if j > i { ofillet } else { fillet };
+                let [ox, oy, ow, oh] = o;
+                let across_x = within(y, y + h, oy, oy + oh);
+                let across_y = within(x, x + w, ox, ox + ow);
+                if across_x && near(x + w, ox) {
+                    // Into the other to the right: its far corners are its
+                    // top right and bottom right.
+                    let by = reach(ow, pair, far(or, 1, 2, y, y + h, oy, oy + oh));
+                    x1 = x1.max(x + w + by);
+                    end(1, by);
+                    end(2, by);
+                }
+                if across_x && near(x, ox + ow) {
+                    let by = reach(ow, pair, far(or, 0, 3, y, y + h, oy, oy + oh));
+                    x0 = x0.min(x - by);
+                    end(0, by);
+                    end(3, by);
+                }
+                if across_y && near(y + h, oy) {
+                    let by = reach(oh, pair, far(or, 3, 2, x, x + w, ox, ox + ow));
+                    y1 = y1.max(y + h + by);
+                    end(2, by);
+                    end(3, by);
+                }
+                if across_y && near(y, oy + oh) {
+                    let by = reach(oh, pair, far(or, 0, 1, x, x + w, ox, ox + ow));
+                    y0 = y0.min(y - by);
+                    end(0, by);
+                    end(1, by);
+                }
+            }
+            let rect = [x0, y0, x1 - x0, y1 - y0];
+            // The corners an extension ends in are rounded by as much as it
+            // reached (at most half the piece across): the rounding stays
+            // inside the extension, so the member still covers all of
+            // itself, and it gives way to the other's own edge and corners
+            // where the two meet the outline (a square corner there would
+            // tie with the other's distance along a diagonal and draw it).
+            // As for a region, the bevel follows a rounder outline
+            // elsewhere.
+            let across = 0.5 * rect[2].min(rect[3]);
+            let ended = |r: [f32; 4]| -> [f32; 4] {
+                std::array::from_fn(|c| ends[c].map_or(r[c], |by| by.min(across)))
+            };
+            GroupMember {
+                rect,
+                radii: ended(radii),
+                bevel_radii: ended(clamp_radii(radii.map(|r| r.max(band)), w, h)),
+                fillet,
+            }
+        })
+        .collect()
 }
 
 /// One step of a frame with glass.
@@ -578,10 +819,38 @@ struct Instance {
     frost: [f32; 4],
     clip_rect: [f32; 4],
     clip_radii: [f32; 4],
+    /// The group's first member in the members buffer and their count (0:
+    /// a plain region).
+    group: [f32; 4],
 }
 
+/// A group member as the shader reads it from the storage buffer.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct Member {
+    rect: [f32; 4],
+    radii: [f32; 4],
+    bevel_radii: [f32; 4],
+    /// x: the fillet.
+    extra: [f32; 4],
+}
+
+impl Member {
+    fn new(m: &GroupMember) -> Self {
+        Self {
+            rect: m.rect,
+            radii: m.radii,
+            bevel_radii: m.bevel_radii,
+            extra: [m.fillet, 0.0, 0.0, 0.0],
+        }
+    }
+}
+
+/// Room for this many members at first; the buffer grows as needed.
+const MEMBERS_AT_FIRST: u64 = 64;
+
 impl Instance {
-    fn new(r: &GlassRegion) -> Self {
+    fn new(r: &GlassRegion, first_member: usize) -> Self {
         let (halo_sigma, halo_mix) = r.halo();
         let tint = match r.fill {
             Some(fill) => [fill[0], fill[1], fill[2], 1.0],
@@ -599,6 +868,7 @@ impl Instance {
             // A width of 0 means no clip.
             clip_rect: r.clip.map(|c| c.rect).unwrap_or_default(),
             clip_radii: r.clip.map(|c| c.radii).unwrap_or_default(),
+            group: [first_member as f32, r.members.len() as f32, 0.0, 0.0],
         }
     }
 }
@@ -637,6 +907,8 @@ pub struct MaterialStats {
 pub struct GlassOutputState {
     pyramid: Option<Pyramid>,
     bind_group: Option<wgpu::BindGroup>,
+    /// The members buffer `bind_group` was made with.
+    members_generation: u64,
     /// The last frame's lone capture, if the pyramid still holds it.
     persisted: Option<Persisted>,
 }
@@ -663,6 +935,12 @@ pub struct MaterialPass {
     fill_group: wgpu::BindGroup,
     sampler: wgpu::Sampler,
     instances: Option<wgpu::Buffer>,
+    fill_layout: wgpu::BindGroupLayout,
+    /// The members of every group drawn this frame.
+    members: wgpu::Buffer,
+    /// Counts the members buffers made: a bind group made with an older
+    /// one is made again.
+    members_generation: u64,
     /// High-contrast mode: fills instead of glass, no backdrop.
     pub high_contrast: bool,
     /// The card is short of memory (`render::memory`): glass is drawn
@@ -694,6 +972,16 @@ impl MaterialPass {
             },
             count: None,
         };
+        let storage = wgpu::BindGroupLayoutEntry {
+            binding: 5,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
         let glass_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("material glass"),
             entries: &[
@@ -707,11 +995,12 @@ impl MaterialPass {
                 texture(2),
                 texture(3),
                 texture(4),
+                storage,
             ],
         });
         let fill_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("material fill"),
-            entries: &[uniform],
+            entries: &[uniform, storage],
         });
         let pipeline = |layout: &wgpu::BindGroupLayout, entry: &str| {
             let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -740,6 +1029,7 @@ impl MaterialPass {
                             7 => Float32x4,
                             8 => Float32x4,
                             9 => Float32x4,
+                            10 => Float32x4,
                         ],
                     })],
                 },
@@ -771,14 +1061,8 @@ impl MaterialPass {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let fill_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("material fill"),
-            layout: &fill_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: globals.as_entire_binding(),
-            }],
-        });
+        let members = Self::members_buffer(device, MEMBERS_AT_FIRST);
+        let fill_group = Self::fill_group(device, &fill_layout, &globals, &members);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("backdrop"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -796,10 +1080,44 @@ impl MaterialPass {
             fill_group,
             sampler,
             instances: None,
+            fill_layout,
+            members,
+            members_generation: 0,
             high_contrast: false,
             lean: false,
             stats: MaterialStats::default(),
         }
+    }
+
+    fn members_buffer(device: &wgpu::Device, count: u64) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("material group members"),
+            size: count * std::mem::size_of::<Member>() as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    fn fill_group(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        globals: &wgpu::Buffer,
+        members: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("material fill"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: globals.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: members.as_entire_binding(),
+                },
+            ],
+        })
     }
 
     fn upload(
@@ -810,7 +1128,26 @@ impl MaterialPass {
     ) {
         gpu.queue
             .write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
-        let instances: Vec<Instance> = regions.iter().map(Instance::new).collect();
+        let mut members: Vec<Member> = Vec::new();
+        let instances: Vec<Instance> = regions
+            .iter()
+            .map(|r| {
+                let first = members.len();
+                members.extend(r.members.iter().map(Member::new));
+                Instance::new(r, first)
+            })
+            .collect();
+        if !members.is_empty() {
+            let bytes: &[u8] = bytemuck::cast_slice(&members);
+            if self.members.size() < bytes.len() as u64 {
+                let count = (members.len() as u64).next_power_of_two();
+                self.members = Self::members_buffer(&gpu.device, count);
+                self.members_generation += 1;
+                self.fill_group =
+                    Self::fill_group(&gpu.device, &self.fill_layout, &self.globals, &self.members);
+            }
+            gpu.queue.write_buffer(&self.members, 0, bytes);
+        }
         let bytes: &[u8] = bytemuck::cast_slice(&instances);
         if bytes.is_empty() {
             return;
@@ -1325,6 +1662,35 @@ pub fn encode_layers(
     }
     let lean = renderer.material.lean;
     if let Some(pyramid) = pyramid {
+        state.pyramid = Some(pyramid);
+        state.bind_group = None;
+    }
+    if lean {
+        // No capture is read: what the pyramid holds is not this frame's.
+        state.persisted = None;
+    }
+    renderer
+        .compose
+        .upload(&renderer.gpu, working.size, background, quads);
+    if !plan.regions.is_empty() {
+        let padded = state.pyramid.as_ref().map_or(working.size, |p| p.padded);
+        let globals = Globals {
+            output_size: [working.size.0 as f32, working.size.1 as f32],
+            base_size: [working.size.0 as f32, working.size.1 as f32],
+            pyramid_size: [padded.0 as f32, padded.1 as f32],
+            _pad: [0.0; 2],
+        };
+        renderer
+            .material
+            .upload(&renderer.gpu, globals, &plan.regions);
+    }
+    // Made again for a new pyramid, or a members buffer that grew.
+    let device = &renderer.gpu.device;
+    if let Some(pyramid) = state.pyramid.as_ref().filter(|_| {
+        state.bind_group.is_none()
+            || state.members_generation != renderer.material.members_generation
+    }) {
+        state.members_generation = renderer.material.members_generation;
         state.bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("material glass"),
             layout: &renderer.material.glass_layout,
@@ -1349,28 +1715,12 @@ pub fn encode_layers(
                     binding: 4,
                     resource: wgpu::BindingResource::TextureView(&pyramid.b_view),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: renderer.material.members.as_entire_binding(),
+                },
             ],
         }));
-        state.pyramid = Some(pyramid);
-    }
-    if lean {
-        // No capture is read: what the pyramid holds is not this frame's.
-        state.persisted = None;
-    }
-    renderer
-        .compose
-        .upload(&renderer.gpu, working.size, background, quads);
-    if !plan.regions.is_empty() {
-        let padded = state.pyramid.as_ref().map_or(working.size, |p| p.padded);
-        let globals = Globals {
-            output_size: [working.size.0 as f32, working.size.1 as f32],
-            base_size: [working.size.0 as f32, working.size.1 as f32],
-            pyramid_size: [padded.0 as f32, padded.1 as f32],
-            _pad: [0.0; 2],
-        };
-        renderer
-            .material
-            .upload(&renderer.gpu, globals, &plan.regions);
     }
 
     let mut filled = false;
@@ -1487,6 +1837,7 @@ mod tests {
             clip: None,
             scale: 1.0,
             fill: None,
+            members: Vec::new(),
         }
     }
 
@@ -1866,6 +2217,97 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn member(rect: [f32; 4], radii: [f32; 4], fillet: f32) -> MemberShape {
+        ((rect, radii), fillet)
+    }
+
+    #[test]
+    fn a_neck_reaches_into_what_it_touches() {
+        // An island (radius 12), a neck under it, a sheet under the neck;
+        // fillet 10.
+        let members = group_members(
+            &[
+                member([280.0, 20.0, 240.0, 36.0], [12.0; 4], 0.0),
+                member([320.0, 56.0, 160.0, 14.0], [0.0; 4], 10.0),
+                member([220.0, 70.0, 360.0, 200.0], [16.0; 4], 10.0),
+            ],
+            12.0,
+            1.0,
+        );
+        // The island is wider than the neck: it stays as it is.
+        assert_eq!(members[0].rect, [280.0, 20.0, 240.0, 36.0]);
+        assert_eq!(members[0].radii, [12.0; 4]);
+        // The neck reaches up through the island but for the fillet (36 −
+        // 10), and down into the sheet but for its bottom corners' reach
+        // (the fillet 10 is less than... the sheet's corners are far from
+        // the neck, so the fillet: 200 − 10).
+        let [x, y, w, h] = members[1].rect;
+        assert_eq!((x, w), (320.0, 160.0));
+        assert_eq!(y, 56.0 - 26.0);
+        assert_eq!(y + h, 70.0 + 190.0);
+        // Its ends rounded by as much as each reached, at most half its
+        // width: 26 at the top, 80 at the bottom.
+        assert_eq!(members[1].radii, [26.0, 26.0, 80.0, 80.0]);
+        // The sheet is wider than the neck: unchanged, corners rounded.
+        assert_eq!(members[2].rect, [220.0, 70.0, 360.0, 200.0]);
+        assert_eq!(members[2].radii, [16.0; 4]);
+        assert_eq!(members[2].bevel_radii, [16.0; 4]);
+    }
+
+    #[test]
+    fn halves_join_both_ways_inside_each_other() {
+        let members = group_members(
+            &[
+                member([0.0, 0.0, 160.0, 140.0], [24.0, 0.0, 0.0, 24.0], 0.0),
+                member([160.0, 0.0, 160.0, 140.0], [0.0, 24.0, 24.0, 0.0], 0.0),
+            ],
+            14.0,
+            1.0,
+        );
+        // Each reaches into the other up to the other's rounded corners.
+        assert_eq!(members[0].rect, [0.0, 0.0, 296.0, 140.0]);
+        assert_eq!(members[1].rect, [24.0, 0.0, 296.0, 140.0]);
+        // Its own corners as they were; those it ends in inside the other
+        // rounded by half its height (it reached 136).
+        assert_eq!(members[0].radii, [24.0, 70.0, 70.0, 24.0]);
+        assert_eq!(members[0].bevel_radii, [24.0, 70.0, 70.0, 24.0]);
+    }
+
+    #[test]
+    fn only_sides_that_lie_on_each_other_and_within_join() {
+        // Side by side but offset: the right piece's left side reaches
+        // past the left piece's right side, so neither joins the other.
+        let shapes = [
+            member([0.0, 0.0, 100.0, 50.0], [0.0; 4], 0.0),
+            member([100.0, 20.0, 100.0, 50.0], [8.0; 4], 6.0),
+        ];
+        let members = group_members(&shapes, 8.0, 1.0);
+        assert_eq!(members[0].rect, shapes[0].0.0);
+        assert_eq!(members[1].rect, shapes[1].0.0);
+        assert_eq!(members[1].radii, [8.0; 4]);
+        // A gap of more than 1/256 px: not joined either.
+        let shapes = [
+            member([0.0, 0.0, 100.0, 50.0], [0.0; 4], 0.0),
+            member([20.0, 50.01, 60.0, 50.0], [0.0; 4], 6.0),
+        ];
+        let members = group_members(&shapes, 8.0, 1.0);
+        let r = members[1].rect;
+        assert!(r[1] == 50.01 && (r[3] - 50.0).abs() < 1e-4, "{r:?}");
+        // Within it: joined, reaching up through the 50 px piece but for
+        // the fillet (6).
+        let shapes = [
+            member([0.0, 0.0, 100.0, 50.0], [0.0; 4], 0.0),
+            member([20.0, 50.001, 60.0, 50.0], [4.0; 4], 6.0),
+        ];
+        let members = group_members(&shapes, 8.0, 1.0);
+        assert!(
+            (members[1].rect[1] - 6.001).abs() < 1e-3,
+            "{:?}",
+            members[1].rect
+        );
+        assert_eq!(members[1].radii, [30.0, 30.0, 4.0, 4.0]);
     }
 
     #[test]

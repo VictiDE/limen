@@ -12,6 +12,7 @@ use limen::protocol::materials::{
     MaterialRegion, RoundedRect, current_background_blur, current_regions,
 };
 use limen_protocols::materials::client::{
+    limen_material_group_v1::LimenMaterialGroupV1,
     limen_material_manager_v1::{self, LimenMaterialManagerV1},
     limen_material_region_v1::{self, LimenMaterialRegionV1},
     limen_surface_materials_v1::LimenSurfaceMaterialsV1,
@@ -21,10 +22,13 @@ use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum,
     backend::WaylandError,
     protocol::{
+        wl_buffer::WlBuffer,
         wl_callback::{self, WlCallback},
         wl_compositor::WlCompositor,
         wl_region::WlRegion,
         wl_registry::{self, WlRegistry},
+        wl_shm::{self, WlShm},
+        wl_shm_pool::WlShmPool,
         wl_subcompositor::WlSubcompositor,
         wl_subsurface::WlSubsurface,
         wl_surface::WlSurface,
@@ -45,7 +49,7 @@ use wayland_protocols::{
 use crate::{harness::Compositor, rect};
 
 #[derive(Default)]
-struct ClientState {
+pub(crate) struct ClientState {
     globals: Vec<(u32, String, u32)>,
     synced: bool,
     contrast: Vec<limen_material_manager_v1::Contrast>,
@@ -59,16 +63,16 @@ struct ClientState {
 }
 
 /// A client connection driven from the test thread.
-struct TestClient {
-    conn: Connection,
+pub(crate) struct TestClient {
+    pub(crate) conn: Connection,
     queue: EventQueue<ClientState>,
-    qh: QueueHandle<ClientState>,
+    pub(crate) qh: QueueHandle<ClientState>,
     registry: WlRegistry,
     state: ClientState,
 }
 
 impl TestClient {
-    fn connect(compositor: &mut Compositor) -> Self {
+    pub(crate) fn connect(compositor: &mut Compositor) -> Self {
         let stream = UnixStream::connect(&compositor.state.socket_path).expect("connecting");
         let conn = Connection::from_socket(stream).expect("wrapping the socket");
         let queue = conn.new_event_queue();
@@ -87,7 +91,7 @@ impl TestClient {
 
     /// Sends everything, lets the compositor handle it, and reads what it
     /// sent back. Fails with the connection's error (a protocol error).
-    fn roundtrip(&mut self, compositor: &mut Compositor) -> Result<(), String> {
+    pub(crate) fn roundtrip(&mut self, compositor: &mut Compositor) -> Result<(), String> {
         self.state.synced = false;
         self.conn.display().sync(&self.qh, ());
         let deadline = Instant::now() + crate::harness::TIMEOUT;
@@ -112,7 +116,7 @@ impl TestClient {
     }
 
     /// Binds the global of interface `I` at up to `version`.
-    fn bind<I: Proxy + 'static>(&self, version: u32) -> I
+    pub(crate) fn bind<I: Proxy + 'static>(&self, version: u32) -> I
     where
         ClientState: Dispatch<I, ()>,
     {
@@ -130,13 +134,13 @@ impl TestClient {
 
 /// A toplevel with an app id, so the test finds its surface in the scene;
 /// it never gets a buffer.
-struct Toplevel {
-    surface: WlSurface,
+pub(crate) struct Toplevel {
+    pub(crate) surface: WlSurface,
     _xdg: XdgSurface,
     _toplevel: XdgToplevel,
 }
 
-fn toplevel(
+pub(crate) fn toplevel(
     client: &mut TestClient,
     compositor: &mut Compositor,
     app_id: &str,
@@ -320,6 +324,115 @@ fn synchronized_subsurface_applies_with_its_parent() {
     window.surface.commit();
     client.roundtrip(&mut compositor).unwrap();
     assert_eq!(current_regions(&server_child)[0].blur, 5.0);
+}
+
+/// A fully transparent buffer of `width` x `height` (ARGB, all zero), for
+/// a surface that shows only its glass.
+pub(crate) fn transparent_buffer(client: &TestClient, width: i32, height: i32) -> WlBuffer {
+    use std::os::fd::AsFd;
+    let shm: WlShm = client.bind(1);
+    let size = (width * height * 4) as u64;
+    let fd = rustix::fs::memfd_create("glass", rustix::fs::MemfdFlags::CLOEXEC).expect("memfd");
+    rustix::fs::ftruncate(&fd, size).expect("sizing the memfd");
+    let pool = shm.create_pool(fd.as_fd(), size as i32, &client.qh, ());
+    let buffer = pool.create_buffer(
+        0,
+        width,
+        height,
+        width * 4,
+        wl_shm::Format::Argb8888,
+        &client.qh,
+        (),
+    );
+    pool.destroy();
+    buffer
+}
+
+/// Groups (version 4): membership applies on commit with its fillet, a
+/// destroyed group returns its members on the next commit, and leaving
+/// with null works.
+#[test]
+fn groups_apply_on_commit() {
+    let mut compositor = Compositor::start("materials-groups");
+    let mut client = TestClient::connect(&mut compositor);
+    let (window, server) = toplevel(&mut client, &mut compositor, "proto");
+    let manager: LimenMaterialManagerV1 = client.bind(4);
+    assert_eq!(manager.version(), 4, "limen advertises version 4");
+
+    let materials = manager.get_surface_materials(&window.surface, &client.qh, ());
+    let group = materials.get_group(&client.qh, ());
+    let island = materials.get_region(&client.qh, ());
+    let neck = materials.get_region(&client.qh, ());
+    let alone = materials.get_region(&client.qh, ());
+    island.set_group(Some(&group), 0.0);
+    neck.set_group(Some(&group), 10.5);
+    window.surface.commit();
+    client.roundtrip(&mut compositor).unwrap();
+    let groups: Vec<_> = current_regions(&server)
+        .iter()
+        .map(|r| (r.group, r.fillet))
+        .collect();
+    let id = groups[0].0.expect("the island is a member");
+    assert_eq!(groups, [(Some(id), 0.0), (Some(id), 10.5), (None, 0.0)]);
+
+    neck.set_group(None, 0.0);
+    client.roundtrip(&mut compositor).unwrap();
+    assert_eq!(
+        current_regions(&server)[1].group,
+        Some(id),
+        "before the commit"
+    );
+    window.surface.commit();
+    client.roundtrip(&mut compositor).unwrap();
+    assert_eq!(current_regions(&server)[1].group, None);
+
+    group.destroy();
+    client.roundtrip(&mut compositor).unwrap();
+    assert_eq!(
+        current_regions(&server)[0].group,
+        Some(id),
+        "before the commit"
+    );
+    window.surface.commit();
+    client.roundtrip(&mut compositor).unwrap();
+    assert!(current_regions(&server).iter().all(|r| r.group.is_none()));
+    let _ = alone;
+}
+
+/// A group of another surface's materials object is `invalid_group`; a
+/// negative fillet is `invalid_value`.
+#[test]
+fn group_errors() {
+    let mut compositor = Compositor::start("materials-group-errors");
+    for cross in [true, false] {
+        let mut client = TestClient::connect(&mut compositor);
+        let wl_compositor: WlCompositor = client.bind(6);
+        let manager: LimenMaterialManagerV1 = client.bind(4);
+        let a = wl_compositor.create_surface(&client.qh, ());
+        let b = wl_compositor.create_surface(&client.qh, ());
+        let on_a = manager.get_surface_materials(&a, &client.qh, ());
+        let on_b = manager.get_surface_materials(&b, &client.qh, ());
+        let group = on_a.get_group(&client.qh, ());
+        let region = on_b.get_region(&client.qh, ());
+        if cross {
+            region.set_group(Some(&group), 4.0);
+        } else {
+            let own = on_b.get_group(&client.qh, ());
+            region.set_group(Some(&own), -1.0);
+        }
+        assert!(
+            client.roundtrip(&mut compositor).is_err(),
+            "no protocol error"
+        );
+        let error = client.conn.protocol_error().expect("a protocol error");
+        assert_eq!(error.object_interface, "limen_material_region_v1");
+        let expected = if cross {
+            limen_material_region_v1::Error::InvalidGroup
+        } else {
+            limen_material_region_v1::Error::InvalidValue
+        };
+        assert_eq!(error.code, expected as u32);
+    }
 }
 
 /// The server-side object of a client surface.
@@ -679,4 +792,8 @@ wayland_client::delegate_noop!(ClientState: ignore WlSubsurface);
 wayland_client::delegate_noop!(ClientState: ignore XdgToplevel);
 wayland_client::delegate_noop!(ClientState: LimenSurfaceMaterialsV1);
 wayland_client::delegate_noop!(ClientState: LimenMaterialRegionV1);
+wayland_client::delegate_noop!(ClientState: LimenMaterialGroupV1);
+wayland_client::delegate_noop!(ClientState: ignore WlShm);
+wayland_client::delegate_noop!(ClientState: ignore WlShmPool);
+wayland_client::delegate_noop!(ClientState: ignore WlBuffer);
 wayland_client::delegate_noop!(ClientState: ExtBackgroundEffectSurfaceV1);
