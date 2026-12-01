@@ -75,6 +75,9 @@ impl XdgShellHandler for Limen {
         });
         if first {
             add_pre_commit_hook::<Limen, _>(surface.wl_surface(), |state, _, surface| {
+                // Window animations first: the surface still shows what it
+                // showed (`crate::window_effects`).
+                state.effects_pre_commit(surface);
                 state.window_pre_commit(surface)
             });
         }
@@ -86,6 +89,8 @@ impl XdgShellHandler for Limen {
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         if let Some(id) = self.scene.node_for_surface(surface.wl_surface()) {
+            // Its picture for the close animation, if there is one.
+            self.start_close_effect(id);
             self.scene.remove(id);
             if self.input.wm_focus == crate::input::FocusTarget::Window(id) {
                 self.input.wm_focus = crate::input::FocusTarget::None;

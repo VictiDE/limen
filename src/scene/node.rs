@@ -249,6 +249,9 @@ pub struct ToplevelNode {
     pub initial_commit: bool,
     /// The toplevel has committed a buffer.
     pub mapped: bool,
+    /// It has been drawn since it mapped: it opened, and closes when it goes
+    /// (window animations, `scene::effects`).
+    pub opened: bool,
     /// The content size of the latest commit, applied or held back.
     pub latest_size: Option<Size<i32, Logical>>,
     /// The window manager's serial of the proposal the latest commit with a

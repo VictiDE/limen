@@ -795,6 +795,16 @@ impl Limen {
                 "ended_dark": self.stats.motions_ended_dark,
                 "unchanged_frames": self.stats.unchanged,
             },
+            // Window animations drawn through shaders (`window_effects`).
+            "effects": {
+                "opening": self.scene.effects.open.len(),
+                "resizing": self.scene.effects.resize.len(),
+                "closing": self.scene.effects.closing.len(),
+                "snapshots": self.scene.effects.snapshots(),
+                "layers": self.renderer.effects.live_layers(),
+                "drawn": self.renderer.effects.drawn,
+                "shaders": self.effect_shaders.status_text(),
+            },
             "backend": self.backend.describe(),
             "gpu": json!({
                 "adapter": self.renderer.gpu.info.name,

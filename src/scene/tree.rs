@@ -151,7 +151,7 @@ pub fn track_surface_offset(surface: &WlSurface) {
 /// Maps a node's local coordinates (relative to its content's top-left
 /// corner, unscaled) to the screen.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct NodeTransform {
+pub(crate) struct NodeTransform {
     origin: [f64; 2],
     /// Box fitting times scale, per axis.
     factor: [f64; 2],
@@ -165,6 +165,11 @@ impl NodeTransform {
             factor: [1.0, 1.0],
             opacity: 1.0,
         }
+    }
+
+    /// Origin, factor and opacity.
+    pub(crate) fn parts(&self) -> ([f64; 2], [f64; 2], f32) {
+        (self.origin, self.factor, self.opacity)
     }
 
     fn rect(&self, location: Point<i32, Logical>, size: Size<i32, Logical>) -> [f64; 4] {
@@ -199,14 +204,14 @@ pub fn clamp_radii(width: f64, height: f64, radii: [f64; 4]) -> [f64; 4] {
 /// that the outputs show parts of.
 #[derive(Debug)]
 pub struct Scene {
-    windows: Vec<ToplevelNode>,
+    pub(super) windows: Vec<ToplevelNode>,
     shells: Vec<ShellNode>,
     views: Vec<ViewNode>,
     /// Groups of nodes (`limen_window_manager_v1.get_group`).
     groups: Vec<GroupNode>,
     layers: Vec<LayerNode>,
     /// Windows, shell surfaces and views, bottom to top.
-    stacking: Vec<NodeId>,
+    pub(super) stacking: Vec<NodeId>,
     next_id: u64,
     next_decoration: u64,
     /// The outputs of the layout, in the backend's order; the first is the
@@ -224,6 +229,8 @@ pub struct Scene {
     pub(crate) layer_zones: Vec<(Output, Rectangle<i32, Logical>)>,
     /// The session lock: while locked, only lock surfaces are drawn.
     pub lock: super::lock::SceneLock,
+    /// Window animations drawn through shaders (`scene::effects`).
+    pub effects: super::effects::SceneEffects,
 }
 
 impl Default for Scene {
@@ -248,6 +255,7 @@ impl Scene {
             sample_time: None,
             layer_zones: Vec::new(),
             lock: super::lock::SceneLock::default(),
+            effects: Default::default(),
         }
     }
 
@@ -268,6 +276,7 @@ impl Scene {
             placement: Placement::None,
             initial_commit: false,
             mapped: false,
+            opened: false,
             latest_size: None,
             dimensions_serial: 0,
             proposed_size: None,
@@ -294,6 +303,7 @@ impl Scene {
             self.remove_view(view);
         }
         self.stacking.retain(|s| *s != id);
+        self.effects.forget(id);
         Some(self.windows.remove(index))
     }
 
@@ -756,7 +766,7 @@ impl Scene {
     /// Advances every node's motion to `now`; returns whether anything still
     /// moves.
     pub fn advance(&mut self, now: Duration) -> bool {
-        let mut moving = false;
+        let mut moving = self.advance_effects(now);
         for window in &mut self.windows {
             moving |= window.props.advance(now);
         }
@@ -774,6 +784,7 @@ impl Scene {
 
     /// Ends every motion under way, on its target.
     pub fn finish_motions(&mut self) {
+        self.effects.finish();
         for window in &mut self.windows {
             window.props.finish_motions();
         }
@@ -790,7 +801,8 @@ impl Scene {
 
     /// Whether any visible node is moving.
     pub fn is_moving(&self) -> bool {
-        self.windows.iter().any(|w| w.props.is_moving())
+        !self.effects.is_empty()
+            || self.windows.iter().any(|w| w.props.is_moving())
             || self.shells.iter().any(|s| s.props.is_moving())
             || self.views.iter().any(|v| v.props.is_moving())
             || self.groups.iter().any(|g| g.props.is_moving())
@@ -800,11 +812,15 @@ impl Scene {
 
     /// A node's properties as this frame draws them (see
     /// [`Scene::sample_time`]).
-    fn sampled<'a>(&self, props: &'a NodeProps) -> std::borrow::Cow<'a, NodeProps> {
+    pub(crate) fn sampled<'a>(&self, props: &'a NodeProps) -> std::borrow::Cow<'a, NodeProps> {
         props.at(self.sample_time)
     }
 
-    fn transform(&self, props: &NodeProps, content: Size<i32, Logical>) -> NodeTransform {
+    pub(crate) fn transform(
+        &self,
+        props: &NodeProps,
+        content: Size<i32, Logical>,
+    ) -> NodeTransform {
         let (position, size) = props.current_box(content);
         let offset = self.group_offset(props.group);
         let position = [position[0] + offset[0], position[1] + offset[1]];
@@ -820,7 +836,7 @@ impl Scene {
         }
     }
 
-    fn clip(props: &NodeProps, transform: &NodeTransform) -> Option<SceneClip> {
+    pub(crate) fn clip(props: &NodeProps, transform: &NodeTransform) -> Option<SceneClip> {
         if !props.clip_enabled {
             return None;
         }
@@ -846,54 +862,91 @@ impl Scene {
         let props = self.sampled(&node.props);
         let transform = self.transform(&props, content);
         let clip = Self::clip(&props, &transform);
-        let owner = Owner::Window(node.id);
-        let decoration = Owner::Decoration(node.id);
         let bounds = self.confinement(&node.props);
-        let start = out.len();
-        for d in node.decorations.iter().filter(|d| !d.above) {
-            push_surface_tree(out, &d.surface, d.offset, &transform, None, decoration);
-        }
-        // The window geometry's corner is the content's corner; the surface
-        // origin is that far up and left of it.
-        let window_geometry = node.window.geometry();
-        let origin = Point::default() - window_geometry.loc;
-        push_surface_tree(out, node.wl_surface(), origin, &transform, clip, owner);
-        for d in node.decorations.iter().filter(|d| d.above) {
-            push_surface_tree(out, &d.surface, d.offset, &transform, None, decoration);
-        }
-        // Confined: content, subsurfaces and decorations; not the popups,
-        // which may reach past the output's edge (a menu near it).
-        for s in &mut out[start..] {
-            s.bounds = bounds;
-        }
-        for (popup, popup_offset) in popups_back_to_front(node.wl_surface()) {
-            let popup_origin = popup_offset - popup.geometry().loc;
+        push_window_with(out, node, &transform, clip, bounds);
+    }
+
+    /// A window's surfaces as [`Self::visible_surfaces`] lists them, drawn
+    /// from its content corner at (0, 0) without its placement, and the
+    /// content size: what a snapshot keeps (`render::effects`). The
+    /// surfaces the node's clip applies to have a (meaningless) `clip`, the
+    /// ones its confinement applies to (meaningless) `bounds`.
+    pub fn window_local_surfaces(&self, id: NodeId) -> Option<(Vec<SceneSurface>, [f64; 2])> {
+        let node = self.node(id)?;
+        let mut out = Vec::new();
+        let mark = SceneClip {
+            rect: [0.0; 4],
+            radii: [0.0; 4],
+        };
+        push_window_with(
+            &mut out,
+            node,
+            &NodeTransform::identity(Point::default()),
+            Some(mark),
+            Some([0.0; 4]),
+        );
+        let content = node.committed_size();
+        Some((out, [f64::from(content.w), f64::from(content.h)]))
+    }
+}
+
+/// [`Scene::push_window`] with the node's placement given.
+fn push_window_with(
+    out: &mut Vec<SceneSurface>,
+    node: &ToplevelNode,
+    transform: &NodeTransform,
+    clip: Option<SceneClip>,
+    bounds: Option<[f64; 4]>,
+) {
+    let transform = *transform;
+    let owner = Owner::Window(node.id);
+    let decoration = Owner::Decoration(node.id);
+    let start = out.len();
+    for d in node.decorations.iter().filter(|d| !d.above) {
+        push_surface_tree(out, &d.surface, d.offset, &transform, None, decoration);
+    }
+    // The window geometry's corner is the content's corner; the surface
+    // origin is that far up and left of it.
+    let window_geometry = node.window.geometry();
+    let origin = Point::default() - window_geometry.loc;
+    push_surface_tree(out, node.wl_surface(), origin, &transform, clip, owner);
+    for d in node.decorations.iter().filter(|d| d.above) {
+        push_surface_tree(out, &d.surface, d.offset, &transform, None, decoration);
+    }
+    // Confined: content, subsurfaces and decorations; not the popups,
+    // which may reach past the output's edge (a menu near it).
+    for s in &mut out[start..] {
+        s.bounds = bounds;
+    }
+    for (popup, popup_offset) in popups_back_to_front(node.wl_surface()) {
+        let popup_origin = popup_offset - popup.geometry().loc;
+        push_surface_tree(
+            out,
+            popup.wl_surface(),
+            popup_origin,
+            &transform,
+            None,
+            owner,
+        );
+    }
+    // Popups of the window manager's decorations (`get_popup`), above
+    // everything of the window, relative to their decoration.
+    for d in &node.decorations {
+        for (popup, popup_offset) in popups_back_to_front(&d.surface) {
+            let popup_origin = d.offset + popup_offset - popup.geometry().loc;
             push_surface_tree(
                 out,
                 popup.wl_surface(),
                 popup_origin,
                 &transform,
                 None,
-                owner,
+                decoration,
             );
         }
-        // Popups of the window manager's decorations (`get_popup`), above
-        // everything of the window, relative to their decoration.
-        for d in &node.decorations {
-            for (popup, popup_offset) in popups_back_to_front(&d.surface) {
-                let popup_origin = d.offset + popup_offset - popup.geometry().loc;
-                push_surface_tree(
-                    out,
-                    popup.wl_surface(),
-                    popup_origin,
-                    &transform,
-                    None,
-                    decoration,
-                );
-            }
-        }
     }
+}
 
+impl Scene {
     /// A view: the window's surface tree, placed by the view's node.
     fn push_view(&self, out: &mut Vec<SceneSurface>, view: &ViewNode) {
         let Some(window) = self.node(view.window) else {

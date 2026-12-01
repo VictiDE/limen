@@ -11,8 +11,11 @@
 //! - [`lock`]: the session lock; while locked only lock surfaces are drawn.
 //! - [`capture`]: a window's surfaces drawn alone, for screen capture.
 //! - [`occlusion`]: windows covered everywhere by opaque surfaces.
+//! - [`effects`]: window animations drawn through the user's shaders: when
+//!   they run and what each frame draws.
 
 pub mod capture;
+pub mod effects;
 pub mod lock;
 pub mod node;
 pub mod occlusion;

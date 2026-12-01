@@ -28,6 +28,9 @@ calloop = { version = "0.14", features = ["signals"] }
 # memory (`gpu.objects`: a process's memory growth
 # on lavapipe told apart from limen's objects).
 wgpu = { version = "30.0.2", default-features = false, features = ["std", "parking_lot", "vulkan", "wgsl", "counters"] }
+# Window animation shaders (`render::effects::shader`): the user's WGSL
+# checked before wgpu sees it, with the naga wgpu itself uses.
+naga = { version = "30.0.2", features = ["wgsl-in"] }
 pollster = "0.4"
 # Vulkan calls wgpu does not make (dmabuf import, ownership barriers); the
 # same version as wgpu-hal's, so the handles it hands out fit.

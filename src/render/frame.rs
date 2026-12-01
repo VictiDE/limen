@@ -20,6 +20,10 @@ use super::{
         buffer_damage_to_frame,
     },
     dmabuf::{DmabufTexture, Ownership},
+    effects::{
+        EffectDraw, EffectEncode, EffectLayers, EffectUniform, FrameEffect, FrozenDraw,
+        LayerTarget, MAX_EFFECTS_PER_FRAME,
+    },
     errors,
     import::{ImportError, ImportedFrom, Importer, SurfaceTextureSlot},
     memory::ImportShort,
@@ -106,6 +110,11 @@ pub struct OutputRenderState {
     /// state and its target.
     shadow: Option<Box<OutputRenderState>>,
     shadow_target: Option<(wgpu::Texture, wgpu::TextureView)>,
+    /// The offscreen pictures of window animations (`render::effects`):
+    /// only while a frame of this output has one.
+    effect_layers: Option<EffectLayers>,
+    /// The last frame drew animations: the next one repaints in full.
+    effect_frame: bool,
 }
 
 impl OutputRenderState {
@@ -151,6 +160,12 @@ impl OutputRenderState {
     /// captures and the nested host are told.
     pub fn last_damage(&self) -> &Region {
         &self.last_damage
+    }
+
+    /// Whether this output keeps the offscreen pictures of window
+    /// animations (only while it draws one).
+    pub fn has_effect_layers(&self) -> bool {
+        self.effect_layers.is_some()
     }
 }
 
@@ -247,13 +262,16 @@ pub fn render_frame(
         background,
         surfaces,
         &[],
+        &[],
     )
 }
 
 /// [`render_frame`] with the cursor laid over everything (`crate::cursor`):
 /// by the present pass, not composed into the working image, so that the
 /// working image is the frame without it (what captures that do not paint
-/// the cursor take). Only the first of `cursors` is drawn.
+/// the cursor take). Only the first of `cursors` is drawn. `effects`: the
+/// window animations drawn through shaders (`render::effects`).
+#[allow(clippy::too_many_arguments)]
 pub fn render_frame_with_cursor(
     renderer: &mut Renderer,
     state: &mut OutputRenderState,
@@ -262,6 +280,7 @@ pub fn render_frame_with_cursor(
     background: LinearRgba,
     surfaces: &[SceneSurface],
     cursors: &[crate::cursor::CursorDraw],
+    effects: &[FrameEffect],
 ) -> FrameOutcome {
     render(
         renderer,
@@ -272,6 +291,7 @@ pub fn render_frame_with_cursor(
         background,
         surfaces,
         cursors,
+        effects,
     )
 }
 
@@ -295,6 +315,7 @@ pub fn render_working(
         background,
         surfaces,
         &[],
+        &[],
     )
 }
 
@@ -316,8 +337,14 @@ fn render(
     background: LinearRgba,
     surfaces: &[SceneSurface],
     cursors: &[crate::cursor::CursorDraw],
+    effects: &[FrameEffect],
 ) -> FrameOutcome {
     let device = renderer.gpu.device.clone();
+    // Window animations are drawn by the first attempt only: a frame the
+    // GPU rejected is drawn again without them, and if that one is
+    // accepted, their shaders are taken for the cause and switched off
+    // (`EffectPass::rejected`).
+    let mut with_effects = !effects.is_empty();
     // From the first failure: the client surfaces that changed since the
     // last frame drawn, and all of them, with their commits.
     let mut changed: Vec<crate::render::Quarantined> = Vec::new();
@@ -343,6 +370,7 @@ fn render(
         let lean = renderer.memory.lean();
         renderer.material.lean = lean;
         let scope = errors::Scope::push(&device);
+        let these_effects = if with_effects { effects } else { &[] };
         let (outcome, first_acquires) = render_attempt(
             renderer,
             state,
@@ -353,6 +381,7 @@ fn render(
             surfaces,
             cursors,
             excluded,
+            these_effects,
         );
         let errors = scope.pop();
         let simulated = renderer.memory.take_simulated();
@@ -360,6 +389,19 @@ fn render(
         // lean on the way (`material::encode_layers`).
         let lean = renderer.material.lean;
         if errors.is_empty() && !simulated {
+            if !with_effects && !effects.is_empty() && attempt == Attempt::Full {
+                // Accepted once the animations were left out.
+                for e in effects {
+                    if !renderer.effects.rejected[e.kind.index()] {
+                        tracing::error!(
+                            animation = e.kind.name(),
+                            "the GPU rejected a frame with this window animation's shader; \
+                             the built-in animation is used until the shader changes"
+                        );
+                    }
+                    renderer.effects.rejected[e.kind.index()] = true;
+                }
+            }
             if attempt >= Attempt::WithoutChanged {
                 tracing::error!(
                     left_out = excluded.len(),
@@ -396,6 +438,7 @@ fn render(
                     background,
                     surfaces,
                     cursors,
+                    these_effects,
                 );
             }
             return outcome;
@@ -404,6 +447,7 @@ fn render(
         for texture in first_acquires {
             texture.forget_acquire();
         }
+        with_effects = false;
         renderer.gpu_errors.rejected_frames += 1;
         if simulated || crate::render::memory::out_of_memory(&errors) {
             // Not the clients' doing: none is left out. What the output
@@ -492,6 +536,7 @@ fn render_attempt(
     surfaces: &[SceneSurface],
     cursors: &[crate::cursor::CursorDraw],
     excluded: &[crate::render::Quarantined],
+    effects: &[FrameEffect],
 ) -> (FrameOutcome, Vec<std::sync::Arc<DmabufTexture>>) {
     let importer = importer(renderer);
     let high_contrast = renderer.material.high_contrast;
@@ -512,28 +557,58 @@ fn render_attempt(
         .map(|d| d.surfaces.iter().map(|s| (&s.key, &s.contents)).collect())
         .unwrap_or_default();
     let mut drawn_before: HashMap<ObjectId, u32> = HashMap::new();
-    let mut prepared: Vec<Prepared> = surfaces
-        .iter()
-        .filter_map(|surface| {
-            let id = surface.surface.id();
-            if !excluded.is_empty() && excluded.iter().any(|(e, _)| *e == id) {
-                return None;
+    // Each quad's window animation and layer, if it is drawn into one.
+    let effects = &effects[..effects.len().min(MAX_EFFECTS_PER_FRAME)];
+    let mut layer_of: Vec<Option<(usize, LayerTarget)>> = Vec::with_capacity(surfaces.len());
+    let mut prepared: Vec<Prepared> = Vec::with_capacity(surfaces.len());
+    let mut frozen_keys = 0u32;
+    for i in 0..=surfaces.len() {
+        // Snapshots (a closing window, the old picture of a resize) go in
+        // before the surface they stand below.
+        for (k, e) in effects.iter().enumerate().filter(|(_, e)| e.at == i) {
+            for (draws, target) in [(&e.prev, LayerTarget::Prev), (&e.frozen, LayerTarget::Next)] {
+                for d in draws {
+                    // Keys of their own: a resize draws the same surfaces
+                    // live too.
+                    frozen_keys += 1;
+                    let key = SurfaceKey::Surface(d.surface.id.clone(), u32::MAX - frozen_keys);
+                    if let Some(p) = prepare_frozen(&importer, d, key, &view, offset, high_contrast)
+                    {
+                        prepared.push(p);
+                        layer_of.push(Some((k, target)));
+                    }
+                }
             }
-            let n = drawn_before.entry(id.clone()).or_insert(0);
-            let key = SurfaceKey::Surface(id, *n);
-            *n += 1;
-            let previous = last.get(&key).copied();
-            prepare_surface(
-                &importer,
-                surface,
-                key,
-                previous,
-                &view,
-                offset,
-                high_contrast,
-            )
-        })
-        .collect();
+        }
+        let Some(surface) = surfaces.get(i) else {
+            break;
+        };
+        let id = surface.surface.id();
+        if !excluded.is_empty() && excluded.iter().any(|(e, _)| *e == id) {
+            continue;
+        }
+        let n = drawn_before.entry(id.clone()).or_insert(0);
+        let key = SurfaceKey::Surface(id, *n);
+        *n += 1;
+        let previous = last.get(&key).copied();
+        if let Some(p) = prepare_surface(
+            &importer,
+            surface,
+            key,
+            previous,
+            &view,
+            offset,
+            high_contrast,
+        ) {
+            prepared.push(p);
+            layer_of.push(
+                effects
+                    .iter()
+                    .position(|e| e.live.contains(&i))
+                    .map(|k| (k, LayerTarget::Next)),
+            );
+        }
+    }
     drop(last);
     // Imports the GPU refused: those surface commits are not drawn (until
     // the surface commits again), and the errors count.
@@ -561,6 +636,8 @@ fn render_attempt(
             .iter()
             .any(|p| !p.drawn.glass.is_empty() && inside(&p.drawn.dst))
     {
+        let mut keep = prepared.iter().map(|p| inside(&p.drawn.dst));
+        layer_of.retain(|_| keep.next().unwrap_or(false));
         prepared.retain(|p| inside(&p.drawn.dst));
     }
     // Test hook: a surface whose texture passed its import but whose draw
@@ -602,6 +679,127 @@ fn render_attempt(
         size: upright,
     };
 
+    // Window animations: which quads are each one's, where its shader
+    // draws, and its values in this frame's pixels.
+    let quads_of = |layer_of: &[Option<(usize, LayerTarget)>]| {
+        let mut out: Vec<Option<(usize, usize)>> = vec![None; effects.len()];
+        for (q, tag) in layer_of.iter().enumerate() {
+            if let Some((k, _)) = tag {
+                out[*k].get_or_insert((q, q)).1 = q;
+            }
+        }
+        out
+    };
+    let to_pixels = |r: [f64; 4]| {
+        [
+            ((r[0] - view.origin[0]) * view.scale + offset[0]) as f32,
+            ((r[1] - view.origin[1]) * view.scale + offset[1]) as f32,
+            (r[2] * view.scale) as f32,
+            (r[3] * view.scale) as f32,
+        ]
+    };
+    // The layers, made by the first frame that needs them (`None` when the
+    // card has no memory for them: the windows are then drawn as usual).
+    let want_layers = layer_of.iter().any(Option::is_some)
+        && effects.iter().any(|e| renderer.effects.has(e.kind));
+    if want_layers && state.effect_layers.as_ref().is_none_or(|l| l.size != size) {
+        state.effect_layers = None;
+        state.effect_layers = renderer.effects.make_layers(&renderer.gpu.device, size);
+    }
+    let have_layers = want_layers && state.effect_layers.is_some();
+    // Where each one's shader draws: the picture and a margin of a quarter
+    // of the geometry round it, inside the image; `None` where it is not
+    // drawn (no working shader, nothing of it here).
+    let canvases: Vec<Option<Rect>> = quads_of(&layer_of)
+        .iter()
+        .zip(effects)
+        .map(|(quads, e)| {
+            let (first, last) = (*quads)?;
+            if !have_layers || !renderer.effects.has(e.kind) {
+                return None;
+            }
+            let g = to_pixels(e.geometry);
+            let mut canvas = Rect::around([
+                g[0] - g[2] * 0.25,
+                g[1] - g[3] * 0.25,
+                g[2] * 1.5,
+                g[3] * 1.5,
+            ]);
+            for p in &prepared[first..=last] {
+                canvas = canvas.union(&p.drawn.bounds());
+            }
+            canvas.intersect(&Rect::of_size(size))
+        })
+        .collect();
+    if layer_of
+        .iter()
+        .any(|t| matches!(t, Some((k, _)) if canvases[*k].is_none()))
+    {
+        // An animation no shader draws: its window's live surfaces are
+        // drawn as usual, its snapshots not at all.
+        let keep: Vec<bool> = layer_of
+            .iter()
+            .map(|t| match t {
+                Some((k, target)) if canvases[*k].is_none() => {
+                    *target == LayerTarget::Next && effects[*k].frozen.is_empty()
+                }
+                _ => true,
+            })
+            .collect();
+        let mut it = keep.iter();
+        prepared.retain(|_| *it.next().unwrap());
+        let mut it = keep.iter();
+        layer_of.retain(|_| *it.next().unwrap());
+        for t in &mut layer_of {
+            if matches!(t, Some((k, _)) if canvases[*k].is_none()) {
+                *t = None;
+            }
+        }
+    }
+    let mut effect_draws: Vec<EffectDraw> = Vec::new();
+    let mut effect_uniforms: Vec<EffectUniform> = Vec::new();
+    let mut effect_ends: Vec<Option<usize>> = vec![None; prepared.len()];
+    for ((quads, e), canvas) in quads_of(&layer_of).iter().zip(effects).zip(&canvases) {
+        let (Some((_, last)), Some(canvas)) = (quads, canvas) else {
+            continue;
+        };
+        let v = e.values;
+        effect_ends[*last] = Some(effect_draws.len());
+        effect_draws.push(EffectDraw {
+            kind: e.kind,
+            slot: effect_uniforms.len() as u32,
+            canvas: *canvas,
+        });
+        effect_uniforms.push(EffectUniform {
+            canvas: [
+                canvas.x0 as f32,
+                canvas.y0 as f32,
+                (canvas.x1 - canvas.x0) as f32,
+                (canvas.y1 - canvas.y0) as f32,
+            ],
+            geometry: to_pixels(e.geometry),
+            image: [
+                size.0 as f32,
+                size.1 as f32,
+                if e.prev.is_empty() { 0.0 } else { 1.0 },
+                0.0,
+            ],
+            timing: [v.progress, v.progress_raw, v.time, v.seed],
+            sizes: [v.size[0], v.size[1], v.size_from[0], v.size_from[1]],
+            sizes_to: [v.size_to[0], v.size_to[1], view.scale as f32, 0.0],
+        });
+    }
+    let animated = !effect_draws.is_empty();
+    if !animated {
+        // Nothing of them at rest.
+        state.effect_layers = None;
+    }
+    // A frame with animations, and the first one after, repaint in full:
+    // the damage tracker knows nothing of them.
+    if animated || state.effect_frame {
+        state.damage.reset();
+    }
+    state.effect_frame = animated;
     let description = FrameDescription {
         size,
         transform: crate::output::transform_index(view.transform),
@@ -671,9 +869,27 @@ fn render_attempt(
     let dsts: Vec<[f32; 4]> = prepared.iter().map(|p| p.drawn.dst).collect();
     let covers: Vec<Cover> = prepared.iter().map(|p| p.cover).collect();
     let keys: Vec<&SurfaceKey> = prepared.iter().map(|p| &p.drawn.key).collect();
+    // For the plan, an animated window's last quad stands for all its
+    // shader draws: glass above that reads anything there takes a capture
+    // after it.
+    let mut plan_dsts = dsts.clone();
+    for (q, end) in effect_ends.iter().enumerate() {
+        if let Some(k) = end {
+            let c = effect_draws[*k].canvas.bounds();
+            let d = plan_dsts[q];
+            let (x0, y0) = (c[0].min(d[0]), c[1].min(d[1]));
+            let (x1, y1) = (c[2].max(d[0] + d[2]), c[3].max(d[1] + d[3]));
+            plan_dsts[q] = [x0, y0, x1 - x0, y1 - y0];
+        }
+    }
     // Lean while the card is short of memory: no glass capture
     // (`render::memory`).
-    let plan = material::plan_layers(&dsts, &glass, size, high_contrast || renderer.material.lean);
+    let plan = material::plan_layers(
+        &plan_dsts,
+        &glass,
+        size,
+        high_contrast || renderer.material.lean,
+    );
     // Surfaces in both frames: (this frame, last frame).
     let matched: Vec<(usize, usize)> = match &previous_keys {
         Some(previous) => keys
@@ -693,17 +909,37 @@ fn render_attempt(
     let mut repaint = std::mem::take(&mut state.repaint);
     let reference = renderer.reference;
     let no_covers = vec![Cover::default(); covers.len()];
+    // With animations nothing is hidden by what is above: a shader may draw
+    // a window anywhere, or let what is behind it through.
+    let uncovered = reference || animated;
+    let targets: Vec<LayerTarget> = layer_of
+        .iter()
+        .map(|t| t.map_or(LayerTarget::Working, |(_, t)| t))
+        .collect();
     if compose {
         material::plan_repaint(
             &mut repaint,
             &plan,
             &dsts,
-            if reference { &no_covers } else { &covers },
+            if uncovered { &no_covers } else { &covers },
             &keys,
             size,
             repainting,
-            state.glass.persisted().filter(|_| !reference),
+            state.glass.persisted().filter(|_| !uncovered),
         );
+        if animated {
+            renderer.effects.upload(&renderer.gpu, &effect_uniforms);
+        }
+        let encode = state
+            .effect_layers
+            .as_ref()
+            .filter(|_| animated)
+            .map(|layers| EffectEncode {
+                targets: &targets,
+                ends: &effect_ends,
+                draws: &effect_draws,
+                layers,
+            });
         material::encode_layers(
             renderer,
             &mut state.glass,
@@ -717,6 +953,7 @@ fn render_attempt(
             &quads,
             &plan,
             &repaint,
+            encode.as_ref(),
         );
     } else {
         repaint.region.clear();
@@ -876,6 +1113,7 @@ fn check_against_full_repaint(
     background: LinearRgba,
     surfaces: &[SceneSurface],
     cursors: &[crate::cursor::CursorDraw],
+    effects: &[FrameEffect],
 ) {
     let mut shadow = state.shadow.take().unwrap_or_default();
     shadow.reset_damage();
@@ -896,6 +1134,7 @@ fn check_against_full_repaint(
             surfaces,
             cursors,
             &[],
+            effects,
         )
     });
     renderer
@@ -1323,6 +1562,98 @@ fn prepare_surface(
     })
 }
 
+/// A surface of a window's snapshot (`render::effects`), placed by `draw`,
+/// as [`prepare_surface`] gives a live one: no import (its texture is kept),
+/// no client damage, nothing hidden by it (frames with animations repaint in
+/// full and cull nothing).
+fn prepare_frozen(
+    importer: &Importer<'_>,
+    draw: &FrozenDraw,
+    key: SurfaceKey,
+    frame_view: &FrameView,
+    offset: [f64; 2],
+    high_contrast: bool,
+) -> Option<Prepared> {
+    let frozen = &draw.surface;
+    let texture = &frozen.texture;
+    // Made on a device that was lost: nothing to draw.
+    if texture.device != importer.gpu.id {
+        return None;
+    }
+    if draw.opacity <= 0.0 || draw.dst[2] <= 0.0 || draw.dst[3] <= 0.0 {
+        return None;
+    }
+    let scale = frame_view.scale;
+    let dst = working_rect(draw.dst, frame_view, offset);
+    let crop = match draw.bounds {
+        None => None,
+        Some([bx, by, bw, bh]) => {
+            let [x, y, w, h] = draw.dst;
+            let x0 = x.max(bx);
+            let y0 = y.max(by);
+            let x1 = (x + w).min(bx + bw);
+            let y1 = (y + h).min(by + bh);
+            if x1 <= x0 || y1 <= y0 {
+                return None;
+            }
+            let b = working_rect([x0, y0, x1 - x0, y1 - y0], frame_view, offset);
+            let x0 = b[0].max(dst[0]);
+            let y0 = b[1].max(dst[1]);
+            let x1 = (b[0] + b[2]).min(dst[0] + dst[2]);
+            let y1 = (b[1] + b[3]).min(dst[1] + dst[3]);
+            if x1 <= x0 || y1 <= y0 {
+                return None;
+            }
+            Some([x0, y0, x1 - x0, y1 - y0])
+        }
+    };
+    let clip = draw.clip.map(|c| QuadClip {
+        rect: {
+            let [x, y, w, h] = c.rect;
+            [
+                ((x - frame_view.origin[0]) * scale + offset[0]) as f32,
+                ((y - frame_view.origin[1]) * scale + offset[1]) as f32,
+                (w * scale) as f32,
+                (h * scale) as f32,
+            ]
+        },
+        radii: c.radii.map(|v| (v * scale) as f32),
+    });
+    let uv = match crop {
+        None => frozen.uv,
+        Some(c) => crop_uv(&frozen.uv, dst, c),
+    };
+    let opacity = draw.opacity * frozen.alpha;
+    Some(Prepared {
+        bind_group: texture.bind_group.clone(),
+        dmabuf: texture.dmabuf().cloned(),
+        content_damage: None,
+        cover: Cover::default(),
+        drawn: DrawnSurface {
+            key,
+            contents: texture.source.clone(),
+            dst: crop.unwrap_or(dst),
+            src: frozen.src,
+            uv,
+            opaque: texture.opaque,
+            opacity,
+            clip,
+            glass: material::glass_of(
+                &frozen.regions,
+                &frozen.blur,
+                SurfaceMapping {
+                    dst,
+                    logical: frozen.logical_size,
+                    opacity,
+                    clip,
+                    bounds: crop,
+                },
+                high_contrast,
+            ),
+        },
+    })
+}
+
 /// Where a surface drawn at `dst` hides what is below it: nowhere unless
 /// its opacity is 1; then the whole quad for a buffer without alpha, else
 /// the client's opaque region (in surface coordinates of the view's size
@@ -1433,7 +1764,7 @@ fn physical_rect(r: [f64; 4], scale: f64) -> [f32; 4] {
 /// Which texture coordinates a surface's corners show: the viewport's
 /// source rectangle (surface coordinates, smithay's `SurfaceView::src`),
 /// through the buffer transform, upside down for `Y_INVERT` buffers.
-fn surface_uv(
+pub(crate) fn surface_uv(
     src: smithay::utils::Rectangle<f64, smithay::utils::Logical>,
     buffer_size: smithay::utils::Size<i32, smithay::utils::Logical>,
     transform: smithay::utils::Transform,
