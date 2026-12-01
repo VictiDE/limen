@@ -90,7 +90,7 @@ impl XdgShellHandler for Limen {
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         if let Some(id) = self.scene.node_for_surface(surface.wl_surface()) {
             // Its picture for the close animation, if there is one.
-            self.start_close_effect(id, None);
+            self.start_close_effect(id);
             self.scene.remove(id);
             if self.input.wm_focus == crate::input::FocusTarget::Window(id) {
                 self.input.wm_focus = crate::input::FocusTarget::None;

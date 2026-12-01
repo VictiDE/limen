@@ -111,20 +111,13 @@ impl Snapshot {
     /// the surfaces they apply to). Surfaces without a texture on the GPU of
     /// `device` are left out; `None` if nothing is left.
     ///
-    /// `dying` is a surface being destroyed right now (in its destruction
-    /// hook its state is still there); any other surface that is no longer
-    /// alive is left out.
-    pub fn take(
-        local: &[SceneSurface],
-        content: [f64; 2],
-        device: u64,
-        dying: Option<&ObjectId>,
-    ) -> Option<Self> {
+    /// A surface whose client is gone still has its state here (the handle
+    /// keeps it): a client that dies has its objects destroyed in any
+    /// order, and its window is taken whole unless a surface's texture was
+    /// retired already.
+    pub fn take(local: &[SceneSurface], content: [f64; 2], device: u64) -> Option<Self> {
         let mut surfaces = Vec::with_capacity(local.len());
         for s in local {
-            if !s.surface.is_alive() && dying != Some(&s.surface.id()) {
-                continue;
-            }
             let frozen = with_states(&s.surface, |states| {
                 let renderer_state = states.data_map.get::<RendererSurfaceStateUserData>()?;
                 let renderer_state = renderer_state.lock().unwrap();

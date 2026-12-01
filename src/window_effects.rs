@@ -313,9 +313,8 @@ impl Limen {
     }
 
     /// Window `id` goes (destroyed, its surface destroyed, or unmapped): if
-    /// it was shown, it closes through the close shader. `dying`: its
-    /// surface, in its destruction hook. Once per showing.
-    pub(crate) fn start_close_effect(&mut self, id: NodeId, dying: Option<&WlSurface>) {
+    /// it was shown, it closes through the close shader. Once per showing.
+    pub(crate) fn start_close_effect(&mut self, id: NodeId) {
         let Some(node) = self.scene.node_mut(id) else {
             return;
         };
@@ -329,11 +328,7 @@ impl Limen {
         let now = self.backend.now();
         let timing = self.effect_shaders.close;
         let device = self.renderer.gpu.id;
-        let dying = dying.map(smithay::reexports::wayland_server::Resource::id);
-        if self
-            .scene
-            .start_close(id, now, timing, device, dying.as_ref())
-        {
+        if self.scene.start_close(id, now, timing, device) {
             self.mark_changed();
         }
     }
@@ -353,7 +348,7 @@ impl Limen {
             )
         });
         if removed {
-            self.start_close_effect(id, None);
+            self.start_close_effect(id);
             return;
         }
         if !new_buffer {
