@@ -7,6 +7,13 @@
 //!   and on with clients drawing) leaves no timer, frame clock or retry
 //!   running: on a still desktop the loop's thread wakes a few times a
 //!   second, as fresh, and no frame is drawn.
+//! - **At rest, over ten seconds.** With nothing moving and nothing paused,
+//!   the loop's thread is woken at most a few times in ten seconds (each
+//!   turn here waits up to ten seconds, so the test adds no wake-ups of its
+//!   own): no timer re-arms itself for nothing. The listeners' back-off
+//!   timer (`protocol::limits`) did, every 250 ms for the life of limen,
+//!   about 40 wake-ups in ten seconds; it is armed only while a listener
+//!   is paused now.
 //! - **What a frame costs in wake-ups on lavapipe.** Every thread of the
 //!   process is counted while frames are drawn: llvmpipe rasterizes on a
 //!   pool of its own threads (one a core), woken several times for each
@@ -62,16 +69,33 @@ fn frames(c: &Compositor) -> u64 {
 /// itself (each turn waits up to a second): the loop's wake-ups a second
 /// and the frames drawn.
 fn idle(c: &mut Compositor, secs: f64) -> (f64, u64) {
+    idle_turns(c, secs, Duration::from_secs(1))
+}
+
+/// As [`idle`], each turn waiting up to `turn`.
+fn idle_turns(c: &mut Compositor, secs: f64, turn: Duration) -> (f64, u64) {
     let (switches, drawn, started) = (thread_switches(), frames(c), Instant::now());
     let deadline = started + Duration::from_secs_f64(secs);
     while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-        c.dispatch(left.min(Duration::from_secs(1)));
+        c.dispatch(left.min(turn));
     }
     (
         (thread_switches() - switches) as f64 / started.elapsed().as_secs_f64(),
         frames(c) - drawn,
     )
 }
+
+/// The loop thread's wake-ups in ten seconds at rest, each turn waiting up
+/// to the whole ten (the test's own turns add one or two).
+fn at_rest(c: &mut Compositor) -> f64 {
+    let (rate, drawn) = idle_turns(c, 10.0, Duration::from_secs(10));
+    assert_eq!(drawn, 0, "frames drawn at rest");
+    rate * 10.0
+}
+
+/// Wake-ups the loop's thread may have in ten seconds at rest: the test's
+/// own turn and two to spare.
+const AT_REST_IN_TEN_SECONDS: f64 = 5.0;
 
 fn spec(size: (u32, u32), scale: f64, at: (i32, i32)) -> OutputSpec {
     OutputSpec {
@@ -105,6 +129,16 @@ fn limen_is_idle_after_mixed_use() {
     c.settle();
     let (fresh, fresh_frames) = idle(&mut c, 3.0);
     eprintln!("fresh: {fresh:.1} wake-ups a second, {fresh_frames} frames");
+    assert!(
+        !c.state.listener_backoff_armed(),
+        "the listeners' back-off timer is armed with no listener paused"
+    );
+    let fresh_rest = at_rest(&mut c);
+    eprintln!("fresh, at rest: {fresh_rest:.0} wake-ups in 10 s");
+    assert!(
+        fresh_rest <= AT_REST_IN_TEN_SECONDS,
+        "limen's loop woke {fresh_rest:.0} times in 10 s at rest"
+    );
 
     // Mixed use, as a walk's steps.
     let busy = c.spawn_client(&[
@@ -192,4 +226,11 @@ fn limen_is_idle_after_mixed_use() {
         after_frames, 0,
         "frames drawn on a still desktop after mixed use"
     );
+    let after_rest = at_rest(&mut c);
+    eprintln!("after mixed use, at rest: {after_rest:.0} wake-ups in 10 s");
+    assert!(
+        after_rest <= AT_REST_IN_TEN_SECONDS,
+        "limen's loop woke {after_rest:.0} times in 10 s at rest after mixed use"
+    );
+    assert!(!c.state.listener_backoff_armed());
 }

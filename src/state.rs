@@ -811,6 +811,7 @@ impl Limen {
         self.capture_after_dispatch();
         self.output_management_refresh();
         self.gamma_after_dispatch();
+        self.listeners_after_dispatch();
         if let Err(err) = self.display_handle.flush_clients() {
             tracing::warn!("flushing clients: {err}");
         }
