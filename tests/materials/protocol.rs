@@ -507,7 +507,8 @@ fn capabilities_come_before_the_contrast_at_version_2() {
             .state
             .globals
             .iter()
-            .any(|(_, i, v)| i == "limen_material_manager_v1" && *v == 2)
+            .any(|(_, i, v)| i == "limen_material_manager_v1"
+                && *v == limen_protocols::materials::VERSION)
     );
     let manager: LimenMaterialManagerV1 = client.bind(2);
     assert_eq!(manager.version(), 2);
