@@ -128,6 +128,8 @@ pub struct WmSeat {
     pub focused_window: Option<Option<LimenWindowV1>>,
     /// Every `pointer_window`, in order.
     pub pointer_windows: Vec<Option<LimenWindowV1>>,
+    /// Every `pointer_region` (region, block bits), in order.
+    pub pointer_regions: Vec<(u32, u32)>,
 }
 
 #[derive(Debug)]
@@ -727,6 +729,7 @@ impl Dispatch<LimenWindowManagerV1, ()> for WmState {
                     wl_seat: None,
                     focused_window: None,
                     pointer_windows: Vec::new(),
+                    pointer_regions: Vec::new(),
                 });
             }
             Event::Layer { id } => {
@@ -947,6 +950,11 @@ impl Dispatch<LimenSeatV1, ()> for WmState {
             Event::PointerWindow { window } => {
                 if let Some(seat) = state.seats.iter_mut().find(|s| &s.object == object) {
                     seat.pointer_windows.push(window);
+                }
+            }
+            Event::PointerRegion { region, block } => {
+                if let Some(seat) = state.seats.iter_mut().find(|s| &s.object == object) {
+                    seat.pointer_regions.push((region, wire(block)));
                 }
             }
             Event::PointerOpMotion { dx, dy } => state.pointer_op_motion = Some((dx, dy)),

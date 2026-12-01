@@ -67,6 +67,9 @@ pub enum Op {
     /// `limen_seat_v1.set_pointer_tracking`: whether the window under the
     /// pointer is reported.
     PointerTracking(bool),
+    /// `limen_seat_v1.set_pointer_regions`: the regions whose entry and exit
+    /// are reported (x, y, width, height).
+    PointerRegions(Vec<[i32; 4]>),
 }
 
 /// The requests of one update, in order.
@@ -100,6 +103,8 @@ pub struct Applied {
     pub keyboard_layout: Option<u32>,
     pub pointer_op: Option<bool>,
     pub pointer_tracking: Option<bool>,
+    /// The regions declared last in the update, if any were.
+    pub pointer_regions: Option<Vec<[i32; 4]>>,
 }
 
 /// xdg_toplevel states from `limen_window_v1.states`.
@@ -324,6 +329,7 @@ impl Limen {
                 Op::StartPointerOp => applied.pointer_op = Some(true),
                 Op::EndPointerOp => applied.pointer_op = Some(false),
                 Op::PointerTracking(on) => applied.pointer_tracking = Some(on),
+                Op::PointerRegions(regions) => applied.pointer_regions = Some(regions),
             }
         }
 

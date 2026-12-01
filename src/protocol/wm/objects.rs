@@ -1086,6 +1086,12 @@ impl Dispatch<LimenSeatV1, ObjectData> for Limen {
                         WEnum::Value(limen_seat_v1::PointerTracking::Windows)
                     )),
                     Request::EndPointerOp => Op::EndPointerOp,
+                    Request::SetPointerRegions { regions } => {
+                        match crate::protocol::wm::pointer_regions(&regions) {
+                            Some(regions) => Op::PointerRegions(regions),
+                            None => return,
+                        }
+                    }
                     Request::SetKeyboardLayout { index } => Op::KeyboardLayout(index),
                     Request::ToggleShortcutsInhibitor => Op::ToggleShortcutsInhibitor,
                     _ => return,
