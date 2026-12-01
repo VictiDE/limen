@@ -530,11 +530,11 @@ impl Session {
                 if i == 0 {
                     let (x, y, w, h) = BYSTANDER_RECT;
                     node.set_position(x, y);
-                    state.windows[i].object.propose_size(w, h);
+                    state.propose(i, w, h);
                 } else {
                     let i = i as i32;
                     node.set_position(300 + (i * 53) % 500, 40 + (i * 31) % 400);
-                    state.windows[i as usize].object.propose_size(320, 240);
+                    state.propose(i as usize, 320, 240);
                 }
             }
         }));

@@ -233,6 +233,93 @@ fn grabs_nested_popups_and_dismissal() {
     );
 }
 
+/// A submenu that grabs with the serial of the press that opened its menu
+/// (a submenu opened by a rest of the pointer, with no press of its own:
+/// what scaena does for a panel's submenu where limen says it takes nested
+/// popups). It gets the keyboard and the grab holds; when it goes, the
+/// menu has the keyboard again under the same grab. Before, setting the
+/// pointer's grab after the keyboard's let the parent's pointer grab, as it
+/// was replaced, let go of the new keyboard grab of the same serial: the
+/// chain stayed open with no grab at all.
+#[test]
+fn a_nested_grab_with_its_menus_serial_keeps_the_keyboard() {
+    let mut c = Compositor::start_fallback("popup-same-serial");
+    let mut client = TestClient::connect(&mut c);
+    let (seat, _pointer, _keyboard) = client.seat();
+    let window = client.window(&mut c, "hovery", 0x303030);
+    let g = c.window_geometry("hovery");
+    client.roundtrip(&mut c).unwrap();
+
+    c.state
+        .pointer_to(f64::from(g.loc.x + 50), f64::from(g.loc.y + 50));
+    c.state.button(BTN_LEFT, true);
+    client.roundtrip(&mut c).unwrap();
+    let serial = client.state.input_serial;
+    let positioner = client.positioner((150, 200), (50, 50, 1, 1));
+    positioner.set_anchor(Anchor::BottomRight);
+    positioner.set_gravity(Gravity::BottomRight);
+    let menu = client.popup(&mut c, Some(&window.xdg), &positioner, 0xff0000, |p| {
+        p.grab(&seat, serial)
+    });
+    c.state.button(BTN_LEFT, false);
+    client.roundtrip(&mut c).unwrap();
+    let (grabbed, popup, consistent, _) = keyboard_state(&c);
+    assert!(
+        grabbed && popup && consistent,
+        "the menu: {:?}",
+        client.state.log
+    );
+
+    // The pointer rests on the menu; the submenu opens with the same serial.
+    c.state
+        .pointer_to(f64::from(g.loc.x + 50 + 75), f64::from(g.loc.y + 50 + 20));
+    client.roundtrip(&mut c).unwrap();
+    let positioner = client.positioner((120, 80), (150, 20, 1, 1));
+    positioner.set_anchor(Anchor::TopRight);
+    positioner.set_gravity(Gravity::BottomRight);
+    let submenu = client.popup(&mut c, Some(&menu.xdg), &positioner, 0x00ff00, |p| {
+        p.grab(&seat, serial)
+    });
+    client.roundtrip(&mut c).unwrap();
+    assert!(
+        !client
+            .state
+            .has(&format!("popup-done {}", pid(&submenu.popup))),
+        "{:?}",
+        client.state.log
+    );
+    assert_eq!(
+        client.state.with_prefix("keyboard-enter").last().unwrap(),
+        &format!("keyboard-enter {}", pid(&submenu.surface)),
+        "{:?}",
+        client.state.log
+    );
+    let (grabbed, popup, consistent, _) = keyboard_state(&c);
+    assert!(
+        grabbed && popup && consistent,
+        "the submenu's grab: grabbed {grabbed}, popup {popup}, consistent {consistent}"
+    );
+
+    // The submenu goes: the menu has the keyboard, still grabbed.
+    submenu.popup.destroy();
+    submenu.xdg.destroy();
+    submenu.surface.destroy();
+    client.roundtrip(&mut c).unwrap();
+    c.state.tap(KEY_A);
+    client.roundtrip(&mut c).unwrap();
+    assert_eq!(
+        client.state.with_prefix("keyboard-enter").last().unwrap(),
+        &format!("keyboard-enter {}", pid(&menu.surface)),
+        "{:?}",
+        client.state.log
+    );
+    let (grabbed, popup, consistent, _) = keyboard_state(&c);
+    assert!(
+        grabbed && popup && consistent,
+        "the menu again: grabbed {grabbed}, popup {popup}"
+    );
+}
+
 /// A grab with a serial that matches no press is refused: the popup is
 /// dismissed at once.
 #[test]

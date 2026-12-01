@@ -32,6 +32,7 @@ mod output_management;
 mod output_power;
 mod outputs;
 mod popup;
+mod proposals;
 mod seat;
 mod shell;
 mod surface;

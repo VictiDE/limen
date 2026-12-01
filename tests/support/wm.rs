@@ -73,6 +73,8 @@ pub struct WmWindow {
     pub app_id: Option<String>,
     pub title: Option<String>,
     pub dimensions: Option<(i32, i32)>,
+    /// Every `dimensions`: width, height and the proposal serial, in order.
+    pub dimension_events: Vec<(i32, i32, u32)>,
     /// `current_node`: x, y, width, height, scale, opacity, shown.
     pub current: Option<(i32, i32, i32, i32, f64, f64, u32)>,
     /// `current_clip`: x, y, width, height and the four radii.
@@ -99,6 +101,8 @@ pub struct WmOutput {
     pub geometry: Option<(i32, i32, i32, i32)>,
     pub usable_area: Option<(i32, i32, i32, i32)>,
     pub scale: Option<f64>,
+    /// The last `scale` as sent, in 120ths.
+    pub scale_120: Option<u32>,
     /// The last `primary`.
     pub primary: Option<u32>,
     /// `removed` came.
@@ -164,6 +168,13 @@ pub struct WmState {
     /// Bind the window-management globals once the registry is read.
     bind: bool,
     pub manager: Option<LimenWindowManagerV1>,
+    /// The version the manager is bound at: the revision, or another to act
+    /// as a window manager of another revision.
+    pub manager_version: u32,
+    /// `capabilities` (revision 6), as bits.
+    pub capabilities: Option<u32>,
+    /// The serial of the last `propose_size` made through [`WmState::propose`].
+    pub last_proposal: u32,
     pub compositor: Option<WlCompositor>,
     pub shm: Option<WlShm>,
     pub materials: Option<LimenMaterialManagerV1>,
@@ -222,6 +233,15 @@ impl TestWm {
         Self::connect_with(socket, true)
     }
 
+    /// Connects as a window manager of another revision: binds the manager
+    /// at `version` (1 for the revisions before the sixth).
+    #[allow(dead_code, reason = "used by the window-management scenarios only")]
+    pub fn connect_at_version(socket: &Path, version: u32) -> Result<Self, String> {
+        let mut wm = Self::connect_with(socket, true)?;
+        wm.state.manager_version = version;
+        Ok(wm)
+    }
+
     /// Connects and only reads the registry (to look at the globals).
     pub fn connect_registry_only(socket: &Path) -> Result<Self, String> {
         Self::connect_with(socket, false)
@@ -251,6 +271,9 @@ impl TestWm {
                 registry_done: false,
                 bind,
                 manager: None,
+                manager_version: limen_protocols::window_management::REVISION,
+                capabilities: None,
+                last_proposal: 0,
                 compositor: None,
                 shm: None,
                 materials: None,
@@ -311,7 +334,7 @@ impl TestWm {
         let materials = find("limen_material_manager_v1");
         let wm_base = find("xdg_wm_base");
         if let Some((name, _)) = manager {
-            state.manager = Some(state.registry.bind(name, 1, &qh, ()));
+            state.manager = Some(state.registry.bind(name, state.manager_version, &qh, ()));
         }
         if let Some((name, version)) = compositor {
             state.compositor = Some(state.registry.bind(name, version.min(6), &qh, ()));
@@ -319,8 +342,9 @@ impl TestWm {
         if let Some((name, _)) = shm {
             state.shm = Some(state.registry.bind(name, 1, &qh, ()));
         }
-        if let Some((name, _)) = materials {
-            state.materials = Some(state.registry.bind(name, 1, &qh, ()));
+        if let Some((name, version)) = materials {
+            let version = version.min(limen_protocols::materials::VERSION);
+            state.materials = Some(state.registry.bind(name, version, &qh, ()));
         }
         if let Some((name, _)) = wm_base {
             state.wm_base = Some(state.registry.bind(name, 1, &qh, ()));
@@ -417,7 +441,17 @@ impl WmState {
         };
         let node = self.node(index, qh);
         node.set_position(rect.0, rect.1);
-        self.windows[index].object.propose_size(rect.2, rect.3);
+        self.propose(index, rect.2, rect.3);
+    }
+
+    /// Proposes a size to window `index` with the next serial (1, 2, ...);
+    /// returns the serial.
+    pub fn propose(&mut self, index: usize, width: i32, height: i32) -> u32 {
+        self.last_proposal += 1;
+        self.windows[index]
+            .object
+            .propose_size(width, height, self.last_proposal);
+        self.last_proposal
     }
 
     /// Makes a surface with a solid buffer of `size` (sRGB `rgb`, opaque).
@@ -660,6 +694,7 @@ impl Dispatch<LimenWindowManagerV1, ()> for WmState {
                     app_id: None,
                     title: None,
                     dimensions: None,
+                    dimension_events: Vec::new(),
                     current: None,
                     current_clip: None,
                     activation_requests: Vec::new(),
@@ -680,6 +715,7 @@ impl Dispatch<LimenWindowManagerV1, ()> for WmState {
                     geometry: None,
                     usable_area: None,
                     scale: None,
+                    scale_120: None,
                     primary: None,
                     removed: false,
                 });
@@ -719,6 +755,10 @@ impl Dispatch<LimenWindowManagerV1, ()> for WmState {
                 }
             }
             Event::Finished => state.log.push("finished".into()),
+            Event::Capabilities { capabilities } => {
+                state.log.push("capabilities".into());
+                state.capabilities = Some(wire(capabilities));
+            }
             other => state.log.push(format!("{other:?}")),
         }
     }
@@ -749,7 +789,14 @@ impl Dispatch<LimenWindowV1, ()> for WmState {
             Event::Identifier { identifier } => window.identifier = Some(identifier),
             Event::AppId { app_id } => window.app_id = app_id,
             Event::Title { title } => window.title = title,
-            Event::Dimensions { width, height } => window.dimensions = Some((width, height)),
+            Event::Dimensions {
+                width,
+                height,
+                serial,
+            } => {
+                window.dimensions = Some((width, height));
+                window.dimension_events.push((width, height, serial));
+            }
             Event::CurrentNode {
                 x,
                 y,
@@ -826,7 +873,10 @@ impl Dispatch<LimenOutputV1, ()> for WmState {
                 width,
                 height,
             } => output.usable_area = Some((x, y, width, height)),
-            Event::Scale { scale } => output.scale = Some(scale),
+            Event::Scale { scale } => {
+                output.scale_120 = Some(scale);
+                output.scale = Some(f64::from(scale) / 120.0);
+            }
             Event::Primary { primary } => output.primary = Some(primary),
             Event::Removed => output.removed = true,
             _ => {}
