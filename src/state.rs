@@ -221,6 +221,10 @@ pub struct ClientState {
     /// Handed in by the launcher (either role): not counted against the
     /// connection limits.
     pub trusted: bool,
+    /// Handed in by the launcher: the inode of limen's end of the socket
+    /// pair, by which its program is found (`protocol::wm`'s `process`;
+    /// the pair's credentials are the launcher's).
+    pub socket: Option<u64>,
     /// Connected through a `wp_security_context_v1` listener (a sandbox):
     /// sees no privileged globals (`protocol::security::is_restricted`).
     pub security_context: Option<smithay::wayland::security_context::SecurityContext>,
