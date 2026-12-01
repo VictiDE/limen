@@ -444,7 +444,9 @@ pub fn allocate_vulkan(
         Ok(m) => m,
         Err(e) => {
             destroy_image();
-            anyhow::bail!("vkAllocateMemory for the scan-out image: {e}");
+            // The Vulkan result stays in the chain: an out-of-memory one is
+            // tried again after freeing (`oom`).
+            return Err(anyhow::Error::new(e).context("vkAllocateMemory for the scan-out image"));
         }
     };
     let cleanup = || unsafe {
@@ -611,7 +613,7 @@ pub fn import_dmabuf(
                 u64::from(dmabuf.planes[0].offset),
             )
         }
-        .map_err(|e| anyhow::anyhow!("importing the dmabuf into Vulkan: {e}"))?
+        .context("importing the dmabuf into Vulkan")?
     };
     let desc = wgpu::TextureDescriptor {
         usage,

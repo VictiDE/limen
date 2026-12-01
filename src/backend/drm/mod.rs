@@ -45,6 +45,7 @@ pub mod hotplug;
 pub mod input;
 pub mod kms;
 pub mod mode;
+pub mod oom;
 pub mod planes;
 pub mod probe;
 pub mod pump;
@@ -240,6 +241,9 @@ struct DrmOutput {
     surface: Option<Surface>,
     /// Why an enabled output has no pipe (no free CRTC, no buffers).
     waiting: Option<String>,
+    /// Whether what it lacked was memory for its buffers: it is tried
+    /// again by itself (`oom`).
+    waiting_for_memory: bool,
     /// `[[output]] enabled`, `wlr-output-management`: a disabled output
     /// has no CRTC.
     enabled: bool,
@@ -346,6 +350,10 @@ pub struct DrmBackend {
     /// Outputs came, went or changed: the compositor's layout follows
     /// (`apply_output_change`).
     outputs_dirty: bool,
+    /// The timer that tries again the outputs left without buffers for
+    /// lack of memory, and its back-off (`oom`).
+    memory_timer: Option<RegistrationToken>,
+    memory_retry: oom::MemoryRetry,
     options: DrmOptions,
     /// Page-flip events are stamped with `CLOCK_MONOTONIC`; if the driver
     /// says not, the time an event is read is taken instead.
@@ -535,6 +543,8 @@ impl DrmBackend {
             sync,
             handle: handle.clone(),
             outputs_dirty: false,
+            memory_timer: None,
+            memory_retry: oom::MemoryRetry::default(),
             options,
             monotonic_timestamps: card.has_monotonic_timestamps(),
             gamma: gamma::Ramps::default(),
@@ -734,7 +744,7 @@ impl DrmBackend {
                 // No buffers of the new size: the output goes until a
                 // rescan finds it a pipe again.
                 self.undrive(i);
-                self.outputs[i].waiting = Some(format!("{e:#}"));
+                self.left_waiting(i, &e);
                 self.outputs_dirty = true;
                 self.handle.insert_idle(apply_output_change);
                 return Err(e);
@@ -767,6 +777,7 @@ impl DrmBackend {
                 self.undrive(i);
             }
             self.outputs[i].waiting = None;
+            self.outputs[i].waiting_for_memory = false;
         } else if self.outputs[i].surface.is_none() {
             tracing::info!(output = self.outputs[i].name, "output enabled");
         }
@@ -910,6 +921,8 @@ impl DrmBackend {
                     "name": o.name,
                     "connector": o.id(),
                     "reason": o.waiting.as_deref().unwrap_or("no free CRTC"),
+                    // Tried again by itself with back-off (`oom`).
+                    "for_memory": o.waiting_for_memory,
                 })
             })
             .collect();
@@ -1079,7 +1092,7 @@ impl DrmBackend {
                     "cannot drive it on the new GPU device: {e:#}"
                 );
                 self.undrive(i);
-                self.outputs[i].waiting = Some(format!("{e:#}"));
+                self.left_waiting(i, &e);
                 self.outputs_dirty = true;
             }
         }
@@ -2223,6 +2236,7 @@ impl DrmBackend {
             identity,
             surface: None,
             waiting: None,
+            waiting_for_memory: false,
             enabled: true,
             mode_request,
             vrr,
@@ -2313,16 +2327,18 @@ impl DrmBackend {
                     );
                 }
                 self.outputs[i].waiting = Some("no free CRTC".to_string());
+                self.outputs[i].waiting_for_memory = false;
                 continue;
             };
             match self.drive(i, crtc) {
                 Ok(()) => {
                     self.outputs[i].waiting = None;
+                    self.outputs[i].waiting_for_memory = false;
                     driven = true;
                 }
                 Err(e) => {
                     tracing::error!(output = self.outputs[i].name, "cannot drive it: {e:#}");
-                    self.outputs[i].waiting = Some(format!("{e:#}"));
+                    self.left_waiting(i, &e);
                 }
             }
         }
@@ -2506,7 +2522,11 @@ impl DrmBackend {
         let mut errors = Vec::new();
         for choice in &choices {
             for &allocator in &allocators {
-                let swapchain = match self.allocate(allocator, choice, size) {
+                let swapchain = match oom::with_memory_freed(
+                    self,
+                    |b| b.allocate(allocator, choice, size),
+                    Self::free_for_scanout,
+                ) {
                     Ok(s) => s,
                     Err(e) => {
                         tracing::warn!(
@@ -2583,16 +2603,24 @@ impl DrmBackend {
         for _ in 0..BUFFERS {
             let image = match allocator {
                 Allocator::Vulkan => {
-                    alloc::allocate_vulkan(&self.ctx, size, &choice.format, &choice.modifiers)?
+                    alloc::allocate_vulkan(&self.ctx, size, &choice.format, &choice.modifiers)
                 }
-                Allocator::Gbm => {
-                    let gbm = self.gbm.as_ref().context("no GBM device")?;
+                Allocator::Gbm => self.gbm.as_ref().context("no GBM device").and_then(|gbm| {
                     let mods = if choice.plane_modifiers.is_empty() {
                         &choice.modifiers
                     } else {
                         &choice.plane_modifiers
                     };
-                    alloc::allocate_gbm(gbm, &self.device, size, &choice.format, mods)?
+                    alloc::allocate_gbm(gbm, &self.device, size, &choice.format, mods)
+                }),
+            };
+            let image = match image {
+                Ok(image) => image,
+                Err(e) => {
+                    // The buffers made before it go with their framebuffers
+                    // (the kernel would keep their memory otherwise).
+                    self.free_buffers(Swapchain::new(slots));
+                    return Err(e);
                 }
             };
             let fb = match kms::add_framebuffer(&self.card, &image) {
@@ -2687,6 +2715,81 @@ impl DrmBackend {
             }
         }
         None
+    }
+
+    /// The card had no memory for scan-out buffers: lets go of what the
+    /// renderer makes again by itself (every output's glass images; the
+    /// next frames paint in full), and has the device destroy what was
+    /// dropped (wgpu frees it at a poll once the GPU is done with it).
+    fn free_for_scanout(&mut self) {
+        for o in &mut self.outputs {
+            o.render_state.forget();
+        }
+        self.gpu.poll();
+    }
+
+    /// Output `i` could not be driven (`error`): it waits, and if memory
+    /// was what it lacked, it is tried again later by itself, with
+    /// back-off (`oom::MemoryRetry`), instead of only at the next rescan.
+    fn left_waiting(&mut self, i: usize, error: &anyhow::Error) {
+        self.outputs[i].waiting = Some(format!("{error:#}"));
+        self.outputs[i].waiting_for_memory = oom::is_out_of_memory(error);
+        if self.outputs[i].waiting_for_memory {
+            self.schedule_memory_retry();
+        }
+    }
+
+    /// Arms the timer that tries the outputs waiting for memory again (if
+    /// it is not armed already).
+    fn schedule_memory_retry(&mut self) {
+        if self.memory_timer.is_some() {
+            return;
+        }
+        let wait = self.memory_retry.next_wait();
+        tracing::warn!(
+            "an output has no scan-out buffers for lack of memory: tried again in {wait:?}"
+        );
+        let token = self
+            .handle
+            .insert_source(Timer::from_duration(wait), |_, _, state| {
+                let driven = with_drm(state, |b| {
+                    b.memory_timer = None;
+                    b.retry_for_memory()
+                });
+                if driven == Some(true) {
+                    apply_output_change(state);
+                }
+                TimeoutAction::Drop
+            });
+        match token {
+            Ok(token) => self.memory_timer = Some(token),
+            Err(e) => tracing::warn!("cannot insert the scan-out memory retry timer: {e}"),
+        }
+    }
+
+    /// The retry timer fired: the outputs waiting for memory are given a
+    /// pipe again if they can be. Returns whether one was driven.
+    fn retry_for_memory(&mut self) -> bool {
+        let waiting = |b: &Self| {
+            b.outputs
+                .iter()
+                .any(|o| o.enabled && o.surface.is_none() && o.waiting_for_memory)
+        };
+        if !waiting(self) {
+            self.memory_retry.reset();
+            return false;
+        }
+        let driven = self.assign();
+        if waiting(self) {
+            self.schedule_memory_retry();
+        } else {
+            tracing::info!(
+                tries = self.memory_retry.tries(),
+                "the outputs that waited for memory have scan-out buffers again"
+            );
+            self.memory_retry.reset();
+        }
+        driven
     }
 
     fn free_buffers(&self, swapchain: Swapchain<Slot>) {
@@ -3394,7 +3497,7 @@ impl DrmBackend {
                     if let Err(e) = self.drive(i, crtc) {
                         tracing::error!(output = self.outputs[i].name, "cannot drive it: {e:#}");
                         self.undrive(i);
-                        self.outputs[i].waiting = Some(format!("{e:#}"));
+                        self.left_waiting(i, &e);
                     }
                     self.outputs_dirty = true;
                 }
