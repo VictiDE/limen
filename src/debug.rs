@@ -11,7 +11,7 @@
 //!
 //! | Request | Reply / effect |
 //! |---|---|
-//! | `state` | the scene: the outputs (name, area, scale, transform, mode, usable area, identity; `output` is the primary one), windows (with their decorations and the decorations' popups), shell surfaces, views, layers (with their output), focus, window manager, motion, live captures per output and window, the gamma controls, the session lock (see [`state`]) |
+//! | `state` | the scene: the outputs (name, area, scale, transform, mode, usable area, identity; `output` is the primary one), windows (with their own popups, their decorations and the decorations' popups), shell surfaces, views, layers (with their output), focus, window manager, motion, live captures per output and window, the gamma controls, the session lock (see [`state`]) |
 //! | `screenshot PATH [OUTPUT]` | writes the last rendered frame of the primary output (or of the output named OUTPUT) as PNG, in its mode's orientation |
 //! | `screenshot-displayed PATH [OUTPUT]` | as `screenshot`, through the output's gamma ramp (night light, `zwlr_gamma_control_v1`): what the monitor shows. Screenshots and captures leave the ramp out, as the display engine applies it after scan-out |
 //! | `screenshot-layout PATH [SCALE]` | writes the whole layout as one PNG: every output's last frame upright at its place, SCALE pixels per logical pixel (default 1) |
@@ -24,6 +24,7 @@
 //! | `button CODE press\|release` | a pointer button by Linux code (`BTN_LEFT` = 272) |
 //! | `motion DX DY` | moves the pointer by a delta, as a mouse does (relative motion, constraints) |
 //! | `scroll DX DY` | scrolls by DX, DY logical pixels (a finger on a touchpad) |
+//! | `scroll stop` | the fingers lifted (`axis_stop` on both axes, source finger: where a client's kinetic scrolling begins) |
 //! | `axis vertical\|horizontal VALUE [v120 N]` | a mouse wheel: VALUE logical pixels on one axis, with N 120ths of a notch (default: 120 per 15 pixels, rounded) |
 //! | `power off\|on [OUTPUT]` | powers every output (or the one named) off until the next input, or on again (`output::power`); `state`'s `power` says which are off |
 //! | `switch lid closed\|open`, `switch tablet-mode on\|off` | with `LIMEN_TEST_HOOKS=1` only: the laptop lid's or a convertible's tablet-mode switch, as libinput sends it |
@@ -423,6 +424,16 @@ impl Limen {
                 });
                 Ok(json!({}))
             }
+            ["scroll", "stop"] => {
+                self.inject(InputEvent::PointerAxis {
+                    source: smithay::backend::input::AxisSource::Finger,
+                    horizontal: 0.0,
+                    vertical: 0.0,
+                    v120: (None, None),
+                    stop: true,
+                });
+                Ok(json!({}))
+            }
             ["scroll", dx, dy] => {
                 self.inject(InputEvent::PointerAxis {
                     source: smithay::backend::input::AxisSource::Finger,
@@ -601,7 +612,7 @@ impl Limen {
                  screenshot-displayed PATH [OUTPUT], \
                  screenshot-layout PATH [SCALE], dump DIR, \
                  key CODE press|release, pointer X Y, button CODE press|release, \
-                 motion DX DY, scroll DX DY, axis ..., gesture KIND PHASE ..., layout N, \
+                 motion DX DY, scroll DX DY, scroll stop, axis ..., gesture KIND PHASE ..., layout N, \
                  output-add SPEC, output-remove NAME, output-set NAME SPEC, \
                  power off|on [OUTPUT], record-frames, recorded-frames DIR, memory [trim])"
             ),
@@ -673,6 +684,15 @@ impl Limen {
                     "icon": crate::protocol::shell_ext::window_extras(node.wl_surface()).icon_name,
                     "parent": node.toplevel().parent().and_then(|p| self.scene.node_for_surface(&p)).map(|id| id.0),
                     "glass": glass_json(node.wl_surface()),
+                    // The window's own xdg_popups (menus, X11 popups through the
+                    // satellite): where from the window's content origin, and
+                    // how large.
+                    "popups": smithay::desktop::PopupManager::popups_for_surface(node.wl_surface())
+                        .map(|(p, at)| json!({
+                            "at": [at.x, at.y],
+                            "size": size_json(surface_size(p.wl_surface())),
+                        }))
+                        .collect::<Vec<_>>(),
                     "decorations": node.decorations.iter().map(|d| json!({
                         "offset": [d.offset.x, d.offset.y],
                         "above": d.above,

@@ -330,3 +330,59 @@ fn a_drop_melts_without_a_seam_in_any_frame() {
     let in_sheet = under(&compositor, 400.0, 200.0).expect("something is under the sheet");
     assert_ne!(in_sheet, server_surface, "the glass took the pointer");
 }
+
+/// One material per group, the version-3 tone included: a luminance
+/// ceiling on the first member dims the whole group alike over a white
+/// window (the island, the neck, the sheet and the concave fillets
+/// between them), although the other members say nothing of it.
+#[test]
+fn a_ceiling_dims_the_whole_group_alike() {
+    const BACK: (u32, u32) = (600, 400);
+    let compositor = glass_scene(
+        "group-dimmed",
+        BACK,
+        |_| {},
+        &[
+            SceneWindow {
+                app_id: "backdrop",
+                colour: "ffffff",
+                args: Vec::new(),
+                geometry: rect(0, 0, BACK.0 as i32, BACK.1 as i32),
+                regions: 0,
+            },
+            SceneWindow::glass(
+                "glass",
+                rect(0, 0, BACK.0 as i32, BACK.1 as i32),
+                &[
+                    "rect=200,20,200,36;radius=12;blur=4;refraction=4,12;luminance=0,0.2;group=1,0",
+                    "rect=240,56,120,14;group=1,10",
+                    "rect=160,70,280,200;radius=16;group=1,10",
+                    "rect=20,300,100,60;blur=4;refraction=4,12",
+                ],
+            ),
+        ],
+    );
+    let frame = compositor.frame();
+    compositor.save(&frame, "frame");
+    let grey_at = |x: u32, y: u32| crate::grey(&frame, x, y);
+    // The undimmed region shows the white window.
+    assert!(grey_at(70, 330) > 0.95, "undimmed: {}", grey_at(70, 330));
+    // Island, neck, sheet, and both concave fillets (1.5 px out of each
+    // corner on the diagonal, 2.5 px inside the smooth union).
+    let points = [
+        (300, 38),
+        (300, 63),
+        (300, 170),
+        (238, 68),
+        (361, 68),
+        (238, 57),
+        (361, 57),
+    ];
+    for (x, y) in points {
+        let g = grey_at(x, y);
+        assert!(
+            (g - 0.2).abs() < 0.02,
+            "({x}, {y}) is {g} in linear light, the ceiling is 0.2"
+        );
+    }
+}

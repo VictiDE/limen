@@ -30,7 +30,10 @@
 //!   `rect=X,Y,W,H` or `inset=N` (one is required; fractions allowed),
 //!   `radius=R` or `radius=TL,TR,BR,BL`, `opacity=A`, `blur=SIGMA`,
 //!   `refraction=DEPTH,WIDTH`, `frost=AMOUNT`, `tint=COLOR,AMOUNT`,
-//!   `rim=INTENSITY,WIDTH`, `group=G,FILLET` (version 4: the region joins
+//!   `rim=INTENSITY,WIDTH`, and from version 3 `saturation=S` or
+//!   `saturation=S,VIBRANCE` and `luminance=FLOOR,CEILING` (linear
+//!   luminances, sent as the protocol's sRGB-encoded grey levels; both sent
+//!   only when given), and from version 4 `group=G,FILLET` (the region joins
 //!   the window's group number G with that fillet; groups are made in the
 //!   order their numbers first appear). `inset=N`
 //!   covers the whole surface but N pixels at each side, and follows the
@@ -300,6 +303,10 @@ struct MaterialSpec {
     frost: f64,
     tint: Option<(Argb, f64)>,
     rim: (f64, f64),
+    /// Saturation and vibrance, if given (version 3).
+    saturation: Option<(f64, f64)>,
+    /// Luminance floor and ceiling, linear, if given (version 3).
+    luminance: Option<(f64, f64)>,
     /// The window's group number and the fillet (version 4).
     group: Option<(u32, f64)>,
 }
@@ -322,6 +329,8 @@ impl MaterialSpec {
             frost: 0.0,
             tint: None,
             rim: (0.0, 0.0),
+            saturation: None,
+            luminance: None,
             group: None,
         };
         let mut has_rect = false;
@@ -361,6 +370,19 @@ impl MaterialSpec {
                         return Err(bad("rim"));
                     };
                     out.rim = (i, w);
+                }
+                "saturation" => {
+                    out.saturation = match numbers(value, "saturation")?[..] {
+                        [s] => Some((s, 0.0)),
+                        [s, v] => Some((s, v)),
+                        _ => return Err(bad("saturation")),
+                    }
+                }
+                "luminance" => {
+                    let [floor, ceiling] = numbers(value, "luminance")?[..] else {
+                        return Err(bad("luminance"));
+                    };
+                    out.luminance = Some((floor, ceiling));
                 }
                 "group" => {
                     let [g, fillet] = numbers(value, "group")?[..] else {
@@ -940,8 +962,7 @@ fn run(args: Args) -> Result<(), String> {
         .map_err(bind_err("xdg_wm_base"))?;
     let subcompositor: Option<WlSubcompositor> = globals.bind(&qh, 1..=1, ()).ok();
     let decorations: Option<ZxdgDecorationManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
-    // Version 4 only for groups: the rest of the tests see a client of the
-    // first version.
+    // Version 4 only for groups: the other tests see the client they did.
     let wants_groups = args
         .windows
         .iter()
@@ -949,7 +970,7 @@ fn run(args: Args) -> Result<(), String> {
         .chain(args.layers.iter().flat_map(|l| &l.materials))
         .any(|m| m.group.is_some());
     let material_manager: Option<LimenMaterialManagerV1> = globals
-        .bind(&qh, if wants_groups { 4..=4 } else { 1..=1 }, ())
+        .bind(&qh, if wants_groups { 1..=4 } else { 1..=3 }, ())
         .ok();
     let effect_manager: Option<ExtBackgroundEffectManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
     let wants_materials = args.windows.iter().any(|w| !w.materials.is_empty())
@@ -2036,6 +2057,15 @@ fn create_regions(
                 );
             }
             region.set_rim_light(spec.rim.0, spec.rim.1);
+            // Version 3: only on a manager bound at 3 or later.
+            if region.version() >= 3 {
+                if let Some((saturation, vibrance)) = spec.saturation {
+                    region.set_saturation(saturation, vibrance);
+                }
+                if let Some((floor, ceiling)) = spec.luminance {
+                    region.set_luminance_range(grey_level(floor), grey_level(ceiling));
+                }
+            }
             if let Some((number, fillet)) = spec.group {
                 let group = match groups.iter().find(|(n, _)| *n == number) {
                     Some((_, g)) => g.clone(),
@@ -2051,6 +2081,17 @@ fn create_regions(
         })
         .collect();
     (materials, regions)
+}
+
+/// A linear luminance as the protocol's grey level: sRGB-encoded, 32-bit.
+fn grey_level(luminance: f64) -> u32 {
+    let l = luminance.clamp(0.0, 1.0);
+    let encoded = if l <= 0.003_130_8 {
+        l * 12.92
+    } else {
+        1.055 * l.powf(1.0 / 2.4) - 0.055
+    };
+    (encoded.clamp(0.0, 1.0) * f64::from(u32::MAX)).round() as u32
 }
 
 fn say(line: std::fmt::Arguments<'_>) {

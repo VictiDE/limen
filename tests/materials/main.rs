@@ -24,6 +24,7 @@ mod groups;
 mod pictures;
 mod protocol;
 mod showcase;
+mod tone;
 mod wm;
 
 use harness::Compositor;
