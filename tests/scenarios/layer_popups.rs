@@ -410,3 +410,81 @@ fn an_exclusive_panels_own_submenus_grab() {
     c.state.tap(KEY_A);
     wait_for_line(&mut c, client, "key panel 30 released");
 }
+
+/// Found in a soak run: the panel's menu and submenu open with their nested
+/// grab, the pointer on the menu, and the output rescaled under them (the
+/// dock's Options submenu at 1.75 in the soak). xdg-shell keeps a popup
+/// and its grab until the client destroys the popup or the compositor
+/// dismisses it (`popup_done`); a rescale is neither. The popups stay, so
+/// the grab stays: the keyboard on the submenu, a press outside both
+/// dismisses both, and Escape after a rescale still closes them and ends
+/// the grab. Before, limen ended the grab within a frame of the rescale
+/// while both popups stayed open, without telling the client.
+#[test]
+fn a_rescale_keeps_the_menus_and_their_grab() {
+    use limen::output::OutputSpec;
+    let mut c = Compositor::start("layer-submenu-rescale");
+    let client = c.spawn_client(&panel_args("20,40", &["--menu-on-press"]));
+    wait_for_line(&mut c, client, "layer-configure panel 1280 40");
+    wait_for_pixel(&mut c, "the panel drawn", 600, 20, PANEL);
+    for (round, scale) in [1.75, 1.0, 1.5].into_iter().enumerate() {
+        open_both(&mut c, client);
+        // On the menu, as the soak's pointer was.
+        c.state.pointer_to(60.0, 100.0);
+        c.settle();
+        let mark = c.client(client).lines().len();
+        c.state
+            .headless_reconfigure(
+                "HEADLESS-1",
+                OutputSpec {
+                    scale: Some(scale),
+                    ..OutputSpec::with_size((1280, 720))
+                },
+            )
+            .unwrap();
+        c.run_until("the new scale", |c| {
+            let now = c
+                .state
+                .scene
+                .primary_output()
+                .unwrap()
+                .current_scale()
+                .fractional_scale();
+            (now - scale).abs() < 1e-6
+        });
+        c.settle();
+        c.run_for(std::time::Duration::from_millis(300));
+        let lines = c.client(client).lines()[mark..].to_vec();
+        assert!(
+            !lines.iter().any(|l| l.starts_with("popup-done")),
+            "round {round}: dismissed at the rescale: {lines:?}"
+        );
+        assert_eq!(
+            keyboard(&c),
+            (true, true, true),
+            "round {round}: the grab after the rescale to {scale}"
+        );
+        // Keys still go to the topmost.
+        let mark = c.client(client).lines().len();
+        c.state.tap(KEY_A);
+        c.run_until("the key on the submenu", |c| {
+            let lines = c.client(client).lines();
+            lines[mark..]
+                .iter()
+                .any(|l| l == "key panel/submenu 30 released")
+        });
+        let mark = c.client(client).lines().len();
+        c.state.tap(KEY_ESC);
+        c.run_until("Escape to close both", |c| {
+            let lines = c.client(client).lines();
+            lines[mark..].iter().any(|l| l == "popup-closed panel/menu")
+        });
+        c.run_until("the grab to end after Escape", |c| !keyboard(c).0);
+        assert_eq!(
+            keyboard(&c),
+            (false, false, true),
+            "round {round}: after Escape"
+        );
+    }
+    assert_alive(&mut c, client);
+}

@@ -69,6 +69,15 @@
 //! (the window manager rebuilds its state from what limen tells it). Holds
 //! have their own short timeouts and do not wait for this.
 //!
+//! The CPU time is its process's: for a window manager the launcher handed
+//! in, the process holding the other end of its socket pair, whose
+//! credentials are the launcher's (`process`; reading the launcher's CPU
+//! time made every busy window manager of a session look stuck, found in
+//! a soak run). The first look comes halfway through the timeout, and when the
+//! update is still open it warns, with what the update did (its requests,
+//! the last one, the CPU time used), so a window manager that is ended has
+//! said why before.
+//!
 //! Events are never dropped for a window manager that reads late: its
 //! connections queue up to [`WM_BUFFER_SIZE`] (wayland-backend's default of
 //! 4 KiB per client disconnected it when an output plug sent a burst while
@@ -95,7 +104,10 @@
 //! manager: its entry stays, marked closed, until the thing itself is gone.
 
 mod objects;
+mod process;
 pub(crate) mod proposals;
+
+pub(crate) use process::socket_inode;
 
 pub(crate) use objects::{DECORATION_ROLE, SHELL_SURFACE_ROLE};
 
@@ -486,6 +498,15 @@ pub struct WmSession {
     /// The last sign of life in the update in progress: when it was seen,
     /// and the CPU time of the window manager's process then.
     alive_at: Option<(Instant, Option<u64>)>,
+    /// The window manager's process, whose CPU time is a sign of life
+    /// (`process`); `None` if it could not be found.
+    process: Option<i32>,
+    /// What the update in progress did, for the warning before the end:
+    /// its process's CPU time when it started, its last request, whether
+    /// it was warned about.
+    cpu_at_start: Option<u64>,
+    last_request: Option<Instant>,
+    warned: bool,
     /// The window manager asked for an update.
     dirty: bool,
     transaction: Transaction,
@@ -736,7 +757,12 @@ impl GlobalDispatch<LimenWindowManagerV1, ()> for Limen {
             );
             return;
         }
-        tracing::info!(session = id, "a window manager bound");
+        let process = wm_process(_handle, client);
+        tracing::info!(
+            session = id,
+            process = process.map_or_else(|| "unknown".to_owned(), |p| p.to_string()),
+            "a window manager bound"
+        );
         // The first event: what limen has beyond the revision's text.
         manager.capabilities(CAPABILITIES);
         // Serials are this window manager's: what an earlier one proposed
@@ -758,6 +784,10 @@ impl GlobalDispatch<LimenWindowManagerV1, ()> for Limen {
             last_update: 0,
             update_started: None,
             alive_at: None,
+            process,
+            cpu_at_start: None,
+            last_request: None,
+            warned: false,
             dirty: true,
             transaction: Transaction::default(),
             windows: Vec::new(),
@@ -890,19 +920,28 @@ fn peer_pid(stream: &std::os::unix::net::UnixStream) -> Option<i32> {
 /// has used, from `/proc/PID/stat`. `None` when it cannot be read, and for
 /// a client in limen's own process (the tests' window manager), whose
 /// process time is limen's.
-fn process_cpu_time(dh: &DisplayHandle, client: &Client) -> Option<u64> {
+/// The window manager's process (see `process`): for a client of the
+/// window manager's socket, the one its credentials name; for one the
+/// launcher handed in, the one holding the other end of its socket pair
+/// (the credentials name the launcher). `None` for limen itself (a test's
+/// client) or a process not found.
+fn wm_process(dh: &DisplayHandle, client: &Client) -> Option<i32> {
     let pid = client.get_credentials(dh).ok()?.pid;
-    if pid <= 0 || pid as u32 == std::process::id() {
+    let me = std::process::id() as i32;
+    if pid <= 0 || pid == me {
         return None;
     }
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // The command name (field 2) may hold spaces; the fields after its
-    // closing parenthesis are fixed: utime and stime are the 12th and 13th.
-    let rest = &stat[stat.rfind(')')? + 1..];
-    let mut fields = rest.split_whitespace().skip(11);
-    let utime: u64 = fields.next()?.parse().ok()?;
-    let stime: u64 = fields.next()?.parse().ok()?;
-    Some(utime + stime)
+    let Some(ours) = client.get_data::<ClientState>().and_then(|d| d.socket) else {
+        return Some(pid);
+    };
+    let found = process::peer_inode(ours).and_then(|theirs| process::holding(theirs, pid));
+    if found.is_none() {
+        tracing::warn!(
+            launcher = pid,
+            "the window manager's process was not found: a slow update cannot be told from a stuck one by its CPU time"
+        );
+    }
+    found
 }
 
 /// The content size a pending commit would give a toplevel: its window
@@ -1034,8 +1073,10 @@ impl Limen {
     pub(crate) fn wm_push(&mut self, session: u64, op: crate::scene::transaction::Op) {
         if let Some(s) = self.wm.current_mut(session) {
             s.transaction.push(op);
+            let now = Instant::now();
+            s.last_request = Some(now);
             if let Some((at, _)) = &mut s.alive_at {
-                *at = Instant::now();
+                *at = now;
             }
         }
     }
@@ -1597,10 +1638,11 @@ impl Limen {
         let update = session.last_update;
         session.update = Some(update);
         session.update_started = Some(Instant::now());
-        session.alive_at = Some((
-            Instant::now(),
-            process_cpu_time(&self.display_handle, &session.client),
-        ));
+        let cpu = session.process.and_then(process::cpu_time);
+        session.alive_at = Some((Instant::now(), cpu));
+        session.cpu_at_start = cpu;
+        session.last_request = None;
+        session.warned = false;
         session.manager.update_start();
         let session_id = session.id;
 
@@ -1630,7 +1672,8 @@ impl Limen {
             hold.reported_in = Some(update);
         }
 
-        let timeout = self.wm.timeouts.unresponsive;
+        // The first look halfway: a warning while there is time.
+        let timeout = self.wm.timeouts.unresponsive / 2;
         let timer = self
             .loop_handle
             .insert_source(Timer::from_duration(timeout), move |_, _, state| {
@@ -1640,37 +1683,79 @@ impl Limen {
         self.wm.session.as_mut().unwrap().unresponsive_timer = timer;
     }
 
-    /// The unresponsive timeout of `update` ran out: the window manager is
-    /// disconnected unless it showed a sign of life since the last look
-    /// (see the module documentation); then the next look is a timeout
-    /// after that sign.
+    /// A look at an update still open, halfway through the unresponsive
+    /// timeout and then at each timeout after the last sign of life: the
+    /// window manager is disconnected unless it showed a sign of life (a
+    /// request of the update, or CPU time of its process) within the
+    /// timeout, or once the update has been open [`UNRESPONSIVE_CAP`] times
+    /// the timeout (see the module documentation). The first look that
+    /// finds the update still open warns, saying what the update has done,
+    /// so that a window manager ended later has a line saying why before
+    /// the one that ends it.
     fn wm_unresponsive_check(&mut self, session_id: u64, update: u64) -> TimeoutAction {
         let timeout = self.wm.timeouts.unresponsive;
-        let dh = self.display_handle.clone();
         let Some(session) = self.wm.current_mut(session_id) else {
             return TimeoutAction::Drop;
         };
         if session.update != Some(update) {
             return TimeoutAction::Drop;
         }
-        let started = session.update_started.unwrap_or_else(Instant::now);
-        let cpu = process_cpu_time(&dh, &session.client);
+        let now = Instant::now();
+        let started = session.update_started.unwrap_or(now);
+        let cpu = session.process.and_then(process::cpu_time);
         let (seen, cpu_then) = session.alive_at.unwrap_or((started, None));
-        let busy = cpu.is_some() && cpu_then.is_some() && cpu > cpu_then;
-        let seen = if busy { Instant::now() } else { seen };
+        let busy = cpu.zip(cpu_then).is_some_and(|(cpu, then)| cpu > then);
+        let seen = if busy { now } else { seen };
         session.alive_at = Some((seen, cpu));
-        let next = (seen + timeout).saturating_duration_since(Instant::now());
-        let cap = (started + timeout * UNRESPONSIVE_CAP).saturating_duration_since(Instant::now());
+        let next = (seen + timeout).saturating_duration_since(now);
+        let cap = (started + timeout * UNRESPONSIVE_CAP).saturating_duration_since(now);
+        let open = started.elapsed();
+        let requests = session.transaction.ops.len();
+        let last_request = session.last_request.map_or_else(
+            || "none".to_owned(),
+            |at| format!("{:.1} s ago", at.elapsed().as_secs_f64()),
+        );
+        let cpu_used = match (cpu, session.cpu_at_start) {
+            (Some(cpu), Some(start)) => {
+                format!("{} ms", process::ticks_ms(cpu.saturating_sub(start)))
+            }
+            _ => "unknown (its process was not found)".to_owned(),
+        };
+        let process = session
+            .process
+            .map_or_else(|| "unknown".to_owned(), |p| p.to_string());
         if !next.is_zero() && !cap.is_zero() {
-            tracing::debug!(
-                waited = ?started.elapsed(),
-                "the window manager is slow with an update; it is alive, so it keeps its connection"
-            );
-            return TimeoutAction::ToDuration(next.min(cap));
+            let ends_in = next.min(cap);
+            if !std::mem::replace(&mut session.warned, true) {
+                tracing::warn!(
+                    update,
+                    open = ?open,
+                    requests,
+                    last_request,
+                    cpu_used,
+                    process,
+                    "the window manager has not finished an update; it is ended if it shows no sign of life \
+                     (a request of the update, or CPU time) within {:.1} s",
+                    ends_in.as_secs_f64()
+                );
+            } else {
+                tracing::debug!(
+                    update,
+                    open = ?open,
+                    cpu_used,
+                    "the window manager is slow with an update; it is alive, so it keeps its connection"
+                );
+            }
+            return TimeoutAction::ToDuration(ends_in);
         }
         session.unresponsive_timer = None;
         tracing::warn!(
-            waited = ?started.elapsed(),
+            update,
+            waited = ?open,
+            requests,
+            last_request,
+            cpu_used,
+            process,
             "the window manager did not finish an update in time"
         );
         session.manager.post_error(
