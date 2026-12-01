@@ -351,10 +351,14 @@ The design above, with these differences and details:
   (snapshot quads, which quads go to a layer, full repaints) and
   `passes/material.rs` (`encode_layers` sends compose and glass steps to
   their target and runs a window's shader after its last quad).
-- **Snapshots of a dying client.** A `WlSurface` handle keeps its state
-  after its client is gone, so a snapshot is taken from whatever is still
-  there, whichever of the `wl_surface` and the `xdg_toplevel` is destroyed
-  first; a surface whose texture was already retired is left out.
+- **Snapshots of a dying client.** Not in a destruction hook, as
+  planned: smithay empties a surface's tree (its own entry included)
+  before the hooks run, so nothing of the window could be walked there.
+  The snapshot is taken in `CompositorHandler::destroyed` of the root
+  surface, which smithay calls before that, or in `toplevel_destroyed`,
+  whichever comes first (a client that dies has its objects destroyed in
+  id order); a `WlSurface` handle keeps its state after its client is
+  gone. A surface whose texture was already retired is left out.
 - **The canvas** is the window's picture (every quad of it, glass
   included) united with the geometry grown by a quarter on each side, cut
   to the working image.
