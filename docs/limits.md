@@ -49,7 +49,7 @@ Numbers from clients are clamped where smithay or limen do arithmetic with them:
 
 ## File descriptors
 
-`limen` raises its soft limit of open files to the hard one at start (`limits::raise_fd_limit`) and gives programs it starts the original one back. An `accept` that fails (`EMFILE`, `ENFILE`) on any listening socket (the main one, the window manager's, a security context's) pauses that listener for 250 ms instead of ending the event loop; the connections wait in the kernel's backlog. The shm and connection limits keep one client far below the hard limit. A security context's listen fd that is no listening Unix stream socket is `invalid_listen_fd`.
+`limen` raises its soft limit of open files to the hard one at start (`limits::raise_fd_limit`) and gives programs it starts the original one back. An `accept` that fails (`EMFILE`, `ENFILE`) on any listening socket (the main one, the window manager's, a security context's) pauses that listener for 250 ms instead of ending the event loop; the connections wait in the kernel's backlog. The timer that enables it again is armed only while a listener is paused, and goes once it has (it re-armed itself every 250 ms for the life of limen before: four wake-ups a second on an idle desktop; `tests/perf/idle.rs` allows a few in ten seconds at rest). The shm and connection limits keep one client far below the hard limit. A security context's listen fd that is no listening Unix stream socket is `invalid_listen_fd`.
 
 ## Work that grows with what a client holds
 
