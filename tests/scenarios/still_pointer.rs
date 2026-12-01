@@ -227,7 +227,7 @@ fn a_window_sliding_under_a_still_pointer() {
         let node = wm.node(index, qh);
         node.set_motion_spring(Property::Position, 400.0, 1.0);
         node.set_position(policy_x.get(), 100);
-        wm.windows[index].object.propose_size(300, 200);
+        wm.propose(index, 300, 200);
     }));
     let window = c.spawn_client(&["--window", "w=ff0000"]);
     c.wait_for_windows_shown(&["w"]);
@@ -332,7 +332,7 @@ fn motion_away_from_the_pointer_sends_nothing() {
         let node = wm.node(index, qh);
         node.set_motion_spring(Property::Position, 400.0, 1.0);
         node.set_position(policy_x.get(), 400);
-        wm.windows[index].object.propose_size(300, 200);
+        wm.propose(index, 300, 200);
     }));
     let client = c.spawn_client(&["--window", "still=3060c0", "--window", "moving=ff0000"]);
     c.wait_for_windows_shown(&["still", "moving"]);

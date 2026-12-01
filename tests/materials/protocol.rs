@@ -52,6 +52,10 @@ struct ClientState {
     /// The fill colour of every `contrast` event, as sent.
     fills: Vec<[u32; 3]>,
     capabilities: Vec<ext_background_effect_manager_v1::Capability>,
+    /// The materials manager's events by name, in order.
+    manager_events: Vec<&'static str>,
+    /// Every `limen_material_manager_v1.capabilities`, as bits.
+    material_capabilities: Vec<u32>,
 }
 
 /// A client connection driven from the test thread.
@@ -378,6 +382,43 @@ fn contrast_is_announced_and_follows_the_setting() {
     assert_eq!(late.state.fills, [[0x2020_2020; 3]]);
 }
 
+/// Version 2 (the sixth revision): `capabilities` once, before the first
+/// `contrast`, with limen's optional features (nested popups); a client of
+/// version 1 hears none and the rest as before.
+#[test]
+fn capabilities_come_before_the_contrast_at_version_2() {
+    let mut compositor = Compositor::start("materials-capabilities");
+    let mut client = TestClient::connect(&mut compositor);
+    assert!(
+        client
+            .state
+            .globals
+            .iter()
+            .any(|(_, i, v)| i == "limen_material_manager_v1" && *v == 2)
+    );
+    let manager: LimenMaterialManagerV1 = client.bind(2);
+    assert_eq!(manager.version(), 2);
+    client.roundtrip(&mut compositor).unwrap();
+    assert_eq!(client.state.manager_events, ["capabilities", "contrast"]);
+    assert_eq!(
+        client.state.material_capabilities,
+        [limen_material_manager_v1::Capabilities::NestedPopups.bits()]
+    );
+    // Changes of the contrast do not repeat it.
+    compositor.state.set_high_contrast(true);
+    client.roundtrip(&mut compositor).unwrap();
+    assert_eq!(
+        client.state.manager_events,
+        ["capabilities", "contrast", "contrast"]
+    );
+
+    let mut old = TestClient::connect(&mut compositor);
+    let _manager: LimenMaterialManagerV1 = old.bind(1);
+    old.roundtrip(&mut compositor).unwrap();
+    assert_eq!(old.state.manager_events, ["contrast"]);
+    assert!(old.state.material_capabilities.is_empty());
+}
+
 /// The `--high-contrast` option starts the compositor in high contrast.
 #[test]
 fn high_contrast_option() {
@@ -562,15 +603,22 @@ impl Dispatch<LimenMaterialManagerV1, ()> for ClientState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let limen_material_manager_v1::Event::Contrast {
-            contrast: WEnum::Value(contrast),
-            fill_red,
-            fill_green,
-            fill_blue,
-        } = event
-        {
-            state.contrast.push(contrast);
-            state.fills.push([fill_red, fill_green, fill_blue]);
+        match event {
+            limen_material_manager_v1::Event::Contrast {
+                contrast: WEnum::Value(contrast),
+                fill_red,
+                fill_green,
+                fill_blue,
+            } => {
+                state.manager_events.push("contrast");
+                state.contrast.push(contrast);
+                state.fills.push([fill_red, fill_green, fill_blue]);
+            }
+            limen_material_manager_v1::Event::Capabilities { capabilities } => {
+                state.manager_events.push("capabilities");
+                state.material_capabilities.push(u32::from(capabilities));
+            }
+            _ => {}
         }
     }
 }

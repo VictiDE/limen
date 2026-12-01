@@ -354,7 +354,7 @@ fn motion_in_the_dark_ends_on_its_target() {
         // A spring of a few seconds.
         node.set_motion_spring(Property::Position, 4.0, 1.0);
         node.set_position(policy_x.get(), 20);
-        wm.windows[index].object.propose_size(200, 150);
+        wm.propose(index, 200, 150);
     }));
     c.spawn_client(&["--window", "a=ff0000"]);
     c.wait_for_windows_shown(&["a"]);

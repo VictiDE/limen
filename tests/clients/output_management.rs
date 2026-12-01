@@ -192,6 +192,25 @@ fn tools_read_and_change_the_layout() {
     assert_eq!(answer, "succeeded");
     assert_eq!(c.state.scene.outputs().len(), 2);
 
+    // A scale given as wl_fixed (1.1 is 282/256 on the wire) is kept a
+    // multiple of 1/120: 1.1 exactly, the scale clients and the window
+    // manager are told (132/120).
+    wait_done(&mut c, &mut client, s);
+    let s = serial(&client);
+    let answer = apply(&mut c, &mut client, &manager, s, false, |config, qh| {
+        config.enable_head(&o1, qh, ()).set_scale(1.1);
+        config.enable_head(&o2, qh, ());
+    });
+    assert_eq!(answer, "succeeded");
+    let one = c.state.scene.output_named("HEADLESS-1").unwrap();
+    assert_eq!(one.current_scale().fractional_scale(), 1.1);
+    assert_eq!(
+        limen::output::scale_120(one.current_scale().fractional_scale()),
+        132
+    );
+    wait_done(&mut c, &mut client, s);
+    assert!((head(&heads(&client), "HEADLESS-1").scale - 1.1).abs() < 1.0 / 256.0);
+
     // A head plugged in is announced; one unplugged is finished.
     let s = serial(&client);
     c.state
