@@ -12,6 +12,7 @@ pub mod cursor_plane;
 pub mod debug;
 pub mod gpu_loss;
 pub mod guard;
+pub mod heap;
 pub mod input;
 pub mod kiosk;
 pub mod motion;
