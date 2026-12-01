@@ -1610,6 +1610,16 @@ fn bind_socket(options: &Options) -> anyhow::Result<(ListeningSocket, PathBuf)> 
         }
     };
     let bind = |path: PathBuf| -> anyhow::Result<(ListeningSocket, PathBuf)> {
+        // Wayland clients reach the socket by its path (libwayland has no way
+        // round the limit of a socket address): said at once, with the
+        // limit, rather than as no free socket.
+        if path.as_os_str().len() > crate::sockpath::MAX_PATH {
+            return Err(crate::sockpath::too_long(
+                &path,
+                ": Wayland clients could not connect to it",
+            )
+            .into());
+        }
         let socket = ListeningSocket::bind_absolute(path.clone())
             .with_context(|| format!("binding the Wayland socket {}", path.display()))?;
         Ok((socket, path))
@@ -1625,6 +1635,9 @@ fn bind_socket(options: &Options) -> anyhow::Result<(ListeningSocket, PathBuf)> 
             let dir = runtime_dir()?;
             for n in 1..33 {
                 let path = dir.join(format!("wayland-{n}"));
+                if path.as_os_str().len() > crate::sockpath::MAX_PATH {
+                    return bind(path);
+                }
                 if let Ok(bound) = bind(path) {
                     return Ok(bound);
                 }
@@ -1644,5 +1657,35 @@ pub(crate) fn initial_toplevel_states(state: &mut smithay::wayland::shell::xdg::
         xdg_toplevel::State::TiledBottom,
     ] {
         state.states.set(s);
+    }
+}
+
+#[cfg(test)]
+mod socket_tests {
+    use super::*;
+
+    /// A Wayland socket whose path is past what a socket address holds is
+    /// refused at once, with the path and the limit (clients could never
+    /// reach it): not "no free wayland-N socket", as every name was tried.
+    #[test]
+    fn a_wayland_socket_past_the_limit_is_said_with_the_path_and_the_limit() {
+        let mut dir = std::env::temp_dir().join(format!("limen-long-{}", std::process::id()));
+        while dir.as_os_str().len() < 200 {
+            dir.push("a-rather-long-runtime-directory");
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        for socket in [None, Some("wayland-x".to_owned())] {
+            let options = Options {
+                socket,
+                runtime_dir: Some(dir.clone()),
+                ..Options::default()
+            };
+            let error = format!("{:#}", bind_socket(&options).err().expect("refused"));
+            assert!(error.contains(&dir.display().to_string()), "{error}");
+            assert!(error.contains("107"), "{error}");
+            assert!(!error.contains("no free"), "{error}");
+        }
+        let root = std::env::temp_dir().join(format!("limen-long-{}", std::process::id()));
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
