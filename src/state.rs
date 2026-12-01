@@ -766,6 +766,13 @@ impl Limen {
         // Nor surfaces remembered for input: a dead surface's handle keeps
         // its state, buffers and pools (a client's memory) alive.
         self.forget_dead_input_surfaces();
+        // Each output remembers the surfaces that entered it (to send
+        // `leave`); a destroyed one stays in its set until this sweep, which
+        // smithay leaves to the compositor: without it every window that
+        // ever showed on an output was kept there for the output's life.
+        for output in self.scene.outputs() {
+            output.cleanup();
+        }
         self.lock_after_dispatch();
         self.motion_in_the_dark();
         self.exclusive_guard_keyboard();
