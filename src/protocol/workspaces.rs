@@ -548,11 +548,9 @@ impl Dispatch<ExtWorkspaceManagerV1, ()> for Limen {
                 let asked = std::mem::take(&mut manager.asked);
                 state.workspaces_commit(asked);
             }
-            ext_workspace_manager_v1::Request::Stop => {
-                if !manager.stopped {
-                    manager.stopped = true;
-                    resource.finished();
-                }
+            ext_workspace_manager_v1::Request::Stop if !manager.stopped => {
+                manager.stopped = true;
+                resource.finished();
             }
             _ => {}
         }
