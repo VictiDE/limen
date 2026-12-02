@@ -1,0 +1,3 @@
+# The commit (and tag) of a `git archive` (a tag's tarball), for the programs' --version
+# when they are built without git (victi-session's dev/README.md).
+.git_archival.txt export-subst
