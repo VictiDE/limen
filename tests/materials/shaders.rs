@@ -35,7 +35,12 @@ fn scene(
     let mut c = glass_scene(
         name,
         SIZE,
-        configure,
+        |o| {
+            // lavapipe on a busy host is slow: only the watchdog's own test
+            // holds shaders to a budget.
+            o.material_budget = Duration::from_secs(2);
+            configure(o);
+        },
         &[
             SceneWindow::backdrop("stripes", SIZE),
             SceneWindow::glass("glass", rect(0, 0, SIZE.0 as i32, SIZE.1 as i32), materials),
@@ -473,7 +478,7 @@ fn a_shader_sees_the_glass_below_it() {
     let mut c = glass_scene(
         "shader-over",
         SIZE,
-        |_| {},
+        |o| o.material_budget = Duration::from_secs(2),
         &[
             SceneWindow::backdrop("stripes", SIZE),
             SceneWindow::glass(

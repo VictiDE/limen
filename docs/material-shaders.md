@@ -80,6 +80,13 @@ Recursion never gets as far as the analysis: naga's WGSL front end
 refuses a function that calls itself, directly or through others
 (`recursion_is_refused`).
 
+The budget is `--material-budget MS` on the command line
+(`Options::material_budget`): tests and the end-to-end checks on lavapipe
+give it a second or two, since a software renderer on a busy host is over 6
+ms with any shader of some size. On lavapipe at 6 ms the liquid bar above is
+switched off (correctly: that device cannot afford it) and scaena draws it
+with blur strips again.
+
 **Not caught statically**: arithmetic (a straight-line function of 64 KiB,
 transcendentals in every step of 256), a region covering a 4K screen, the
 cache cost of scattered reads within the reach, a driver that compiles or
@@ -99,6 +106,7 @@ watchdog's own GPU timestamps):
 |---|---|---|
 | invert (one `backdrop` read) | 200 × 200 | 0.17 to 0.23 ms (1.1 ms the first frame) |
 | a deliberately heavy one: 16 × 16 nested steps of five transcendentals | 700 × 350 | 36 to 90 ms |
+| scaena's glass over its own outline: Vitreus's liquid bar, 36 melted boxes and ellipses (`scaena/tests/limen/liquid-bar.plm`), the pointer moving | 1000 × 210 box | 11.5 ms on average, 27 ms the most (41 frames, load average 21 to 28); 7.5 to 135 ms in runs at the default budget, which switched it off after three frames |
 
 At rest a shader that is not animated costs nothing: no frame and 2
 wake-ups of limen's loop in 10 s (`perf`, `material_shaders_rest_…`, the

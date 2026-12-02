@@ -1119,29 +1119,33 @@ impl Limen {
     }
 
     /// After an output's frame: what it showed of client shaders, and the
-    /// watchdog's verdicts on what the GPU measured so far.
-    /// `rendered`: the frame was drawn (not unchanged, failed or on a lost
-    /// device); only such a frame says which shaders were last drawn.
+    /// watchdog's verdicts on what the GPU measured so far. `rendered`: the
+    /// frame was drawn (not unchanged, failed or on a lost device); only such
+    /// a frame says what is shown. Whether an animated shader is shown on
+    /// that output now.
     pub(crate) fn material_frame_done(
         &mut self,
         output: &str,
         shown: crate::render::passes::material::CustomShown,
         rendered: bool,
-    ) {
+    ) -> bool {
         let outputs: Vec<String> = self.scene.outputs().iter().map(|o| o.name()).collect();
         self.materials
             .shown
             .retain(|name, _| outputs.contains(name));
-        self.materials.shown.insert(
-            output.to_owned(),
-            ShaderShown {
-                animated: shown.animated,
-                pointer: shown.pointer,
-            },
-        );
+        // A frame that changed nothing (or was not drawn) shows what the
+        // last one showed.
         if rendered {
+            self.materials.shown.insert(
+                output.to_owned(),
+                ShaderShown {
+                    animated: shown.animated,
+                    pointer: shown.pointer,
+                },
+            );
             self.materials.last_drawn = shown.drawn;
         }
+        let animated = self.materials.shown.get(output).is_some_and(|s| s.animated);
         let budget = self.renderer.material.watch.budget;
         for id in self.renderer.material.watch.collect() {
             self.switch_off_material_shader(
@@ -1154,6 +1158,7 @@ impl Limen {
                 ),
             );
         }
+        animated
     }
 
     /// A new device: the client shaders' pipelines are made again on it
