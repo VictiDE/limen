@@ -442,10 +442,12 @@ pub fn revision(dir: &Path, env: &dyn Fn(&str) -> Option<String>) -> (String, Ve
     if let Some(r) = env("VICTI_REVISION") {
         return (short(r.trim()), Vec::new());
     }
-    if let Some(file) = env("VICTI_REVISIONS").map(PathBuf::from) {
-        if let Some(r) = std::fs::read_to_string(&file).ok().and_then(|t| from_record(&t, dir)) {
-            return (r, vec![file]);
-        }
+    let listed = env("VICTI_REVISIONS").map(PathBuf::from).and_then(|file| {
+        let r = from_record(&std::fs::read_to_string(&file).ok()?, dir)?;
+        Some((r, file))
+    });
+    if let Some((r, file)) = listed {
+        return (r, vec![file]);
     }
     for a in dir.ancestors() {
         let file = a.join(".git_archival.txt");
