@@ -732,7 +732,10 @@ fn a_window_manager_of_an_earlier_revision_is_refused() {
         state.capabilities,
         Some(
             (limen_window_manager_v1::Capabilities::NestedPopups
-                | limen_window_manager_v1::Capabilities::PointerRegions)
+                | limen_window_manager_v1::Capabilities::PointerRegions
+                | limen_window_manager_v1::Capabilities::Workspaces
+                | limen_window_manager_v1::Capabilities::ToplevelManagement
+                | limen_window_manager_v1::Capabilities::OutputDetails)
                 .bits()
         )
     );
