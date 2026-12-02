@@ -1485,8 +1485,8 @@ impl Limen {
         }
         // Client shaders: what this frame showed of them, and the
         // watchdog's verdicts.
-        let animated_shader = shown.animated;
-        self.material_frame_done(&output.name(), shown, outcome == FrameOutcome::Rendered);
+        let animated_shader =
+            self.material_frame_done(&output.name(), shown, outcome == FrameOutcome::Rendered);
         // Keep frames coming while anything moves, or an animated client
         // shader was drawn. With the manual clock, time stands still
         // between steps, so the next step asks instead.

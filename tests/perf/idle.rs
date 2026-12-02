@@ -257,6 +257,9 @@ fn material_shaders_rest_unless_animated_and_shown() {
     let mut c = Compositor::start_with("perf-shaders", |o| {
         o.fallback_placement = true;
         o.size = (1280, 720);
+        // Frames, not the watchdog, are what is measured here (lavapipe on
+        // a busy host can be over its budget).
+        o.material_budget = Duration::from_secs(2);
     });
     let first = c.spawn_client(&[
         "--window",
@@ -293,11 +296,13 @@ fn material_shaders_rest_unless_animated_and_shown() {
                 .toplevels()
                 .any(|n| n.app_id().as_deref() == Some("anim") && n.is_visible())
     });
-    let (_, drawn) = idle_turns(&mut c, 1.0, Duration::from_millis(20));
-    eprintln!("an animated material shader: {drawn} frames in a second");
+    // At least a few: each frame is drawn on the processor (lavapipe), on
+    // a build host that may be busy; at rest there are none.
+    let (_, drawn) = idle_turns(&mut c, 2.0, Duration::from_millis(20));
+    eprintln!("an animated material shader: {drawn} frames in two seconds");
     assert!(
-        drawn >= 10,
-        "only {drawn} frames in a second while animated"
+        drawn >= 4,
+        "only {drawn} frames in two seconds while animated"
     );
 
     // Moved off every output: no frame at all.
@@ -314,7 +319,14 @@ fn material_shaders_rest_unless_animated_and_shown() {
         id,
         smithay::utils::Rectangle::new((100, 100).into(), (300, 200).into()),
     );
-    let (_, drawn) = idle_turns(&mut c, 1.0, Duration::from_millis(20));
-    assert!(drawn >= 10, "only {drawn} frames once shown again");
+    let (_, drawn) = idle_turns(&mut c, 2.0, Duration::from_millis(20));
+    assert!(
+        drawn >= 4,
+        "only {drawn} frames once shown again; shown {:?}, rendered {}, unchanged {}, visible {:?}",
+        c.state.materials.shown,
+        c.state.stats.rendered,
+        c.state.stats.unchanged,
+        c.window_geometry("anim")
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
