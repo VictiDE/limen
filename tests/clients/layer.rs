@@ -158,6 +158,51 @@ fn a_bar_created_last_still_pushes_the_others_down() {
     assert_eq!(configured_size(&client, &popup), (300, 80));
 }
 
+/// A frame round the screen made of thin surfaces, one per edge (left, top
+/// and bottom, each anchored along its whole edge with an exclusive zone):
+/// their zones add up in the usable area, each edge on its own, whatever
+/// order they come in; the ones of later edges are laid out inside what
+/// the earlier ones left (a left strip pushes the bottom strip right).
+/// What metator's `[layout.struts]` and `set-struts` do from one surface.
+#[test]
+fn thin_surfaces_on_several_edges_reserve_each_its_own() {
+    let mut c = Compositor::start_fallback("layer-frame-edges");
+    let mut client = TestClient::connect(&mut c);
+    let _left = open(
+        &mut client,
+        &mut c,
+        &Spec::new(
+            "frame-left",
+            Anchor::Top | Anchor::Bottom | Anchor::Left,
+            (12, 0),
+            12,
+        ),
+        0x202020,
+    );
+    let _bottom = open(
+        &mut client,
+        &mut c,
+        &Spec::new(
+            "frame-bottom",
+            Anchor::Left | Anchor::Right | Anchor::Bottom,
+            (0, 16),
+            16,
+        ),
+        0x202020,
+    );
+    let _top = open(
+        &mut client,
+        &mut c,
+        &Spec::new("frame-top", bar_edges(), (0, 30), 30),
+        0x202020,
+    );
+    client.roundtrip(&mut c).unwrap();
+    assert_eq!(c.state.scene.usable_area(), rect(12, 30, 1268, 674));
+    assert_eq!(geometry(&c, "frame-left"), rect(0, 0, 12, 720));
+    assert_eq!(geometry(&c, "frame-bottom").size.h, 16);
+    assert_eq!(geometry(&c, "frame-top").size.h, 30);
+}
+
 /// The bar goes away and comes back with another height (a crash, a new
 /// setting): the dock beside it, the notification under it and the usable
 /// area the window manager is told follow each time, and the dock, whose
