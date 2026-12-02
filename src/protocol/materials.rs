@@ -345,6 +345,9 @@ pub struct MaterialsState {
     /// The client shaders the last frame drew (suspects if the device is
     /// lost before the next).
     pub last_drawn: Vec<u64>,
+    /// How many device losses each source (by hash) was drawn in: the
+    /// second switches it off.
+    loss_strikes: std::collections::HashMap<u64, u32>,
 }
 
 impl MaterialsState {
@@ -366,6 +369,7 @@ impl MaterialsState {
             shaders_switched_off: 0,
             shown: Default::default(),
             last_drawn: Vec::new(),
+            loss_strikes: Default::default(),
         }
     }
 
@@ -1112,10 +1116,13 @@ impl Limen {
 
     /// After an output's frame: what it showed of client shaders, and the
     /// watchdog's verdicts on what the GPU measured so far.
+    /// `rendered`: the frame was drawn (not unchanged, failed or on a lost
+    /// device); only such a frame says which shaders were last drawn.
     pub(crate) fn material_frame_done(
         &mut self,
         output: &str,
         shown: crate::render::passes::material::CustomShown,
+        rendered: bool,
     ) {
         let outputs: Vec<String> = self.scene.outputs().iter().map(|o| o.name()).collect();
         self.materials
@@ -1128,7 +1135,9 @@ impl Limen {
                 pointer: shown.pointer,
             },
         );
-        self.materials.last_drawn = shown.drawn;
+        if rendered {
+            self.materials.last_drawn = shown.drawn;
+        }
         let budget = self.renderer.material.watch.budget;
         for id in self.renderer.material.watch.collect() {
             self.switch_off_material_shader(
@@ -1144,9 +1153,11 @@ impl Limen {
     }
 
     /// A new device: the client shaders' pipelines are made again on it
-    /// from their checked modules; a shader drawn in the frame that was in
-    /// flight when the device was lost is taken for the cause and switched
-    /// off, and one the new device refuses too.
+    /// from their checked modules. A shader drawn in the last frame before
+    /// a loss is a suspect: the first time it is made again (a device is
+    /// lost for other reasons too: a reset, a suspend), the second time it
+    /// is taken for the cause and switched off; so is one the new device
+    /// refuses.
     pub(crate) fn material_shaders_device_replaced(
         &mut self,
         programs: Vec<(
@@ -1157,12 +1168,18 @@ impl Limen {
         suspects: Vec<u64>,
     ) {
         for (id, module, info) in programs {
-            if suspects.contains(&id) {
-                self.switch_off_material_shader(
-                    id,
-                    "the GPU was lost while it was drawn; switched off until its source changes",
-                );
-                continue;
+            if suspects.contains(&id)
+                && let Some(hash) = self.materials.shaders.get(&id).map(|r| r.hash)
+            {
+                let strikes = self.materials.loss_strikes.entry(hash).or_default();
+                *strikes += 1;
+                if *strikes >= 2 {
+                    self.switch_off_material_shader(
+                        id,
+                        "the GPU was lost twice while it was drawn; switched off until its source changes",
+                    );
+                    continue;
+                }
             }
             if let Err(e) = self
                 .renderer

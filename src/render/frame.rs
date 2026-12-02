@@ -306,7 +306,11 @@ pub fn render_working(
     background: LinearRgba,
     surfaces: &[SceneSurface],
 ) -> FrameOutcome {
-    render(
+    // A window alone has no pointer over it: material shaders that read it
+    // see none (its place on the output means nothing here).
+    let frame = renderer.material.frame;
+    renderer.material.frame.pointer = None;
+    let outcome = render(
         renderer,
         state,
         None,
@@ -316,7 +320,9 @@ pub fn render_working(
         surfaces,
         &[],
         &[],
-    )
+    );
+    renderer.material.frame = frame;
+    outcome
 }
 
 /// `target_size` is the frame's size in the mode's orientation.

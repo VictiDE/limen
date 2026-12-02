@@ -15,7 +15,7 @@ where the code is, what it checks, what it costs, and what is not done.
 | `protocol/materials.rs` | `create_shader` (trust, limits, reading the fd, checking, the pipeline, `ready`/`failed`), the region's `set_shader`/`set_parameter`/`set_parameter_colour`, `ShaderRecord`s by client, switching a shader off, what each output showed (`ShaderShown`), device loss |
 | `state.rs` | The frame's `MaterialFrame` (time, pointer, reduced motion) before an output renders; after it, `material_frame_done` (what was shown, the watchdog's verdicts) and frames kept coming while an animated shader was drawn |
 | `protocol/clients.rs` | A pointer motion asks for a frame while a shader that reads it is on an output |
-| `gpu_loss.rs` | Pipelines made again on a new device; the shaders drawn in the lost frame switched off |
+| `gpu_loss.rs` | Pipelines made again on a new device; a shader drawn in the last frame before a second loss switched off |
 | `window_effects.rs` | The status file (`<socket>.shaders`) gets a line `material error MESSAGE` for the latest material shader that was refused or switched off; victi-settings shows every `error` line already |
 | `examples/materials/` | `glass.wgsl` (the built-in glass as a shader), `ripple.wgsl` (a liquid ripple following the pointer, animated), `halftone.wgsl` (halftone and pixelated backdrop), `grain.wgsl` (grainy frost); compiled by `render::effects::material::tests::the_examples_compile` |
 
@@ -58,7 +58,7 @@ step of the clock asks for the frame.
 | `backdrop`/`backdrop_blur` calls, at most 16 per invocation counted statically | `Analysis::block` | `failed` |
 | the pipeline, inside an error scope | `MaterialPass::set_program` | `failed` ("the GPU refused it") |
 | the GPU time of a shader's passes in a frame over the budget (6 ms; `Options::material_budget`) in 3 of its last 10 frames | `Watch::collect` | switched off: `failed`, built-in glass, one report |
-| a device loss while frames drew it | `material_shaders_device_replaced` | switched off |
+| a second device loss while frames drew it (the first is forgiven: a reset or a suspend loses the device too) | `material_shaders_device_replaced` | switched off |
 | a new device refusing it | same | switched off |
 
 Recursion never gets as far as the analysis: naga's WGSL front end
@@ -70,7 +70,8 @@ transcendentals in every step of 256), a region covering a 4K screen, the
 cache cost of scattered reads within the reach, a driver that compiles or
 runs a module slowly. The watchdog catches those after three slow frames;
 a single frame that never ends is the GPU's to cut (a reset is device
-loss, which limen survives, and the shaders drawn then are switched off).
+loss, which limen survives; a shader drawn in the last frame before two
+losses is switched off).
 Without `TIMESTAMP_QUERY` (it is on the RTX 4060 and on lavapipe) there is
 no watchdog: `Watch::available` is false and nothing is measured.
 
