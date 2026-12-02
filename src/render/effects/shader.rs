@@ -146,7 +146,43 @@ pub fn wrap(kind: EffectKind, source: &str) -> Result<String, String> {
     let name = function_name(kind);
 
     // 1. The user's code with the interface and stand-ins.
-    let checked = format!("{source}\n{INTERFACE}{STUBS}");
+    let (module, checked) = parse_user(source, &format!("{INTERFACE}{STUBS}"))?;
+    refuse_foreign(
+        &module,
+        &checked,
+        source.len(),
+        "it reads the window through `window_picture`",
+    )?;
+    check_signature(&module, &checked, source.len(), name)?;
+
+    // 2. The whole module, validated as wgpu will.
+    let whole = format!(
+        "{source}\n{INTERFACE}{}",
+        PRELUDE.replace("{KIND}", name.trim_end_matches("_color"))
+    );
+    validate(&whole, source.len())?;
+    Ok(whole)
+}
+
+/// `line:column: ` of `span` in `text` when it lies in the user's part
+/// (its first `user_len` bytes), else nothing.
+pub(crate) fn place(text: &str, user_len: usize, span: naga::Span) -> String {
+    let l = span.location(text);
+    if (l.offset as usize) < user_len && l.line_number > 0 {
+        format!("{}:{}: ", l.line_number, l.line_position)
+    } else {
+        String::new()
+    }
+}
+
+/// Parses the user's `source` followed by limen's `declarations` (the
+/// interface and stand-ins of what limen supplies): the module and the
+/// text it was read from, or the parse error with its line and column.
+pub(crate) fn parse_user(
+    source: &str,
+    declarations: &str,
+) -> Result<(naga::Module, String), String> {
+    let checked = format!("{source}\n{declarations}");
     let module = naga::front::wgsl::parse_str(&checked).map_err(|e| {
         let at = e
             .location(&checked)
@@ -155,59 +191,22 @@ pub fn wrap(kind: EffectKind, source: &str) -> Result<String, String> {
             .unwrap_or_default();
         format!("{at}{}", e.message())
     })?;
-    check_module(&module, &checked, source.len(), name)?;
-
-    // 2. The whole module, validated as wgpu will.
-    let whole = format!(
-        "{source}\n{INTERFACE}{}",
-        PRELUDE.replace("{KIND}", name.trim_end_matches("_color"))
-    );
-    let module = naga::front::wgsl::parse_str(&whole).map_err(|e| {
-        format!(
-            "{} (in limen's declarations: a name of the shader clashes with them?)",
-            e.message()
-        )
-    })?;
-    let mut validator = naga::valid::Validator::new(
-        naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::default(),
-    );
-    validator.validate(&module).map_err(|e| {
-        let at = e
-            .location(&whole)
-            .filter(|l| (l.offset as usize) < source.len())
-            .map(|l| format!("{}:{}: ", l.line_number, l.line_position))
-            .unwrap_or_default();
-        let mut message = e.as_inner().to_string();
-        let mut inner: Option<&dyn std::error::Error> = std::error::Error::source(e.as_inner());
-        while let Some(cause) = inner {
-            message.push_str(": ");
-            message.push_str(&cause.to_string());
-            inner = cause.source();
-        }
-        format!("{at}{message}")
-    })?;
-    Ok(whole)
+    Ok((module, checked))
 }
 
-/// What the user's code may not have, and the function it must have.
-fn check_module(
+/// What the user's code may not have: entry points, resources, overrides
+/// and names starting with `limen_`. (A name of the interface it is given
+/// does not parse twice.) `reads` says how it reads what it needs instead.
+pub(crate) fn refuse_foreign(
     module: &naga::Module,
     text: &str,
     user_len: usize,
-    name: &str,
+    reads: &str,
 ) -> Result<(), String> {
-    let at = |span: naga::Span| {
-        let l = span.location(text);
-        if (l.offset as usize) < user_len && l.line_number > 0 {
-            format!("{}:{}: ", l.line_number, l.line_position)
-        } else {
-            String::new()
-        }
-    };
+    let at = |span: naga::Span| place(text, user_len, span);
     if let Some(entry) = module.entry_points.first() {
         return Err(format!(
-            "the shader declares an entry point ({:?} `{}`); limen makes its own, the shader only gives `{name}`",
+            "the shader declares an entry point ({:?} `{}`); limen makes its own",
             entry.stage, entry.name
         ));
     }
@@ -215,7 +214,7 @@ fn check_module(
         let allowed = matches!(global.space, naga::AddressSpace::Private);
         if !allowed || global.binding.is_some() {
             return Err(format!(
-                "{}the shader declares `{}` ({:?}); a shader has no resources of its own: it reads the window through `window_picture`",
+                "{}the shader declares `{}` ({:?}); a shader has no resources of its own: {reads}",
                 at(module.global_variables.get_span(handle)),
                 global.name.as_deref().unwrap_or("a variable"),
                 global.space
@@ -229,28 +228,67 @@ fn check_module(
             o.name.as_deref().unwrap_or("?")
         ));
     }
-    let reserved = |n: &str| n.starts_with("limen_");
+    let limens = |n: &str| n.starts_with("limen_");
+    let refused = |n: Option<&str>, span: naga::Span| match n {
+        Some(n) if limens(n) => Err(format!(
+            "{}names starting with `limen_` are limen's",
+            at(span)
+        )),
+        _ => Ok(()),
+    };
     for (handle, f) in module.functions.iter() {
-        if f.name.as_deref().is_some_and(reserved) {
-            return Err(format!(
-                "{}names starting with `limen_` are limen's",
-                at(module.functions.get_span(handle))
-            ));
-        }
+        refused(f.name.as_deref(), module.functions.get_span(handle))?;
     }
-    for (_, ty) in module.types.iter() {
-        if ty.name.as_deref().is_some_and(reserved) {
-            return Err("names starting with `limen_` are limen's".to_owned());
-        }
+    for (handle, ty) in module.types.iter() {
+        refused(ty.name.as_deref(), module.types.get_span(handle))?;
     }
     for (handle, c) in module.constants.iter() {
-        if c.name.as_deref().is_some_and(reserved) {
-            return Err(format!(
-                "{}names starting with `limen_` are limen's",
-                at(module.constants.get_span(handle))
-            ));
-        }
+        refused(c.name.as_deref(), module.constants.get_span(handle))?;
     }
+    for (handle, g) in module.global_variables.iter() {
+        refused(g.name.as_deref(), module.global_variables.get_span(handle))?;
+    }
+    Ok(())
+}
+
+/// Validates the whole module (`whole`, whose first `user_len` bytes are
+/// the user's) with every check naga has, as wgpu will.
+pub(crate) fn validate(whole: &str, user_len: usize) -> Result<naga::Module, String> {
+    let module = naga::front::wgsl::parse_str(whole).map_err(|e| {
+        format!(
+            "{} (in limen's declarations: a name of the shader clashes with them?)",
+            e.message()
+        )
+    })?;
+    let mut validator = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::default(),
+    );
+    validator.validate(&module).map_err(|e| {
+        let at = e
+            .location(whole)
+            .filter(|l| (l.offset as usize) < user_len)
+            .map(|l| format!("{}:{}: ", l.line_number, l.line_position))
+            .unwrap_or_default();
+        let mut message = e.as_inner().to_string();
+        let mut inner: Option<&dyn std::error::Error> = std::error::Error::source(e.as_inner());
+        while let Some(cause) = inner {
+            message.push_str(": ");
+            message.push_str(&cause.to_string());
+            inner = cause.source();
+        }
+        format!("{at}{message}")
+    })?;
+    Ok(module)
+}
+
+/// The function an animation shader must have, for `kind`.
+fn check_signature(
+    module: &naga::Module,
+    text: &str,
+    user_len: usize,
+    name: &str,
+) -> Result<(), String> {
     let wanted = format!("fn {name}(coords: vec2<f32>, anim: WindowAnim) -> vec4<f32>");
     let Some((handle, function)) = module
         .functions
@@ -273,7 +311,7 @@ fn check_module(
     if !fits {
         return Err(format!(
             "{}`{name}` must be `{wanted}`",
-            at(module.functions.get_span(handle))
+            place(text, user_len, module.functions.get_span(handle))
         ));
     }
     Ok(())

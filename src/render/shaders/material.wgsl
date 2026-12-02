@@ -44,7 +44,7 @@
 // multiplied by the node's opacity and cut by the node's rounded clip, as
 // the compose pass does for the surface the glass belongs to.
 
-struct Globals {
+struct limen_Globals {
     output_size: vec2<f32>,
     // The sharp copy has the output's size; the ladder is padded.
     base_size: vec2<f32>,
@@ -52,14 +52,14 @@ struct Globals {
     _pad: vec2<f32>,
 }
 
-@group(0) @binding(0) var<uniform> globals: Globals;
-@group(0) @binding(1) var backdrop_sampler: sampler;
-@group(0) @binding(2) var base: texture_2d<f32>;
-@group(0) @binding(3) var chain_a: texture_2d<f32>;
-@group(0) @binding(4) var chain_b: texture_2d<f32>;
+@group(0) @binding(0) var<uniform> limen_globals: limen_Globals;
+@group(0) @binding(1) var limen_backdrop_sampler: sampler;
+@group(0) @binding(2) var limen_base: texture_2d<f32>;
+@group(0) @binding(3) var limen_chain_a: texture_2d<f32>;
+@group(0) @binding(4) var limen_chain_b: texture_2d<f32>;
 
 // A group's member, in output pixels (see material.rs, `GroupMember`).
-struct Member {
+struct limen_Member {
     rect: vec4<f32>,
     radii: vec4<f32>,
     bevel_radii: vec4<f32>,
@@ -67,9 +67,9 @@ struct Member {
     extra: vec4<f32>,
 }
 
-@group(0) @binding(5) var<storage, read> members: array<Member>;
+@group(0) @binding(5) var<storage, read> limen_members: array<limen_Member>;
 
-struct Region {
+struct limen_Region {
     // x, y, width, height in output pixels.
     @location(0) rect: vec4<f32>,
     // The quad drawn: x0, y0, x1, y1, already clipped to the surface.
@@ -97,7 +97,7 @@ struct Region {
     @location(11) group: vec4<f32>,
 }
 
-struct VertexOutput {
+struct limen_VertexOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) @interpolate(flat) rect: vec4<f32>,
     @location(1) @interpolate(flat) radii: vec4<f32>,
@@ -113,15 +113,15 @@ struct VertexOutput {
 }
 
 @vertex
-fn vs_main(@builtin(vertex_index) index: u32, region: Region) -> VertexOutput {
+fn limen_vs_main(@builtin(vertex_index) index: u32, region: limen_Region) -> limen_VertexOutput {
     // Triangle strip: (0,0) (1,0) (0,1) (1,1).
     let corner = vec2<f32>(f32(index & 1u), f32((index >> 1u) & 1u));
     let pixel = mix(region.bounds.xy, region.bounds.zw, corner);
     let ndc = vec2<f32>(
-        pixel.x / globals.output_size.x * 2.0 - 1.0,
-        1.0 - pixel.y / globals.output_size.y * 2.0,
+        pixel.x / limen_globals.output_size.x * 2.0 - 1.0,
+        1.0 - pixel.y / limen_globals.output_size.y * 2.0,
     );
-    var out: VertexOutput;
+    var out: limen_VertexOutput;
     out.position = vec4<f32>(ndc, 0.0, 1.0);
     out.rect = region.rect;
     out.radii = region.radii;
@@ -139,7 +139,7 @@ fn vs_main(@builtin(vertex_index) index: u32, region: Region) -> VertexOutput {
 
 // ---- Shape ---------------------------------------------------------------
 
-fn corner_distance(p: vec2<f32>, centre: vec2<f32>, radius: f32, fallback: vec2<f32>) -> vec3<f32> {
+fn limen_corner_distance(p: vec2<f32>, centre: vec2<f32>, radius: f32, fallback: vec2<f32>) -> vec3<f32> {
     let v = p - centre;
     let l = length(v);
     if l < 1e-4 {
@@ -151,7 +151,7 @@ fn corner_distance(p: vec2<f32>, centre: vec2<f32>, radius: f32, fallback: vec2<
 // Signed distance to a rectangle with per-corner radii (negative inside) and
 // its gradient (the outward normal of the nearest edge). The radii must fit
 // their sides, so the corner areas do not overlap.
-fn rounded_rect(p: vec2<f32>, rect: vec4<f32>, r: vec4<f32>) -> vec3<f32> {
+fn limen_rounded_rect(p: vec2<f32>, rect: vec4<f32>, r: vec4<f32>) -> vec3<f32> {
     let lo = rect.xy;
     let hi = rect.xy + rect.zw;
     let tl = lo + vec2<f32>(r.x, r.x);
@@ -159,16 +159,16 @@ fn rounded_rect(p: vec2<f32>, rect: vec4<f32>, r: vec4<f32>) -> vec3<f32> {
     let br = hi - vec2<f32>(r.z, r.z);
     let bl = vec2<f32>(lo.x + r.w, hi.y - r.w);
     if p.x < tl.x && p.y < tl.y {
-        return corner_distance(p, tl, r.x, vec2<f32>(-0.7071, -0.7071));
+        return limen_corner_distance(p, tl, r.x, vec2<f32>(-0.7071, -0.7071));
     }
     if p.x > tr.x && p.y < tr.y {
-        return corner_distance(p, tr, r.y, vec2<f32>(0.7071, -0.7071));
+        return limen_corner_distance(p, tr, r.y, vec2<f32>(0.7071, -0.7071));
     }
     if p.x > br.x && p.y > br.y {
-        return corner_distance(p, br, r.z, vec2<f32>(0.7071, 0.7071));
+        return limen_corner_distance(p, br, r.z, vec2<f32>(0.7071, 0.7071));
     }
     if p.x < bl.x && p.y > bl.y {
-        return corner_distance(p, bl, r.w, vec2<f32>(-0.7071, 0.7071));
+        return limen_corner_distance(p, bl, r.w, vec2<f32>(-0.7071, 0.7071));
     }
     var d = lo.x - p.x;
     var g = vec2<f32>(-1.0, 0.0);
@@ -192,7 +192,7 @@ fn rounded_rect(p: vec2<f32>, rect: vec4<f32>, r: vec4<f32>) -> vec3<f32> {
 // two gradients mixed with h/2 for the farther one. w is h: 1 where the two
 // are equally far, 0 where the fillet does not reach. k 0 is the plain
 // union.
-fn melt(a: vec3<f32>, b: vec3<f32>, k: f32) -> vec4<f32> {
+fn limen_melt(a: vec3<f32>, b: vec3<f32>, k: f32) -> vec4<f32> {
     let near = select(b, a, a.x <= b.x);
     let far = select(a, b, a.x <= b.x);
     if k <= 0.0 {
@@ -216,38 +216,38 @@ fn melt(a: vec3<f32>, b: vec3<f32>, k: f32) -> vec4<f32> {
 // folded in drawing order. `shape` and `bevel` are distance and gradient of
 // the outline and of the bevel's rounder outline; `fillet` is how strongly
 // a fillet shapes the pixel (0 to 1) and `width` that fillet's width.
-struct Outline {
+struct limen_Outline {
     shape: vec3<f32>,
     bevel: vec3<f32>,
     fillet: f32,
     width: f32,
 }
 
-fn outline(p: vec2<f32>, rect: vec4<f32>, radii: vec4<f32>, bevel_radii: vec4<f32>, group: vec4<f32>, bevel: bool) -> Outline {
-    var o: Outline;
+fn limen_outline(p: vec2<f32>, rect: vec4<f32>, radii: vec4<f32>, bevel_radii: vec4<f32>, group: vec4<f32>, bevel: bool) -> limen_Outline {
+    var o: limen_Outline;
     o.fillet = 0.0;
     o.width = 0.0;
     let count = u32(group.y);
     if count == 0u {
-        o.shape = rounded_rect(p, rect, radii);
+        o.shape = limen_rounded_rect(p, rect, radii);
         if bevel {
-            o.bevel = rounded_rect(p, rect, bevel_radii);
+            o.bevel = limen_rounded_rect(p, rect, bevel_radii);
         }
         return o;
     }
     let first = u32(group.x);
-    let m0 = members[first];
-    o.shape = rounded_rect(p, m0.rect, m0.radii);
+    let m0 = limen_members[first];
+    o.shape = limen_rounded_rect(p, m0.rect, m0.radii);
     if bevel {
-        o.bevel = rounded_rect(p, m0.rect, m0.bevel_radii);
+        o.bevel = limen_rounded_rect(p, m0.rect, m0.bevel_radii);
     }
     for (var i = 1u; i < count; i++) {
-        let m = members[first + i];
+        let m = limen_members[first + i];
         let k = m.extra.x;
-        let s = melt(o.shape, rounded_rect(p, m.rect, m.radii), k);
+        let s = limen_melt(o.shape, limen_rounded_rect(p, m.rect, m.radii), k);
         o.shape = s.xyz;
         if bevel {
-            o.bevel = melt(o.bevel, rounded_rect(p, m.rect, m.bevel_radii), k).xyz;
+            o.bevel = limen_melt(o.bevel, limen_rounded_rect(p, m.rect, m.bevel_radii), k).xyz;
         }
         if s.w > o.fillet {
             o.fillet = s.w;
@@ -260,7 +260,7 @@ fn outline(p: vec2<f32>, rect: vec4<f32>, radii: vec4<f32>, bevel_radii: vec4<f3
 // How much of the pixel centred at `p` the node's clip lets through: the
 // same signed distance and anti-aliasing as the compose pass uses for the
 // surface, so glass and surface are cut along the same edge.
-fn clip_coverage(p: vec2<f32>, rect: vec4<f32>, radii: vec4<f32>) -> f32 {
+fn limen_clip_coverage(p: vec2<f32>, rect: vec4<f32>, radii: vec4<f32>) -> f32 {
     if rect.z <= 0.0 {
         return 1.0;
     }
@@ -278,7 +278,7 @@ fn clip_coverage(p: vec2<f32>, rect: vec4<f32>, radii: vec4<f32>) -> f32 {
 
 // ---- Backdrop ------------------------------------------------------------
 
-fn ladder_sigma(k: u32) -> f32 {
+fn limen_ladder_sigma(k: u32) -> f32 {
     if k == 0u {
         return 0.0;
     }
@@ -287,9 +287,9 @@ fn ladder_sigma(k: u32) -> f32 {
 
 // Cubic B-spline reconstruction of mip `level` from four bilinear fetches
 // (Sigg and Hadwiger, GPU Gems 2, chapter 20). `p` is in output pixels.
-fn bspline(t: texture_2d<f32>, p: vec2<f32>, level: u32) -> vec3<f32> {
+fn limen_bspline(t: texture_2d<f32>, p: vec2<f32>, level: u32) -> vec3<f32> {
     let scale = exp2(f32(level));
-    let size = globals.pyramid_size / scale;
+    let size = limen_globals.pyramid_size / scale;
     let tc = p / scale - 0.5;
     let i = floor(tc);
     let f = tc - i;
@@ -304,28 +304,28 @@ fn bspline(t: texture_2d<f32>, p: vec2<f32>, level: u32) -> vec3<f32> {
     let h0 = (i - 0.5 + w1 / g0) / size;
     let h1 = (i + 1.5 + w3 / g1) / size;
     let lod = f32(level);
-    let s00 = textureSampleLevel(t, backdrop_sampler, vec2<f32>(h0.x, h0.y), lod).rgb;
-    let s10 = textureSampleLevel(t, backdrop_sampler, vec2<f32>(h1.x, h0.y), lod).rgb;
-    let s01 = textureSampleLevel(t, backdrop_sampler, vec2<f32>(h0.x, h1.y), lod).rgb;
-    let s11 = textureSampleLevel(t, backdrop_sampler, vec2<f32>(h1.x, h1.y), lod).rgb;
+    let s00 = textureSampleLevel(t, limen_backdrop_sampler, vec2<f32>(h0.x, h0.y), lod).rgb;
+    let s10 = textureSampleLevel(t, limen_backdrop_sampler, vec2<f32>(h1.x, h0.y), lod).rgb;
+    let s01 = textureSampleLevel(t, limen_backdrop_sampler, vec2<f32>(h0.x, h1.y), lod).rgb;
+    let s11 = textureSampleLevel(t, limen_backdrop_sampler, vec2<f32>(h1.x, h1.y), lod).rgb;
     return g0.y * (g0.x * s00 + g1.x * s10) + g1.y * (g0.x * s01 + g1.x * s11);
 }
 
-fn ladder_step(p: vec2<f32>, k: u32) -> vec3<f32> {
+fn limen_ladder_step(p: vec2<f32>, k: u32) -> vec3<f32> {
     if k == 0u {
-        return textureSampleLevel(base, backdrop_sampler, p / globals.base_size, 0.0).rgb;
+        return textureSampleLevel(limen_base, limen_backdrop_sampler, p / limen_globals.base_size, 0.0).rgb;
     }
     if (k & 1u) == 1u {
-        return bspline(chain_a, p, (k - 1u) / 2u);
+        return limen_bspline(limen_chain_a, p, (k - 1u) / 2u);
     }
-    return bspline(chain_b, p, (k - 2u) / 2u);
+    return limen_bspline(limen_chain_b, p, (k - 2u) / 2u);
 }
 
 // The backdrop at `p` blurred with σ = `sigma` output pixels: the two
 // ladder steps around σ, mixed so that the variance is σ².
-fn backdrop(p: vec2<f32>, sigma: f32, top: u32) -> vec3<f32> {
+fn limen_backdrop(p: vec2<f32>, sigma: f32, top: u32) -> vec3<f32> {
     if sigma <= 0.001 || top == 0u {
-        return ladder_step(p, 0u);
+        return limen_ladder_step(p, 0u);
     }
     var lo = 0u;
     let kf = 2.0 * log2(sigma);
@@ -333,66 +333,66 @@ fn backdrop(p: vec2<f32>, sigma: f32, top: u32) -> vec3<f32> {
         lo = u32(floor(kf));
     }
     if lo >= top {
-        return ladder_step(p, top);
+        return limen_ladder_step(p, top);
     }
     let hi = lo + 1u;
-    let s_lo = ladder_sigma(lo);
-    let s_hi = ladder_sigma(hi);
+    let s_lo = limen_ladder_sigma(lo);
+    let s_hi = limen_ladder_sigma(hi);
     let w = clamp((sigma * sigma - s_lo * s_lo) / (s_hi * s_hi - s_lo * s_lo), 0.0, 1.0);
     // On a step (within rounding), read that step alone: the ladder only
     // computes the steps the CPU expects to be read.
     if w < 0.001 {
-        return ladder_step(p, lo);
+        return limen_ladder_step(p, lo);
     }
     if w > 0.999 {
-        return ladder_step(p, hi);
+        return limen_ladder_step(p, hi);
     }
-    return mix(ladder_step(p, lo), ladder_step(p, hi), w);
+    return mix(limen_ladder_step(p, lo), limen_ladder_step(p, hi), w);
 }
 
 // ---- Refraction ----------------------------------------------------------
 
-const IOR: f32 = 1.5;
+const limen_IOR: f32 = 1.5;
 // Red bends a little less and blue a little more than green.
-const IOR_RED: f32 = 1.485;
-const IOR_BLUE: f32 = 1.52;
+const limen_IOR_RED: f32 = 1.485;
+const limen_IOR_BLUE: f32 = 1.52;
 
 // tan of the deviation of a vertical ray entering a surface tilted by θ
 // (s = sin θ).
-fn deviation(s: f32, ior: f32) -> f32 {
+fn limen_deviation(s: f32, ior: f32) -> f32 {
     return tan(asin(s) - asin(s / ior));
 }
 
 // The displacement profile across the band, 0 at its inner side (u = 0) and
 // 1 at the edge (u = 1) for IOR.
-fn bevel(u: f32, ior: f32, tilt: f32) -> f32 {
-    return deviation(tilt * u, ior) / deviation(tilt, IOR);
+fn limen_bevel(u: f32, ior: f32, tilt: f32) -> f32 {
+    return limen_deviation(tilt * u, ior) / limen_deviation(tilt, limen_IOR);
 }
 
 // d bevel / d u for IOR.
-fn bevel_slope(u: f32, tilt: f32) -> f32 {
+fn limen_bevel_slope(u: f32, tilt: f32) -> f32 {
     let s = min(tilt * u, 0.999);
-    let t = deviation(s, IOR);
-    let d = 1.0 / sqrt(1.0 - s * s) - 1.0 / (IOR * sqrt(1.0 - s * s / (IOR * IOR)));
-    return (1.0 + t * t) * tilt * d / deviation(tilt, IOR);
+    let t = limen_deviation(s, limen_IOR);
+    let d = 1.0 / sqrt(1.0 - s * s) - 1.0 / (limen_IOR * sqrt(1.0 - s * s / (limen_IOR * limen_IOR)));
+    return (1.0 + t * t) * tilt * d / limen_deviation(tilt, limen_IOR);
 }
 
 // ---- Colour --------------------------------------------------------------
 
-fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+fn limen_srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
     let low = c / 12.92;
     let high = pow((c + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
     return select(high, low, c <= vec3<f32>(0.04045));
 }
 
-fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
+fn limen_linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
     let low = c * 12.92;
     let high = 1.055 * pow(c, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
     return select(high, low, c <= vec3<f32>(0.0031308));
 }
 
 // A 32-bit hash of a pixel (PCG-style), the same on every GPU.
-fn hash(p: vec2<u32>, salt: u32) -> f32 {
+fn limen_hash(p: vec2<u32>, salt: u32) -> f32 {
     var v = p.x * 1664525u + p.y * 22695477u + salt * 2891336453u;
     v = v * 747796405u + 2891336453u;
     v = ((v >> ((v >> 28u) + 4u)) ^ v) * 277803737u;
@@ -402,13 +402,13 @@ fn hash(p: vec2<u32>, salt: u32) -> f32 {
 
 // Triangular noise in (−1, 1), static per output pixel, scaled to under one
 // step of the 8-bit sRGB encoding at the colour's own level.
-fn dither(c: vec3<f32>, pixel: vec2<f32>) -> vec3<f32> {
+fn limen_dither(c: vec3<f32>, pixel: vec2<f32>) -> vec3<f32> {
     let p = vec2<u32>(pixel);
-    let n = hash(p, 1u) + hash(p, 2u) - 1.0;
-    let e = linear_to_srgb(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)));
+    let n = limen_hash(p, 1u) + limen_hash(p, 2u) - 1.0;
+    let e = limen_linear_to_srgb(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)));
     let step = 1.0 / 255.0;
-    let up = srgb_to_linear(min(e + vec3<f32>(step), vec3<f32>(1.0)));
-    let down = srgb_to_linear(max(e - vec3<f32>(step), vec3<f32>(0.0)));
+    let up = limen_srgb_to_linear(min(e + vec3<f32>(step), vec3<f32>(1.0)));
+    let down = limen_srgb_to_linear(max(e - vec3<f32>(step), vec3<f32>(0.0)));
     let lsb = (up - down) * 0.5;
     return max(c + n * lsb * 0.75, vec3<f32>(0.0));
 }
@@ -423,27 +423,27 @@ fn dither(c: vec3<f32>, pixel: vec2<f32>) -> vec3<f32> {
 // word (limen-protocols docs/materials.md, "Backdrop tone").
 
 // Relative luminance of linear BT.709/sRGB.
-const LUMA: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
+const limen_LUMA: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
 
-fn srgb_encode1(x: f32) -> f32 {
-    return linear_to_srgb(vec3<f32>(clamp(x, 0.0, 1.0))).x;
+fn limen_srgb_encode1(x: f32) -> f32 {
+    return limen_linear_to_srgb(vec3<f32>(clamp(x, 0.0, 1.0))).x;
 }
 
-fn srgb_decode1(x: f32) -> f32 {
-    return srgb_to_linear(vec3<f32>(clamp(x, 0.0, 1.0))).x;
+fn limen_srgb_decode1(x: f32) -> f32 {
+    return limen_srgb_to_linear(vec3<f32>(clamp(x, 0.0, 1.0))).x;
 }
 
-fn backdrop_tone(c: vec3<f32>, tone: vec4<f32>) -> vec3<f32> {
+fn limen_backdrop_tone(c: vec3<f32>, tone: vec4<f32>) -> vec3<f32> {
     var colour = c;
     let saturation = tone.x;
     let vibrance = tone.y;
     if saturation != 1.0 || vibrance != 0.0 {
         // Around the colour's own grey, so the luminance stays; vibrance
         // lifts muted colours (low chroma in the encoded values) more.
-        let y = dot(colour, LUMA);
+        let y = dot(colour, limen_LUMA);
         let hi = max(colour.r, max(colour.g, colour.b));
         let lo = min(colour.r, min(colour.g, colour.b));
-        let chroma = srgb_encode1(hi) - srgb_encode1(lo);
+        let chroma = limen_srgb_encode1(hi) - limen_srgb_encode1(lo);
         let factor = saturation * (1.0 + vibrance * (1.0 - chroma));
         colour = max(vec3<f32>(y) + (colour - vec3<f32>(y)) * factor, vec3<f32>(0.0));
     }
@@ -451,8 +451,8 @@ fn backdrop_tone(c: vec3<f32>, tone: vec4<f32>) -> vec3<f32> {
     let floor_e = tone.z;
     let ceiling_e = tone.w;
     if ceiling_e < 1.0 || floor_e > 0.0 {
-        let y = dot(colour, LUMA);
-        let l = srgb_encode1(y);
+        let y = dot(colour, limen_LUMA);
+        let l = limen_srgb_encode1(y);
         // The ceiling: a soft minimum of the lightness and the ceiling,
         // white to exactly the ceiling. A ceiling of 0 is black.
         let c_e = max(ceiling_e, 1e-3);
@@ -466,7 +466,7 @@ fn backdrop_tone(c: vec3<f32>, tone: vec4<f32>) -> vec3<f32> {
             let r = floor_e / c_e;
             l2 = pow(floor_e * floor_e * floor_e + l2 * l2 * l2 * (1.0 - r * r * r), 1.0 / 3.0);
         }
-        var y2 = srgb_decode1(l2);
+        var y2 = limen_srgb_decode1(l2);
         if ceiling_e <= 0.0 {
             y2 = 0.0;
         }
@@ -483,16 +483,16 @@ fn backdrop_tone(c: vec3<f32>, tone: vec4<f32>) -> vec3<f32> {
 
 // ---- Fragment ------------------------------------------------------------
 
-const LIGHT: vec2<f32> = vec2<f32>(-0.371391, -0.928477);
-const RIM_GAIN: f32 = 0.55;
+const limen_LIGHT: vec2<f32> = vec2<f32>(-0.371391, -0.928477);
+const limen_RIM_GAIN: f32 = 0.55;
 
 @fragment
-fn fs_glass(in: VertexOutput) -> @location(0) vec4<f32> {
+fn limen_fs_glass(in: limen_VertexOutput) -> @location(0) vec4<f32> {
     let p = in.position.xy;
-    let o = outline(p, in.rect, in.radii, in.bevel_radii, in.group, in.optics.z > 0.0 && in.optics.w > 0.0);
+    let o = limen_outline(p, in.rect, in.radii, in.bevel_radii, in.group, in.optics.z > 0.0 && in.optics.w > 0.0);
     let shape = o.shape;
     let coverage = clamp(0.5 - shape.x, 0.0, 1.0) * in.light.z
-        * clip_coverage(p, in.clip_rect, in.clip_radii);
+        * limen_clip_coverage(p, in.clip_rect, in.clip_radii);
     if coverage <= 0.0 {
         discard;
     }
@@ -513,11 +513,11 @@ fn fs_glass(in: VertexOutput) -> @location(0) vec4<f32> {
         let u = clamp(1.0 + bevel_field.x / band, 0.0, 1.0);
         let tilt = in.frost.z;
         direction = bevel_field.yz;
-        shift = depth * vec3<f32>(bevel(u, IOR_RED, tilt), bevel(u, IOR, tilt), bevel(u, IOR_BLUE, tilt));
+        shift = depth * vec3<f32>(limen_bevel(u, limen_IOR_RED, tilt), limen_bevel(u, limen_IOR, tilt), limen_bevel(u, limen_IOR_BLUE, tilt));
         if u > 0.0 && u < 1.0 {
             // How much faster the sample moves than the pixel, across the
             // edge: past 1, neighbouring pixels skip backdrop texels.
-            let stretch = abs(1.0 - depth * bevel_slope(u, tilt) / band);
+            let stretch = abs(1.0 - depth * limen_bevel_slope(u, tilt) / band);
             squeeze = min(0.5 * sqrt(max(stretch * stretch - 1.0, 0.0)), depth);
         }
         // In a concave fillet of width k the inward directions fan out: a
@@ -533,22 +533,22 @@ fn fs_glass(in: VertexOutput) -> @location(0) vec4<f32> {
     var colour: vec3<f32>;
     if shift.g > 0.01 {
         colour = vec3<f32>(
-            backdrop(p - direction * shift.r, blur, top).r,
-            backdrop(p - direction * shift.g, blur, top).g,
-            backdrop(p - direction * shift.b, blur, top).b,
+            limen_backdrop(p - direction * shift.r, blur, top).r,
+            limen_backdrop(p - direction * shift.g, blur, top).g,
+            limen_backdrop(p - direction * shift.b, blur, top).b,
         );
     } else {
-        colour = backdrop(p, blur, top);
+        colour = limen_backdrop(p, blur, top);
     }
 
     // Frost: a share of the light scatters widely.
     let halo_mix = in.frost.y;
     if halo_mix > 0.0 {
-        let halo = backdrop(p - direction * shift.g, in.frost.x, top);
+        let halo = limen_backdrop(p - direction * shift.g, in.frost.x, top);
         colour = mix(colour, halo, halo_mix);
     }
 
-    colour = backdrop_tone(colour, in.tone);
+    colour = limen_backdrop_tone(colour, in.tone);
 
     colour = mix(colour, in.tint.rgb, in.tint.a);
 
@@ -557,12 +557,12 @@ fn fs_glass(in: VertexOutput) -> @location(0) vec4<f32> {
     if rim_intensity > 0.0 && rim_width > 0.0 {
         let inside = max(-shape.x, 0.0);
         let falloff = 1.0 - clamp(inside / rim_width, 0.0, 1.0);
-        let facing = dot(shape.yz, LIGHT);
+        let facing = dot(shape.yz, limen_LIGHT);
         let lit = 0.25 + 0.75 * max(facing, 0.0) + 0.4 * max(-facing, 0.0);
-        colour += vec3<f32>(rim_intensity * RIM_GAIN * lit * falloff * falloff);
+        colour += vec3<f32>(rim_intensity * limen_RIM_GAIN * lit * falloff * falloff);
     }
 
-    colour = dither(colour, p);
+    colour = limen_dither(colour, p);
     return vec4<f32>(colour * coverage, coverage);
 }
 
@@ -575,12 +575,12 @@ fn fs_glass(in: VertexOutput) -> @location(0) vec4<f32> {
 // everything darker comes down in proportion. Saturation and the floor
 // need the backdrop and are left out.
 @fragment
-fn fs_fill(in: VertexOutput) -> @location(0) vec4<f32> {
-    let shape = outline(in.position.xy, in.rect, in.radii, in.bevel_radii, in.group, false).shape;
+fn limen_fs_fill(in: limen_VertexOutput) -> @location(0) vec4<f32> {
+    let shape = limen_outline(in.position.xy, in.rect, in.radii, in.bevel_radii, in.group, false).shape;
     let cover = clamp(0.5 - shape.x, 0.0, 1.0) * in.light.z
-        * clip_coverage(in.position.xy, in.clip_rect, in.clip_radii);
+        * limen_clip_coverage(in.position.xy, in.clip_rect, in.clip_radii);
     if in.tone.w < 1.0 {
-        let behind = srgb_decode1(in.tone.w) * (1.0 - in.tint.a);
+        let behind = limen_srgb_decode1(in.tone.w) * (1.0 - in.tint.a);
         let alpha = cover * (1.0 - behind);
         if alpha <= 0.0 {
             discard;

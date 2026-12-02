@@ -1063,7 +1063,7 @@ impl MaterialPass {
                 layout: Some(&pipeline_layout),
                 vertex: wgpu::VertexState {
                     module: &shader,
-                    entry_point: Some("vs_main"),
+                    entry_point: Some("limen_vs_main"),
                     compilation_options: Default::default(),
                     buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<Instance>() as u64,
@@ -1104,8 +1104,8 @@ impl MaterialPass {
                 cache: None,
             })
         };
-        let glass_pipeline = pipeline(&glass_layout, "fs_glass");
-        let fill_pipeline = pipeline(&fill_layout, "fs_fill");
+        let glass_pipeline = pipeline(&glass_layout, "limen_fs_glass");
+        let fill_pipeline = pipeline(&fill_layout, "limen_fs_fill");
         let globals = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("material globals"),
             size: std::mem::size_of::<Globals>() as u64,

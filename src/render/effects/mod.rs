@@ -11,6 +11,7 @@
 //!   textures and what drawing them needs, no pixels copied.
 //! - [`FrameEffect`]: what the scene asks one frame to draw.
 
+pub mod material;
 pub mod shader;
 
 use std::sync::{
