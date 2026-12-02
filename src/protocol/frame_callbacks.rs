@@ -173,7 +173,14 @@ impl Limen {
         if let Some(client) = surface.client()
             && let Some(data) = client.get_data::<crate::state::ClientState>()
         {
-            data.activity.committed(committed);
+            let role = match smithay::wayland::compositor::get_role(surface) {
+                Some("subsurface") if smithay::wayland::compositor::is_sync_subsurface(surface) => {
+                    "subsurface (sync)"
+                }
+                Some(role) => role,
+                None => "none",
+            };
+            data.activity.committed(committed, role);
         }
         if !committed {
             return;
