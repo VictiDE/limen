@@ -849,6 +849,7 @@ fn schedule(o: &mut HeadlessOutput, handle: &LoopHandle<'static, Limen>) {
     };
     let output = o.output.clone();
     let token = handle.insert_source(Timer::from_deadline(deadline), move |_, _, state| {
+        crate::wakes::woke("output-frame");
         let Backend::Headless(backend) = &mut state.backend else {
             return TimeoutAction::Drop;
         };

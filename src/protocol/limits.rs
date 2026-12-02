@@ -467,6 +467,7 @@ impl Limen {
         }
         let timer = Timer::from_duration(LISTENER_BACKOFF);
         let inserted = self.loop_handle.insert_source(timer, |_, _, state| {
+            crate::wakes::woke("listener-backoff");
             state.limits.timer = None;
             state.limits.paused.retain(|(_, p)| Rc::strong_count(p) > 1);
             for (token, paused) in &state.limits.paused {

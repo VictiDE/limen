@@ -236,6 +236,8 @@ pub struct ClientState {
     /// Globals a test withheld when it connected
     /// (`protocol::security::WITHHOLDABLE`).
     pub withheld: Arc<Vec<String>>,
+    /// Its commits, and those that asked for a frame callback (`wakes`).
+    pub activity: crate::wakes::ClientActivity,
 }
 
 impl ClientData for ClientState {
@@ -532,6 +534,7 @@ impl Limen {
                 .insert_source(
                     Generic::new(socket, Interest::READ, PollMode::Level),
                     move |_, socket, state| {
+                        crate::wakes::woke("accept");
                         loop {
                             let stream = match socket.accept() {
                                 Ok(Some(stream)) => stream,
@@ -581,6 +584,7 @@ impl Limen {
                     // One client at a time, so that a panic in one
                     // client's requests ends only that client
                     // (`crate::guard`); nothing that comes back is fatal.
+                    crate::wakes::woke("clients");
                     crate::guard::dispatch_clients(&mut source.display, state);
                     Ok(PostAction::Continue)
                 },
@@ -771,6 +775,7 @@ impl Limen {
 
     /// Call after every dispatch of the event loop.
     pub fn after_dispatch(&mut self) {
+        crate::wakes::woke("loop");
         self.gpu_loss_check();
         self.arrange_fallback();
         self.popups.cleanup();
@@ -827,6 +832,7 @@ impl Limen {
         }
         let timer = Timer::from_duration(Duration::from_millis(1));
         let token = self.loop_handle.insert_source(timer, |_, _, state| {
+            crate::wakes::woke("retire-timer");
             if state.renderer.retirement.collect(&state.renderer.gpu) {
                 TimeoutAction::ToDuration(Duration::from_millis(1))
             } else {
@@ -881,6 +887,7 @@ impl Limen {
         }
         let timer = Timer::from_duration(wait);
         match self.loop_handle.insert_source(timer, |_, _, state| {
+            crate::wakes::woke("frame-retry");
             state.memory_retry = None;
             state.mark_changed();
             TimeoutAction::Drop
@@ -890,13 +897,73 @@ impl Limen {
         }
     }
 
-    /// Records that the picture may have changed and asks for a frame.
-    pub fn mark_changed(&mut self) {
-        self.generation += 1;
-        self.schedule_frame();
+    /// The debug socket's `wakes`: what woke limen and asked it for frames
+    /// so far (`crate::wakes`), each client's commits, and what is armed
+    /// now (timers that come back by themselves, frames due).
+    pub fn wakes_json(&self) -> serde_json::Value {
+        use serde_json::json;
+        let handle = self.display_handle.backend_handle();
+        let mut ids = Vec::new();
+        handle.with_all_clients(|id| ids.push(id));
+        let clients: Vec<serde_json::Value> = ids
+            .into_iter()
+            .filter_map(|id| {
+                let data = handle
+                    .get_client_data(id.clone())
+                    .ok()?
+                    .downcast_arc::<ClientState>()
+                    .ok()?;
+                let pid = handle
+                    .get_client_credentials(id.clone())
+                    .ok()
+                    .map(|c| c.pid);
+                let mut v = data.activity.json();
+                v["id"] = json!(format!("{id:?}"));
+                v["pid"] = json!(pid);
+                Some(v)
+            })
+            .collect();
+        let outputs: Vec<serde_json::Value> = self
+            .scene
+            .outputs()
+            .iter()
+            .map(|o| {
+                json!({
+                    "name": o.name(),
+                    "frames": self.backend.frames_submitted(o),
+                    "presents": self.backend.output_presents(o),
+                    "due": self.frame_due(o),
+                })
+            })
+            .collect();
+        let mut v = crate::wakes::json();
+        v["clients"] = json!(clients);
+        v["outputs"] = json!(outputs);
+        v["armed"] = json!({
+            "retire_timer": self.retire_timer.is_some(),
+            "retire_waiting": self.renderer.retirement.waiting(),
+            "frame_retry": self.memory_retry.is_some(),
+            "frame_sweep": self.frame_callbacks.sweeping(),
+            "frame_callbacks_watched": self.frame_callbacks.watched(),
+            "capture_poll": self.capture_polling(),
+            "frame_pending": self.backend.frame_pending(),
+            "moving": self.scene.is_moving(),
+            "generation": self.generation,
+        });
+        v
     }
 
+    /// Records that the picture may have changed and asks for a frame.
+    #[track_caller]
+    pub fn mark_changed(&mut self) {
+        crate::wakes::asked();
+        self.generation += 1;
+        self.backend.schedule_frame(&self.loop_handle);
+    }
+
+    #[track_caller]
     pub fn schedule_frame(&mut self) {
+        crate::wakes::asked();
         self.backend.schedule_frame(&self.loop_handle);
     }
 

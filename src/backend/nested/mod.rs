@@ -1059,6 +1059,7 @@ impl NestedBackend {
         let token = self
             .handle
             .insert_source(Timer::from_duration(refresh), move |_, _, state| {
+                crate::wakes::woke("nested-paced");
                 with_nested(state, |b| {
                     if let Some(o) = b.outputs.get_mut(index) {
                         o.paced = None;
@@ -1083,6 +1084,7 @@ impl NestedBackend {
         let token = self
             .handle
             .insert_source(Timer::from_duration(after), move |_, _, state| {
+                crate::wakes::woke("nested-retry");
                 with_nested(state, |b| {
                     if let Some(o) = b.outputs.get_mut(index) {
                         o.retry = None;

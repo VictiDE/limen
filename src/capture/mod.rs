@@ -1432,6 +1432,7 @@ impl Limen {
         }
         let timer = Timer::from_duration(Duration::from_millis(1));
         let token = self.loop_handle.insert_source(timer, |_, _, state| {
+            crate::wakes::woke("capture-poll");
             state.capture.poll_timer = None;
             state.capture_poll();
             if let Err(err) = state.display_handle.flush_clients() {
@@ -1443,6 +1444,11 @@ impl Limen {
             Ok(token) => self.capture.poll_timer = Some(token),
             Err(err) => tracing::error!("cannot insert the capture poll timer: {err}"),
         }
+    }
+
+    /// Whether captures are being polled for (`wakes`).
+    pub(crate) fn capture_polling(&self) -> bool {
+        self.capture.poll_timer.is_some()
     }
 
     /// Hands finished (or failed) captures to their clients.

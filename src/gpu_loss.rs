@@ -171,6 +171,7 @@ impl Limen {
         let token = self
             .loop_handle
             .insert_source(Timer::from_duration(TICK), |_, _, state| {
+                crate::wakes::woke("gpu-lost-tick");
                 if !state.renderer.gpu.is_lost() {
                     state.gpu_recovery.tick = None;
                     return TimeoutAction::Drop;

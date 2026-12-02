@@ -1177,6 +1177,7 @@ impl Limen {
     fn hold_timer(&mut self, id: u64, timeout: Duration) -> Option<RegistrationToken> {
         self.loop_handle
             .insert_source(Timer::from_duration(timeout), move |_, _, state| {
+                crate::wakes::woke("wm-hold-timeout");
                 tracing::debug!(hold = id, "hold timed out");
                 let window = state
                     .wm
@@ -1387,6 +1388,7 @@ impl Limen {
     ) -> Option<RegistrationToken> {
         self.loop_handle
             .insert_source(Timer::from_duration(timeout), move |_, _, state| {
+                crate::wakes::woke("wm-configure-hold-timeout");
                 tracing::debug!(?window, "initial configure hold timed out");
                 if let Some(hold) = state
                     .wm
@@ -1689,6 +1691,7 @@ impl Limen {
         let timer = self
             .loop_handle
             .insert_source(Timer::from_duration(timeout), move |_, _, state| {
+                crate::wakes::woke("wm-unresponsive-check");
                 state.wm_unresponsive_check(session_id, update)
             })
             .ok();
@@ -1801,6 +1804,7 @@ impl Limen {
         let timer = self
             .loop_handle
             .insert_source(Timer::from_duration(FLUSH_RETRY), move |_, _, state| {
+                crate::wakes::woke("wm-flush-retry");
                 let Some(session) = state.wm.current_mut(id) else {
                     return TimeoutAction::Drop;
                 };

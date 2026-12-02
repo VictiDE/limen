@@ -78,6 +78,11 @@ impl FrameCallbacks {
     pub fn watched(&self) -> usize {
         self.watched.len()
     }
+
+    /// Whether the sweep's timer is armed.
+    pub fn sweeping(&self) -> bool {
+        self.timer.is_some()
+    }
 }
 
 /// A surface's callbacks not destroyed yet, with when the sweep first saw
@@ -164,6 +169,12 @@ impl Limen {
                 .frame_callbacks
                 .is_empty()
         });
+        // Who commits, and asks for frames (`crate::wakes`).
+        if let Some(client) = surface.client()
+            && let Some(data) = client.get_data::<crate::state::ClientState>()
+        {
+            data.activity.committed(committed);
+        }
         if !committed {
             return;
         }
@@ -176,6 +187,7 @@ impl Limen {
         }
         let timer = Timer::from_duration(SWEEP_EVERY);
         let inserted = self.loop_handle.insert_source(timer, |_, _, state| {
+            crate::wakes::woke("frame-sweep");
             if state.frame_callbacks_sweep() {
                 TimeoutAction::ToDuration(SWEEP_EVERY)
             } else {
