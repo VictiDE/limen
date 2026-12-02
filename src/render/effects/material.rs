@@ -112,11 +112,12 @@ fn limen_fs_material(in: limen_VertexOutput) -> @location(0) vec4<f32> {
     m.blur = limen_custom.origin.w / scale;
     m.flags = limen_custom.bits.x;
     m.params = limen_in_params();
-    // Called before anything is discarded, so its derivatives hold.
-    let c = material(m);
+    // Outside the outline nothing is run. (A discarded invocation goes on
+    // as a helper, so the shader's derivatives still hold.)
     if coverage <= 0.0 {
         discard;
     }
+    let c = material(m);
     // Not a number anywhere: transparent. Otherwise alpha within 0..1 and
     // colour not below 0 (nor beyond what a half float holds).
     if !all(c == c) {
@@ -165,10 +166,13 @@ fn limen_fs_material_outline(in: limen_VertexOutput) -> @location(0) vec4<f32> {
     m.blur = limen_custom.origin.w / scale;
     m.flags = limen_custom.bits.x;
     m.params = limen_in_params();
-    let c = material(m);
+    // Outside the outline nothing is run: a body's box is mostly empty.
+    // (A discarded invocation goes on as a helper, so the shader's
+    // derivatives still hold.)
     if coverage <= 0.0 {
         discard;
     }
+    let c = material(m);
     if !all(c == c) {
         return vec4<f32>(0.0);
     }
@@ -889,6 +893,18 @@ fn material(m: MaterialIn) -> vec4<f32> { return vec4<f32>(0.0); }
             "{}",
             err(wrong)
         );
+    }
+
+    /// A shader's derivatives are taken where the region is drawn, also
+    /// with its own outline (whose fragment discards before calling it).
+    #[test]
+    fn derivatives_are_allowed() {
+        let source = "fn material_outline(p: vec2<f32>) -> f32 { return length(p) - 10.0; }
+fn material(m: MaterialIn) -> vec4<f32> {
+    return vec4<f32>(vec3<f32>(abs(dpdx(m.position.x))), 1.0);
+}
+";
+        wrap(source).unwrap();
     }
 
     #[test]
