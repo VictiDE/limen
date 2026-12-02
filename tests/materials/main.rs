@@ -23,6 +23,7 @@ mod dmabuf;
 mod groups;
 mod pictures;
 mod protocol;
+mod shaders;
 mod showcase;
 mod tone;
 mod wm;

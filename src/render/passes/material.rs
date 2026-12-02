@@ -1272,6 +1272,7 @@ impl Watch {
                 self.longest = self.longest.max(d);
                 let over = d > self.budget;
                 self.over += u64::from(over);
+                tracing::debug!(program, time = ?d, over, "material shader timed");
                 let h = self.history.entry(program).or_default();
                 h.push_back(over);
                 while h.len() > WATCH_WINDOW {
@@ -1953,6 +1954,16 @@ impl Renderer {
     /// Counters of the material pass.
     pub fn material_stats(&self) -> MaterialStats {
         self.material.stats
+    }
+
+    /// The material shaders' watchdog (its budget and what it measured).
+    pub fn material_watch(&self) -> &Watch {
+        &self.material.watch
+    }
+
+    /// How many client material shaders have a pipeline now.
+    pub fn material_programs(&self) -> usize {
+        self.material.programs()
     }
 }
 
