@@ -1,0 +1,112 @@
+# Material shaders (`limen_materials_v1` version 5)
+
+A client's WGSL function drawn in a region instead of the built-in
+glass. The protocol, the shader's interface and the trust rule are
+limen-protocols' `docs/material-shaders.md`; this page is limen's side:
+where the code is, what it checks, what it costs, and what is not done.
+
+## Code
+
+| Where | What |
+|---|---|
+| `render/effects/shader.rs` | The animation shaders' machinery, shared: parsing the user's code with limen's declarations after it (`parse_user`, lines and columns the user's), refusing entry points, resources, overrides and `limen_` names (`refuse_foreign`), validating the whole module (`validate`) |
+| `render/effects/material.rs` | A material shader: the signature, the static limits on naga's IR (`Analysis`: counted loops, nested steps, backdrop reads), and the wrapped module: the client's code, the interface, the built-in glass's WGSL (`shaders/material.wgsl`, whose names all start with `limen_`) and the prelude (`backdrop`, `backdrop_blur`, the fragment entry point `limen_fs_material`) |
+| `render/passes/material.rs` | `CustomDraw` on a `GlassRegion` (the program, its parameters, time and pointer when read), `GlassContext` (what building glass needs: the usable programs, the frame's time and pointer, reduced motion), the pipelines (`MaterialPass::set_program`, one per shader, layout: the glass's bind group and a second with the region's `CustomUniform` at a dynamic offset), the draw (a render pass per client region, timed), the watchdog (`Watch`) |
+| `protocol/materials.rs` | `create_shader` (trust, limits, reading the fd, checking, the pipeline, `ready`/`failed`), the region's `set_shader`/`set_parameter`/`set_parameter_colour`, `ShaderRecord`s by client, switching a shader off, what each output showed (`ShaderShown`), device loss |
+| `state.rs` | The frame's `MaterialFrame` (time, pointer, reduced motion) before an output renders; after it, `material_frame_done` (what was shown, the watchdog's verdicts) and frames kept coming while an animated shader was drawn |
+| `protocol/clients.rs` | A pointer motion asks for a frame while a shader that reads it is on an output |
+| `gpu_loss.rs` | Pipelines made again on a new device; the shaders drawn in the lost frame switched off |
+| `window_effects.rs` | The status file (`<socket>.shaders`) gets a line `material error MESSAGE` for the latest material shader that was refused or switched off; victi-settings shows every `error` line already |
+| `examples/materials/` | `glass.wgsl` (the built-in glass as a shader), `ripple.wgsl` (a liquid ripple following the pointer, animated), `halftone.wgsl` (halftone and pixelated backdrop), `grain.wgsl` (grainy frost); compiled by `render::effects::material::tests::the_examples_compile` |
+
+## Drawing
+
+A region with a usable shader is planned as any glass region (it takes
+its place in drawing order, under its surface, after the capture its
+surface's glass reads), with two differences: its capture covers its
+bounds grown by `CUSTOM_REACH` (32 logical px) and the blur ladder from
+the sharp copy up to its `set_blur` σ, so whatever `backdrop` and
+`backdrop_blur` read is in the capture; and it is drawn in a render pass
+of its own with its program's pipeline. The vertex stage, the outline
+(rounded rectangle or a group's smooth union), the clip and the coverage
+are the built-in glass's own functions, so a shader's region is cut,
+faded and antialiased exactly as built-in glass is. Reads beyond the
+reach are clamped to it; σ beyond `set_blur` is clamped to it.
+
+Damage: the region's description includes its shader and parameters,
+its time only for an animated shader and its pointer only for one that
+reads it, so the tracker repaints it exactly when one of them changes,
+and when what is behind it changes (as for built-in glass).
+
+Frames: an output's frame records which shaders it drew
+(`CustomShown`); when one is animated and the clock is real, the next
+frame is asked for at once, as for motion. A shader that is not drawn (off
+every output, covered by an opaque surface, its output off, behind the
+lock) asks for nothing: the frames stop. With the manual clock (tests) a
+step of the clock asks for the frame.
+
+## Checks and limits
+
+| Check | Where | Answer |
+|---|---|---|
+| sandboxed client (`security::may_see(client, "limen_material_shader_v1")`: a security context, or a test's withheld name) | `create_material_shader` | `failed`, its regions built-in glass |
+| more than 16 live shader objects of one client (failed ones count while they live) | same | `failed` |
+| the source not a regular file or memfd (a pipe could keep limen waiting), shorter than `size`, larger than 64 KiB, not UTF-8 | `read_source` | `failed` |
+| a source switched off earlier this session | same | `failed` with the same message, no new report |
+| entry points, resources, overrides, `limen_` names; the signature; naga's validation of the whole module | `effects::material::wrap` | `failed` with line and column |
+| loops: only `for` loops counted to at most 64 steps, 256 nested (helpers included); `loop`, `while` refused | `Analysis::loop_steps` | `failed` |
+| `backdrop`/`backdrop_blur` calls, at most 16 per invocation counted statically | `Analysis::block` | `failed` |
+| the pipeline, inside an error scope | `MaterialPass::set_program` | `failed` ("the GPU refused it") |
+| the GPU time of a shader's passes in a frame over the budget (6 ms; `Options::material_budget`) in 3 of its last 10 frames | `Watch::collect` | switched off: `failed`, built-in glass, one report |
+| a device loss while frames drew it | `material_shaders_device_replaced` | switched off |
+| a new device refusing it | same | switched off |
+
+Recursion never gets as far as the analysis: naga's WGSL front end
+refuses a function that calls itself, directly or through others
+(`recursion_is_refused`).
+
+**Not caught statically**: arithmetic (a straight-line function of 64 KiB,
+transcendentals in every step of 256), a region covering a 4K screen, the
+cache cost of scattered reads within the reach, a driver that compiles or
+runs a module slowly. The watchdog catches those after three slow frames;
+a single frame that never ends is the GPU's to cut (a reset is device
+loss, which limen survives, and the shaders drawn then are switched off).
+Without `TIMESTAMP_QUERY` (it is on the RTX 4060 and on lavapipe) there is
+no watchdog: `Watch::available` is false and nothing is measured.
+
+## Cost (lavapipe, the build host, a busy 12-core CPU)
+
+From the tests (`tests/materials/shaders.rs`, `the_watchdog_…`, the
+watchdog's own GPU timestamps):
+
+| Shader | Region | GPU time of its pass |
+|---|---|---|
+| invert (one `backdrop` read) | 200 × 200 | 0.17 to 0.23 ms (1.1 ms the first frame) |
+| a deliberately heavy one: 16 × 16 nested steps of five transcendentals | 700 × 350 | 36 to 90 ms |
+
+At rest a shader that is not animated costs nothing: no frame and 2
+wake-ups of limen's loop in 10 s (`perf`, `material_shaders_rest_…`, the
+same as without it); an animated one draws a frame each refresh while it
+is on screen (60 a second on the headless output) and none once it is
+moved off every output.
+
+Building a shader (`create_shader`, on limen's thread, before it answers):
+parsing and validating the client's code and the whole module with naga,
+then the pipeline. The glass's WGSL is in every module, so a shader of a
+few lines costs what validating `material.wgsl` costs; a client making
+shaders in a loop is bounded by the 16 live objects.
+
+## Needs the real GPU (RTX 4060), not done here
+
+- The look of the four examples, and of the ripple following the pointer
+  at 240 Hz.
+- What the passes cost there, and whether 6 ms is the right budget (an
+  RTX 4060 runs the heavy test shader in a fraction of a millisecond; a
+  4K output with a full-screen region is the case to measure).
+- NVIDIA's timestamps around a render pass, and a deliberately endless
+  shader (a loop the analysis cannot see, such as a huge straight-line
+  function) to see the watchdog and, past it, the device-loss path.
+- Direct scan-out next to a shader region. The rule is the built-in
+  glass's: only a surface with nothing drawn over it is scanned out, and
+  its own regions lie under its opaque buffer, hidden; a shader region on
+  a surface above it composes the frame.
