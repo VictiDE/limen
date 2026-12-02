@@ -45,22 +45,34 @@ pub struct ClientActivity {
     pub commits: std::sync::atomic::AtomicU64,
     /// Commits with frame callbacks in them.
     pub frame_asks: std::sync::atomic::AtomicU64,
+    /// Commits by the surface's role (`xdg_toplevel`, `subsurface`, ...;
+    /// `subsurface (sync)` for one whose state waits for its parent).
+    by_role: Mutex<BTreeMap<&'static str, u64>>,
 }
 
 impl ClientActivity {
-    pub fn committed(&self, with_callbacks: bool) {
+    pub fn committed(&self, with_callbacks: bool, role: &'static str) {
         use std::sync::atomic::Ordering::Relaxed;
         self.commits.fetch_add(1, Relaxed);
         if with_callbacks {
             self.frame_asks.fetch_add(1, Relaxed);
         }
+        if let Ok(mut m) = self.by_role.lock() {
+            *m.entry(role).or_default() += 1;
+        }
     }
 
     pub fn json(&self) -> Value {
         use std::sync::atomic::Ordering::Relaxed;
+        let by_role: serde_json::Map<String, Value> = self
+            .by_role
+            .lock()
+            .map(|m| m.iter().map(|(k, v)| ((*k).to_owned(), json!(v))).collect())
+            .unwrap_or_default();
         json!({
             "commits": self.commits.load(Relaxed),
             "frame_asks": self.frame_asks.load(Relaxed),
+            "by_role": by_role,
         })
     }
 }

@@ -282,24 +282,67 @@ impl Limen {
             .spawn()
             .map_err(|e| anyhow::anyhow!("cannot start {}: {e}", satellite.options.command))?;
         self.clients.xwayland = Some(satellite);
-        // Look after it: restart it when it exits.
-        let timer = Timer::from_duration(Duration::from_millis(500));
-        self.loop_handle
-            .insert_source(timer, |_, _, state| state.watch_xwayland())
-            .map_err(|e| anyhow::anyhow!("inserting the xwayland timer: {e}"))?;
+        self.watch_satellite();
         Ok(display)
     }
 
-    fn watch_xwayland(&mut self) -> TimeoutAction {
-        crate::wakes::woke("xwayland-watch");
+    /// Looks after the satellite: its pidfd becomes readable when it exits
+    /// (`xwayland_exited`). Where there is no pidfd, a timer looks every
+    /// 500 ms. Before, that timer looked every 500 ms for the life of
+    /// limen: two wake-ups a second of a session at rest (found in a soak run).
+    fn watch_satellite(&mut self) {
+        let Some(pid) = self.clients.xwayland.as_ref().and_then(Satellite::pid) else {
+            return;
+        };
+        #[cfg(target_os = "linux")]
+        {
+            use calloop::{Interest, Mode as PollMode, PostAction, generic::Generic};
+            use std::os::fd::FromRawFd;
+            // SAFETY: pidfd_open takes a pid and flags and returns a new fd.
+            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+            if fd >= 0 {
+                // SAFETY: the fd was just opened and nothing else owns it.
+                let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as i32) };
+                let inserted = self.loop_handle.insert_source(
+                    Generic::new(fd, Interest::READ, PollMode::Level),
+                    |_, _, state| {
+                        crate::wakes::woke("xwayland-exit");
+                        state.xwayland_exited();
+                        Ok(PostAction::Remove)
+                    },
+                );
+                match inserted {
+                    Ok(_) => return,
+                    Err(err) => tracing::warn!("cannot watch xwayland-satellite's pidfd: {err}"),
+                }
+            }
+        }
+        let timer = Timer::from_duration(Duration::from_millis(500));
+        let inserted = self.loop_handle.insert_source(timer, |_, _, state| {
+            crate::wakes::woke("xwayland-watch");
+            let running = state.clients.xwayland.as_mut().map(Satellite::running);
+            match running {
+                Some(true) => TimeoutAction::ToDuration(Duration::from_millis(500)),
+                Some(false) => {
+                    state.xwayland_exited();
+                    TimeoutAction::Drop
+                }
+                None => TimeoutAction::Drop,
+            }
+        });
+        if let Err(err) = inserted {
+            tracing::error!("cannot insert the xwayland timer: {err}");
+        }
+    }
+
+    /// The satellite exited: it is started again on the same display, at
+    /// once if it ran ten seconds or more, else after a delay that doubles
+    /// with each quick failure; after the fifth in a row, not again.
+    fn xwayland_exited(&mut self) {
         let Some(satellite) = self.clients.xwayland.as_mut() else {
-            return TimeoutAction::Drop;
+            return;
         };
-        let exited = match satellite.child.as_mut().map(Child::try_wait) {
-            Some(Ok(Some(status))) => Some(status),
-            Some(Ok(None)) => return TimeoutAction::ToDuration(Duration::from_millis(500)),
-            _ => None,
-        };
+        let exited = satellite.child.as_mut().and_then(|c| c.wait().ok());
         satellite.child = None;
         if satellite.started.elapsed() < Duration::from_secs(10) {
             satellite.failures += 1;
@@ -308,18 +351,42 @@ impl Limen {
         }
         if satellite.failures > 5 {
             tracing::error!(?exited, "xwayland-satellite keeps exiting; giving up");
-            return TimeoutAction::Drop;
+            return;
         }
-        let delay = Duration::from_millis(500 << (satellite.failures - 1).min(6));
+        let delay = if satellite.failures == 1 {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(500 << (satellite.failures - 2).min(6))
+        };
         tracing::warn!(
             ?exited,
             ?delay,
             "xwayland-satellite exited; starting it again"
         );
-        if let Err(err) = satellite.spawn() {
-            tracing::error!("cannot start xwayland-satellite again: {err}");
+        let start = |state: &mut Limen| {
+            crate::wakes::woke("xwayland-restart");
+            let Some(satellite) = state.clients.xwayland.as_mut() else {
+                return;
+            };
+            if let Err(err) = satellite.spawn() {
+                tracing::error!("cannot start xwayland-satellite again: {err}");
+                return;
+            }
+            state.watch_satellite();
+        };
+        if delay.is_zero() {
+            start(self);
+            return;
         }
-        TimeoutAction::ToDuration(delay.max(Duration::from_millis(500)))
+        let inserted =
+            self.loop_handle
+                .insert_source(Timer::from_duration(delay), move |_, _, state| {
+                    start(state);
+                    TimeoutAction::Drop
+                });
+        if let Err(err) = inserted {
+            tracing::error!("cannot insert the xwayland restart timer: {err}");
+        }
     }
 }
 
