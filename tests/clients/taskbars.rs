@@ -190,6 +190,77 @@ fn taskbars_see_windows_and_ask_through_the_window_manager() {
     c.run_for(Duration::from_millis(10));
 }
 
+/// A window manager that enabled `toplevel_management` hears what a
+/// taskbar asks as `taskbar_request`, close included (the window is not
+/// asked by limen then).
+#[test]
+fn an_enabled_window_manager_hears_taskbar_requests_as_such() {
+    let mut c = Compositor::start("taskbar-requests");
+    let wm = place_all(&mut c, &[]);
+    c.run_until("the capabilities", |c| {
+        c.wm(wm).state.capabilities.is_some()
+    });
+    c.wm(wm)
+        .state
+        .manager()
+        .enable_features(Capabilities::ToplevelManagement);
+    let mut app = TestClient::connect(&mut c);
+    let window = app.window(&mut c, "asked", 0x3060c0);
+    window.toplevel.set_title("Asked".into());
+    app.roundtrip(&mut c).unwrap();
+    let mut bar = TestClient::connect(&mut c);
+    let outputs = bar.bind_outputs();
+    let _manager: ZwlrForeignToplevelManagerV1 = bar.bind(3);
+    bar.pump_until(&mut c, "the window listed", |s, _| {
+        s.log.iter().any(|l| l.ends_with(" title Asked"))
+    });
+    let handle = handle_titled(&bar, "Asked");
+    let mark = c.wm(wm).state.log.len();
+    let seat: wayland_client::protocol::wl_seat::WlSeat = bar.bind(9);
+    handle.activate(&seat);
+    handle.set_minimized();
+    handle.unset_minimized();
+    handle.set_maximized();
+    handle.set_fullscreen(Some(&outputs[0].1));
+    handle.close();
+    bar.roundtrip(&mut c).unwrap();
+    c.run_until("the requests", |c| {
+        c.wm(wm).state.log[mark..]
+            .iter()
+            .filter(|l| l.contains("TaskbarRequest"))
+            .count()
+            == 6
+    });
+    let asked: Vec<String> = c.wm(wm).state.log[mark..]
+        .iter()
+        .filter(|l| l.contains("TaskbarRequest"))
+        .cloned()
+        .collect();
+    for (i, what) in [
+        "Activate",
+        "Minimize",
+        "Unminimize",
+        "Maximize",
+        "Fullscreen",
+        "Close",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert!(asked[i].contains(what), "{asked:?}");
+    }
+    assert!(asked[4].contains("output: Some"), "{asked:?}");
+    assert!(
+        !asked.iter().any(|l| l.contains("ActivationRequested")),
+        "{asked:?}"
+    );
+    app.roundtrip(&mut c).unwrap();
+    assert!(
+        !app.state.has(&format!("close {}", pid(&window.toplevel))),
+        "limen closed the window itself"
+    );
+}
+
 /// Bars see the window manager's workspaces: one group per output, the
 /// workspaces in it with id, name, coordinates, state and capabilities, all
 /// changes of an update in one `done`; a committed `activate` reaches the
@@ -201,7 +272,9 @@ fn bars_see_workspaces_and_ask_the_window_manager() {
         o.outputs = limen::output::spec::parse_list("320x240,320x240").unwrap();
     });
     let wm = c.connect_wm();
-    c.run_until("the capabilities", |c| c.wm(wm).state.capabilities.is_some());
+    c.run_until("the capabilities", |c| {
+        c.wm(wm).state.capabilities.is_some()
+    });
     let caps = c.wm(wm).state.capabilities.unwrap();
     assert!(caps & Capabilities::Workspaces.bits() != 0);
     // Two workspaces on the first output: "1" shown, "2" not; "3" on the

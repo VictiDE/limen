@@ -12,13 +12,14 @@
 //! - Outputs: the output a window is confined to (`limen_node_v1.set_output`),
 //!   else the outputs its target box meets, else the nearest one; none
 //!   before it is placed. Entered and left per `wl_output` the client bound.
-//! - Requests reach the window manager as the window's own would
-//!   (`WindowRequest`): maximize, unmaximize, fullscreen (on an output of
-//!   the layout, if named), exit fullscreen, minimize, and activation, which
-//!   also brings back a minimized window (`unset_minimized`). The window
-//!   manager decides, as for the window's requests (metator: its modes'
-//!   rules). `close` is passed to the window as the window manager's close
-//!   is. `set_rectangle` is accepted and unused.
+//! - Requests reach the window manager as `limen_window_v1.taskbar_request`
+//!   once it enabled `toplevel_management` (what the person asked: metator
+//!   runs the actions its bindings run, by its own rules); before that, as
+//!   the window's own would (`WindowRequest`): maximize, unmaximize,
+//!   fullscreen (on an output of the layout, if named), exit fullscreen,
+//!   minimize, and activation, which also brings back a minimized window
+//!   (`unset_minimized`), with `close` passed to the window as the window
+//!   manager's close is. `set_rectangle` is accepted and unused.
 //! - Who may bind: not sandboxed clients (`security::may_see`): the list
 //!   says what every window is and lets the client act on all of them.
 //!
@@ -388,6 +389,42 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, HandleData> for Limen {
             return;
         };
         let minimized = node.wm_states & MINIMIZED != 0;
+        use limen_protocols::window_management::server::{
+            limen_window_manager_v1::Capabilities, limen_window_v1::TaskbarRequest as T,
+        };
+        // A window manager that enabled toplevel_management hears what
+        // the person asked of the window, as such.
+        if state.wm_enabled(Capabilities::ToplevelManagement) {
+            let (asked, output) = match request {
+                Request::Activate { .. } => (T::Activate, None),
+                Request::Close => (T::Close, None),
+                Request::SetMinimized => (T::Minimize, None),
+                Request::UnsetMinimized => (T::Unminimize, None),
+                Request::SetMaximized => (T::Maximize, None),
+                Request::UnsetMaximized => (T::Unmaximize, None),
+                Request::SetFullscreen { output } => (
+                    T::Fullscreen,
+                    output
+                        .as_ref()
+                        .and_then(Output::from_resource)
+                        .filter(|o| state.scene.has_output(o)),
+                ),
+                Request::UnsetFullscreen => (T::Unfullscreen, None),
+                Request::SetRectangle { width, height, .. } => {
+                    if width < 0 || height < 0 {
+                        resource.post_error(
+                            zwlr_foreign_toplevel_handle_v1::Error::InvalidRectangle,
+                            "negative width or height",
+                        );
+                    }
+                    return;
+                }
+                _ => return,
+            };
+            state.wm_window_request(id, WindowRequest::Taskbar(asked.into(), output));
+            return;
+        }
+        // Else as the window's own requests.
         match request {
             Request::SetMaximized => state.wm_window_request(id, WindowRequest::Maximize),
             Request::UnsetMaximized => state.wm_window_request(id, WindowRequest::Unmaximize),
@@ -416,7 +453,6 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, HandleData> for Limen {
                 state.wm_window_request(id, WindowRequest::Fullscreen(output));
             }
             Request::UnsetFullscreen => state.wm_window_request(id, WindowRequest::ExitFullscreen),
-            Request::Destroy => {}
             _ => {}
         }
     }

@@ -242,7 +242,9 @@ pub(crate) const CAPABILITIES: limen_window_manager_v1::Capabilities =
 
 /// The features whose events a window manager must ask for
 /// (`enable_features`).
-const ENABLEABLE: u32 = limen_window_manager_v1::Capabilities::OutputDetails.bits();
+const ENABLEABLE: u32 = limen_window_manager_v1::Capabilities::OutputDetails
+    .union(limen_window_manager_v1::Capabilities::ToplevelManagement)
+    .bits();
 
 /// The most regions `limen_seat_v1.set_pointer_regions` takes.
 pub(crate) const MAX_POINTER_REGIONS: usize = 64;
@@ -497,6 +499,9 @@ pub enum WindowRequest {
     Minimize,
     /// With a token limen accepted (xdg-activation).
     Activate,
+    /// A taskbar's request (`limen_window_v1.taskbar_request`), with the
+    /// output a fullscreen request named (`protocol::toplevel_management`).
+    Taskbar(u32, Option<smithay::output::Output>),
 }
 
 /// A surface whose next commit is applied with the current update.
@@ -1668,6 +1673,15 @@ impl Limen {
     /// A client asked something of workspace `key` (`protocol::workspaces`).
     pub(crate) fn wm_workspace_request(&mut self, key: u64, ask: super::workspaces::Ask) {
         self.wm_queue(OneShot::WorkspaceRequest(key, ask));
+    }
+
+    /// Whether the window manager enabled the events of `feature`
+    /// (`enable_features`).
+    pub(crate) fn wm_enabled(&self, feature: limen_window_manager_v1::Capabilities) -> bool {
+        self.wm
+            .session
+            .as_ref()
+            .is_some_and(|s| s.features & feature.bits() != 0)
     }
 
     /// A request of the current update was made (a sign of life, as
@@ -3039,6 +3053,13 @@ impl Limen {
                         WindowRequest::Activate => object.activation_requested(
                             session.seat.as_ref().filter(|_| !session.seat_destroyed),
                         ),
+                        WindowRequest::Taskbar(request, output) => {
+                            let output = output.and_then(|o| session.output_object(&o).cloned());
+                            if let Ok(request) = limen_window_v1::TaskbarRequest::try_from(request)
+                            {
+                                object.taskbar_request(request, output.as_ref());
+                            }
+                        }
                     }
                 }
                 OneShot::WorkspaceRequest(key, ask) => {
