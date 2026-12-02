@@ -867,6 +867,12 @@ impl Limen {
             "power": self.power_debug_state(),
             "capture": self.capture_json(),
             "gamma": self.gamma_json(),
+            "taskbars": self.toplevel_management.managers(),
+            "workspaces": self.workspaces.json(),
+            "pointer_watches": json!({
+                "watches": self.pointer_position.watches(),
+                "sent": self.pointer_position.sent,
+            }),
             "clients": self.clients_json(),
         })
     }

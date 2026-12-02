@@ -37,6 +37,7 @@ mod proposals;
 mod seat;
 mod shell;
 mod surface;
+mod taskbars;
 mod wm;
 mod xwayland;
 

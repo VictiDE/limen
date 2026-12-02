@@ -242,7 +242,7 @@ pub fn sandboxed_client(c: &mut Compositor, ordinary: &mut TestClient) -> (TestC
 
 #[test]
 fn security_contexts_hide_privileged_globals() {
-    const PRIVILEGED: [&str; 15] = [
+    const PRIVILEGED: [&str; 18] = [
         // Sandboxed clients cannot lock.
         "ext_session_lock_manager_v1",
         // Nor cover everything, take the keyboard or imitate dialogs.
@@ -262,6 +262,10 @@ fn security_contexts_hide_privileged_globals() {
         "ext_foreign_toplevel_list_v1",
         // A gamma ramp can black out the screen.
         "zwlr_gamma_control_manager_v1",
+        // Every window and workspace, acted on; the pointer anywhere.
+        "zwlr_foreign_toplevel_manager_v1",
+        "ext_workspace_manager_v1",
+        "limen_pointer_position_manager_v1",
     ];
     let mut c = Compositor::start_fallback("security");
     let mut sandbox = TestClient::connect(&mut c);

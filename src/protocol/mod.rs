@@ -19,6 +19,12 @@
 //! - [`lock`]: `ext-session-lock-v1`, the screen lock
 //! - [`idle`]: `ext-idle-notify-v1` and `zwp_idle_inhibit_manager_v1`
 //! - [`activation`]: `xdg-activation-v1`, reported to the window manager
+//! - [`toplevel_management`] serves the windows to taskbars
+//!   (`wlr-foreign-toplevel-management-unstable-v1`)
+//! - [`workspaces`] serves the window manager's workspaces to bars
+//!   (`ext-workspace-v1`)
+//! - [`pointer_position`] tells trusted clients where the pointer is
+//!   (`limen_pointer_position_v1`)
 //!
 //! - [`clients`]: the client protocols beyond the core, held together:
 //!   [`surface`] (viewporter, fractional scale, single-pixel buffers, alpha
@@ -55,10 +61,13 @@ pub mod output;
 pub mod output_management;
 pub mod output_power;
 pub mod pointer_ext;
+pub mod pointer_position;
 pub(crate) mod popup;
 pub mod security;
 pub mod selection;
 pub mod shell_ext;
 pub mod surface;
+pub mod toplevel_management;
 pub mod wm;
+pub mod workspaces;
 mod xdg;

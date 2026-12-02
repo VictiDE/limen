@@ -268,7 +268,8 @@ impl Limen {
                     }
                 }
                 Op::States(id, states) => {
-                    if let Some(node) = self.scene.node(id) {
+                    if let Some(node) = self.scene.node_mut(id) {
+                        node.wm_states = states;
                         node.toplevel().with_pending_state(|state| {
                             for s in xdg_states(u32::MAX) {
                                 state.states.unset(s);

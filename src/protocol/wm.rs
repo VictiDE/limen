@@ -103,7 +103,7 @@
 //! before limen said it is gone is not announced again to that window
 //! manager: its entry stays, marked closed, until the thing itself is gone.
 
-mod objects;
+pub(crate) mod objects;
 mod process;
 pub(crate) mod proposals;
 
@@ -140,7 +140,7 @@ use limen_protocols::window_management::server::{
 use smithay::{
     backend::renderer::buffer_dimensions,
     reexports::wayland_server::{
-        Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
+        Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum,
         backend::{ClientId, GlobalId},
         protocol::wl_surface::WlSurface,
     },
@@ -228,10 +228,23 @@ fn revision_message(bound: u32) -> String {
 
 /// The optional features limen has (`limen_window_manager_v1.capabilities`,
 /// and the same bits through `limen_material_manager_v1.capabilities`):
-/// popups of popups whatever the chain's root (`popup::popup_chain`).
+/// popups of popups whatever the chain's root (`popup::popup_chain`), hot
+/// corners' regions, the window manager's workspaces served as
+/// `ext-workspace-v1` (`protocol::workspaces`), windows served to taskbars
+/// with the minimized state (`protocol::toplevel_management`), and each
+/// output's transform and modes.
 pub(crate) const CAPABILITIES: limen_window_manager_v1::Capabilities =
     limen_window_manager_v1::Capabilities::NestedPopups
-        .union(limen_window_manager_v1::Capabilities::PointerRegions);
+        .union(limen_window_manager_v1::Capabilities::PointerRegions)
+        .union(limen_window_manager_v1::Capabilities::Workspaces)
+        .union(limen_window_manager_v1::Capabilities::ToplevelManagement)
+        .union(limen_window_manager_v1::Capabilities::OutputDetails);
+
+/// The features whose events a window manager must ask for
+/// (`enable_features`).
+const ENABLEABLE: u32 = limen_window_manager_v1::Capabilities::OutputDetails
+    .union(limen_window_manager_v1::Capabilities::ToplevelManagement)
+    .bits();
 
 /// The most regions `limen_seat_v1.set_pointer_regions` takes.
 pub(crate) const MAX_POINTER_REGIONS: usize = 64;
@@ -315,6 +328,19 @@ pub(crate) struct OutputReport {
     scale: u32,
     usable_area: Rectangle<i32, Logical>,
     primary: bool,
+    /// Transform, modes and the current mode, once the window manager
+    /// enabled `output_details`.
+    details: Option<OutputDetails>,
+}
+
+/// `limen_output_v1.transform`, `modes` and `mode`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct OutputDetails {
+    transform: i32,
+    /// Width, height, refresh (mHz) and flags (1: preferred) of each mode.
+    modes: Vec<[i32; 4]>,
+    /// Width, height and refresh (mHz) of the current mode.
+    mode: [i32; 3],
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -439,6 +465,9 @@ pub(crate) enum OneShot {
     PointerReleased(u64),
     DirectStarted(NodeId, [f64; 2]),
     WindowRequest(NodeId, WindowRequest),
+    /// A client's request of a workspace (`protocol::workspaces`), by its
+    /// key.
+    WorkspaceRequest(u64, super::workspaces::Ask),
     WindowInteraction(NodeId),
     ShellInteraction(NodeId),
     /// The system bell, for a window or none.
@@ -470,6 +499,9 @@ pub enum WindowRequest {
     Minimize,
     /// With a token limen accepted (xdg-activation).
     Activate,
+    /// A taskbar's request (`limen_window_v1.taskbar_request`), with the
+    /// output a fullscreen request named (`protocol::toplevel_management`).
+    Taskbar(u32, Option<smithay::output::Output>),
 }
 
 /// A surface whose next commit is applied with the current update.
@@ -549,11 +581,13 @@ pub struct WmSession {
     /// The region and block last reported with `pointer_region` (or
     /// counted as such: none once regions are declared).
     reported_pointer_region: (u32, u32),
+    /// The features whose events it asked for (`enable_features`).
+    features: u32,
 }
 
 impl WmSession {
     /// The live object of `output`, if the window manager has one.
-    fn output_object(&self, output: &smithay::output::Output) -> Option<&LimenOutputV1> {
+    pub(crate) fn output_object(&self, output: &smithay::output::Output) -> Option<&LimenOutputV1> {
         self.outputs
             .iter()
             .find(|e| &e.output == output && !e.closed)
@@ -823,6 +857,7 @@ impl GlobalDispatch<LimenWindowManagerV1, ()> for Limen {
             reported_pointer_window: None,
             pointer_regions: Vec::new(),
             reported_pointer_region: (0, 0),
+            features: 0,
         });
     }
 
@@ -873,6 +908,18 @@ impl Dispatch<LimenWindowManagerV1, ManagerData> for Limen {
             }
             Request::GetShellSurface { id, surface } => {
                 state.wm_get_shell_surface(session, manager, id, surface, data_init);
+            }
+            Request::EnableFeatures { features } => {
+                let bits = match features {
+                    WEnum::Value(v) => v.bits(),
+                    WEnum::Unknown(v) => v,
+                };
+                if let Some(s) = state.wm.current_mut(session) {
+                    s.features |= bits & ENABLEABLE;
+                }
+            }
+            Request::GetWorkspace { id, workspace_id } => {
+                state.wm_get_workspace(session, id, workspace_id, data_init);
             }
             Request::GetGroup { id } => {
                 if state.wm.current(session).is_none() {
@@ -1094,6 +1141,7 @@ impl Limen {
         let Some(session) = self.wm.session.take() else {
             return;
         };
+        self.workspaces_session_ended(session.id);
         if let Some(timer) = session.unresponsive_timer {
             crate::state::remove_source_later(&self.loop_handle, timer);
         }
@@ -1622,6 +1670,32 @@ impl Limen {
         self.wm_queue(OneShot::WindowRequest(id, request));
     }
 
+    /// A client asked something of workspace `key` (`protocol::workspaces`).
+    pub(crate) fn wm_workspace_request(&mut self, key: u64, ask: super::workspaces::Ask) {
+        self.wm_queue(OneShot::WorkspaceRequest(key, ask));
+    }
+
+    /// Whether the window manager enabled the events of `feature`
+    /// (`enable_features`).
+    pub(crate) fn wm_enabled(&self, feature: limen_window_manager_v1::Capabilities) -> bool {
+        self.wm
+            .session
+            .as_ref()
+            .is_some_and(|s| s.features & feature.bits() != 0)
+    }
+
+    /// A request of the current update was made (a sign of life, as
+    /// `wm_push` notes).
+    pub(crate) fn wm_note_request(&mut self, session: u64) {
+        if let Some(s) = self.wm.current_mut(session) {
+            let now = Instant::now();
+            s.last_request = Some(now);
+            if let Some((at, _)) = &mut s.alive_at {
+                *at = now;
+            }
+        }
+    }
+
     // The update sequence.
 
     /// Starts an update if the window manager is idle and something changed.
@@ -1880,6 +1954,8 @@ impl Limen {
         }
         let applied = self.apply_transaction(now);
         self.wm_after_apply(applied);
+        let session_id = self.wm.session.as_ref().map_or(0, |s| s.id);
+        self.workspaces_apply(session_id);
 
         // New windows get their initial configure now, with what this
         // update chose.
@@ -2158,11 +2234,43 @@ impl Limen {
     }
 
     fn output_report(&self, output: &smithay::output::Output) -> OutputReport {
+        let details_enabled = self.wm.session.as_ref().is_some_and(|s| {
+            s.features & limen_window_manager_v1::Capabilities::OutputDetails.bits() != 0
+        });
         OutputReport {
             geometry: crate::output::logical_area(output),
             scale: crate::output::scale_120(output.current_scale().fractional_scale()),
             usable_area: self.scene.usable_area_of(output),
             primary: self.scene.primary_output() == Some(output),
+            details: details_enabled.then(|| self.output_details(output)),
+        }
+    }
+
+    /// An output's transform and modes, as `limen_output_v1` tells them.
+    fn output_details(&self, output: &smithay::output::Output) -> OutputDetails {
+        let current = output.current_mode();
+        let preferred = output.preferred_mode();
+        let mut modes = self.backend.output_modes(output);
+        if let Some(current) = current
+            && !modes.contains(&current)
+        {
+            modes.push(current);
+        }
+        let mode = |m: &smithay::output::Mode| [m.size.w, m.size.h, m.refresh];
+        OutputDetails {
+            transform: u32::from(
+                smithay::reexports::wayland_server::protocol::wl_output::Transform::from(
+                    output.current_transform(),
+                ),
+            ) as i32,
+            modes: modes
+                .iter()
+                .map(|m| {
+                    let [w, h, r] = mode(m);
+                    [w, h, r, i32::from(Some(*m) == preferred)]
+                })
+                .collect(),
+            mode: current.as_ref().map_or([0, 0, 0], mode),
         }
     }
 
@@ -2477,6 +2585,25 @@ impl Limen {
             }
             if first || old.primary != report.primary {
                 object.primary(u32::from(report.primary));
+            }
+            if let Some(details) = &report.details {
+                let old = old.details.as_ref();
+                if old.is_none_or(|o| o.transform != details.transform) {
+                    object.transform(details.transform);
+                }
+                if old.is_none_or(|o| o.modes != details.modes) {
+                    let bytes: Vec<u8> = details
+                        .modes
+                        .iter()
+                        .flatten()
+                        .flat_map(|v| v.to_ne_bytes())
+                        .collect();
+                    object.modes(bytes);
+                }
+                if old.is_none_or(|o| o.mode != details.mode) {
+                    let [w, h, r] = details.mode;
+                    object.mode(w, h, r);
+                }
             }
             entry.reported = Some(report.clone());
         }
@@ -2926,6 +3053,29 @@ impl Limen {
                         WindowRequest::Activate => object.activation_requested(
                             session.seat.as_ref().filter(|_| !session.seat_destroyed),
                         ),
+                        WindowRequest::Taskbar(request, output) => {
+                            let output = output.and_then(|o| session.output_object(&o).cloned());
+                            if let Ok(request) = limen_window_v1::TaskbarRequest::try_from(request)
+                            {
+                                object.taskbar_request(request, output.as_ref());
+                            }
+                        }
+                    }
+                }
+                OneShot::WorkspaceRequest(key, ask) => {
+                    let Some(object) = self.workspaces.object(key) else {
+                        continue;
+                    };
+                    use super::workspaces::Ask;
+                    match ask {
+                        Ask::Activate => object.activate_requested(),
+                        Ask::Deactivate => object.deactivate_requested(),
+                        Ask::Remove => object.remove_requested(),
+                        Ask::Assign(output) => {
+                            if let Some(output) = session.output_object(&output) {
+                                object.assign_requested(output);
+                            }
+                        }
                     }
                 }
                 OneShot::WindowInteraction(id) => {

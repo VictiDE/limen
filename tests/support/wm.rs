@@ -40,6 +40,7 @@ use limen_protocols::window_management::client::{
     limen_shell_surface_v1::{self, LimenShellSurfaceV1},
     limen_window_manager_v1::{self, LimenWindowManagerV1},
     limen_window_v1::{self, LimenWindowV1},
+    limen_workspace_v1::{self, LimenWorkspaceV1},
 };
 use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle,
@@ -1168,6 +1169,24 @@ impl Dispatch<LimenShellSurfaceV1, Tag> for WmState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+    }
+}
+
+/// A workspace the window manager describes (`get_workspace`): what
+/// clients ask of it goes to the log as `workspace N Event`, N its
+/// protocol id.
+impl Dispatch<LimenWorkspaceV1, Tag> for WmState {
+    fn event(
+        state: &mut Self,
+        object: &LimenWorkspaceV1,
+        event: limen_workspace_v1::Event,
+        _: &Tag,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        state
+            .log
+            .push(format!("workspace {} {event:?}", object.id().protocol_id()));
     }
 }
 

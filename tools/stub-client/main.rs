@@ -12,6 +12,7 @@
 //!              [--material SPEC]...] ...
 //!             [--dmabuf [--dmabuf-format FOURCC]]
 //!             [--gamma R,G,B [--gamma-output NAME]]
+//!             [--watch toplevels|workspaces|pointer[,...]]
 //! ```
 //!
 //! COLOR is `rrggbb` or `aarrggbb` (straight alpha; the client premultiplies).
@@ -117,6 +118,19 @@
 //! `gamma-set OUTPUT`, `gamma-failed OUTPUT`. With `--gamma` the client
 //! needs no window, and exits (status 0) when every control failed.
 //!
+//! `--watch WHAT` (comma separated; repeatable) lists what a bar or a
+//! taskbar of another project sees, as `lswt` and `wlrctl` would, one line
+//! per event: `toplevels` binds `wlr-foreign-toplevel-management` (`toplevel
+//! N new`, `toplevel N title T`, `toplevel N app_id A`, `toplevel N state
+//! [..]`, `toplevel N output NAME`, `toplevel N done`, `toplevel N closed`),
+//! `workspaces` binds `ext-workspace-v1` (`group N`, `group N output NAME`,
+//! `workspace N new`, `workspace N id ID`, `workspace N name NAME`,
+//! `workspace N coordinates [..]`, `workspace N state BITS`, `workspace N
+//! group G`, `workspace N removed`, `workspaces done`), `pointer` makes a
+//! `limen_pointer_position_v1` watch (`pointer-output NAME X Y W H`,
+//! `pointer X Y OUTPUT OX OY`). With `--watch` the client needs no window
+//! and runs until stopped (or `--duration`).
+//!
 //! `--activate APP` asks (xdg-activation-v1) for the window APP of this
 //! client to be activated when the client first gets keyboard focus, with a
 //! token made with the serial of that keyboard enter (one the compositor
@@ -175,6 +189,7 @@ use wayland_client::{
         wl_callback::{self, WlCallback},
         wl_compositor::WlCompositor,
         wl_keyboard::{self, WlKeyboard},
+        wl_output::WlOutput,
         wl_pointer::{self, WlPointer},
         wl_registry::WlRegistry,
         wl_seat::{self, WlSeat},
@@ -188,6 +203,11 @@ use wayland_client::{
 use wayland_protocols::ext::background_effect::v1::client::{
     ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1,
     ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1,
+};
+use wayland_protocols::ext::workspace::v1::client::{
+    ext_workspace_group_handle_v1::{self, ExtWorkspaceGroupHandleV1},
+    ext_workspace_handle_v1::{self, ExtWorkspaceHandleV1},
+    ext_workspace_manager_v1::{self, ExtWorkspaceManagerV1},
 };
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
     zwp_linux_buffer_params_v1::{self, ZwpLinuxBufferParamsV1},
@@ -210,6 +230,10 @@ use wayland_protocols::xdg::{
         xdg_toplevel::{self, XdgToplevel},
         xdg_wm_base::{self, XdgWmBase},
     },
+};
+use wayland_protocols_wlr::foreign_toplevel::v1::client::{
+    zwlr_foreign_toplevel_handle_v1::{self, ZwlrForeignToplevelHandleV1},
+    zwlr_foreign_toplevel_manager_v1::{self, ZwlrForeignToplevelManagerV1},
 };
 use wayland_protocols_wlr::gamma_control::v1::client::{
     zwlr_gamma_control_manager_v1::ZwlrGammaControlManagerV1,
@@ -537,6 +561,8 @@ struct Args {
     gamma: Option<[f64; 3]>,
     /// `--gamma-output`: only this output.
     gamma_output: Option<String>,
+    /// `--watch`: toplevels, workspaces, pointer.
+    watch: Vec<String>,
 }
 
 fn parse_pair<T: std::str::FromStr>(v: &str, separator: char) -> Option<(T, T)> {
@@ -794,10 +820,24 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                 out.gamma = Some([r, g, b]);
             }
             "--gamma-output" => out.gamma_output = Some(value("--gamma-output")?),
+            "--watch" => {
+                for what in value("--watch")?.split(',') {
+                    if !["toplevels", "workspaces", "pointer"].contains(&what) {
+                        return Err(format!(
+                            "--watch takes toplevels, workspaces, pointer; got {what:?}"
+                        ));
+                    }
+                    out.watch.push(what.to_string());
+                }
+            }
             other => return Err(format!("unknown argument {other:?}")),
         }
     }
-    if out.windows.is_empty() && out.layers.is_empty() && out.gamma.is_none() {
+    if out.windows.is_empty()
+        && out.layers.is_empty()
+        && out.gamma.is_none()
+        && out.watch.is_empty()
+    {
         return Err(
             "at least one --window APP_ID=COLOR, --layer NAMESPACE=COLOR or --gamma R,G,B is needed"
                 .to_string(),
@@ -925,6 +965,10 @@ struct App {
     /// `--gamma`: the factors and a control per output.
     gamma: Option<[f64; 3]>,
     gamma_controls: Vec<GammaControl>,
+    /// `--watch`: something is watched (the client runs until stopped),
+    /// and the outputs' names by their `wl_output` protocol id.
+    watching: bool,
+    output_names: Vec<(u32, String)>,
 }
 
 /// `--gamma`: one output's control.
@@ -1196,6 +1240,36 @@ fn run(args: Args) -> Result<(), String> {
         }
     }
 
+    // `--watch`: what bars and taskbars of other projects see.
+    let watched_names: Vec<(u32, String)> = if args.watch.is_empty() {
+        Vec::new()
+    } else {
+        output_names(&conn, &globals)?
+            .into_iter()
+            .map(|(o, n)| (o.id().protocol_id(), n.unwrap_or_else(|| "?".to_string())))
+            .collect()
+    };
+    for what in &args.watch {
+        match what.as_str() {
+            "toplevels" => {
+                let _: ZwlrForeignToplevelManagerV1 = globals
+                    .bind(&qh, 1..=3, ())
+                    .map_err(bind_err("zwlr_foreign_toplevel_manager_v1"))?;
+            }
+            "workspaces" => {
+                let _: ExtWorkspaceManagerV1 = globals
+                    .bind(&qh, 1..=1, ())
+                    .map_err(bind_err("ext_workspace_manager_v1"))?;
+            }
+            _ => {
+                let manager: limen_protocols::pointer_position::client::limen_pointer_position_manager_v1::LimenPointerPositionManagerV1 = globals
+                    .bind(&qh, 1..=1, ())
+                    .map_err(bind_err("limen_pointer_position_manager_v1"))?;
+                manager.get_watch(&qh, ());
+            }
+        }
+    }
+
     let mut app = App {
         compositor,
         shm,
@@ -1223,13 +1297,16 @@ fn run(args: Args) -> Result<(), String> {
         gpu,
         gamma: args.gamma,
         gamma_controls,
+        watching: !args.watch.is_empty(),
+        output_names: watched_names,
     };
 
     let deadline = args.duration.map(|d| Instant::now() + d);
     loop {
         if stop.load(Ordering::Relaxed)
             || deadline.is_some_and(|d| Instant::now() >= d)
-            || (app.windows.iter().all(|w| w.closed)
+            || (!app.watching
+                && app.windows.iter().all(|w| w.closed)
                 && app.layers.iter().all(|l| l.closed)
                 && app.gamma_controls.iter().all(|c| c.failed))
         {
@@ -2849,6 +2926,242 @@ fn output_names(
         .roundtrip(&mut names)
         .map_err(|e| format!("reading the outputs: {e}"))?;
     Ok(names.0)
+}
+
+// `--watch` ----------------------------------------------------------------
+
+impl App {
+    /// The name of an output by its `wl_output`.
+    fn output_name(&self, output: &WlOutput) -> String {
+        let id = output.id().protocol_id();
+        self.output_names
+            .iter()
+            .find(|(o, _)| *o == id)
+            .map_or_else(|| format!("wl_output@{id}"), |(_, n)| n.clone())
+    }
+}
+
+impl Dispatch<ZwlrForeignToplevelManagerV1, ()> for App {
+    fn event(
+        _: &mut Self,
+        _: &ZwlrForeignToplevelManagerV1,
+        event: zwlr_foreign_toplevel_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwlr_foreign_toplevel_manager_v1::Event::Toplevel { toplevel } = event {
+            say(format_args!("toplevel {} new", toplevel.id().protocol_id()));
+        }
+    }
+
+    wayland_client::event_created_child!(App, ZwlrForeignToplevelManagerV1, [
+        zwlr_foreign_toplevel_manager_v1::EVT_TOPLEVEL_OPCODE => (ZwlrForeignToplevelHandleV1, ()),
+    ]);
+}
+
+impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for App {
+    fn event(
+        app: &mut Self,
+        handle: &ZwlrForeignToplevelHandleV1,
+        event: zwlr_foreign_toplevel_handle_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use zwlr_foreign_toplevel_handle_v1::Event;
+        let n = handle.id().protocol_id();
+        match event {
+            Event::Title { title } => say(format_args!("toplevel {n} title {title}")),
+            Event::AppId { app_id } => say(format_args!("toplevel {n} app_id {app_id}")),
+            Event::State { state } => {
+                let names: Vec<&str> = state
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| match u32::from_ne_bytes(*b) {
+                        0 => "maximized",
+                        1 => "minimized",
+                        2 => "activated",
+                        3 => "fullscreen",
+                        _ => "?",
+                    })
+                    .collect();
+                say(format_args!("toplevel {n} state {names:?}"));
+            }
+            Event::OutputEnter { output } => say(format_args!(
+                "toplevel {n} output {}",
+                app.output_name(&output)
+            )),
+            Event::OutputLeave { output } => say(format_args!(
+                "toplevel {n} left {}",
+                app.output_name(&output)
+            )),
+            Event::Parent { parent } => say(format_args!(
+                "toplevel {n} parent {}",
+                parent.map_or(0, |p| p.id().protocol_id())
+            )),
+            Event::Done => say(format_args!("toplevel {n} done")),
+            Event::Closed => say(format_args!("toplevel {n} closed")),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ExtWorkspaceManagerV1, ()> for App {
+    fn event(
+        _: &mut Self,
+        _: &ExtWorkspaceManagerV1,
+        event: ext_workspace_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use ext_workspace_manager_v1::Event;
+        match event {
+            Event::WorkspaceGroup { workspace_group } => {
+                say(format_args!("group {}", workspace_group.id().protocol_id()))
+            }
+            Event::Workspace { workspace } => say(format_args!(
+                "workspace {} new",
+                workspace.id().protocol_id()
+            )),
+            Event::Done => say(format_args!("workspaces done")),
+            Event::Finished => say(format_args!("workspaces finished")),
+            _ => {}
+        }
+    }
+
+    wayland_client::event_created_child!(App, ExtWorkspaceManagerV1, [
+        ext_workspace_manager_v1::EVT_WORKSPACE_GROUP_OPCODE => (ExtWorkspaceGroupHandleV1, ()),
+        ext_workspace_manager_v1::EVT_WORKSPACE_OPCODE => (ExtWorkspaceHandleV1, ()),
+    ]);
+}
+
+impl Dispatch<ExtWorkspaceGroupHandleV1, ()> for App {
+    fn event(
+        app: &mut Self,
+        group: &ExtWorkspaceGroupHandleV1,
+        event: ext_workspace_group_handle_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use ext_workspace_group_handle_v1::Event;
+        let n = group.id().protocol_id();
+        match event {
+            Event::OutputEnter { output } => say(format_args!(
+                "group {n} output {}",
+                app.output_name(&output)
+            )),
+            Event::WorkspaceEnter { workspace } => say(format_args!(
+                "workspace {} group {n}",
+                workspace.id().protocol_id()
+            )),
+            Event::WorkspaceLeave { workspace } => say(format_args!(
+                "workspace {} left {n}",
+                workspace.id().protocol_id()
+            )),
+            Event::Removed => say(format_args!("group {n} removed")),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ExtWorkspaceHandleV1, ()> for App {
+    fn event(
+        _: &mut Self,
+        ws: &ExtWorkspaceHandleV1,
+        event: ext_workspace_handle_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use ext_workspace_handle_v1::Event;
+        let n = ws.id().protocol_id();
+        match event {
+            Event::Id { id } => say(format_args!("workspace {n} id {id}")),
+            Event::Name { name } => say(format_args!("workspace {n} name {name}")),
+            Event::Coordinates { coordinates } => {
+                let c: Vec<u32> = coordinates
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| u32::from_ne_bytes(*b))
+                    .collect();
+                say(format_args!("workspace {n} coordinates {c:?}"))
+            }
+            Event::State { state } => {
+                let bits = match state {
+                    wayland_client::WEnum::Value(v) => v.bits(),
+                    wayland_client::WEnum::Unknown(v) => v,
+                };
+                say(format_args!("workspace {n} state {bits}"))
+            }
+            Event::Capabilities { capabilities } => {
+                let bits = match capabilities {
+                    wayland_client::WEnum::Value(v) => v.bits(),
+                    wayland_client::WEnum::Unknown(v) => v,
+                };
+                say(format_args!("workspace {n} capabilities {bits}"))
+            }
+            Event::Removed => say(format_args!("workspace {n} removed")),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<limen_protocols::pointer_position::client::limen_pointer_position_manager_v1::LimenPointerPositionManagerV1, ()>
+    for App
+{
+    fn event(
+        _: &mut Self,
+        _: &limen_protocols::pointer_position::client::limen_pointer_position_manager_v1::LimenPointerPositionManagerV1,
+        _: limen_protocols::pointer_position::client::limen_pointer_position_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl
+    Dispatch<
+        limen_protocols::pointer_position::client::limen_pointer_watch_v1::LimenPointerWatchV1,
+        (),
+    > for App
+{
+    fn event(
+        _: &mut Self,
+        _: &limen_protocols::pointer_position::client::limen_pointer_watch_v1::LimenPointerWatchV1,
+        event: limen_protocols::pointer_position::client::limen_pointer_watch_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use limen_protocols::pointer_position::client::limen_pointer_watch_v1::Event;
+        match event {
+            Event::Output {
+                name,
+                x,
+                y,
+                width,
+                height,
+            } => say(format_args!(
+                "pointer-output {name} {x} {y} {width} {height}"
+            )),
+            Event::Position {
+                x,
+                y,
+                output,
+                output_x,
+                output_y,
+            } => say(format_args!(
+                "pointer {x} {y} {output} {output_x} {output_y}"
+            )),
+            _ => {}
+        }
+    }
 }
 
 #[cfg(test)]
