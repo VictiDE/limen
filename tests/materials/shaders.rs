@@ -463,3 +463,139 @@ fn a_client_s_shaders_go_with_it() {
         c.state.renderer.material_programs() == 0 && c.state.materials.shaders.is_empty()
     });
 }
+
+/// Glass on glass: a shader's region over another window's glass sees that
+/// glass in its backdrop (here a red tint over the stripes comes out cyan),
+/// and every frame equals a full repaint.
+#[test]
+fn a_shader_sees_the_glass_below_it() {
+    let invert = shader_file("over", "invert.wgsl", INVERT);
+    let mut c = glass_scene(
+        "shader-over",
+        SIZE,
+        |_| {},
+        &[
+            SceneWindow::backdrop("stripes", SIZE),
+            SceneWindow::glass(
+                "lower",
+                rect(0, 0, SIZE.0 as i32, SIZE.1 as i32),
+                &["rect=100,100,300,200;tint=ff0000,1"],
+            ),
+            SceneWindow::glass(
+                "upper",
+                rect(0, 0, SIZE.0 as i32, SIZE.1 as i32),
+                &[&format!("rect=150,150,100,100;shader={invert}")],
+            ),
+        ],
+    );
+    c.state.renderer.verify_damage = true;
+    c.run_until("the shader's answer", |c| {
+        c.client(0).has_line("shader invert.wgsl ready")
+    });
+    c.state.mark_changed();
+    c.settle();
+    let frame = c.frame();
+    c.save(&frame, "frame");
+    assert!(
+        close(px(&frame, 200, 200), [0.0, 1.0, 1.0], 0.02),
+        "{:?}",
+        px(&frame, 200, 200)
+    );
+    // The lower glass beside it: red.
+    assert!(close(px(&frame, 120, 120), [1.0, 0.0, 0.0], 0.02));
+}
+
+/// A group is drawn with its first member's shader, over the members'
+/// united outline: a ring along the edge runs round both members and not
+/// across the side where they meet.
+#[test]
+fn a_group_is_one_shader_over_its_united_outline() {
+    let source = "fn material(m: MaterialIn) -> vec4<f32> {
+    let ring = 1.0 - smoothstep(2.0, 3.0, abs(m.distance + 10.0));
+    return vec4<f32>(ring);
+}
+";
+    let path = shader_file("group", "ring.wgsl", source);
+    let c = scene(
+        "shader-group",
+        |_| {},
+        &[
+            &format!("rect=300,400,150,200;radius=20;group=1,0;shader={path}"),
+            "rect=450,400,150,200;radius=20;group=1,0",
+        ],
+    );
+    let frame = c.frame();
+    c.save(&frame, "frame");
+    // The ring along the top runs over both members.
+    assert!(close(px(&frame, 375, 410), [1.0; 3], 0.02));
+    assert!(close(px(&frame, 525, 410), [1.0; 3], 0.02));
+    // Where the members meet (x 450) there is no edge: no ring 10 px to
+    // either side of it, the backdrop (green block up to 500, blue after).
+    assert!(
+        close(px(&frame, 440, 500), [0.0, 1.0, 0.0], 0.02),
+        "{:?}",
+        px(&frame, 440, 500)
+    );
+    assert!(
+        close(px(&frame, 460, 500), [0.0, 1.0, 0.0], 0.02),
+        "{:?}",
+        px(&frame, 460, 500)
+    );
+}
+
+/// Lean (the card has no memory for a capture): a shader's region is its
+/// built-in tint, as every glass then.
+#[test]
+fn a_shader_region_is_its_tint_when_lean() {
+    use limen::render::memory::AllocClass;
+    let invert = shader_file("lean", "invert.wgsl", INVERT);
+    let mut c = scene(
+        "shader-lean",
+        |_| {},
+        &[&format!(
+            "rect=40,400,180,200;tint=0000ff,1;shader={invert}"
+        )],
+    );
+    c.state.renderer.memory.fail_next(AllocClass::Blur, 1);
+    c.state.backend.forget_frames();
+    c.state.mark_changed();
+    c.settle();
+    assert!(c.state.renderer.memory.lean());
+    assert!(close(px(&c.frame(), 130, 500), [0.0, 0.0, 1.0], 0.02));
+    c.state.renderer.memory.end_lean_for_test();
+}
+
+/// A lost device: the shader is made again on the new one and draws as
+/// before; drawn when the device is lost a second time, it is taken for
+/// the cause and switched off.
+#[test]
+fn a_shader_survives_one_device_loss_not_two() {
+    let invert = shader_file("loss", "invert.wgsl", INVERT);
+    let mut c = scene(
+        "shader-loss",
+        |o| o.gpu = None,
+        &[&format!(
+            "rect=40,400,180,200;tint=0000ff,1;shader={invert}"
+        )],
+    );
+    for loss in 1..=2 {
+        c.state.renderer.gpu.lose_for_test();
+        c.state.mark_changed();
+        c.run_until("the device replaced", |c| {
+            c.state.gpu_recovery.recoveries >= loss
+        });
+        c.state.mark_changed();
+        c.settle();
+        let p = px(&c.frame(), 130, 500);
+        if loss == 1 {
+            assert_eq!(c.state.renderer.material_programs(), 1);
+            assert!(close(p, [0.0, 1.0, 1.0], 0.02), "after one loss: {p:?}");
+            assert!(answer(&mut c, "invert.wgsl").ends_with("ready"));
+        } else {
+            assert_eq!(c.state.renderer.material_programs(), 0);
+            assert!(close(p, [0.0, 0.0, 1.0], 0.02), "after two: {p:?}");
+            let a = answer(&mut c, "invert.wgsl");
+            assert!(a.contains("failed") && a.contains("lost twice"), "{a}");
+        }
+    }
+}
