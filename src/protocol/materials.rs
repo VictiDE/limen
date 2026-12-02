@@ -21,6 +21,18 @@
 //! own materials object. The renderer turns the members into one piece of
 //! glass (`render::passes::material`).
 //!
+//! Material shaders (version 5, limen-protocols `docs/material-shaders.md`,
+//! limen's `docs/material-shaders.md`): `create_shader` reads a client's
+//! WGSL from a file descriptor, checks and wraps it
+//! (`render::effects::material`) and makes its pipeline
+//! (`MaterialPass::set_program`), all before it answers `ready` or
+//! `failed`. Sandboxed clients are refused (`security::may_see`, as for
+//! the privileged globals). A region's shader is its id
+//! ([`MaterialRegion::shader`]), double-buffered like the rest; the shader
+//! objects are kept in [`MaterialsState`] with their client, and a shader
+//! switched off (the frame-time watchdog, a new device) answers `failed`
+//! once and its source stays refused for the session.
+//!
 //! High contrast is a compositor setting ([`Options::high_contrast`],
 //! `--high-contrast`), switched live with [`Limen::set_high_contrast`]. In
 //! it every region is filled with [`HIGH_CONTRAST_FILL`], which the
@@ -37,6 +49,7 @@ use limen_protocols::materials::server::{
     limen_material_group_v1::{self, LimenMaterialGroupV1},
     limen_material_manager_v1::{self, LimenMaterialManagerV1},
     limen_material_region_v1::{self, LimenMaterialRegionV1},
+    limen_material_shader_v1::{self, LimenMaterialShaderV1},
     limen_surface_materials_v1::{self, LimenSurfaceMaterialsV1},
 };
 use smithay::{
@@ -78,6 +91,13 @@ pub const MAX_GROUP_MEMBERS: usize = 8;
 /// The largest backdrop saturation a region gets; larger values are clamped
 /// to it (`set_saturation`).
 pub const MAX_SATURATION: f64 = 2.0;
+
+/// The most live material shaders one client may have; the next is
+/// answered `failed`.
+pub const MAX_SHADERS_PER_CLIENT: usize = 16;
+
+/// A shader's parameters: `vec4<f32>` slots of a region.
+pub const PARAMETERS: usize = limen_protocols::materials::shader::PARAMETERS;
 
 /// A rounded rectangle in surface-local logical coordinates, fractional
 /// (`wl_fixed`). Radii are as the client sent them; the renderer clamps
@@ -129,6 +149,12 @@ pub struct MaterialRegion {
     /// The width of the smooth union with the members before it, logical
     /// pixels, as sent (the renderer clamps it to [`MAX_FILLET`]).
     pub fillet: f64,
+    /// The client's shader it is drawn with (version 5), by its id; `None`
+    /// is the built-in material.
+    pub shader: Option<u64>,
+    /// The shader's parameters: linear light and premultiplied alpha for
+    /// colours (version 5).
+    pub params: [[f32; 4]; PARAMETERS],
 }
 
 impl MaterialRegion {
@@ -146,6 +172,8 @@ impl MaterialRegion {
             luminance_range: (0.0, 1.0),
             group: None,
             fillet: 0.0,
+            shader: None,
+            params: [[0.0; 4]; PARAMETERS],
         }
     }
 }
@@ -263,8 +291,35 @@ pub struct GroupObject {
     parent: Arc<MaterialsObject>,
 }
 
+/// User data of a `limen_material_shader_v1`.
+#[derive(Debug)]
+pub struct ShaderObject {
+    id: u64,
+}
+
 static NEXT_REGION_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_GROUP_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_SHADER_ID: AtomicU64 = AtomicU64::new(1);
+
+/// A client's material shader as limen keeps it.
+#[derive(Debug)]
+pub struct ShaderRecord {
+    pub client: ClientId,
+    resource: LimenMaterialShaderV1,
+    /// What the client called it.
+    pub name: String,
+    /// Its source's hash, by which a source switched off stays off.
+    hash: u64,
+    /// It was answered `ready` and is drawn (not switched off).
+    pub ready: bool,
+}
+
+/// What an output's last frame showed of client shaders.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShaderShown {
+    pub animated: bool,
+    pub pointer: bool,
+}
 
 /// The globals and the compositor-side switches of both protocols.
 #[derive(Debug)]
@@ -274,6 +329,22 @@ pub struct MaterialsState {
     managers: Vec<LimenMaterialManagerV1>,
     effect_managers: Vec<ExtBackgroundEffectManagerV1>,
     high_contrast: bool,
+    /// Live material shader objects, by id.
+    pub shaders: std::collections::HashMap<u64, ShaderRecord>,
+    /// Sources switched off this session (their hash) and why: making one
+    /// again is answered with that at once.
+    tripped: std::collections::HashMap<u64, String>,
+    /// Sources whose error was reported (log and status file) already.
+    reported: std::collections::HashSet<u64>,
+    /// Shader errors reported so far.
+    pub shader_errors: u64,
+    /// Shaders switched off by the watchdog so far.
+    pub shaders_switched_off: u64,
+    /// What each output's last frame showed of client shaders.
+    pub shown: std::collections::HashMap<String, ShaderShown>,
+    /// The client shaders the last frame drew (suspects if the device is
+    /// lost before the next).
+    pub last_drawn: Vec<u64>,
 }
 
 impl MaterialsState {
@@ -288,7 +359,25 @@ impl MaterialsState {
             managers: Vec::new(),
             effect_managers: Vec::new(),
             high_contrast,
+            shaders: Default::default(),
+            tripped: Default::default(),
+            reported: Default::default(),
+            shader_errors: 0,
+            shaders_switched_off: 0,
+            shown: Default::default(),
+            last_drawn: Vec::new(),
         }
+    }
+
+    /// Whether a client shader that reads the pointer is on an output.
+    pub fn pointer_shown(&self) -> bool {
+        self.shown.values().any(|s| s.pointer)
+    }
+
+    /// Whether an animated client shader was drawn by an output's last
+    /// frame.
+    pub fn animated_shown(&self) -> bool {
+        self.shown.values().any(|s| s.animated)
     }
 
     pub fn high_contrast(&self) -> bool {
@@ -435,8 +524,8 @@ impl GlobalDispatch<LimenMaterialManagerV1, ()> for Limen {
 
 impl Dispatch<LimenMaterialManagerV1, ()> for Limen {
     fn request(
-        _state: &mut Self,
-        _client: &Client,
+        state: &mut Self,
+        client: &Client,
         manager: &LimenMaterialManagerV1,
         request: limen_material_manager_v1::Request,
         _data: &(),
@@ -478,6 +567,19 @@ impl Dispatch<LimenMaterialManagerV1, ()> for Limen {
                     return;
                 }
                 init.init(id, object);
+            }
+            limen_material_manager_v1::Request::CreateShader {
+                id,
+                name,
+                source,
+                size,
+                flags,
+            } => {
+                let shader_id = NEXT_SHADER_ID.fetch_add(1, Ordering::Relaxed);
+                let resource = init.init(id, ShaderObject { id: shader_id });
+                let flags = flags.into_result().map_or(0, |f| f.bits());
+                state
+                    .create_material_shader(client, resource, shader_id, name, source, size, flags);
             }
             limen_material_manager_v1::Request::Destroy => {}
             _ => {}
@@ -616,6 +718,25 @@ impl Dispatch<LimenMaterialRegionV1, RegionObject> for Limen {
             Request::SetGroup { fillet, .. } if *fillet < 0.0 => {
                 return invalid("the fillet");
             }
+            Request::SetParameter { index, .. } | Request::SetParameterColour { index, .. }
+                if *index as usize >= PARAMETERS =>
+            {
+                region.post_error(
+                    Error::InvalidParameter,
+                    format!(
+                        "parameter {index}: a region has {PARAMETERS}, 0 to {}",
+                        PARAMETERS - 1
+                    ),
+                );
+                return;
+            }
+            Request::SetParameter { x, y, z, w, .. }
+                if [x, y, z, w]
+                    .iter()
+                    .any(|v| !f32::from_bits(**v).is_finite()) =>
+            {
+                return invalid("a parameter that is not finite");
+            }
             Request::SetGroup {
                 group: Some(group), ..
             } => {
@@ -706,6 +827,29 @@ impl Dispatch<LimenMaterialRegionV1, RegionObject> for Limen {
                     r.fillet = fillet;
                 });
             }
+            Request::SetShader { shader } => {
+                let shader = shader.and_then(|s| s.data::<ShaderObject>().map(|s| s.id));
+                with_pending_region(&surface, data.id, |r| r.shader = shader);
+            }
+            Request::SetParameter { index, x, y, z, w } => {
+                let v = [x, y, z, w].map(f32::from_bits);
+                with_pending_region(&surface, data.id, |r| r.params[index as usize] = v);
+            }
+            Request::SetParameterColour {
+                index,
+                red,
+                green,
+                blue,
+                alpha,
+            } => {
+                // Linear light, premultiplied: what the shader works in.
+                let a = channel(alpha) as f32;
+                let v = [red, green, blue]
+                    .map(|c| crate::render::color::srgb_to_linear(channel(c) as f32) * a);
+                with_pending_region(&surface, data.id, |r| {
+                    r.params[index as usize] = [v[0], v[1], v[2], a];
+                });
+            }
             Request::Destroy => with_states(&surface, |states| {
                 states
                     .cached_state
@@ -764,6 +908,271 @@ fn dissolve_group(group: &GroupObject) {
             r.group = None;
         }
     });
+}
+
+impl Dispatch<LimenMaterialShaderV1, ShaderObject> for Limen {
+    fn request(
+        _state: &mut Self,
+        _client: &Client,
+        _resource: &LimenMaterialShaderV1,
+        _request: limen_material_shader_v1::Request,
+        _data: &ShaderObject,
+        _dh: &DisplayHandle,
+        _init: &mut DataInit<'_, Self>,
+    ) {
+        // `destroy` is a destructor: `destroyed` follows.
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        _client: ClientId,
+        _resource: &LimenMaterialShaderV1,
+        data: &ShaderObject,
+    ) {
+        state.materials.shaders.remove(&data.id);
+        if state.renderer.material.program_info.contains_key(&data.id) {
+            state.renderer.material.remove_program(data.id);
+            // Its regions are built-in glass from the next frame.
+            state.mark_changed();
+        }
+    }
+}
+
+/// Reads `size` bytes of a shader's source from `fd`: a regular file (a
+/// memfd is one), read at its start without blocking on anything the
+/// client controls; UTF-8.
+fn read_source(fd: std::os::fd::OwnedFd, size: u32) -> Result<String, String> {
+    use std::os::unix::fs::FileExt;
+    let size = size as usize;
+    let max = crate::render::effects::material::MAX_SOURCE;
+    if size > max {
+        return Err(format!("the shader is {size} bytes; at most {max}"));
+    }
+    let file = std::fs::File::from(fd);
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("its source cannot be read: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err(
+            "its source must come as a file or a memfd (a pipe or a socket could keep the compositor waiting)"
+                .to_owned(),
+        );
+    }
+    if meta.len() < size as u64 {
+        return Err(format!(
+            "its source holds {} bytes, fewer than the {size} given",
+            meta.len()
+        ));
+    }
+    let mut bytes = vec![0; size];
+    file.read_exact_at(&mut bytes, 0)
+        .map_err(|e| format!("its source cannot be read: {e}"))?;
+    String::from_utf8(bytes).map_err(|_| "its source is not UTF-8".to_owned())
+}
+
+fn source_hash(source: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    source.hash(&mut h);
+    h.finish()
+}
+
+impl Limen {
+    /// `create_shader`: checks and compiles the client's source and answers
+    /// `ready` or `failed` before returning.
+    #[allow(clippy::too_many_arguments)]
+    fn create_material_shader(
+        &mut self,
+        client: &Client,
+        resource: LimenMaterialShaderV1,
+        id: u64,
+        name: String,
+        source: std::os::fd::OwnedFd,
+        size: u32,
+        flags: u32,
+    ) {
+        use limen_material_manager_v1::ShaderFlags;
+        let name: String = name.chars().filter(|c| !c.is_control()).take(80).collect();
+        let shown = if name.is_empty() {
+            "a material shader"
+        } else {
+            &name
+        };
+        let mut hash = None;
+        let checked = (|| {
+            if !crate::protocol::security::may_see(client, "limen_material_shader_v1") {
+                return Err(
+                    "a sandboxed client may not run shaders in the compositor; its regions are drawn with the built-in glass"
+                        .to_owned(),
+                );
+            }
+            let owned = self
+                .materials
+                .shaders
+                .values()
+                .filter(|s| s.client == client.id())
+                .count();
+            if owned >= MAX_SHADERS_PER_CLIENT {
+                return Err(format!(
+                    "a client may have {MAX_SHADERS_PER_CLIENT} material shaders at most"
+                ));
+            }
+            let text = read_source(source, size)?;
+            let h = source_hash(&text);
+            hash = Some(h);
+            if let Some(why) = self.materials.tripped.get(&h) {
+                return Err(why.clone());
+            }
+            crate::render::effects::material::wrap(&text).map(|(module, _)| module)
+        })();
+        let info = crate::render::passes::material::ProgramInfo {
+            animated: flags & ShaderFlags::Animated.bits() != 0,
+            pointer: flags & ShaderFlags::Pointer.bits() != 0,
+            created: self.backend.now(),
+        };
+        let result = checked.and_then(|module| {
+            self.renderer
+                .material
+                .set_program(&self.renderer.gpu, id, std::sync::Arc::from(module), info)
+                .map_err(|e| format!("the GPU refused it: {e}"))
+        });
+        match result {
+            Ok(()) => {
+                resource.ready();
+                tracing::info!(shader = shown, "material shader in use");
+                self.materials.shaders.insert(
+                    id,
+                    ShaderRecord {
+                        client: client.id(),
+                        resource,
+                        name,
+                        hash: hash.unwrap_or_default(),
+                        ready: true,
+                    },
+                );
+            }
+            Err(message) => {
+                let message = if message.starts_with(|c: char| c.is_ascii_digit()) {
+                    format!("{shown}:{message}")
+                } else {
+                    format!("{shown}: {message}")
+                };
+                resource.failed(message.clone());
+                self.report_shader_error(hash, &message);
+                self.materials.shaders.insert(
+                    id,
+                    ShaderRecord {
+                        client: client.id(),
+                        resource,
+                        name,
+                        hash: hash.unwrap_or_default(),
+                        ready: false,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Says a shader's error once per source: in the log at error level
+    /// and in the status file (`<socket>.shaders`, `material error …`).
+    fn report_shader_error(&mut self, hash: Option<u64>, message: &str) {
+        if let Some(h) = hash
+            && !self.materials.reported.insert(h)
+        {
+            return;
+        }
+        self.materials.shader_errors += 1;
+        tracing::error!(
+            "material shader: {message}; its regions are drawn with the built-in glass"
+        );
+        self.effect_shaders
+            .set_material_error(Some(message.to_owned()));
+    }
+
+    /// Switches client shader `id` off: its regions are built-in glass from
+    /// the next frame, its client hears `failed`, its source stays off for
+    /// the session, and the error is reported once.
+    pub(crate) fn switch_off_material_shader(&mut self, id: u64, why: &str) {
+        self.renderer.material.remove_program(id);
+        let Some(record) = self.materials.shaders.get_mut(&id) else {
+            return;
+        };
+        if !record.ready {
+            return;
+        }
+        record.ready = false;
+        let message = format!("{}: {why}", record.name);
+        record.resource.failed(message.clone());
+        let hash = record.hash;
+        self.materials.tripped.insert(hash, message.clone());
+        self.materials.shaders_switched_off += 1;
+        self.report_shader_error(Some(hash), &message);
+        self.mark_changed();
+    }
+
+    /// After an output's frame: what it showed of client shaders, and the
+    /// watchdog's verdicts on what the GPU measured so far.
+    pub(crate) fn material_frame_done(
+        &mut self,
+        output: &str,
+        shown: crate::render::passes::material::CustomShown,
+    ) {
+        let outputs: Vec<String> = self.scene.outputs().iter().map(|o| o.name()).collect();
+        self.materials
+            .shown
+            .retain(|name, _| outputs.contains(name));
+        self.materials.shown.insert(
+            output.to_owned(),
+            ShaderShown {
+                animated: shown.animated,
+                pointer: shown.pointer,
+            },
+        );
+        self.materials.last_drawn = shown.drawn;
+        let budget = self.renderer.material.watch.budget;
+        for id in self.renderer.material.watch.collect() {
+            self.switch_off_material_shader(
+                id,
+                &format!(
+                    "frames drawing it took more than {:.1} ms of the GPU, {} times in its last {} frames; switched off until its source changes",
+                    budget.as_secs_f64() * 1000.0,
+                    crate::render::passes::material::WATCH_STRIKES,
+                    crate::render::passes::material::WATCH_WINDOW,
+                ),
+            );
+        }
+    }
+
+    /// A new device: the client shaders' pipelines are made again on it
+    /// from their checked modules; a shader drawn in the frame that was in
+    /// flight when the device was lost is taken for the cause and switched
+    /// off, and one the new device refuses too.
+    pub(crate) fn material_shaders_device_replaced(
+        &mut self,
+        programs: Vec<(
+            u64,
+            std::sync::Arc<str>,
+            crate::render::passes::material::ProgramInfo,
+        )>,
+        suspects: Vec<u64>,
+    ) {
+        for (id, module, info) in programs {
+            if suspects.contains(&id) {
+                self.switch_off_material_shader(
+                    id,
+                    "the GPU was lost while it was drawn; switched off until its source changes",
+                );
+                continue;
+            }
+            if let Err(e) = self
+                .renderer
+                .material
+                .set_program(&self.renderer.gpu, id, module, info)
+            {
+                self.switch_off_material_shader(id, &format!("the new GPU refused it: {e}"));
+            }
+        }
+    }
 }
 
 impl GlobalDispatch<ExtBackgroundEffectManagerV1, ()> for Limen {

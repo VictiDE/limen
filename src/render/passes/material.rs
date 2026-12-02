@@ -58,6 +58,18 @@
 //! next to one distance of each for a plain region; the backdrop reads are
 //! the same.
 //!
+//! # A client's shader
+//!
+//! A region given a material shader (`limen_materials_v1` version 5,
+//! [`CustomDraw`]) is one instance like any other, drawn with that
+//! shader's pipeline: the same vertex stage and outline as the glass, the
+//! same capture at its place in the frame, and a second bind group with
+//! its values (box, time, pointer, parameters: [`CustomUniform`]). Each is
+//! a render pass of its own, timed with the GPU's timestamps where it has
+//! them ([`Watch`]): frames whose draws of a shader take longer than the
+//! budget switch it off. Its capture reads the box grown by
+//! [`CUSTOM_REACH`] and the blur ladder up to its `set_blur`.
+//!
 //! # High contrast
 //!
 //! Every region is an opaque fill of the one high-contrast colour
@@ -217,6 +229,76 @@ pub struct GlassRegion {
     /// `rect` and the radii are the shape). For a group, `rect` is the
     /// members' bounding box.
     pub members: Vec<GroupMember>,
+    /// Drawn by a client's shader instead of the glass (version 5); the
+    /// fields above stay what the built-in glass would draw.
+    pub custom: Option<CustomDraw>,
+}
+
+/// How far a material shader may read what is behind it beyond its box,
+/// logical pixels; further reads are clamped to that edge.
+pub const CUSTOM_REACH: f32 = 32.0;
+
+/// A region drawn by a client's material shader, in one frame. Compared
+/// between frames with the rest of the region: its time and pointer are
+/// here only when the shader reads them, so only then do they repaint it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CustomDraw {
+    /// The shader (`protocol::materials`' id).
+    pub program: u64,
+    /// The region's parameters, linear and premultiplied for colours.
+    pub params: [[f32; 4]; 8],
+    /// Seconds since the shader was made; 0 unless it is animated, and 0
+    /// with reduced motion.
+    pub time: f32,
+    /// The pointer, logical pixels from the box's corner, when the shader
+    /// reads it and the pointer is on this output.
+    pub pointer: Option<[f32; 2]>,
+    /// `MaterialIn::flags`.
+    pub flags: u32,
+    /// It keeps frames coming while it is drawn.
+    pub animated: bool,
+    /// It reads the pointer.
+    pub reads_pointer: bool,
+}
+
+/// What a material shader needs known to be drawn in a frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProgramInfo {
+    pub animated: bool,
+    pub pointer: bool,
+    /// When it was made, on the backend's clock.
+    pub created: std::time::Duration,
+}
+
+/// What building a frame's glass needs beyond the surfaces: the
+/// compositor's switches and what material shaders read.
+#[derive(Debug, Clone, Copy)]
+pub struct GlassContext<'a> {
+    pub high_contrast: bool,
+    /// The usable material shaders, by id.
+    pub programs: &'a std::collections::HashMap<u64, ProgramInfo>,
+    /// The frame's time on the backend's clock.
+    pub now: std::time::Duration,
+    /// The pointer in this frame's pixels, when it is on its output.
+    pub pointer: Option<[f32; 2]>,
+    pub reduced_motion: bool,
+}
+
+/// No programs: for frames that draw no client shader.
+static NO_PROGRAMS: std::sync::LazyLock<std::collections::HashMap<u64, ProgramInfo>> =
+    std::sync::LazyLock::new(std::collections::HashMap::new);
+
+impl GlassContext<'static> {
+    /// Glass as the protocol's built-in material only.
+    pub fn plain(high_contrast: bool) -> Self {
+        Self {
+            high_contrast,
+            programs: &NO_PROGRAMS,
+            now: std::time::Duration::ZERO,
+            pointer: None,
+            reduced_motion: false,
+        }
+    }
 }
 
 /// One member of a group, in output pixels, as the shader folds it.
@@ -266,6 +348,9 @@ impl GlassRegion {
     /// The largest σ the shader may ask for: the blur with frost, the
     /// widening at the refracting edge, and the frost halo.
     fn sigma_needed(&self) -> f32 {
+        if self.custom.is_some() {
+            return self.sigma.min(MAX_SIGMA);
+        }
         let blur = (self.total_sigma().powi(2) + self.edge_widening().powi(2)).sqrt();
         blur.max(self.halo().0).min(MAX_SIGMA)
     }
@@ -274,6 +359,10 @@ impl GlassRegion {
     /// step k): around every σ from the plain blur to the blur widened at a
     /// refracting edge, and around the frost halo.
     fn steps(&self) -> u32 {
+        if self.custom.is_some() {
+            // Every step up to its blur: the shader asks for any σ below.
+            return ladder_steps_between(0.0, self.sigma.min(MAX_SIGMA));
+        }
         let low = self.total_sigma().min(MAX_SIGMA);
         let high = (self.total_sigma().powi(2) + self.edge_widening().powi(2))
             .sqrt()
@@ -293,7 +382,22 @@ impl GlassRegion {
     /// Where the region reads the backdrop: its bounds grown by the
     /// refraction depth.
     fn sample_area(&self) -> [f32; 4] {
+        if self.custom.is_some() {
+            return grow(self.bounds, CUSTOM_REACH * self.scale + 1.0);
+        }
         grow(self.bounds, self.depth + 1.0)
+    }
+
+    /// Where a material shader's reads are clamped to: its sample area,
+    /// inside the image. x0, y0, x1, y1.
+    fn reach(&self, size: (u32, u32)) -> [f32; 4] {
+        let a = self.sample_area();
+        [
+            a[0].max(0.0),
+            a[1].max(0.0),
+            a[2].min(size.0 as f32),
+            a[3].min(size.1 as f32),
+        ]
     }
 
     /// What the region's pixels depend on: the sample area grown by the
@@ -379,8 +483,9 @@ pub struct SurfaceMapping {
 pub fn surface_glass(
     states: &SurfaceData,
     mapping: SurfaceMapping,
-    high_contrast: bool,
+    context: &GlassContext<'_>,
 ) -> Vec<GlassRegion> {
+    let high_contrast = context.high_contrast;
     let regions: Vec<MaterialRegion> = if states.cached_state.has::<SurfaceMaterials>() {
         states
             .cached_state
@@ -401,7 +506,7 @@ pub fn surface_glass(
     } else {
         Vec::new()
     };
-    glass_of(&regions, &effect, mapping, high_contrast)
+    glass_of(&regions, &effect, mapping, context)
 }
 
 /// [`surface_glass`] from a surface's regions and background-effect blur
@@ -410,8 +515,9 @@ pub fn glass_of(
     regions: &[MaterialRegion],
     effect: &[smithay::utils::Rectangle<i32, smithay::utils::Logical>],
     mapping: SurfaceMapping,
-    high_contrast: bool,
+    context: &GlassContext<'_>,
 ) -> Vec<GlassRegion> {
+    let high_contrast = context.high_contrast;
     let effect = if high_contrast { &[][..] } else { effect };
     let [dx, dy, dw, dh] = mapping.dst;
     let [lw, lh] = mapping.logical;
@@ -477,6 +583,7 @@ pub fn glass_of(
             scale,
             fill: None,
             members: Vec::new(),
+            custom: None,
         });
     }
 
@@ -585,6 +692,36 @@ pub fn glass_of(
         let rgb = srgb_colour([tint.rgba[0], tint.rgba[1], tint.rgba[2]]);
         let factor = (tint.rgba[3] * tint.amount).clamp(0.0, 1.0) as f32;
         let fill = high_contrast.then(high_contrast_fill);
+        // A client's shader, when it is usable (version 5); in high
+        // contrast every region is the fill.
+        let custom = region
+            .shader
+            .filter(|_| !high_contrast)
+            .and_then(|id| context.programs.get(&id).map(|p| (id, p)))
+            .map(|(id, p)| {
+                let time = if p.animated && !context.reduced_motion {
+                    context.now.saturating_sub(p.created).as_secs_f32()
+                } else {
+                    0.0
+                };
+                let pointer = context
+                    .pointer
+                    .filter(|_| p.pointer)
+                    .map(|[x, y]| [(x - rect[0]) / scale, (y - rect[1]) / scale]);
+                CustomDraw {
+                    program: id,
+                    params: region.params,
+                    time,
+                    pointer,
+                    flags: if context.reduced_motion {
+                        limen_protocols::materials::shader::REDUCED_MOTION
+                    } else {
+                        0
+                    },
+                    animated: p.animated,
+                    reads_pointer: p.pointer,
+                }
+            });
         let reached = [
             rect[0] - reach,
             rect[1] - reach,
@@ -611,6 +748,7 @@ pub fn glass_of(
             scale,
             fill,
             members: members.clone(),
+            custom: custom.clone(),
         });
     }
     out
@@ -893,6 +1031,295 @@ impl Member {
 /// Room for this many members at first; the buffer grows as needed.
 const MEMBERS_AT_FIRST: u64 = 64;
 
+/// A client shader's values in one frame (`limen_Custom` in
+/// `effects::material`'s prelude).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct CustomUniform {
+    origin: [f32; 4],
+    values: [f32; 4],
+    reach: [f32; 4],
+    bits: [u32; 4],
+    params: [[f32; 4]; 8],
+}
+
+/// Uniform slots of client shaders are this far apart (the dynamic offset
+/// alignment every device supports).
+const CUSTOM_STRIDE: u64 = 256;
+/// Room for this many client-shader regions at first; it grows as needed.
+const CUSTOM_AT_FIRST: u64 = 16;
+
+impl CustomUniform {
+    fn new(r: &GlassRegion, c: &CustomDraw, size: (u32, u32)) -> Self {
+        let (pointer, has) = match c.pointer {
+            Some(p) => (p, 1.0),
+            None => ([0.0; 2], 0.0),
+        };
+        Self {
+            origin: [
+                r.rect[0],
+                r.rect[1],
+                r.scale.max(1e-3),
+                r.sigma.min(MAX_SIGMA),
+            ],
+            values: [c.time, has, pointer[0], pointer[1]],
+            reach: r.reach(size),
+            bits: [c.flags, r.top_step(), 0, 0],
+            params: c.params,
+        }
+    }
+}
+
+/// A client's material shader made into a pipeline.
+#[derive(Debug)]
+struct CustomProgram {
+    source: std::sync::Arc<str>,
+    info: ProgramInfo,
+    pipeline: wgpu::RenderPipeline,
+}
+
+/// The time pairs of one frame: how many a frame may hold.
+const WATCH_PAIRS: u32 = 32;
+/// Frames whose times are being read back at most.
+const WATCH_IN_FLIGHT: usize = 4;
+/// The frames of a shader the watchdog looks back on...
+pub const WATCH_WINDOW: usize = 10;
+/// ...and how many of them over the budget switch it off.
+pub const WATCH_STRIKES: usize = 3;
+/// The GPU time a shader's draws may take in one frame.
+pub const DEFAULT_BUDGET: std::time::Duration = std::time::Duration::from_millis(6);
+
+/// One frame's times on their way back from the GPU.
+#[derive(Debug)]
+struct Pending {
+    buffer: wgpu::Buffer,
+    /// The shader of each pair of timestamps.
+    programs: Vec<u64>,
+    /// 0 waiting, 1 mapped, 2 failed.
+    state: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    submitted: bool,
+}
+
+/// The watchdog's measurements: the GPU's timestamps at the start and end
+/// of each client shader's render pass (where the device has
+/// `TIMESTAMP_QUERY`), read back without waiting, summed per shader and
+/// frame, and held against the budget.
+#[derive(Debug)]
+pub struct Watch {
+    queries: Option<wgpu::QuerySet>,
+    resolve: Option<wgpu::Buffer>,
+    /// Nanoseconds per tick.
+    period: f64,
+    /// This frame's pairs: the shader of each.
+    pairs: Vec<u64>,
+    pending: Vec<Pending>,
+    spare: Vec<wgpu::Buffer>,
+    /// Per shader: whether each of its last frames went over the budget.
+    history: std::collections::HashMap<u64, std::collections::VecDeque<bool>>,
+    pub budget: std::time::Duration,
+    /// Frames of shaders measured, and how many went over (tests, logs).
+    pub measured: u64,
+    pub over: u64,
+    /// The longest one measured.
+    pub longest: std::time::Duration,
+}
+
+impl Watch {
+    fn new(gpu: &crate::render::GpuDevice) -> Self {
+        let timed = gpu
+            .device
+            .features()
+            .contains(wgpu::Features::TIMESTAMP_QUERY);
+        let queries = timed.then(|| {
+            gpu.device.create_query_set(&wgpu::QuerySetDescriptor {
+                label: Some("material shader timestamps"),
+                ty: wgpu::QueryType::Timestamp,
+                count: 2 * WATCH_PAIRS,
+            })
+        });
+        let resolve = timed.then(|| {
+            gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("material shader timestamps"),
+                size: u64::from(2 * WATCH_PAIRS) * 8,
+                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            })
+        });
+        Self {
+            queries,
+            resolve,
+            period: f64::from(gpu.queue.get_timestamp_period()),
+            pairs: Vec::new(),
+            pending: Vec::new(),
+            spare: Vec::new(),
+            history: std::collections::HashMap::new(),
+            budget: DEFAULT_BUDGET,
+            measured: 0,
+            over: 0,
+            longest: std::time::Duration::ZERO,
+        }
+    }
+
+    /// Whether the device can time shaders at all.
+    pub fn available(&self) -> bool {
+        self.queries.is_some()
+    }
+
+    /// The timestamps of a pass drawing `program`, if one is free.
+    fn pair(&mut self, program: u64) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
+        let queries = self.queries.as_ref()?;
+        if self.pairs.len() as u32 >= WATCH_PAIRS || self.pending.len() >= WATCH_IN_FLIGHT {
+            return None;
+        }
+        let i = 2 * self.pairs.len() as u32;
+        self.pairs.push(program);
+        Some(wgpu::RenderPassTimestampWrites {
+            query_set: queries,
+            beginning_of_pass_write_index: Some(i),
+            end_of_pass_write_index: Some(i + 1),
+        })
+    }
+
+    /// Records the read-back of this frame's pairs.
+    fn end_frame(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder) {
+        let (Some(queries), Some(resolve)) = (&self.queries, &self.resolve) else {
+            return;
+        };
+        if self.pairs.is_empty() {
+            return;
+        }
+        let n = self.pairs.len() as u32;
+        encoder.resolve_query_set(queries, 0..2 * n, resolve, 0);
+        let buffer = self.spare.pop().unwrap_or_else(|| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("material shader timestamps readback"),
+                size: u64::from(2 * WATCH_PAIRS) * 8,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+        encoder.copy_buffer_to_buffer(resolve, 0, &buffer, 0, u64::from(2 * n) * 8);
+        self.pending.push(Pending {
+            buffer,
+            programs: std::mem::take(&mut self.pairs),
+            state: Default::default(),
+            submitted: false,
+        });
+    }
+
+    /// The frame was submitted: its times are read back when the GPU is
+    /// done with it.
+    pub fn submitted(&mut self) {
+        for p in self.pending.iter_mut().filter(|p| !p.submitted) {
+            p.submitted = true;
+            let state = p.state.clone();
+            p.buffer
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |result| {
+                    let v = if result.is_ok() { 1 } else { 2 };
+                    state.store(v, std::sync::atomic::Ordering::Release);
+                });
+        }
+    }
+
+    /// The frame was not submitted (the GPU rejected it): its pairs go.
+    pub fn forget_unsubmitted(&mut self) {
+        self.pairs.clear();
+        self.pending.retain(|p| p.submitted);
+    }
+
+    /// The times read back since the last call, each frame's summed per
+    /// shader and held against the budget: the shaders that went over it
+    /// in [`WATCH_STRIKES`] of their last [`WATCH_WINDOW`] frames.
+    pub fn collect(&mut self) -> Vec<u64> {
+        let mut out = Vec::new();
+        let mut k = 0;
+        while k < self.pending.len() {
+            let state = self.pending[k]
+                .state
+                .load(std::sync::atomic::Ordering::Acquire);
+            if state == 0 {
+                k += 1;
+                continue;
+            }
+            let p = self.pending.remove(k);
+            if state != 1 {
+                continue;
+            }
+            let bytes = 2 * p.programs.len() as u64 * 8;
+            let ticks: Option<Vec<u64>> = p
+                .buffer
+                .slice(..bytes)
+                .get_mapped_range()
+                .ok()
+                .map(|data| bytemuck::cast_slice::<u8, u64>(&data).to_vec());
+            p.buffer.unmap();
+            let Some(ticks) = ticks else {
+                continue;
+            };
+            let mut sums: Vec<(u64, std::time::Duration)> = Vec::new();
+            for (i, program) in p.programs.iter().enumerate() {
+                let ns = ticks[2 * i + 1].saturating_sub(ticks[2 * i]) as f64 * self.period;
+                let d = std::time::Duration::from_nanos(ns as u64);
+                match sums.iter_mut().find(|(q, _)| q == program) {
+                    Some((_, t)) => *t += d,
+                    None => sums.push((*program, d)),
+                }
+            }
+            self.spare.push(p.buffer);
+            for (program, d) in sums {
+                self.measured += 1;
+                self.longest = self.longest.max(d);
+                let over = d > self.budget;
+                self.over += u64::from(over);
+                let h = self.history.entry(program).or_default();
+                h.push_back(over);
+                while h.len() > WATCH_WINDOW {
+                    h.pop_front();
+                }
+                if h.iter().filter(|o| **o).count() >= WATCH_STRIKES {
+                    self.history.remove(&program);
+                    out.push(program);
+                }
+            }
+        }
+        out
+    }
+
+    /// A shader went: its history goes too.
+    fn forget(&mut self, program: u64) {
+        self.history.remove(&program);
+    }
+}
+
+/// What a frame drew of client shaders.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CustomShown {
+    /// An animated one was drawn: frames keep coming.
+    pub animated: bool,
+    /// One that reads the pointer is on the output (drawn or not): a
+    /// pointer motion asks for a frame.
+    pub pointer: bool,
+    /// The shaders drawn.
+    pub drawn: Vec<u64>,
+}
+
+/// The instance's vertex attributes, as the glass's vertex stage reads them.
+const INSTANCE_ATTRIBUTES: [wgpu::VertexAttribute; 12] = wgpu::vertex_attr_array![
+    0 => Float32x4,
+    1 => Float32x4,
+    2 => Float32x4,
+    3 => Float32x4,
+    4 => Float32x4,
+    5 => Float32x4,
+    6 => Float32x4,
+    7 => Float32x4,
+    8 => Float32x4,
+    9 => Float32x4,
+    10 => Float32x4,
+    11 => Float32x4,
+];
+
 impl Instance {
     fn new(r: &GlassRegion, first_member: usize) -> Self {
         let (halo_sigma, halo_mix) = r.halo();
@@ -997,10 +1424,38 @@ pub struct MaterialPass {
     /// without a capture, its tint over what is behind, for this frame.
     pub lean: bool,
     pub stats: MaterialStats,
+    /// Client shaders (version 5): the second bind group's layout, the
+    /// pipelines' layout, the uniforms and their bind group.
+    custom_layout: wgpu::BindGroupLayout,
+    custom_pipeline_layout: wgpu::PipelineLayout,
+    custom_uniforms: wgpu::Buffer,
+    custom_group: wgpu::BindGroup,
+    /// The uniform slot of each region uploaded, for client shaders.
+    custom_slots: Vec<Option<u32>>,
+    programs: std::collections::HashMap<u64, CustomProgram>,
+    /// The usable ones, for building glass.
+    pub program_info: std::collections::HashMap<u64, ProgramInfo>,
+    pub watch: Watch,
+    /// What the frame being encoded draws of client shaders.
+    pub shown: CustomShown,
+    /// The frame's time, pointer and reduced motion, set by the compositor
+    /// before it renders an output (`GlassContext`).
+    pub frame: MaterialFrame,
+}
+
+/// The compositor's state a frame's client shaders read.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct MaterialFrame {
+    /// The frame's time on the backend's clock.
+    pub now: std::time::Duration,
+    /// The pointer, global logical coordinates.
+    pub pointer: Option<[f64; 2]>,
+    pub reduced_motion: bool,
 }
 
 impl MaterialPass {
-    pub fn new(device: &wgpu::Device) -> Self {
+    pub fn new(gpu: &crate::render::GpuDevice) -> Self {
+        let device = &gpu.device;
         let shader = device.create_shader_module(wgpu::include_wgsl!("../shaders/material.wgsl"));
         let uniform = wgpu::BindGroupLayoutEntry {
             binding: 0,
@@ -1068,20 +1523,7 @@ impl MaterialPass {
                     buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<Instance>() as u64,
                         step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &wgpu::vertex_attr_array![
-                            0 => Float32x4,
-                            1 => Float32x4,
-                            2 => Float32x4,
-                            3 => Float32x4,
-                            4 => Float32x4,
-                            5 => Float32x4,
-                            6 => Float32x4,
-                            7 => Float32x4,
-                            8 => Float32x4,
-                            9 => Float32x4,
-                            10 => Float32x4,
-                            11 => Float32x4,
-                        ],
+                        attributes: &INSTANCE_ATTRIBUTES,
                     })],
                 },
                 primitive: wgpu::PrimitiveState {
@@ -1106,6 +1548,29 @@ impl MaterialPass {
         };
         let glass_pipeline = pipeline(&glass_layout, "limen_fs_glass");
         let fill_pipeline = pipeline(&fill_layout, "limen_fs_fill");
+        let custom_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("material shader"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: wgpu::BufferSize::new(
+                        std::mem::size_of::<CustomUniform>() as u64
+                    ),
+                },
+                count: None,
+            }],
+        });
+        let custom_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("material shader"),
+                bind_group_layouts: &[Some(&glass_layout), Some(&custom_layout)],
+                immediate_size: 0,
+            });
+        let custom_uniforms = Self::custom_buffer(device, CUSTOM_AT_FIRST);
+        let custom_group = Self::custom_group(device, &custom_layout, &custom_uniforms);
         let globals = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("material globals"),
             size: std::mem::size_of::<Globals>() as u64,
@@ -1137,7 +1602,135 @@ impl MaterialPass {
             high_contrast: false,
             lean: false,
             stats: MaterialStats::default(),
+            custom_layout,
+            custom_pipeline_layout,
+            custom_uniforms,
+            custom_group,
+            custom_slots: Vec::new(),
+            programs: std::collections::HashMap::new(),
+            program_info: std::collections::HashMap::new(),
+            watch: Watch::new(gpu),
+            shown: CustomShown::default(),
+            frame: MaterialFrame::default(),
         }
+    }
+
+    fn custom_buffer(device: &wgpu::Device, count: u64) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("material shader uniforms"),
+            size: count * CUSTOM_STRIDE,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    fn custom_group(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        buffer: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("material shader"),
+            layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(std::mem::size_of::<CustomUniform>() as u64),
+                }),
+            }],
+        })
+    }
+
+    /// Makes client shader `id`'s pipeline from a module
+    /// `effects::material::wrap` gave, inside an error scope: a module the
+    /// device refuses is an error, and `id` has none.
+    pub fn set_program(
+        &mut self,
+        gpu: &crate::render::GpuDevice,
+        id: u64,
+        source: std::sync::Arc<str>,
+        info: ProgramInfo,
+    ) -> Result<(), String> {
+        self.remove_program(id);
+        let device = &gpu.device;
+        let scope = crate::render::errors::Scope::push(device);
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("material shader"),
+            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(&source)),
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("material shader"),
+            layout: Some(&self.custom_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some(crate::render::effects::material::VERTEX_ENTRY),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<Instance>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &INSTANCE_ATTRIBUTES,
+                })],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some(crate::render::effects::material::FRAGMENT_ENTRY),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: WORKING_FORMAT,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let errors = scope.pop();
+        if !errors.is_empty() {
+            return Err(errors
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; "));
+        }
+        self.programs.insert(
+            id,
+            CustomProgram {
+                source,
+                info,
+                pipeline,
+            },
+        );
+        self.program_info.insert(id, info);
+        Ok(())
+    }
+
+    /// Client shader `id` is not drawn any more (gone, or switched off):
+    /// its regions are drawn as built-in glass.
+    pub fn remove_program(&mut self, id: u64) {
+        self.programs.remove(&id);
+        self.program_info.remove(&id);
+        self.watch.forget(id);
+    }
+
+    /// The client shaders' modules, to make them again on a new device.
+    pub fn program_sources(&self) -> Vec<(u64, std::sync::Arc<str>, ProgramInfo)> {
+        self.programs
+            .iter()
+            .map(|(id, p)| (*id, p.source.clone(), p.info))
+            .collect()
+    }
+
+    /// How many client shaders have a pipeline.
+    pub fn programs(&self) -> usize {
+        self.programs.len()
     }
 
     fn members_buffer(device: &wgpu::Device, count: u64) -> wgpu::Buffer {
@@ -1199,6 +1792,35 @@ impl MaterialPass {
             }
             gpu.queue.write_buffer(&self.members, 0, bytes);
         }
+        // Client shaders' values, a slot each.
+        let size = (globals.output_size[0] as u32, globals.output_size[1] as u32);
+        self.custom_slots.clear();
+        let mut customs: Vec<CustomUniform> = Vec::new();
+        for r in regions {
+            match &r.custom {
+                Some(c) => {
+                    self.custom_slots.push(Some(customs.len() as u32));
+                    customs.push(CustomUniform::new(r, c, size));
+                }
+                None => self.custom_slots.push(None),
+            }
+        }
+        if !customs.is_empty() {
+            let need = customs.len() as u64 * CUSTOM_STRIDE;
+            if self.custom_uniforms.size() < need {
+                let count = (customs.len() as u64).next_power_of_two();
+                self.custom_uniforms = Self::custom_buffer(&gpu.device, count);
+                self.custom_group =
+                    Self::custom_group(&gpu.device, &self.custom_layout, &self.custom_uniforms);
+            }
+            let mut bytes = vec![0u8; need as usize];
+            for (i, c) in customs.iter().enumerate() {
+                let at = i * CUSTOM_STRIDE as usize;
+                bytes[at..at + std::mem::size_of::<CustomUniform>()]
+                    .copy_from_slice(bytemuck::bytes_of(c));
+            }
+            gpu.queue.write_buffer(&self.custom_uniforms, 0, &bytes);
+        }
         let bytes: &[u8] = bytemuck::cast_slice(&instances);
         if bytes.is_empty() {
             return;
@@ -1220,13 +1842,16 @@ impl MaterialPass {
     }
 
     /// Records the regions `range` (as uploaded), each inside its scissor
-    /// rectangles; returns how many were drawn anywhere.
+    /// rectangles; returns how many were drawn anywhere. Built-in glass
+    /// goes in runs, one render pass each; a region with a client's shader
+    /// is a pass of its own with that shader's pipeline, timed by the
+    /// watchdog where the device has timestamps.
     #[allow(clippy::too_many_arguments)]
     fn draw(
-        &self,
+        &mut self,
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
-        group: &wgpu::BindGroup,
+        glass_group: Option<&wgpu::BindGroup>,
         fill: bool,
         range: Range<u32>,
         regions: &[GlassRegion],
@@ -1237,42 +1862,88 @@ impl MaterialPass {
         if range.clone().all(|g| scissors.of(g as usize).is_empty()) {
             return 0;
         }
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("material"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            ..Default::default()
-        });
-        stats.pass();
-        pass.set_pipeline(if fill {
-            &self.fill_pipeline
-        } else {
-            &self.glass_pipeline
-        });
-        pass.set_bind_group(0, group, &[]);
-        pass.set_vertex_buffer(0, self.instances.as_ref().unwrap().slice(..));
+        // The client shader a region is drawn with, if any.
+        let program_of = |programs: &std::collections::HashMap<u64, CustomProgram>, g: u32| {
+            if fill {
+                return None;
+            }
+            let c = regions[g as usize].custom.as_ref()?;
+            programs.contains_key(&c.program).then_some(c.program)
+        };
         let mut drawn = 0;
-        for g in range {
-            let rects = scissors.of(g as usize);
-            if rects.is_empty() {
+        let mut g = range.start;
+        while g < range.end {
+            let program = program_of(&self.programs, g);
+            let mut end = g + 1;
+            if program.is_none() {
+                while end < range.end && program_of(&self.programs, end).is_none() {
+                    end += 1;
+                }
+            }
+            if (g..end).all(|k| scissors.of(k as usize).is_empty()) {
+                g = end;
                 continue;
             }
-            drawn += 1;
-            let bounds = Rect::around_bounds(regions[g as usize].bounds);
-            for r in rects {
-                if !super::set_scissor(&mut pass, r, size) {
+            let timestamp_writes = match program {
+                Some(id) => self.watch.pair(id),
+                None => None,
+            };
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("material"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                timestamp_writes,
+                ..Default::default()
+            });
+            stats.pass();
+            match program.and_then(|id| self.programs.get(&id)) {
+                Some(p) => {
+                    let slot = self.custom_slots[g as usize].unwrap_or(0);
+                    pass.set_pipeline(&p.pipeline);
+                    pass.set_bind_group(
+                        1,
+                        &self.custom_group,
+                        &[(u64::from(slot) * CUSTOM_STRIDE) as u32],
+                    );
+                }
+                None if fill => pass.set_pipeline(&self.fill_pipeline),
+                None => pass.set_pipeline(&self.glass_pipeline),
+            }
+            match glass_group {
+                Some(group) if !fill => pass.set_bind_group(0, group, &[]),
+                _ => pass.set_bind_group(0, &self.fill_group, &[]),
+            }
+            pass.set_vertex_buffer(0, self.instances.as_ref().unwrap().slice(..));
+            for k in g..end {
+                let rects = scissors.of(k as usize);
+                if rects.is_empty() {
                     continue;
                 }
-                pass.draw(0..4, g..g + 1);
-                stats.draw(bounds.intersect(r).map_or(0, |b| b.area()));
+                drawn += 1;
+                if let Some(id) = program {
+                    let info = self.programs[&id].info;
+                    self.shown.animated |= info.animated;
+                    if !self.shown.drawn.contains(&id) {
+                        self.shown.drawn.push(id);
+                    }
+                }
+                let bounds = Rect::around_bounds(regions[k as usize].bounds);
+                for r in rects {
+                    if !super::set_scissor(&mut pass, r, size) {
+                        continue;
+                    }
+                    pass.draw(0..4, k..k + 1);
+                    stats.draw(bounds.intersect(r).map_or(0, |b| b.area()));
+                }
             }
+            g = end;
         }
         drawn
     }
@@ -1904,9 +2575,9 @@ pub fn encode_layers(
             },
             PlanStep::Glass(range) => {
                 let (fill, group) = if high_contrast || lean {
-                    (true, &renderer.material.fill_group)
+                    (true, None)
                 } else if let Some(group) = &state.bind_group {
-                    (false, group)
+                    (false, Some(group))
                 } else {
                     continue;
                 };
@@ -1937,6 +2608,11 @@ pub fn encode_layers(
         }
     }
     renderer.material.stats = stats;
+    // The client shaders' times of this frame, read back once it is done.
+    renderer
+        .material
+        .watch
+        .end_frame(&renderer.gpu.device, encoder);
     state.persisted = repaint.persisted.clone();
 }
 
@@ -1962,6 +2638,7 @@ mod tests {
             scale: 1.0,
             fill: None,
             members: Vec::new(),
+            custom: None,
         }
     }
 

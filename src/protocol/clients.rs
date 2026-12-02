@@ -312,6 +312,10 @@ impl Limen {
     /// unless the cursor is on cursor planes, which follow it after the
     /// dispatch without one (`crate::cursor_plane`).
     pub(crate) fn cursor_moved(&mut self) {
+        // A client shader that reads the pointer is drawn again.
+        if self.materials.pointer_shown() {
+            self.mark_changed();
+        }
         if self.clients.selection.dnd_icon.is_none() && self.cursor_plane_moved() {
             return;
         }

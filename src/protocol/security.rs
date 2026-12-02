@@ -15,7 +15,10 @@
 //! management (`zwlr_output_manager_v1`) and gamma control
 //! (`zwlr_gamma_control_manager_v1`: a ramp can black out the screen) and
 //! output power (`zwlr_output_power_manager_v1`: the monitors off). The
-//! window manager's global is restricted to its own socket anyway.
+//! window manager's global is restricted to its own socket anyway. And one
+//! request rather than a global: `limen_material_manager_v1.create_shader`
+//! (a client's shader run in the compositor's frames) answers `failed` to
+//! a sandboxed client (`protocol::materials`).
 
 use std::sync::Arc;
 
@@ -62,8 +65,10 @@ pub fn new_global(dh: &DisplayHandle) -> SecurityContextState {
 /// The globals a test may withhold from the clients that connect from
 /// then on (the debug socket's `test-withhold-global`, only with
 /// `LIMEN_TEST_HOOKS=1`; victi-settings tests "no output management" with
-/// it): the ones whose visibility limen decides per client.
-pub const WITHHOLDABLE: [&str; 15] = [
+/// it): the ones whose visibility limen decides per client, and
+/// `limen_material_shader_v1`, which is not a global: `create_shader` is
+/// refused as for a sandboxed client (`protocol::materials`).
+pub const WITHHOLDABLE: [&str; 16] = [
     "zwlr_output_manager_v1",
     "zwlr_gamma_control_manager_v1",
     "zwlr_output_power_manager_v1",
@@ -79,6 +84,7 @@ pub const WITHHOLDABLE: [&str; 15] = [
     "ext_foreign_toplevel_image_capture_source_manager_v1",
     "zwlr_screencopy_manager_v1",
     "ext_foreign_toplevel_list_v1",
+    "limen_material_shader_v1",
 ];
 
 /// Whether `interface` was withheld from `client` by a test (see
