@@ -19,7 +19,22 @@ where the code is, what it checks, what it costs, and what is not done.
 | `window_effects.rs` | The status file (`<socket>.shaders`) gets a line `material error MESSAGE` for the latest material shader that was refused or switched off; victi-settings shows every `error` line already |
 | `examples/materials/` | `glass.wgsl` (the built-in glass as a shader), `ripple.wgsl` (a liquid ripple following the pointer, animated), `halftone.wgsl` (halftone and pixelated backdrop), `grain.wgsl` (grainy frost); compiled by `render::effects::material::tests::the_examples_compile` |
 
-## Drawing
+## A shader's own outline, and 128 parameters
+
+From what the Vitreus shell draws
+(a bar of 44 melted boxes and ellipses, lobed drops, rims that
+bulge), a shader may declare `fn material_outline(p: vec2<f32>) -> f32`.
+The region's rounded rectangle is then only its box, and the pipeline's
+fragment entry is `limen_fs_material_outline`: it evaluates the outline
+once at the pixel, takes its gradient from the pixel's neighbours
+(`dpdx`/`dpdy`, before any branch), antialiases the edge over half a pixel
+of that gradient (right also for a distance that is not exact, such as a
+smooth union), cuts it to the box, and hands the shader that distance and
+normal. The outline's loops are held to the same limits and it may not read
+the backdrop. Its data comes in the parameters, of which a region now has
+128 (`material_param(i)`; the first eight are `m.params`), as one uniform
+slot of 2304 bytes per shader region and frame.
+
 
 A region with a usable shader is planned as any glass region (it takes
 its place in drawing order, under its surface, after the capture its

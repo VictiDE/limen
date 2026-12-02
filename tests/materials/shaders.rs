@@ -599,3 +599,41 @@ fn a_shader_survives_one_device_loss_not_two() {
         }
     }
 }
+
+/// A shader with its own outline (`material_outline`): the region is that
+/// shape inside its box, not the box; its far parameters (`material_param`)
+/// reach it too.
+#[test]
+fn a_shader_s_own_outline_shapes_its_region() {
+    let source = "fn material_outline(p: vec2<f32>) -> f32 {
+    return length(p - vec2<f32>(100.0, 100.0)) - material_param(100u).x;
+}
+fn material(m: MaterialIn) -> vec4<f32> {
+    // White, with a dark ring 5 px inside the edge: the distance is its.
+    let ring = 1.0 - smoothstep(1.0, 2.0, abs(m.distance + 5.0));
+    return vec4<f32>(vec3<f32>(1.0 - ring), 1.0);
+}
+";
+    let path = shader_file("outline", "disc.wgsl", source);
+    let c = scene(
+        "shader-outline",
+        |_| {},
+        &[&format!(
+            "rect=300,400,200,200;radius=0;shader={path};param=100,60,0,0,0"
+        )],
+    );
+    let frame = c.frame();
+    c.save(&frame, "frame");
+    // The disc of radius 60 round (400, 500): white inside, the green
+    // block outside it, also in the box's corners.
+    assert!(close(px(&frame, 400, 500), [1.0; 3], 0.02));
+    assert!(close(px(&frame, 400 + 50, 500), [1.0; 3], 0.02));
+    assert!(close(px(&frame, 400 + 66, 500), [0.0, 1.0, 0.0], 0.02));
+    assert!(close(px(&frame, 305, 405), [0.0, 1.0, 0.0], 0.02));
+    // The ring 5 px inside the edge, from the outline's distance.
+    assert!(
+        close(px(&frame, 400 + 55, 500), [0.0; 3], 0.05),
+        "{:?}",
+        px(&frame, 455, 500)
+    );
+}
