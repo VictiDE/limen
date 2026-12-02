@@ -1,0 +1,465 @@
+//! Material shaders (`limen_materials_v1` version 5): a client's WGSL drawn
+//! in a region, over the stripes backdrop of `pictures.rs` (black and white
+//! stripes 8 px wide over the top half of a 1000x700 output; red, green,
+//! blue and yellow blocks 250 px wide over the bottom half). The stub
+//! client makes the shaders (`--material "…;shader=PATH"`).
+
+use std::time::Duration;
+
+use limen::render::capture::RgbaImage;
+
+use crate::{SceneWindow, glass_scene, harness::Compositor, linear, rect};
+
+const SIZE: (u32, u32) = (1000, 700);
+
+/// Writes a shader to a file of this test and returns its path.
+fn shader_file(test: &str, name: &str, source: &str) -> String {
+    let dir = std::env::temp_dir().join(format!(
+        "limen-material-shaders-{}-{test}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(name);
+    std::fs::write(&path, source).unwrap();
+    path.display().to_string()
+}
+
+/// The stripes, and over them one transparent window covering the output
+/// with `materials` (region coordinates are output coordinates); waits
+/// until each shader named in them was answered.
+fn scene(
+    name: &str,
+    configure: impl FnOnce(&mut limen::Options),
+    materials: &[&str],
+) -> Compositor {
+    let mut c = glass_scene(
+        name,
+        SIZE,
+        configure,
+        &[
+            SceneWindow::backdrop("stripes", SIZE),
+            SceneWindow::glass("glass", rect(0, 0, SIZE.0 as i32, SIZE.1 as i32), materials),
+        ],
+    );
+    let shaders = materials.iter().filter(|m| m.contains("shader=")).count();
+    c.run_until("the shaders' answers", |c| {
+        c.client(0)
+            .lines()
+            .iter()
+            .filter(|l| l.starts_with("shader "))
+            .count()
+            >= shaders
+    });
+    c.settle();
+    c
+}
+
+/// What the shader `file` heard last.
+fn answer(c: &mut Compositor, file: &str) -> String {
+    c.client(0)
+        .lines()
+        .into_iter()
+        .rfind(|l| l.starts_with(&format!("shader {file} ")))
+        .unwrap_or_default()
+}
+
+/// Linear colours `a` and `b` within `tolerance` on every channel.
+fn close(a: [f32; 3], b: [f32; 3], tolerance: f32) -> bool {
+    a.iter().zip(b).all(|(x, y)| (x - y).abs() <= tolerance)
+}
+
+fn px(image: &RgbaImage, x: u32, y: u32) -> [f32; 3] {
+    linear(image, x, y)
+}
+
+const INVERT: &str = "fn material(m: MaterialIn) -> vec4<f32> {
+    let b = backdrop(m.position);
+    return vec4<f32>(vec3<f32>(1.0) - b.rgb, 1.0);
+}
+";
+
+/// A shader that inverts what is behind it: cyan over the red block, the
+/// stripes swapped; nothing changes outside its region.
+#[test]
+fn an_inverting_shader_draws_the_backdrop_inverted() {
+    let invert = shader_file("invert", "invert.wgsl", INVERT);
+    let mut c = scene(
+        "shader-invert",
+        |_| {},
+        &[&format!("rect=40,300,180,200;radius=12;shader={invert}")],
+    );
+    assert!(
+        answer(&mut c, "invert.wgsl").ends_with("ready"),
+        "{}",
+        answer(&mut c, "invert.wgsl")
+    );
+    let frame = c.frame();
+    c.save(&frame, "frame");
+    // Over the red block (y >= 350): cyan.
+    let inside = px(&frame, 130, 450);
+    assert!(close(inside, [0.0, 1.0, 1.0], 0.02), "{inside:?}");
+    // Over the stripes: a white stripe black, a black one white.
+    let (white, black) = (px(&frame, 44, 320), px(&frame, 52, 320));
+    assert!(
+        close(white, [0.0; 3], 0.02) && close(black, [1.0; 3], 0.02),
+        "{white:?} {black:?}"
+    );
+    // Outside: red as it is.
+    assert!(close(px(&frame, 240, 450), [1.0, 0.0, 0.0], 0.02));
+    // Its rounded corner: the backdrop there.
+    assert!(close(px(&frame, 41, 499), [1.0, 0.0, 0.0], 0.05));
+    let drawn = c.state.renderer.material_stats().glass_regions;
+    assert!(drawn > 0);
+}
+
+/// Each 16 px cell of a pixelating shader is one colour, that of what is
+/// behind the cell's middle.
+#[test]
+fn a_pixelating_shader_makes_cells_of_one_colour() {
+    let source = "fn material(m: MaterialIn) -> vec4<f32> {
+    let cell = 12.0;
+    return backdrop((floor(m.position / cell) + 0.5) * cell);
+}
+";
+    let path = shader_file("pixelate", "pixelate.wgsl", source);
+    // Cells of 12 px from x 100: each cell's middle falls a quarter or
+    // three quarters into an 8 px stripe, never on an edge.
+    let c = scene(
+        "shader-pixelate",
+        |_| {},
+        &[&format!("rect=100,40,192,120;shader={path}")],
+    );
+    let frame = c.frame();
+    c.save(&frame, "frame");
+    for cell in 0..16 {
+        let x0 = 100 + cell * 12;
+        let first = px(&frame, x0, 58);
+        for x in x0..x0 + 12 {
+            assert!(
+                close(px(&frame, x, 58), first, 0.01),
+                "cell {cell} at x {x}"
+            );
+        }
+        for y in 52..64 {
+            assert!(
+                close(px(&frame, x0 + 6, y), first, 0.01),
+                "cell {cell} at y {y}"
+            );
+        }
+    }
+    // The stripes still show as cells: not all the same.
+    let all: Vec<f32> = (0..16)
+        .map(|k| px(&frame, 100 + k * 12 + 6, 58)[0])
+        .collect();
+    assert!(
+        all.iter().any(|v| *v > 0.9) && all.iter().any(|v| *v < 0.1),
+        "{all:?}"
+    );
+}
+
+/// A ring drawn from the signed distance to the outline: white 10 px
+/// inside the edge, the backdrop elsewhere (alpha 0).
+#[test]
+fn a_ring_follows_the_outline_s_distance() {
+    let source = "fn material(m: MaterialIn) -> vec4<f32> {
+    let ring = 1.0 - smoothstep(2.0, 3.0, abs(m.distance + 10.0));
+    return vec4<f32>(ring);
+}
+";
+    let path = shader_file("ring", "ring.wgsl", source);
+    let c = scene(
+        "shader-ring",
+        |_| {},
+        &[&format!("rect=300,400,200,200;radius=40;shader={path}")],
+    );
+    let frame = c.frame();
+    c.save(&frame, "frame");
+    // On the ring, 10 px in from the top edge, and from the left one.
+    assert!(close(px(&frame, 400, 410), [1.0; 3], 0.02));
+    assert!(close(px(&frame, 310, 500), [1.0; 3], 0.02));
+    // In the corner the ring turns with the radius: 10 px in from the
+    // arc, on the diagonal (centre 340, 440, radius 40).
+    let d = 30.0 / std::f32::consts::SQRT_2;
+    let (x, y) = ((340.0 - d) as u32, (440.0 - d) as u32);
+    assert!(
+        close(px(&frame, x, y), [1.0; 3], 0.1),
+        "{:?}",
+        px(&frame, x, y)
+    );
+    // Inside the ring: the backdrop (green block, x 250..500).
+    assert!(close(px(&frame, 400, 500), [0.0, 1.0, 0.0], 0.02));
+}
+
+/// Parameters reach the shader: a colour as linear light, premultiplied,
+/// and numbers as they were sent.
+#[test]
+fn parameters_reach_the_shader() {
+    let source = "fn material(m: MaterialIn) -> vec4<f32> {
+    if m.uv.x < 0.5 {
+        return m.params[2];
+    }
+    return vec4<f32>(m.params[5].xyz, 1.0);
+}
+";
+    let path = shader_file("params", "params.wgsl", source);
+    let c = scene(
+        "shader-params",
+        |_| {},
+        &[&format!(
+            "rect=500,40,200,100;shader={path};colour=2,ff3366cc;param=5,0.25,0.5,0.75,1"
+        )],
+    );
+    let frame = c.frame();
+    c.save(&frame, "frame");
+    let decode = |c: u8| limen::render::color::srgb_to_linear(f32::from(c) / 255.0);
+    // Opaque colour 33 66 cc.
+    let want = [decode(0x33), decode(0x66), decode(0xcc)];
+    assert!(
+        close(px(&frame, 520, 90), want, 0.01),
+        "{:?}",
+        px(&frame, 520, 90)
+    );
+    assert!(
+        close(px(&frame, 680, 90), [0.25, 0.5, 0.75], 0.01),
+        "{:?}",
+        px(&frame, 680, 90)
+    );
+}
+
+/// A shader that does not compile, or breaks a limit, is answered
+/// `failed` with where and why; its region draws the built-in glass (here
+/// a blue tint); the error is said once in the status file.
+#[test]
+fn a_broken_shader_falls_back_to_the_built_in_glass() {
+    let broken = shader_file(
+        "broken",
+        "broken.wgsl",
+        "fn material(m: MaterialIn) -> vec4<f32> {\n    return backdrop(m.position) * ;\n}\n",
+    );
+    let endless = shader_file(
+        "broken",
+        "endless.wgsl",
+        "fn material(m: MaterialIn) -> vec4<f32> {\n    var x = 0.0;\n    loop { x += 1.0; if x > m.size.x { break; } }\n    return vec4<f32>(x);\n}\n",
+    );
+    let mut c = scene(
+        "shader-broken",
+        |_| {},
+        &[
+            &format!("rect=20,400,200,200;tint=0000ff,1;shader={broken}"),
+            &format!("rect=520,400,200,200;tint=0000ff,1;shader={endless}"),
+        ],
+    );
+    let a = answer(&mut c, "broken.wgsl");
+    assert!(
+        a.starts_with("shader broken.wgsl failed broken.wgsl:2:"),
+        "{a}"
+    );
+    let b = answer(&mut c, "endless.wgsl");
+    assert!(
+        b.contains("failed endless.wgsl:3:") && b.contains("loop limen cannot count"),
+        "{b}"
+    );
+    let frame = c.frame();
+    c.save(&frame, "frame");
+    for x in [120, 620] {
+        assert!(
+            close(px(&frame, x, 500), [0.0, 0.0, 1.0], 0.02),
+            "{:?}",
+            px(&frame, x, 500)
+        );
+    }
+    assert_eq!(c.state.materials.shader_errors, 2);
+    let path = c.state.effect_shaders.status_path.clone().unwrap();
+    let status = std::fs::read_to_string(path).unwrap();
+    assert!(status.contains("material error "), "{status}");
+}
+
+/// A shader whose frames take longer than the budget is switched off
+/// after three of them: `failed` once, and its region draws the built-in
+/// glass. A light one drawn in the same frames stays. On lavapipe, with a
+/// budget of 15 ms: the heavy one takes hundreds. Both are animated, and
+/// the manual clock's steps make the frames.
+#[test]
+fn the_watchdog_switches_a_heavy_shader_off() {
+    let heavy = shader_file(
+        "watchdog",
+        "heavy.wgsl",
+        "fn material(m: MaterialIn) -> vec4<f32> {
+    var acc = 0.0;
+    for (var i = 0; i < 16; i++) {
+        for (var j = 0; j < 16; j++) {
+            let p = m.position * (0.01 + f32(i) * 0.001) + vec2<f32>(f32(j), m.time);
+            acc += sin(p.x * 3.1 + cos(p.y * 1.7)) * exp(-0.01 * f32(j))
+                + pow(abs(sin(p.y)), 1.5) + atan2(p.x, p.y + 1.0) + log(2.0 + cos(p.x * p.y));
+        }
+    }
+    return vec4<f32>(fract(acc * 0.001), 0.0, 0.0, 1.0);
+}
+",
+    );
+    let light = shader_file("watchdog", "light.wgsl", INVERT);
+    let mut c = scene(
+        "shader-watchdog",
+        |o| {
+            o.material_budget = Duration::from_millis(15);
+            o.manual_clock = true;
+        },
+        &[
+            &format!("rect=0,350,700,350;tint=0000ff,1;shader={heavy};flags=animated"),
+            &format!("rect=750,380,200,200;tint=0000ff,1;shader={light};flags=animated"),
+        ],
+    );
+    assert!(
+        c.state.renderer.material_watch().available(),
+        "no timestamps on this device"
+    );
+    let mut steps = 0;
+    while !answer(&mut c, "heavy.wgsl").contains("failed") {
+        steps += 1;
+        let w = c.state.renderer.material_watch();
+        assert!(
+            steps < 40,
+            "not switched off after {steps} frames: {} measured, {} over, the longest {:?}; {} frames rendered",
+            w.measured,
+            w.over,
+            w.longest,
+            c.state.stats.rendered
+        );
+        c.step(Duration::from_millis(16));
+    }
+    let a = answer(&mut c, "heavy.wgsl");
+    assert!(
+        a.contains("more than 15.0 ms") && a.contains("switched off"),
+        "{a}"
+    );
+    assert!(c.state.renderer.material_watch().over >= 3);
+    // The light one, drawn in every one of those frames, stays.
+    assert!(answer(&mut c, "light.wgsl").ends_with("ready"));
+    c.step(Duration::from_millis(16));
+    c.step(Duration::from_millis(16));
+    assert!(answer(&mut c, "light.wgsl").ends_with("ready"));
+    let frame = c.frame();
+    c.save(&frame, "frame");
+    // The heavy one's region: the built-in glass, blue.
+    assert!(
+        close(px(&frame, 350, 520), [0.0, 0.0, 1.0], 0.02),
+        "{:?}",
+        px(&frame, 350, 520)
+    );
+    assert_eq!(c.state.materials.shaders_switched_off, 1);
+    eprintln!(
+        "watchdog: {} frames of shaders measured, {} over, the longest {:?}",
+        c.state.renderer.material_watch().measured,
+        c.state.renderer.material_watch().over,
+        c.state.renderer.material_watch().longest
+    );
+}
+
+const CLOCK: &str = "fn material(m: MaterialIn) -> vec4<f32> {
+    return vec4<f32>(vec3<f32>(fract(m.time)), 1.0);
+}
+";
+
+/// The time: only an animated shader reads it, it follows the frames'
+/// clock, and with reduced motion it stands at 0.
+#[test]
+fn time_is_read_only_when_animated_and_stands_with_reduced_motion() {
+    let animated = shader_file("time", "animated.wgsl", CLOCK);
+    let still = shader_file("time", "still.wgsl", CLOCK);
+    let mut c = scene(
+        "shader-time",
+        |o| o.manual_clock = true,
+        &[
+            &format!("rect=20,400,100,100;shader={animated};flags=animated"),
+            &format!("rect=520,400,100,100;shader={still}"),
+        ],
+    );
+    let before = px(&c.frame(), 70, 450)[0];
+    c.step(Duration::from_millis(250));
+    let after = px(&c.frame(), 70, 450)[0];
+    assert!(
+        (after - before - 0.25).abs() < 0.03,
+        "{before} then {after}"
+    );
+    // The other reads 0 whatever the clock says.
+    assert!(close(px(&c.frame(), 570, 450), [0.0; 3], 0.005));
+
+    c.state.clients.appearance.reduced_motion = true;
+    c.state.mark_changed();
+    c.step(Duration::from_millis(250));
+    assert!(
+        close(px(&c.frame(), 70, 450), [0.0; 3], 0.005),
+        "time stands at 0"
+    );
+    c.step(Duration::from_millis(250));
+    assert!(close(px(&c.frame(), 70, 450), [0.0; 3], 0.005));
+}
+
+/// The pointer: a shader with the flag sees where it is, and a motion
+/// repaints it; without the flag it sees none.
+#[test]
+fn the_pointer_is_seen_with_its_flag() {
+    let source = "fn material(m: MaterialIn) -> vec4<f32> {
+    let near = m.has_pointer > 0.5 && length(m.pointer - m.position) < 12.0;
+    return select(vec4<f32>(0.0, 0.0, 0.0, 1.0), vec4<f32>(1.0), near);
+}
+";
+    let with = shader_file("pointer", "with.wgsl", source);
+    let without = shader_file("pointer", "without.wgsl", source);
+    let mut c = scene(
+        "shader-pointer",
+        |_| {},
+        &[
+            &format!("rect=20,380,300,200;shader={with};flags=pointer"),
+            &format!("rect=520,380,300,200;shader={without}"),
+        ],
+    );
+    for (x, y) in [(100.0, 450.0), (250.0, 500.0)] {
+        c.state
+            .inject(limen::input::InputEvent::PointerMotion { x, y });
+        c.settle();
+        let frame = c.frame();
+        // Up and left of the hotspot, where a cursor's arrow is not.
+        let (sx, sy) = (x as u32 - 6, y as u32 - 6);
+        assert!(close(px(&frame, sx, sy), [1.0; 3], 0.01), "at {x},{y}");
+        assert!(close(px(&frame, 60, 400), [0.0; 3], 0.01));
+    }
+    c.state
+        .inject(limen::input::InputEvent::PointerMotion { x: 600.0, y: 450.0 });
+    c.settle();
+    assert!(
+        close(px(&c.frame(), 594, 444), [0.0; 3], 0.01),
+        "seen without the flag"
+    );
+}
+
+/// High contrast fills a shader's region as every region: the shader is
+/// not run.
+#[test]
+fn high_contrast_overrides_a_shader() {
+    let invert = shader_file("contrast", "invert.wgsl", INVERT);
+    let c = scene(
+        "shader-contrast",
+        |o| o.high_contrast = true,
+        &[&format!("rect=40,400,180,200;shader={invert}")],
+    );
+    let fill = limen::protocol::materials::HIGH_CONTRAST_FILL
+        .map(|v| limen::render::color::srgb_to_linear(f32::from(v) / 255.0));
+    assert!(close(px(&c.frame(), 130, 500), fill, 0.01));
+}
+
+/// Destroying a shader (the client going away) leaves no pipeline.
+#[test]
+fn a_client_s_shaders_go_with_it() {
+    let invert = shader_file("gone", "invert.wgsl", INVERT);
+    let mut c = scene(
+        "shader-gone",
+        |_| {},
+        &[&format!("rect=40,400,180,200;shader={invert}")],
+    );
+    assert_eq!(c.state.renderer.material_programs(), 1);
+    c.client(0).terminate();
+    c.run_until("the shader gone", |c| {
+        c.state.renderer.material_programs() == 0 && c.state.materials.shaders.is_empty()
+    });
+}

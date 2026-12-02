@@ -28,6 +28,7 @@ mod gamma;
 mod layer;
 mod lock;
 mod lock_attack;
+mod material_shader;
 mod output_management;
 mod output_power;
 mod outputs;

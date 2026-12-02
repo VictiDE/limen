@@ -234,3 +234,87 @@ fn limen_is_idle_after_mixed_use() {
     );
     assert!(!c.state.listener_backoff_armed());
 }
+
+/// Material shaders (`limen_materials_v1` version 5): one that is not
+/// animated causes no frame and no wake-up at rest, as built-in glass;
+/// an animated one keeps frames coming while it is drawn, and only then.
+#[test]
+fn material_shaders_rest_unless_animated_and_shown() {
+    let dir = std::env::temp_dir().join(format!("limen-perf-shaders-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let still = dir.join("still.wgsl");
+    std::fs::write(
+        &still,
+        "fn material(m: MaterialIn) -> vec4<f32> {\n    return vec4<f32>(vec3<f32>(1.0) - backdrop(m.position).rgb, 1.0);\n}\n",
+    )
+    .unwrap();
+    let animated = dir.join("animated.wgsl");
+    std::fs::write(
+        &animated,
+        "fn material(m: MaterialIn) -> vec4<f32> {\n    return vec4<f32>(vec3<f32>(fract(m.time)), 1.0);\n}\n",
+    )
+    .unwrap();
+    let mut c = Compositor::start_with("perf-shaders", |o| {
+        o.fallback_placement = true;
+        o.size = (1280, 720);
+    });
+    let first = c.spawn_client(&[
+        "--window",
+        "back=c84040",
+        "--window",
+        "still=00000000",
+        "--material",
+        &format!("inset=10;radius=12;shader={}", still.display()),
+    ]);
+    c.wait_for_windows_shown(&["back", "still"]);
+    c.run_until("the shader's answer", |c| {
+        c.client(first).has_line("shader still.wgsl ready")
+    });
+    c.settle();
+    c.run_for(Duration::from_millis(300));
+    let rest = at_rest(&mut c);
+    eprintln!("a still material shader, at rest: {rest:.0} wake-ups in 10 s");
+    assert!(
+        rest <= AT_REST_IN_TEN_SECONDS,
+        "limen's loop woke {rest:.0} times in 10 s with a still material shader"
+    );
+
+    // Animated and shown: frames keep coming.
+    let second = c.spawn_client(&[
+        "--window",
+        "anim=00000000",
+        "--material",
+        &format!("inset=10;shader={};flags=animated", animated.display()),
+    ]);
+    c.run_until("the animated window", |c| {
+        c.client(second).has_line("shader animated.wgsl ready")
+            && c.state
+                .scene
+                .toplevels()
+                .any(|n| n.app_id().as_deref() == Some("anim") && n.is_visible())
+    });
+    let (_, drawn) = idle_turns(&mut c, 1.0, Duration::from_millis(20));
+    eprintln!("an animated material shader: {drawn} frames in a second");
+    assert!(
+        drawn >= 10,
+        "only {drawn} frames in a second while animated"
+    );
+
+    // Moved off every output: no frame at all.
+    let id = c.window_id("anim");
+    c.state.set_window_geometry(
+        id,
+        smithay::utils::Rectangle::new((5000, 5000).into(), (300, 200).into()),
+    );
+    c.run_for(Duration::from_millis(300));
+    let (_, drawn) = idle(&mut c, 2.0);
+    assert_eq!(drawn, 0, "frames while the animated shader is off screen");
+    // Back on screen: frames again.
+    c.state.set_window_geometry(
+        id,
+        smithay::utils::Rectangle::new((100, 100).into(), (300, 200).into()),
+    );
+    let (_, drawn) = idle_turns(&mut c, 1.0, Duration::from_millis(20));
+    assert!(drawn >= 10, "only {drawn} frames once shown again");
+    let _ = std::fs::remove_dir_all(&dir);
+}
