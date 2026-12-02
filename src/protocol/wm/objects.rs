@@ -270,7 +270,9 @@ impl Dispatch<LimenWindowV1, ObjectData> for Limen {
             }
             Request::SetStates { states } => {
                 if state.wm_check_update(session) {
-                    state.wm_push(session, Op::States(id, bits(states, 0x7f)));
+                    // 128, minimized: told to taskbars, never to the window
+                    // (`xdg_states` leaves it out).
+                    state.wm_push(session, Op::States(id, bits(states, 0xff)));
                 }
             }
             Request::GetNode { id: new } => {

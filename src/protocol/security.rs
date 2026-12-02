@@ -14,8 +14,12 @@
 //! `zwlr_screencopy_manager_v1`, `ext_foreign_toplevel_list_v1`), output
 //! management (`zwlr_output_manager_v1`) and gamma control
 //! (`zwlr_gamma_control_manager_v1`: a ramp can black out the screen) and
-//! output power (`zwlr_output_power_manager_v1`: the monitors off). The
-//! window manager's global is restricted to its own socket anyway.
+//! output power (`zwlr_output_power_manager_v1`: the monitors off), and
+//! what says what every window and workspace is and acts on them or tells
+//! where the pointer is anywhere: `zwlr_foreign_toplevel_manager_v1`
+//! (taskbars), `ext_workspace_manager_v1` (bars' workspaces) and
+//! `limen_pointer_position_manager_v1`. The window manager's global is
+//! restricted to its own socket anyway.
 
 use std::sync::Arc;
 
@@ -63,7 +67,7 @@ pub fn new_global(dh: &DisplayHandle) -> SecurityContextState {
 /// then on (the debug socket's `test-withhold-global`, only with
 /// `LIMEN_TEST_HOOKS=1`; victi-settings tests "no output management" with
 /// it): the ones whose visibility limen decides per client.
-pub const WITHHOLDABLE: [&str; 15] = [
+pub const WITHHOLDABLE: [&str; 18] = [
     "zwlr_output_manager_v1",
     "zwlr_gamma_control_manager_v1",
     "zwlr_output_power_manager_v1",
@@ -79,6 +83,9 @@ pub const WITHHOLDABLE: [&str; 15] = [
     "ext_foreign_toplevel_image_capture_source_manager_v1",
     "zwlr_screencopy_manager_v1",
     "ext_foreign_toplevel_list_v1",
+    "zwlr_foreign_toplevel_manager_v1",
+    "ext_workspace_manager_v1",
+    "limen_pointer_position_manager_v1",
 ];
 
 /// Whether `interface` was withheld from `client` by a test (see

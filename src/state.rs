@@ -367,6 +367,13 @@ pub struct Limen {
     pub gamma: crate::protocol::gamma::GammaControls,
     /// `zwlr_output_power_management_v1` (`protocol::output_power`).
     pub output_power: crate::protocol::output_power::OutputPowerState,
+    /// `wlr-foreign-toplevel-management` (`protocol::toplevel_management`).
+    pub toplevel_management: crate::protocol::toplevel_management::ToplevelManagementState,
+    /// `ext-workspace-v1` and the window manager's workspaces
+    /// (`protocol::workspaces`).
+    pub workspaces: crate::protocol::workspaces::WorkspaceState,
+    /// `limen_pointer_position_v1` (`protocol::pointer_position`).
+    pub pointer_position: crate::protocol::pointer_position::PointerPositionState,
     /// Outputs powered off, waking them, the lid (`output::power`).
     pub power: crate::output::power::PowerState,
     /// Screen capture: its globals, sessions and copies (`crate::capture`).
@@ -681,6 +688,15 @@ impl Limen {
             output_power: crate::protocol::output_power::OutputPowerState::new(
                 &display_handle_for_globals,
             ),
+            toplevel_management: crate::protocol::toplevel_management::ToplevelManagementState::new(
+                &display_handle_for_globals,
+            ),
+            workspaces: crate::protocol::workspaces::WorkspaceState::new(
+                &display_handle_for_globals,
+            ),
+            pointer_position: crate::protocol::pointer_position::PointerPositionState::new(
+                &display_handle_for_globals,
+            ),
             power: crate::output::power::PowerState::new(),
             retire_timer: None,
             memory_retry: None,
@@ -814,6 +830,9 @@ impl Limen {
         self.wm_maybe_start_update();
         self.release_retired_buffers();
         self.capture_after_dispatch();
+        self.toplevel_management_sync();
+        self.workspaces_sync();
+        self.pointer_position_after_dispatch();
         self.output_management_refresh();
         self.gamma_after_dispatch();
         self.listeners_after_dispatch();

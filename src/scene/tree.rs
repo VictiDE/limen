@@ -285,6 +285,7 @@ impl Scene {
             decoration_mode: None,
             decorations: Vec::new(),
             tag: None,
+            wm_states: 0,
         });
         self.stacking.push(id);
         id
