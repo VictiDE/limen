@@ -64,6 +64,9 @@ pub struct EffectShaders {
     pub status_path: Option<PathBuf>,
     /// Errors said in the log so far (one per change of a shader).
     pub errors_reported: u64,
+    /// The latest error of a client's material shader
+    /// (`protocol::materials`), said in the same file.
+    material: Option<String>,
 }
 
 impl Default for EffectShaders {
@@ -76,6 +79,7 @@ impl Default for EffectShaders {
             close: timing(defaults.close_duration, defaults.close_curve, &motion),
             status_path: None,
             errors_reported: 0,
+            material: None,
         }
     }
 }
@@ -97,7 +101,21 @@ impl EffectShaders {
             };
             out.push_str(&format!("{} {line}\n", kind.name()));
         }
+        // A client's material shader that could not be used or was
+        // switched off: the latest (victi-settings shows every `error`).
+        if let Some(m) = &self.material {
+            out.push_str(&format!(
+                "material error {}\n",
+                m.replace(['\n', '\r'], " ")
+            ));
+        }
         out
+    }
+
+    /// Records the latest material shader error and rewrites the file.
+    pub fn set_material_error(&mut self, message: Option<String>) {
+        self.material = message;
+        self.write_status();
     }
 
     fn write_status(&self) {

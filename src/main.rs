@@ -52,6 +52,8 @@ usage: limen [--backend headless|drm|nested] [--socket NAME] [--wm-socket NAME]
   --fallback-placement  show windows no window manager has placed, in equal columns
   --screenshot-on-exit  save the last frame as PNG when stopped by SIGINT/SIGTERM
   --high-contrast       draw materials (glass) as opaque fills
+  --material-budget MS  the GPU time a client's material shader may take in a frame before the
+                        watchdog counts it (default: 6; docs/material-shaders.md)
   --no-dmabuf           do not offer zwp_linux_dmabuf_v1 (clients fall back to wl_shm)
   --no-explicit-sync    do not offer wp_linux_drm_syncobj_manager_v1
   --debug-socket        serve the debug socket (state as JSON, screenshots, injected input)
@@ -201,6 +203,17 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
                 extras.screenshot_on_exit = Some(PathBuf::from(value("--screenshot-on-exit")?))
             }
             "--high-contrast" => options.high_contrast = true,
+            "--material-budget" => {
+                let v = value("--material-budget")?;
+                let ms: f64 = v
+                    .parse()
+                    .ok()
+                    .filter(|ms: &f64| ms.is_finite() && *ms > 0.0)
+                    .ok_or_else(|| {
+                        format!("--material-budget: {v:?} is not a number of milliseconds")
+                    })?;
+                options.material_budget = std::time::Duration::from_secs_f64(ms / 1000.0);
+            }
             "--drm-probe" => probe = true,
             "--drm-device" => options.drm.device = Some(PathBuf::from(value("--drm-device")?)),
             "--drm-connector" => options.drm.connector = Some(value("--drm-connector")?),

@@ -306,7 +306,11 @@ pub fn render_working(
     background: LinearRgba,
     surfaces: &[SceneSurface],
 ) -> FrameOutcome {
-    render(
+    // A window alone has no pointer over it: material shaders that read it
+    // see none (its place on the output means nothing here).
+    let frame = renderer.material.frame;
+    renderer.material.frame.pointer = None;
+    let outcome = render(
         renderer,
         state,
         None,
@@ -316,7 +320,9 @@ pub fn render_working(
         surfaces,
         &[],
         &[],
-    )
+    );
+    renderer.material.frame = frame;
+    outcome
 }
 
 /// `target_size` is the frame's size in the mode's orientation.
@@ -549,6 +555,24 @@ fn render_attempt(
     };
     let size = view.working_size(upright);
     let offset = [f64::from(view.pad[0]), f64::from(view.pad[1])];
+    // What client shaders read (`limen_materials_v1` version 5): the
+    // frame's time, and the pointer in this frame's pixels while it is on
+    // the output.
+    let frame = renderer.material.frame;
+    let pointer = frame.pointer.and_then(|p| {
+        let x = (p[0] - view.origin[0]) * view.scale + offset[0];
+        let y = (p[1] - view.origin[1]) * view.scale + offset[1];
+        let (x0, y0) = (offset[0], offset[1]);
+        let (x1, y1) = (x0 + f64::from(upright.0), y0 + f64::from(upright.1));
+        (x >= x0 && y >= y0 && x < x1 && y < y1).then_some([x as f32, y as f32])
+    });
+    let glass_context = material::GlassContext {
+        high_contrast,
+        programs: &renderer.material.program_info,
+        now: frame.now,
+        pointer,
+        reduced_motion: frame.reduced_motion,
+    };
     // What this output drew of each surface last time: the commit its
     // contents came from, for the client's damage since then.
     let last: HashMap<&SurfaceKey, &ImportedFrom> = state
@@ -572,7 +596,8 @@ fn render_attempt(
                     // live too.
                     frozen_keys += 1;
                     let key = SurfaceKey::Surface(d.surface.id.clone(), u32::MAX - frozen_keys);
-                    if let Some(p) = prepare_frozen(&importer, d, key, &view, offset, high_contrast)
+                    if let Some(p) =
+                        prepare_frozen(&importer, d, key, &view, offset, &glass_context)
                     {
                         prepared.push(p);
                         layer_of.push(Some((k, target)));
@@ -598,7 +623,7 @@ fn render_attempt(
             previous,
             &view,
             offset,
-            high_contrast,
+            &glass_context,
         ) {
             prepared.push(p);
             layer_of.push(
@@ -789,6 +814,18 @@ fn render_attempt(
             sizes_to: [v.size_to[0], v.size_to[1], view.scale as f32, 0.0],
         });
     }
+    // What this frame shows of client shaders: one that reads the pointer
+    // asks for a frame when the pointer moves; the draws say which were
+    // drawn and whether one is animated.
+    renderer.material.shown = material::CustomShown {
+        pointer: prepared.iter().any(|p| {
+            p.drawn
+                .glass
+                .iter()
+                .any(|g| g.custom.as_ref().is_some_and(|c| c.reads_pointer))
+        }),
+        ..Default::default()
+    };
     let animated = !effect_draws.is_empty();
     if !animated {
         // Nothing of them at rest.
@@ -1095,6 +1132,7 @@ fn render_attempt(
         buffers.push(importer.encode_barriers(&renderer.gpu.device, &dmabufs, Ownership::Release));
     }
     renderer.gpu.submit(buffers);
+    renderer.material.watch.submitted();
     renderer.retirement.frame_submitted(&renderer.gpu);
     drop(quads);
     drop(prepared);
@@ -1197,7 +1235,8 @@ pub fn scanout_quads(
     let mut out = Vec::with_capacity(surfaces.len() + cursors.len());
     for surface in surfaces {
         let key = SurfaceKey::Surface(surface.surface.id(), 0);
-        let Some(p) = prepare_surface(&importer, surface, key, None, &view, offset, false) else {
+        let plain = material::GlassContext::plain(false);
+        let Some(p) = prepare_surface(&importer, surface, key, None, &view, offset, &plain) else {
             continue;
         };
         let buffer = with_states(&surface.surface, |states| {
@@ -1294,7 +1333,7 @@ fn prepare_surface(
     previous: Option<&ImportedFrom>,
     frame_view: &FrameView,
     offset: [f64; 2],
-    high_contrast: bool,
+    glass: &material::GlassContext<'_>,
 ) -> Option<Prepared> {
     let scale = frame_view.scale;
     with_states(&surface.surface, |states| {
@@ -1555,7 +1594,7 @@ fn prepare_surface(
                         clip,
                         bounds: crop,
                     },
-                    high_contrast,
+                    glass,
                 ),
             },
         })
@@ -1572,7 +1611,7 @@ fn prepare_frozen(
     key: SurfaceKey,
     frame_view: &FrameView,
     offset: [f64; 2],
-    high_contrast: bool,
+    glass: &material::GlassContext<'_>,
 ) -> Option<Prepared> {
     let frozen = &draw.surface;
     let texture = &frozen.texture;
@@ -1648,7 +1687,7 @@ fn prepare_frozen(
                     clip,
                     bounds: crop,
                 },
-                high_contrast,
+                glass,
             ),
         },
     })
@@ -1873,7 +1912,7 @@ pub fn import_cursor_surface(
         None,
         &FrameView::plain(1.0),
         [0.0, 0.0],
-        false,
+        &material::GlassContext::plain(false),
     )?;
     Some(crate::cursor::CursorDraw {
         bind_group: prepared.bind_group,

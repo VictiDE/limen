@@ -357,6 +357,71 @@ fn glass_window_captured_alone_shows_no_backdrop() {
     copy_to_scratchpad(&c, "capture-glass", &["screenshot", "glass-alone"]);
 }
 
+/// A client's material shader (version 5) reads what is behind its window
+/// on screen, but the window captured alone shows it reading only the
+/// background colour: what it draws from another client's pixels never
+/// reaches a capture of the window (`docs/material-shaders.md`,
+/// "Privacy").
+#[test]
+fn a_material_shader_captured_alone_reads_no_other_window() {
+    let dir = std::env::temp_dir().join(format!("limen-capture-shader-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let shader = dir.join("through.wgsl");
+    std::fs::write(
+        &shader,
+        "fn material(m: MaterialIn) -> vec4<f32> {\n    return backdrop(m.position);\n}\n",
+    )
+    .unwrap();
+    let mut c = start("capture-shader");
+    let client = c.spawn_client(&[
+        "--window",
+        "backdrop=ff0000",
+        "--window",
+        "glass=00000000",
+        "--material",
+        &format!("inset=0;shader={}", shader.display()),
+    ]);
+    c.wait_for_windows(&["backdrop", "glass"]);
+    move_window(&mut c, "backdrop", rect(0, 0, 320, 240));
+    move_window(&mut c, "glass", rect(60, 40, 200, 160));
+    c.run_until("the shader's answer", |c| {
+        c.client(client).has_line("shader through.wgsl ready")
+    });
+    c.run_for(Duration::from_millis(100));
+    c.settle();
+    let screenshot = c.frame();
+    c.save(&screenshot, "screenshot");
+    // On screen the shader shows the red window behind it.
+    assert_eq!(screenshot.pixel(160, 120)[..3], [255, 0, 0]);
+
+    let mut capture = CaptureClient::connect(&mut c);
+    let source = capture.toplevel_source(&mut c, "glass");
+    let session = capture.session(&mut c, &source, false);
+    let (image, events) = capture.capture_shm(&mut c, &session, wl_shm::Format::Xrgb8888);
+    assert!(events.ready);
+    c.save(&image, "glass-alone");
+    // Alone: the background colour, no red anywhere.
+    let bg = DEFAULT_BACKGROUND.to_array();
+    let centre = image.pixel(100, 80);
+    assert!(
+        centre[..3]
+            .iter()
+            .zip(&bg[..3])
+            .all(|(a, b)| a.abs_diff(*b) <= 2),
+        "the window alone shows {centre:?}, the background is {bg:?}"
+    );
+    assert!(
+        image
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| !(p[0] > 200 && p[1] < 60)),
+        "red reached the window's capture"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Copies pictures of a test to `$LIMEN_CAPTURE_PICTURES`, if set.
 pub fn copy_to_scratchpad(_c: &Compositor, test: &str, labels: &[&str]) {
     let Some(dir) = std::env::var_os("LIMEN_CAPTURE_PICTURES") else {

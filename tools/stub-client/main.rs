@@ -36,7 +36,12 @@
 //!   luminances, sent as the protocol's sRGB-encoded grey levels; both sent
 //!   only when given), and from version 4 `group=G,FILLET` (the region joins
 //!   the window's group number G with that fillet; groups are made in the
-//!   order their numbers first appear). `inset=N`
+//!   order their numbers first appear), and from version 5 `shader=PATH`
+//!   (a material shader made from that WGSL file, one per region, said
+//!   `shader NAME ready` or `shader NAME failed MESSAGE` with NAME the
+//!   file's name), `flags=animated+pointer` (either or both),
+//!   `param=I,X,Y,Z,W` (repeatable) and `colour=I,AARRGGBB` (a parameter
+//!   given as a colour; repeatable). `inset=N`
 //!   covers the whole surface but N pixels at each side, and follows the
 //!   surface's size: a new size sends the new shape in the same commit as
 //!   the new buffer.
@@ -171,6 +176,7 @@ use limen_protocols::materials::client::{
     limen_material_group_v1::LimenMaterialGroupV1,
     limen_material_manager_v1::{self, LimenMaterialManagerV1},
     limen_material_region_v1::LimenMaterialRegionV1,
+    limen_material_shader_v1::{self, LimenMaterialShaderV1},
     limen_surface_materials_v1::LimenSurfaceMaterialsV1,
 };
 use smithay::backend::allocator::Fourcc;
@@ -333,6 +339,11 @@ struct MaterialSpec {
     luminance: Option<(f64, f64)>,
     /// The window's group number and the fillet (version 4).
     group: Option<(u32, f64)>,
+    /// A material shader's file and flags (version 5).
+    shader: Option<(String, u32)>,
+    /// Shader parameters: index and four numbers, or a colour.
+    params: Vec<(u32, [f32; 4])>,
+    colours: Vec<(u32, Argb)>,
 }
 
 impl MaterialSpec {
@@ -356,8 +367,12 @@ impl MaterialSpec {
             saturation: None,
             luminance: None,
             group: None,
+            shader: None,
+            params: Vec::new(),
+            colours: Vec::new(),
         };
         let mut has_rect = false;
+        let mut flags = 0;
         for pair in spec.split(';').filter(|p| !p.trim().is_empty()) {
             let (key, value) = pair.split_once('=').ok_or_else(|| bad("pair"))?;
             match key.trim() {
@@ -414,6 +429,28 @@ impl MaterialSpec {
                     };
                     out.group = Some((g as u32, fillet));
                 }
+                "shader" => out.shader = Some((value.trim().to_string(), 0)),
+                "flags" => {
+                    for f in value.split('+') {
+                        flags |= match f.trim() {
+                            "animated" => 1,
+                            "pointer" => 2,
+                            _ => return Err(bad("flags")),
+                        };
+                    }
+                }
+                "param" => {
+                    let [i, x, y, z, w] = numbers(value, "param")?[..] else {
+                        return Err(bad("param"));
+                    };
+                    out.params
+                        .push((i as u32, [x as f32, y as f32, z as f32, w as f32]));
+                }
+                "colour" => {
+                    let (i, colour) = value.split_once(',').ok_or_else(|| bad("colour"))?;
+                    let i = i.trim().parse::<u32>().map_err(|_| bad("colour"))?;
+                    out.colours.push((i, Argb::parse(colour.trim())?));
+                }
                 "tint" => {
                     let (colour, amount) = value.split_once(',').ok_or_else(|| bad("tint"))?;
                     let amount = amount.trim().parse::<f64>().map_err(|_| bad("tint"))?;
@@ -424,6 +461,9 @@ impl MaterialSpec {
         }
         if !has_rect {
             return Err(format!("material {spec:?} has no rect"));
+        }
+        if let Some((_, f)) = &mut out.shader {
+            *f = flags;
         }
         Ok(out)
     }
@@ -1013,8 +1053,25 @@ fn run(args: Args) -> Result<(), String> {
         .flat_map(|w| &w.materials)
         .chain(args.layers.iter().flat_map(|l| &l.materials))
         .any(|m| m.group.is_some());
+    // Version 5 only for shaders.
+    let wants_shaders = args
+        .windows
+        .iter()
+        .flat_map(|w| &w.materials)
+        .chain(args.layers.iter().flat_map(|l| &l.materials))
+        .any(|m| m.shader.is_some());
     let material_manager: Option<LimenMaterialManagerV1> = globals
-        .bind(&qh, if wants_groups { 1..=4 } else { 1..=3 }, ())
+        .bind(
+            &qh,
+            if wants_shaders {
+                1..=5
+            } else if wants_groups {
+                1..=4
+            } else {
+                1..=3
+            },
+            (),
+        )
         .ok();
     let effect_manager: Option<ExtBackgroundEffectManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
     let wants_materials = args.windows.iter().any(|w| !w.materials.is_empty())
@@ -2154,6 +2211,43 @@ fn create_regions(
                 };
                 region.set_group(Some(&group), fillet);
             }
+            // Version 5: the shader and its parameters.
+            if let Some((path, flags)) = &spec.shader
+                && region.version() >= 5
+            {
+                let name = std::path::Path::new(path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                match std::fs::File::open(path).and_then(|f| f.metadata().map(|m| (f, m))) {
+                    Ok((file, meta)) => {
+                        use std::os::fd::AsFd;
+                        let shader = manager.create_shader(
+                            name.clone(),
+                            file.as_fd(),
+                            meta.len() as u32,
+                            limen_material_manager_v1::ShaderFlags::from_bits_truncate(*flags),
+                            qh,
+                            name,
+                        );
+                        region.set_shader(Some(&shader));
+                    }
+                    Err(e) => say(format_args!("shader {name} unreadable {e}")),
+                }
+                for (i, v) in &spec.params {
+                    let [x, y, z, w] = v.map(f32::to_bits);
+                    region.set_parameter(*i, x, y, z, w);
+                }
+                for (i, c) in &spec.colours {
+                    region.set_parameter_colour(
+                        *i,
+                        channel(c.r),
+                        channel(c.g),
+                        channel(c.b),
+                        channel(c.a),
+                    );
+                }
+            }
             region
         })
         .collect();
@@ -2759,6 +2853,25 @@ delegate_noop!(App: ignore WlRegion);
 delegate_noop!(App: ignore ExtBackgroundEffectManagerV1);
 delegate_noop!(App: ExtBackgroundEffectSurfaceV1);
 delegate_noop!(App: LimenSurfaceMaterialsV1);
+
+impl Dispatch<LimenMaterialShaderV1, String> for App {
+    fn event(
+        _: &mut Self,
+        _: &LimenMaterialShaderV1,
+        event: limen_material_shader_v1::Event,
+        name: &String,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            limen_material_shader_v1::Event::Ready => say(format_args!("shader {name} ready")),
+            limen_material_shader_v1::Event::Failed { message } => {
+                say(format_args!("shader {name} failed {message}"))
+            }
+            _ => {}
+        }
+    }
+}
 delegate_noop!(App: LimenMaterialRegionV1);
 delegate_noop!(App: LimenMaterialGroupV1);
 delegate_noop!(App: ignore WlSurface);
