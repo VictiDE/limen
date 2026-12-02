@@ -108,7 +108,20 @@ fn the_binary_says_what_it_can() {
     let version = limen_binary().arg("--version").output().unwrap();
     assert!(version.status.success(), "{version:?}");
     let text = String::from_utf8(version.stdout).unwrap();
-    assert_eq!(text.trim(), format!("limen {}", env!("CARGO_PKG_VERSION")));
+    // `limen X.Y.Z (VictiDE X.Y.Z, REVISION)`: the crate's version is VictiDE's
+    // (src/victi_version.rs), REVISION a short commit, `-dirty` or `unknown`.
+    let v = env!("CARGO_PKG_VERSION");
+    let head = format!("limen {v} (VictiDE {v}, ");
+    let revision = text
+        .trim()
+        .strip_prefix(&head)
+        .and_then(|r| r.strip_suffix(')'));
+    let hash = revision.map(|r| r.strip_suffix("-dirty").unwrap_or(r));
+    assert!(
+        revision == Some("unknown")
+            || hash.is_some_and(|h| h.len() == 7 && h.bytes().all(|b| b.is_ascii_hexdigit())),
+        "{text}"
+    );
 
     let features = limen_binary().arg("--features").output().unwrap();
     assert!(features.status.success(), "{features:?}");

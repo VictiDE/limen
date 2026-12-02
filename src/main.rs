@@ -2,6 +2,10 @@
 
 use std::{path::PathBuf, process::ExitCode};
 
+// The same file in every VictiDE program: never reformatted here (see its head).
+#[rustfmt::skip]
+mod victi_version;
+
 use limen::{BackendKind, Options, RunExtras, state::parse_size};
 
 const USAGE: &str = "\
@@ -323,7 +327,7 @@ fn main() -> ExitCode {
     // Capability probes: on standard output, status 0, nothing else done.
     match args.as_slice() {
         [flag] if flag == "--version" => {
-            println!("limen {}", env!("CARGO_PKG_VERSION"));
+            println!("{}", victi_version::line("limen"));
             return ExitCode::SUCCESS;
         }
         [flag] if flag == "--features" => {
