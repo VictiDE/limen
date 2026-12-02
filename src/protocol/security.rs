@@ -119,6 +119,7 @@ impl SecurityContextHandler for Limen {
         let inserted = self
             .loop_handle
             .insert_source(source, move |stream, _, state| {
+                crate::wakes::woke("security-accept");
                 let data = ClientState {
                     security_context: Some(context.clone()),
                     gone: Some(Arc::clone(&state.clients.selection.client_gone)),

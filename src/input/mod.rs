@@ -214,6 +214,7 @@ impl Limen {
         let timer = self
             .loop_handle
             .insert_source(Timer::from_duration(timeout), |_, _, state| {
+                crate::wakes::woke("input-hold");
                 tracing::debug!("input hold timed out");
                 if let Some(hold) = &mut state.input.hold {
                     hold.timer = None;

@@ -581,6 +581,7 @@ impl DrmBackend {
             .map_err(|e| anyhow::anyhow!("inserting the session source: {e}"))?;
         handle
             .insert_source(LibinputInputBackend::new(libinput), |event, _, state| {
+                crate::wakes::woke("drm-libinput");
                 input_event(state, event)
             })
             .map_err(|e| anyhow::anyhow!("inserting the libinput source: {e}"))?;
@@ -604,6 +605,7 @@ impl DrmBackend {
             .insert_source(
                 Generic::new(events_fd, Interest::READ, PollMode::Level),
                 |_, _, state| {
+                    crate::wakes::woke("drm-events");
                     drm_events(state);
                     Ok(PostAction::Continue)
                 },
@@ -1041,6 +1043,7 @@ impl DrmBackend {
         let token = self
             .handle
             .insert_source(Timer::from_duration(wait), move |_, _, state| {
+                crate::wakes::woke("drm-paced");
                 with_drm(state, |b| {
                     if let Some(i) = b.index_of(connector) {
                         b.outputs[i].paced = None;
@@ -1141,6 +1144,7 @@ impl DrmBackend {
         if let Some(start) = start {
             let timer = Timer::from_duration(start.saturating_sub(now));
             let token = self.handle.insert_source(timer, move |_, _, state| {
+                crate::wakes::woke("drm-frame-timer");
                 with_drm(state, |b| {
                     if let Some(i) = b.index_of(connector) {
                         b.outputs[i].frame_timer = None;
@@ -1401,6 +1405,7 @@ impl DrmBackend {
         let token = self
             .handle
             .insert_source(Timer::from_duration(wait), move |_, _, state| {
+                crate::wakes::woke("drm-cursor-timer");
                 with_drm(state, |b| {
                     if let Some(i) = b.index_of(connector) {
                         if let Some(c) = b.outputs[i].cursor.as_mut() {
@@ -1908,6 +1913,7 @@ impl DrmBackend {
         let token = self
             .handle
             .insert_source(Timer::from_duration(delay), move |_, _, state| {
+                crate::wakes::woke("drm-retry");
                 with_drm(state, |b| {
                     if let Some(i) = b.index_of(connector) {
                         b.outputs[i].retry_timer = None;
@@ -2758,6 +2764,7 @@ impl DrmBackend {
         let token = self
             .handle
             .insert_source(Timer::from_duration(wait), |_, _, state| {
+                crate::wakes::woke("drm-memory-retry");
                 let driven = with_drm(state, |b| {
                     b.memory_timer = None;
                     b.retry_for_memory()
@@ -2949,6 +2956,7 @@ impl DrmBackend {
         let token = self.handle.insert_source(
             Timer::from_duration(FLIP_TIMEOUT),
             move |_, _, state| {
+                crate::wakes::woke("drm-flip-timeout");
                 with_drm(state, |b| {
                     let Some(i) = b.index_of(connector) else {
                         return;
@@ -3636,6 +3644,7 @@ impl SeatDevices for DrmBackend {
         self.device_check = self
             .handle
             .insert_source(Timer::from_duration(DEVICE_CHECK_DELAY), |_, _, state| {
+                crate::wakes::woke("drm-device-check");
                 with_drm(state, |b| {
                     b.device_check = None;
                     b.check_input_devices();

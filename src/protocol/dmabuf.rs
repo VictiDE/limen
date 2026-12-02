@@ -451,6 +451,7 @@ pub(crate) fn add_dmabuf_pre_commit_hook(surface: &WlSurface) {
             match acquire.generate_blocker() {
                 Ok((blocker, source)) => {
                     let inserted = state.loop_handle.insert_source(source, move |_, _, state| {
+                        crate::wakes::woke("dmabuf-cleared");
                         cleared(state);
                         Ok(())
                     });
@@ -471,6 +472,7 @@ pub(crate) fn add_dmabuf_pre_commit_hook(surface: &WlSurface) {
         // Already signalled (or no fences at all): nothing to wait for.
         if let Ok((blocker, source)) = dmabuf.generate_blocker(Interest::READ) {
             let inserted = state.loop_handle.insert_source(source, move |_, _, state| {
+                crate::wakes::woke("dmabuf-cleared");
                 cleared(state);
                 Ok(())
             });

@@ -24,6 +24,7 @@ pub mod scene;
 #[rustfmt::skip]
 pub mod sockpath;
 pub mod state;
+pub mod wakes;
 pub mod window_effects;
 pub mod xwayland;
 
@@ -108,6 +109,7 @@ pub fn run_to_exit(options: Options, extras: RunExtras) -> anyhow::Result<Option
     event_loop
         .handle()
         .insert_source(signals, |event, _, state| {
+            crate::wakes::woke("signal");
             // In kiosk mode the program gets it, and limen exits with it.
             if state.kiosk_forward_signal(event.signal() as i32) {
                 return;

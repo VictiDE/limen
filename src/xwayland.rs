@@ -291,6 +291,7 @@ impl Limen {
     }
 
     fn watch_xwayland(&mut self) -> TimeoutAction {
+        crate::wakes::woke("xwayland-watch");
         let Some(satellite) = self.clients.xwayland.as_mut() else {
             return TimeoutAction::Drop;
         };

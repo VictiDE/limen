@@ -172,6 +172,7 @@ pub fn listen(handle: &LoopHandle<'static, Limen>, name: &str) -> anyhow::Result
         .insert_source(
             Generic::new(listener, Interest::READ, PollMode::Level),
             |_, listener, state| {
+                crate::wakes::woke("debug");
                 loop {
                     match listener.accept() {
                         Ok((stream, _)) => state.debug_client(stream),
@@ -218,6 +219,7 @@ impl Limen {
         let inserted = self
             .loop_handle
             .insert_source(source, move |_, stream, state| {
+                crate::wakes::woke("debug");
                 loop {
                     match connection.reader.read_line(&mut connection.line) {
                         Ok(0) => return Ok(PostAction::Remove),
@@ -600,6 +602,9 @@ impl Limen {
                 Ok(json!({ "frames": list }))
             }
             ["memory"] => Ok(json!({ "memory": self.memory_json() })),
+            // What woke limen and asked for frames, as counters that only
+            // grow (`crate::wakes`): read twice and compare.
+            ["wakes"] => Ok(self.wakes_json()),
             ["memory", "trim"] => {
                 // What the GPU device let go of is freed first (wgpu
                 // destroys what was dropped when it is next polled).
@@ -615,7 +620,7 @@ impl Limen {
                  key CODE press|release, pointer X Y, button CODE press|release, \
                  motion DX DY, scroll DX DY, scroll stop, axis ..., gesture KIND PHASE ..., layout N, \
                  output-add SPEC, output-remove NAME, output-set NAME SPEC, \
-                 power off|on [OUTPUT], record-frames, recorded-frames DIR, memory [trim])"
+                 power off|on [OUTPUT], record-frames, recorded-frames DIR, memory [trim], wakes)"
             ),
         }
     }

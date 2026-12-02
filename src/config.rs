@@ -479,6 +479,7 @@ impl Limen {
     pub fn watch_shared_config(&mut self, dir: &Path) {
         let (sender, channel) = calloop::channel::channel::<ConfigEvent<SharedConfig>>();
         let inserted = self.loop_handle.insert_source(channel, |event, _, state| {
+            crate::wakes::woke("config");
             if let calloop::channel::Event::Msg(event) = event {
                 match event {
                     ConfigEvent::Updated(config) => {
@@ -520,6 +521,7 @@ impl Limen {
         let inserted = self
             .loop_handle
             .insert_source(channel, move |event, _, state| {
+                crate::wakes::woke("config");
                 if let calloop::channel::Event::Msg(_) = event {
                     match read(&reread) {
                         Ok((config, extras)) => {

@@ -150,6 +150,7 @@ impl Limen {
                 let inserted = self.loop_handle.insert_source(
                     Generic::new(fd, Interest::READ, PollMode::Level),
                     |_, _, state| {
+                        crate::wakes::woke("kiosk-child");
                         Ok(if state.kiosk_reap() {
                             PostAction::Remove
                         } else {
@@ -166,6 +167,7 @@ impl Limen {
         let _ = self.loop_handle.insert_source(
             Timer::from_duration(Duration::from_millis(50)),
             |_, _, state| {
+                crate::wakes::woke("kiosk-reap");
                 if state.kiosk_reap() {
                     TimeoutAction::Drop
                 } else {
@@ -221,6 +223,7 @@ impl Limen {
             kiosk.kill_timer = self
                 .loop_handle
                 .insert_source(Timer::from_duration(KILL_AFTER), |_, _, state| {
+                    crate::wakes::woke("kiosk-kill");
                     if let Some(kiosk) = &mut state.kiosk_child
                         && kiosk.status.is_none()
                     {

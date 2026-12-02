@@ -297,6 +297,7 @@ impl Limen {
         let timer =
             self.loop_handle
                 .insert_source(Timer::from_duration(wait), move |_, _, state| {
+                    crate::wakes::woke("launcher-retry");
                     if let Err(e) = state.loop_handle.enable(&token) {
                         tracing::error!("cannot read the launcher channel again: {e}");
                     }
