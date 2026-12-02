@@ -36,7 +36,7 @@ usage: limen [--backend headless|drm|nested] [--socket NAME] [--wm-socket NAME]
   --state-file NAME     where the lock state (`locked` or `unlocked`) is written at start and
                         at every lock and unlock, and left at exit: a name in $XDG_RUNTIME_DIR
                         or an absolute path (default: the socket's path with .state appended)
-  --version             print `limen VERSION` and exit
+  --version             print `limen VERSION (VictiDE VERSION, REVISION)` and exit
   --features            print the optional features this limen has, one per line, and exit
   --size                headless output size in pixels, and the nested window's size when the
                         host leaves it to limen (default: 1280x720)
