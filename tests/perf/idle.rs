@@ -7,6 +7,10 @@
 //!   and on with clients drawing) leaves no timer, frame clock or retry
 //!   running: on a still desktop the loop's thread wakes a few times a
 //!   second, as fresh, and no frame is drawn.
+//! - **Watched at rest.** A client that lists the windows and workspaces
+//!   and watches the pointer anywhere (as a bar of another project and a
+//!   wallpaper that follows the pointer do) adds no wake-up and is sent
+//!   nothing while the pointer rests.
 //! - **At rest, over ten seconds.** With nothing moving and nothing paused,
 //!   the loop's thread is woken at most a few times in ten seconds (each
 //!   turn here waits up to ten seconds, so the test adds no wake-ups of its
@@ -139,6 +143,31 @@ fn limen_is_idle_after_mixed_use() {
         fresh_rest <= AT_REST_IN_TEN_SECONDS,
         "limen's loop woke {fresh_rest:.0} times in 10 s at rest"
     );
+
+    // A bar and a taskbar of another project, and a scene that follows the
+    // pointer anywhere (`--watch`: ext-workspace, wlr-foreign-toplevel,
+    // limen_pointer_position_v1): with the pointer still, they cost the
+    // loop no wake-up and are sent nothing.
+    let watcher = c.spawn_client(&["--watch", "toplevels,workspaces,pointer"]);
+    c.run_until("the pointer watch", |c| {
+        c.state.pointer_position.watches() == 1
+    });
+    c.settle();
+    let sent = c.state.pointer_position.sent;
+    let watched_rest = at_rest(&mut c);
+    eprintln!("watched, at rest: {watched_rest:.0} wake-ups in 10 s");
+    assert!(
+        watched_rest <= AT_REST_IN_TEN_SECONDS,
+        "with watchers, limen's loop woke {watched_rest:.0} times in 10 s at rest"
+    );
+    assert_eq!(
+        c.state.pointer_position.sent, sent,
+        "positions sent with the pointer still"
+    );
+    c.client(watcher).terminate();
+    c.run_until("the watch gone", |c| {
+        c.state.pointer_position.watches() == 0
+    });
 
     // Mixed use, as a walk's steps.
     let busy = c.spawn_client(&[

@@ -273,6 +273,10 @@ pub struct ToplevelNode {
     /// The window manager's tag (`limen_window_v1.set_tag`), told to the
     /// next window manager.
     pub tag: Option<String>,
+    /// The states the window manager last set (`limen_window_v1.set_states`),
+    /// its minimized bit included: what taskbars are told
+    /// (`protocol::toplevel_management`).
+    pub wm_states: u32,
 }
 
 impl ToplevelNode {
