@@ -68,6 +68,28 @@ fn satellite_is_started_restarted_and_stopped() {
         format!(":{display}")
     );
 
+    // Watched through its pidfd: nothing looks at it while it runs. A
+    // timer looked every 500 ms for the life of limen, two wake-ups a
+    // second of a session at rest (found in a soak run).
+    c.settle();
+    let switches = || -> u64 {
+        std::fs::read_to_string("/proc/thread-self/status")
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.starts_with("voluntary_ctxt_switches"))
+            .filter_map(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
+            .sum()
+    };
+    let (before, since) = (switches(), std::time::Instant::now());
+    while let Some(left) = Duration::from_secs(3).checked_sub(since.elapsed()) {
+        c.dispatch(left);
+    }
+    let woke = switches() - before;
+    assert!(
+        woke <= 3,
+        "limen's loop woke {woke} times in 3 s with the satellite running"
+    );
+
     // It dies: limen starts it again on the same display.
     let first = c.state.clients.xwayland.as_ref().unwrap().pid().unwrap();
     unsafe {
@@ -79,6 +101,17 @@ fn satellite_is_started_restarted_and_stopped() {
     c.run_for(Duration::from_millis(50));
     let second = c.state.clients.xwayland.as_ref().unwrap().pid().unwrap();
     assert_ne!(first, second);
+    assert!(alive(second));
+
+    // And again: the new one is watched too.
+    unsafe {
+        libc::kill(second as i32, libc::SIGKILL);
+    }
+    c.run_until("the second restart", |_| {
+        lines(&log).len() == 3 && std::fs::read_to_string(&log).is_ok_and(|l| l.ends_with('\n'))
+    });
+    c.run_for(Duration::from_millis(50));
+    let second = c.state.clients.xwayland.as_ref().unwrap().pid().unwrap();
     assert!(alive(second));
 
     // It goes away with the compositor.
