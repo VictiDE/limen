@@ -1027,9 +1027,13 @@ impl Limen {
             if let Some(why) = self.materials.tripped.get(&h) {
                 return Err(why.clone());
             }
-            crate::render::effects::material::wrap(&text).map(|(module, _)| module)
+            crate::render::effects::material::wrap(&text)
+                .map(|(module, cost)| (module, cost.outline))
         })();
+        let outline = checked.as_ref().is_ok_and(|(_, o)| *o);
+        let checked = checked.map(|(module, _)| module);
         let info = crate::render::passes::material::ProgramInfo {
+            outline,
             animated: flags & ShaderFlags::Animated.bits() != 0,
             pointer: flags & ShaderFlags::Pointer.bits() != 0,
             created: self.backend.now(),

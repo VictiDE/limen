@@ -246,7 +246,7 @@ pub struct CustomDraw {
     /// The shader (`protocol::materials`' id).
     pub program: u64,
     /// The region's parameters, linear and premultiplied for colours.
-    pub params: [[f32; 4]; 8],
+    pub params: [[f32; 4]; crate::protocol::materials::PARAMETERS],
     /// Seconds since the shader was made; 0 unless it is animated, and 0
     /// with reduced motion.
     pub time: f32,
@@ -264,6 +264,8 @@ pub struct CustomDraw {
 /// What a material shader needs known to be drawn in a frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ProgramInfo {
+    /// It supplies its own outline (`material_outline`).
+    pub outline: bool,
     pub animated: bool,
     pub pointer: bool,
     /// When it was made, on the backend's clock.
@@ -1040,12 +1042,12 @@ struct CustomUniform {
     values: [f32; 4],
     reach: [f32; 4],
     bits: [u32; 4],
-    params: [[f32; 4]; 8],
+    params: [[f32; 4]; crate::protocol::materials::PARAMETERS],
 }
 
 /// Uniform slots of client shaders are this far apart (the dynamic offset
 /// alignment every device supports).
-const CUSTOM_STRIDE: u64 = 256;
+const CUSTOM_STRIDE: u64 = std::mem::size_of::<CustomUniform>().next_multiple_of(256) as u64;
 /// Room for this many client-shader regions at first; it grows as needed.
 const CUSTOM_AT_FIRST: u64 = 16;
 
@@ -1682,7 +1684,11 @@ impl MaterialPass {
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &module,
-                entry_point: Some(crate::render::effects::material::FRAGMENT_ENTRY),
+                entry_point: Some(if info.outline {
+                    crate::render::effects::material::OUTLINE_FRAGMENT_ENTRY
+                } else {
+                    crate::render::effects::material::FRAGMENT_ENTRY
+                }),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: WORKING_FORMAT,

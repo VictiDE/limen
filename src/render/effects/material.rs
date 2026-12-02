@@ -54,7 +54,7 @@ struct limen_Custom {
     reach: vec4<f32>,
     // x: flags; y: the highest ladder step read.
     bits: vec4<u32>,
-    params: array<vec4<f32>, 8>,
+    params: array<vec4<f32>, 128>,
 }
 
 @group(1) @binding(0) var<uniform> limen_custom: limen_Custom;
@@ -65,6 +65,18 @@ fn limen_custom_point(at: vec2<f32>) -> vec2<f32> {
         p = limen_custom.origin.xy;
     }
     return clamp(p, limen_custom.reach.xy, limen_custom.reach.zw);
+}
+
+fn material_param(i: u32) -> vec4<f32> {
+    if i >= MATERIAL_PARAMETERS {
+        return vec4<f32>(0.0);
+    }
+    return limen_custom.params[i];
+}
+
+fn limen_in_params() -> array<vec4<f32>, 8> {
+    let p = limen_custom.params;
+    return array<vec4<f32>, 8>(p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]);
 }
 
 fn backdrop(at: vec2<f32>) -> vec4<f32> {
@@ -99,7 +111,7 @@ fn limen_fs_material(in: limen_VertexOutput) -> @location(0) vec4<f32> {
     m.pointer = limen_custom.values.zw;
     m.blur = limen_custom.origin.w / scale;
     m.flags = limen_custom.bits.x;
-    m.params = limen_custom.params;
+    m.params = limen_in_params();
     // Called before anything is discarded, so its derivatives hold.
     let c = material(m);
     if coverage <= 0.0 {
@@ -115,9 +127,60 @@ fn limen_fs_material(in: limen_VertexOutput) -> @location(0) vec4<f32> {
 }
 "#;
 
+/// The fragment entry point of a shader with its own outline
+/// (`material_outline`): the region is cut, antialiased and lit along it,
+/// its gradient from the pixel's neighbours (the outline evaluated once).
+const OUTLINE_PRELUDE: &str = r#"
+@fragment
+fn limen_fs_material_outline(in: limen_VertexOutput) -> @location(0) vec4<f32> {
+    let p = in.position.xy;
+    let scale = limen_custom.origin.z;
+    let local = (p - in.rect.xy) / scale;
+    let d = material_outline(local);
+    // Logical pixels of distance per output pixel.
+    let slope = vec2<f32>(dpdx(d), dpdy(d));
+    let steep = length(slope);
+    var normal = vec2<f32>(0.0);
+    var edge = d * scale;
+    if steep > 1e-6 {
+        normal = slope / steep;
+        edge = d / steep;
+    }
+    let inside = limen_rounded_rect(p, in.rect, vec4<f32>(0.0)).x;
+    var coverage = clamp(0.5 - edge, 0.0, 1.0) * clamp(0.5 - inside, 0.0, 1.0) * in.light.z
+        * limen_clip_coverage(p, in.clip_rect, in.clip_radii);
+    if !(coverage == coverage) {
+        coverage = 0.0;
+    }
+    var m: MaterialIn;
+    m.position = local;
+    m.size = in.rect.zw / scale;
+    m.uv = m.position / max(m.size, vec2<f32>(1e-3));
+    m.distance = d;
+    m.normal = normal;
+    m.scale = scale;
+    m.time = limen_custom.values.x;
+    m.has_pointer = limen_custom.values.y;
+    m.pointer = limen_custom.values.zw;
+    m.blur = limen_custom.origin.w / scale;
+    m.flags = limen_custom.bits.x;
+    m.params = limen_in_params();
+    let c = material(m);
+    if coverage <= 0.0 {
+        discard;
+    }
+    if !all(c == c) {
+        return vec4<f32>(0.0);
+    }
+    let rgb = clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(60000.0));
+    return vec4<f32>(rgb, clamp(c.a, 0.0, 1.0)) * coverage;
+}
+"#;
+
 /// The entry points of a wrapped module.
 pub const VERTEX_ENTRY: &str = "limen_vs_main";
 pub const FRAGMENT_ENTRY: &str = "limen_fs_material";
+pub const OUTLINE_FRAGMENT_ENTRY: &str = "limen_fs_material_outline";
 
 /// What a shader that passed costs at most, as counted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -126,6 +189,8 @@ pub struct Cost {
     pub reads: u64,
     /// Loop steps nested, the most on any path.
     pub steps: u64,
+    /// It supplies its own outline (`material_outline`).
+    pub outline: bool,
 }
 
 /// Checks the client's `source` and returns the whole module to compile
@@ -147,14 +212,30 @@ pub fn wrap(source: &str) -> Result<(String, Cost), String> {
         "it reads what is behind it through `backdrop` and `backdrop_blur`",
     )?;
     let material = signature(&module, &checked, source.len())?;
-    let cost = Analysis::new(&module, &checked, source.len()).function(material)?;
+    let mut analysis = Analysis::new(&module, &checked, source.len());
+    let mut cost = analysis.function(material)?;
+    // Its own outline, if it has one: no backdrop reads, the same loops.
+    if let Some(o) = outline(&module, &checked, source.len())? {
+        let c = analysis.function(o)?;
+        if c.reads > 0 {
+            return Err(format!(
+                "{}`material_outline` reads the backdrop; an outline is a shape only",
+                place(&checked, source.len(), module.functions.get_span(o))
+            ));
+        }
+        cost.outline = true;
+    }
     if cost.reads > MAX_BACKDROP_READS {
         return Err(format!(
             "`material` reads the backdrop {} times per pixel (a call in a loop counts once per step); at most {MAX_BACKDROP_READS}",
             cost.reads
         ));
     }
-    let whole = format!("{source}\n{}{GLASS}{PRELUDE}", interface::INTERFACE);
+    let whole = format!(
+        "{source}\n{}{GLASS}{PRELUDE}{}",
+        interface::INTERFACE,
+        if cost.outline { OUTLINE_PRELUDE } else { "" }
+    );
     validate(&whole, source.len())?;
     Ok((whole, cost))
 }
@@ -185,6 +266,37 @@ fn signature(
         ));
     }
     Ok(handle)
+}
+
+/// `fn material_outline(p: vec2<f32>) -> f32`, if the shader declares it.
+fn outline(
+    module: &naga::Module,
+    text: &str,
+    user_len: usize,
+) -> Result<Option<naga::Handle<naga::Function>>, String> {
+    let Some((handle, function)) = module
+        .functions
+        .iter()
+        .find(|(_, f)| f.name.as_deref() == Some("material_outline"))
+    else {
+        return Ok(None);
+    };
+    let fits = function.arguments.len() == 1
+        && matches!(module.types[function.arguments[0].ty].inner, naga::TypeInner::Vector { size: naga::VectorSize::Bi, scalar } if scalar == naga::Scalar::F32)
+        && function.result.as_ref().is_some_and(|r| {
+            matches!(
+                module.types[r.ty].inner,
+                naga::TypeInner::Scalar(naga::Scalar::F32)
+            )
+        });
+    if !fits {
+        return Err(format!(
+            "{}`material_outline` must be `{}`",
+            place(text, user_len, module.functions.get_span(handle)),
+            interface::OUTLINE
+        ));
+    }
+    Ok(Some(handle))
 }
 
 /// The static limits, function by function (each once; WGSL has no
@@ -320,7 +432,11 @@ impl<'m> Analysis<'m> {
         if matches!(name, "backdrop" | "backdrop_blur")
             && self.at(self.module.functions.get_span(f)).is_empty()
         {
-            return Ok(Cost { reads: 1, steps: 1 });
+            return Ok(Cost {
+                reads: 1,
+                steps: 1,
+                outline: false,
+            });
         }
         let cost = self.block(function, &function.body, 1)?;
         self.done.insert(f, cost);
@@ -334,7 +450,11 @@ impl<'m> Analysis<'m> {
         block: &naga::Block,
         outer: u64,
     ) -> Result<Cost, String> {
-        let mut cost = Cost { reads: 0, steps: 1 };
+        let mut cost = Cost {
+            reads: 0,
+            steps: 1,
+            outline: false,
+        };
         let statements: Vec<(&naga::Statement, &naga::Span)> = block.span_iter().collect();
         for (k, &(statement, span)) in statements.iter().enumerate() {
             let inner = match statement {
@@ -345,10 +465,15 @@ impl<'m> Analysis<'m> {
                     Cost {
                         reads: a.reads + r.reads,
                         steps: a.steps.max(r.steps),
+                        outline: false,
                     }
                 }
                 naga::Statement::Switch { cases, .. } => {
-                    let mut all = Cost { reads: 0, steps: 1 };
+                    let mut all = Cost {
+                        reads: 0,
+                        steps: 1,
+                        outline: false,
+                    };
                     for case in cases {
                         let c = self.block(function, &case.body, outer)?;
                         all.reads += c.reads;
@@ -372,6 +497,7 @@ impl<'m> Analysis<'m> {
                     Cost {
                         reads: (b.reads + c.reads).saturating_mul(n),
                         steps: n.saturating_mul(b.steps.max(c.steps)),
+                        outline: false,
                     }
                 }
                 naga::Statement::Call { function: f, .. } => {
@@ -729,6 +855,40 @@ fn material(m: MaterialIn) -> vec4<f32> {
 ";
         let e = err(reads);
         assert!(e.contains("18 times"), "{e}");
+    }
+
+    #[test]
+    fn an_outline_of_its_own_is_taken_and_kept_to_shapes() {
+        let ring = "fn material_outline(p: vec2<f32>) -> f32 {
+    return length(p - vec2<f32>(50.0)) - 40.0;
+}
+fn material(m: MaterialIn) -> vec4<f32> {
+    return backdrop(m.position) + material_param(100u);
+}
+";
+        let (whole, cost) = wrap(ring).unwrap();
+        assert!(cost.outline);
+        assert!(whole.contains(OUTLINE_FRAGMENT_ENTRY));
+        let (_, plain) = wrap(INVERT).unwrap();
+        assert!(!plain.outline);
+        let reads = "fn material_outline(p: vec2<f32>) -> f32 {
+    return backdrop(p).r;
+}
+fn material(m: MaterialIn) -> vec4<f32> { return vec4<f32>(0.0); }
+";
+        assert!(
+            err(reads).contains("an outline is a shape only"),
+            "{}",
+            err(reads)
+        );
+        let wrong = "fn material_outline(p: vec2<f32>) -> vec2<f32> { return p; }
+fn material(m: MaterialIn) -> vec4<f32> { return vec4<f32>(0.0); }
+";
+        assert!(
+            err(wrong).contains("must be `fn material_outline"),
+            "{}",
+            err(wrong)
+        );
     }
 
     #[test]
