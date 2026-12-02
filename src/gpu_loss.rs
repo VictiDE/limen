@@ -147,15 +147,20 @@ impl Limen {
         let gpu = self.backend.recreate_gpu(&old)?;
         let mut renderer = Renderer::new(gpu, self.renderer.dmabuf.is_some());
         renderer.material.high_contrast = self.renderer.material.high_contrast;
+        renderer.material.watch.budget = self.renderer.material.watch.budget;
         renderer.max_blur_sigma = self.renderer.max_blur_sigma;
         renderer.verify_damage = self.renderer.verify_damage;
         renderer.gpu_errors = std::mem::take(&mut self.renderer.gpu_errors);
         let old_renderer = std::mem::replace(&mut self.renderer, renderer);
         // Window animation shaders: made again on the new device.
         let sources = old_renderer.effects.sources();
+        // Client material shaders too, but those drawn in the last frame.
+        let programs = old_renderer.material.program_sources();
+        let suspects = std::mem::take(&mut self.materials.last_drawn);
         // Buffers the old renderer still held for the GPU go back now.
         drop(old_renderer);
         self.effects_device_replaced(sources);
+        self.material_shaders_device_replaced(programs, suspects);
         self.clients.cursor.forget_uploads();
         self.capture_device_replaced();
         self.backend.forget_frames();

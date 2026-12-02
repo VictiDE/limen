@@ -581,13 +581,17 @@ fn a_test_hook_withholds_a_global_from_new_clients() {
     // Every withholdable global is withheld when asked (each filter asks
     // `security::may_see` with its own name), and offered again after.
     let before = globals_offered(&socket);
-    for name in limen::protocol::security::WITHHOLDABLE {
+    // `limen_material_shader_v1` is withheld as a request, not a global.
+    let globals = limen::protocol::security::WITHHOLDABLE
+        .into_iter()
+        .filter(|n| *n != "limen_material_shader_v1");
+    for name in globals.clone() {
         assert!(before.iter().any(|g| g == name), "{name} not offered");
         let (ok, reply) = debug(&["test-withhold-global", name, "on"]);
         assert!(ok, "{reply}");
     }
     let without = globals_offered(&socket);
-    for name in limen::protocol::security::WITHHOLDABLE {
+    for name in globals {
         assert!(!without.iter().any(|g| g == name), "{name} still offered");
         let (ok, reply) = debug(&["test-withhold-global", name, "off"]);
         assert!(ok, "{reply}");

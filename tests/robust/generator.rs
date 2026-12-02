@@ -1848,7 +1848,7 @@ impl Fuzzer {
                     };
                     for _ in 0..self.rng.range(1, 5) {
                         let obj = self.objects[&m].clone();
-                        let Some((op, msg)) = obj.iface.request("create_region") else {
+                        let Some((op, msg)) = obj.iface.request("get_region") else {
                             return;
                         };
                         let args = self.args_for(obj.iface, msg, mix);

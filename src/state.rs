@@ -103,6 +103,9 @@ pub struct Options {
     pub record_frames: bool,
     /// High-contrast mode: materials are opaque fills.
     pub high_contrast: bool,
+    /// The GPU time a client's material shader may take in one frame
+    /// before the watchdog counts it (`render::passes::material::Watch`).
+    pub material_budget: Duration,
     /// A GPU device to render with instead of creating one. Tests that run
     /// many compositors in one process share one device: the NVIDIA driver
     /// can deadlock when one thread destroys a device while others use
@@ -155,6 +158,7 @@ impl Default for Options {
             manual_clock: false,
             record_frames: false,
             high_contrast: false,
+            material_budget: crate::render::passes::material::DEFAULT_BUDGET,
             gpu: None,
             drm: DrmOptions::default(),
             nested: NestedOptions::default(),
@@ -503,6 +507,7 @@ impl Limen {
         };
         let mut renderer = Renderer::new(gpu, options.dmabuf);
         renderer.material.high_contrast = options.high_contrast;
+        renderer.material.watch.budget = options.material_budget;
 
         let (socket, socket_path) = bind_socket(&options)?;
         let socket_name = socket_display_name(&options.socket, &socket_path);
@@ -1016,7 +1021,7 @@ impl Limen {
     /// `Options::manual_clock`) and asks for a frame if anything moves.
     pub fn advance_clock(&mut self, by: Duration) {
         self.backend.advance_clock(by);
-        if self.scene.is_moving() {
+        if self.scene.is_moving() || self.materials.animated_shown() {
             self.mark_changed();
         }
     }
@@ -1143,6 +1148,12 @@ impl Limen {
         let effects = self.scene.frame_effects(&surfaces, sample.max(now));
         self.scene.sample_time = None;
         let scale = view.scale;
+        // What client material shaders read in this frame.
+        self.renderer.material.frame = crate::render::passes::material::MaterialFrame {
+            now: sample.max(now),
+            pointer: Some(self.input.pointer),
+            reduced_motion: self.clients.appearance.reduced_motion,
+        };
         let mut cursors = self.frame_overlays(&mut surfaces, output, scale);
         let locked = self.scene.lock.is_locked();
         let background = if locked {
@@ -1229,6 +1240,7 @@ impl Limen {
         // A frame the card had no memory for waits out its back-off: no
         // frame is tried meanwhile (`render::memory`), the last one stays.
         let held = !lost && self.renderer.memory.frames_held();
+        let mut shown = crate::render::passes::material::CustomShown::default();
         let outcome = if lost || held {
             FrameOutcome::Failed
         } else {
@@ -1255,6 +1267,9 @@ impl Limen {
                 render_state.forget();
                 outcome = FrameOutcome::Failed;
             }
+            // What it showed of client shaders (taken before a window
+            // capture renders again).
+            shown = std::mem::take(&mut self.renderer.material.shown);
             // Captures that are due, while this frame's working image is current
             // (a failed frame has none: they wait for the next).
             if outcome != FrameOutcome::Failed {
@@ -1487,9 +1502,14 @@ impl Limen {
         if let Some(at) = self.renderer.memory.take_retry() {
             self.retry_frames_in(at.saturating_duration_since(std::time::Instant::now()));
         }
-        // Keep frames coming while anything moves. With the manual clock,
-        // time stands still between steps, so the next step asks instead.
-        if moving && !self.backend.clock_is_manual() {
+        // Client shaders: what this frame showed of them, and the
+        // watchdog's verdicts.
+        let animated_shader =
+            self.material_frame_done(&output.name(), shown, outcome == FrameOutcome::Rendered);
+        // Keep frames coming while anything moves, or an animated client
+        // shader was drawn. With the manual clock, time stands still
+        // between steps, so the next step asks instead.
+        if (moving || animated_shader) && !self.backend.clock_is_manual() {
             self.mark_changed();
         }
         self.stats.cpu_time += started.elapsed();

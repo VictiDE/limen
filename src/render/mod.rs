@@ -168,7 +168,7 @@ impl Renderer {
             &compose.sampler,
         );
         let backdrop = BackdropPass::new(&gpu.device);
-        let material = MaterialPass::new(&gpu.device);
+        let material = MaterialPass::new(&gpu);
         let effects = effects::EffectPass::new(&gpu.device);
         let dmabuf = if dmabuf {
             match DmabufSupport::query(&gpu) {
