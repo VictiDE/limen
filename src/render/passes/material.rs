@@ -1408,8 +1408,10 @@ pub struct GlassOutputState {
     /// The last frame's lone capture, if the pyramid still holds it.
     persisted: Option<Persisted>,
     /// Frames of this output since one last read the full-resolution
-    /// levels of the ladder (see [`Self::fit`]).
+    /// levels of the ladder, and since one last had glass at all (see
+    /// [`Self::fit`]).
     frames_since_fine: u32,
+    frames_since_glass: u32,
 }
 
 /// Frames after the last that read the full-resolution levels of the
@@ -1421,6 +1423,12 @@ pub struct GlassOutputState {
 /// decides the same.
 pub const FINE_GRACE_FRAMES: u32 = 600;
 
+/// Frames without any glass on the output after which its pyramid goes (a
+/// full-screen window over everything, every glass surface closed), counted
+/// like [`FINE_GRACE_FRAMES`]: two seconds of a video at 60 Hz, never at
+/// rest.
+pub const IDLE_GLASS_FRAMES: u32 = 120;
+
 impl Default for GlassOutputState {
     fn default() -> Self {
         Self {
@@ -1431,6 +1439,7 @@ impl Default for GlassOutputState {
             // Never: a first pyramid has no full-resolution levels unless
             // its frame reads them.
             frames_since_fine: u32::MAX,
+            frames_since_glass: 0,
         }
     }
 }
@@ -1439,7 +1448,8 @@ impl GlassOutputState {
     /// Before a frame's repaint is planned: lets go of the pyramid when it
     /// is of the wrong kind for `plan` (no full-resolution levels where
     /// the frame reads them; full-resolution levels nothing read for
-    /// [`FINE_GRACE_FRAMES`]). The capture it held is then forgotten, so
+    /// [`FINE_GRACE_FRAMES`]), or no frame had glass for
+    /// [`IDLE_GLASS_FRAMES`]. The capture it held is then forgotten, so
     /// the frame takes its captures again, into a pyramid of the right
     /// kind made by [`encode_layers`]. With `always_fine`, every pyramid
     /// has them (`MaterialPass::fine_ladder`).
@@ -1449,6 +1459,11 @@ impl GlassOutputState {
         } else {
             self.frames_since_fine = self.frames_since_fine.saturating_add(1);
         }
+        if plan.captures.is_empty() {
+            self.frames_since_glass = self.frames_since_glass.saturating_add(1);
+        } else {
+            self.frames_since_glass = 0;
+        }
         let Some(pyramid) = &self.pyramid else {
             return;
         };
@@ -1457,7 +1472,7 @@ impl GlassOutputState {
         } else {
             self.frames_since_fine == 0
         };
-        if stale {
+        if stale || self.frames_since_glass > IDLE_GLASS_FRAMES {
             self.release();
         }
     }
