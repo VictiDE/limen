@@ -297,6 +297,25 @@ captures read a strip: sizing it to the captures' areas would save most
 of it, at the cost of a pyramid made again when they grow); the ladder's
 scratch (8.5); DRM's three scan-out images (24).
 
+### On the card
+
+A real session (0.2.4-1, before all of this; RTX 4060, two 1080p
+outputs), `nvidia-smi` per process: limen 516 MiB, the shell's two scaena
+hosts 222 and 100, metator 100; 938 in all. What limen's 516 most likely
+are (from the code, not measured on the card): wgpu's 128 MiB first block
+and its growth to 256 (the two outputs' working images and 78 MiB ladders
+are 190 MiB allocated), the 64 MiB host block, DRM's six scan-out images
+(50 MiB), and the driver's own per-process memory. With this branch the
+same scene should hold about 110 MiB allocated (150 with a client
+material shader on an output, which keeps that output's finest ladder
+levels; none with `[render] material_shaders = false`), some tens of MiB
+of free block space, the scan-out images and the driver's own: roughly 200
+to 250 MiB instead of 516. To see it on the card: `kill -USR2 $(pidof limen)` with a
+build of this branch, the table in `$XDG_RUNTIME_DIR/<socket>.gpu-memory.txt`,
+and `nvidia-smi --query-compute-apps=pid,process_name,used_memory
+--format=csv` beside it (the report counts the scan-out images too; the
+difference is the driver's own memory).
+
 ### Bounded
 
 `tests/perf/vram.rs`: the standard scene (two 1920x1080 outputs, each with
