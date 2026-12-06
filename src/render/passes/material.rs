@@ -82,7 +82,9 @@ use bytemuck::{Pod, Zeroable};
 use smithay::wayland::compositor::SurfaceData;
 
 use super::{
-    backdrop::{Capture, MAX_SIGMA, Pyramid, capture_margin, highest_step, ladder_steps_between},
+    backdrop::{
+        Capture, MAX_SIGMA, Pyramid, capture_margin, highest_step, ladder_steps_between, needs_fine,
+    },
     compose::{Quad, QuadClip, Scissors},
 };
 use crate::{
@@ -1371,7 +1373,9 @@ struct Globals {
     output_size: [f32; 2],
     base_size: [f32; 2],
     pyramid_size: [f32; 2],
-    _pad: [f32; 2],
+    /// The chains' first level (`Pyramid::first_level`).
+    chain_first: f32,
+    _pad: f32,
 }
 
 /// Counters for tests and logs.
@@ -1395,7 +1399,7 @@ pub struct MaterialStats {
 
 /// What the material pass keeps per output: the ladder and the bind group
 /// that reads it.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct GlassOutputState {
     pyramid: Option<Pyramid>,
     bind_group: Option<wgpu::BindGroup>,
@@ -1403,9 +1407,80 @@ pub struct GlassOutputState {
     members_generation: u64,
     /// The last frame's lone capture, if the pyramid still holds it.
     persisted: Option<Persisted>,
+    /// Frames of this output since one last read the full-resolution
+    /// levels of the ladder (see [`Self::fit`]).
+    frames_since_fine: u32,
+}
+
+/// Frames after the last that read the full-resolution levels of the
+/// ladder (blur under 2.83 px: the launcher's clear glass, a client shader)
+/// for which the pyramid keeps them: a pyramid is not made again for every
+/// such glass that comes and goes. Counted in frames, not time: an output
+/// that draws nothing keeps what it has (no timer wakes limen for it), and
+/// the damage check's reference render, which sees the same frames,
+/// decides the same.
+pub const FINE_GRACE_FRAMES: u32 = 600;
+
+impl Default for GlassOutputState {
+    fn default() -> Self {
+        Self {
+            pyramid: None,
+            bind_group: None,
+            members_generation: 0,
+            persisted: None,
+            // Never: a first pyramid has no full-resolution levels unless
+            // its frame reads them.
+            frames_since_fine: u32::MAX,
+        }
+    }
 }
 
 impl GlassOutputState {
+    /// Before a frame's repaint is planned: lets go of the pyramid when it
+    /// is of the wrong kind for `plan` (no full-resolution levels where
+    /// the frame reads them; full-resolution levels nothing read for
+    /// [`FINE_GRACE_FRAMES`]). The capture it held is then forgotten, so
+    /// the frame takes its captures again, into a pyramid of the right
+    /// kind made by [`encode_layers`]. With `always_fine`, every pyramid
+    /// has them (`MaterialPass::fine_ladder`).
+    pub fn fit(&mut self, plan: &LayerPlan, always_fine: bool) {
+        if always_fine || plan.captures.iter().any(|c| needs_fine(c.steps)) {
+            self.frames_since_fine = 0;
+        } else {
+            self.frames_since_fine = self.frames_since_fine.saturating_add(1);
+        }
+        let Some(pyramid) = &self.pyramid else {
+            return;
+        };
+        let stale = if pyramid.fine {
+            self.frames_since_fine > FINE_GRACE_FRAMES
+        } else {
+            self.frames_since_fine == 0
+        };
+        if stale {
+            self.release();
+        }
+    }
+
+    /// Whether a pyramid made now is to have the full-resolution levels.
+    fn wants_fine(&self) -> bool {
+        self.frames_since_fine <= FINE_GRACE_FRAMES
+    }
+
+    /// Lets go of the pyramid and what reads it; the next capture is taken
+    /// again into a new one.
+    pub fn release(&mut self) {
+        self.pyramid = None;
+        self.bind_group = None;
+        self.persisted = None;
+    }
+
+    /// Whether it holds a pyramid, and whether that has the
+    /// full-resolution levels (tests).
+    pub fn pyramid_kind(&self) -> Option<bool> {
+        self.pyramid.as_ref().map(|p| p.fine)
+    }
+
     /// The capture the last frame left in the pyramid.
     pub fn persisted(&self) -> Option<&Persisted> {
         self.persisted.as_ref()
@@ -1438,6 +1513,9 @@ pub struct MaterialPass {
     /// The card is short of memory (`render::memory`): glass is drawn
     /// without a capture, its tint over what is behind, for this frame.
     pub lean: bool,
+    /// Every ladder with its full-resolution levels, read or not (tests:
+    /// the picture is the same without them).
+    pub fine_ladder: bool,
     pub stats: MaterialStats,
     /// Client shaders (version 5): the second bind group's layout, the
     /// pipelines' layout, the uniforms and their bind group.
@@ -1622,6 +1700,7 @@ impl MaterialPass {
             members_generation: 0,
             high_contrast: false,
             lean: false,
+            fine_ladder: false,
             stats: MaterialStats::default(),
             custom_layout,
             custom_pipeline_layout,
@@ -2421,7 +2500,7 @@ pub fn encode_layers(
         let (made, oom) = crate::render::memory::catch_oom(device, || {
             renderer
                 .backdrop
-                .pyramid(device, working.owner, working.size)
+                .pyramid(device, working.owner, working.size, state.wants_fine())
         });
         if oom
             || renderer
@@ -2454,11 +2533,13 @@ pub fn encode_layers(
         .upload(&renderer.gpu, working.size, background, quads);
     if !plan.regions.is_empty() {
         let padded = state.pyramid.as_ref().map_or(working.size, |p| p.padded);
+        let first = state.pyramid.as_ref().map_or(0, Pyramid::first_level);
         let globals = Globals {
             output_size: [working.size.0 as f32, working.size.1 as f32],
             base_size: [working.size.0 as f32, working.size.1 as f32],
             pyramid_size: [padded.0 as f32, padded.1 as f32],
-            _pad: [0.0; 2],
+            chain_first: first as f32,
+            _pad: 0.0,
         };
         renderer
             .material

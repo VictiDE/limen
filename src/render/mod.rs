@@ -258,6 +258,13 @@ impl Renderer {
         }
     }
 
+    /// Every glass ladder with its full-resolution levels, read or not
+    /// (tests: the picture is the same without them;
+    /// `passes::material::MaterialPass::fine_ladder`).
+    pub fn set_fine_ladder(&mut self, on: bool) {
+        self.material.fine_ladder = on;
+    }
+
     /// The work counters, with the uploads made so far.
     /// The bytes shm pixels are copied through, kept between uploads
     /// (`import::UploadScratch`).

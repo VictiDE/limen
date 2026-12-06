@@ -1,0 +1,116 @@
+//! limen's GPU memory (`render::accounting`, `docs/memory.md`): the glass
+//! ladder has its full-resolution levels only while a blur reads them, and
+//! draws the same picture without them.
+
+use limen::render::{accounting::Report, capture::RgbaImage};
+
+use crate::scenes::{self, Scene};
+
+/// The bytes of the backdrop ladder of every output (its textures are
+/// labelled `backdrop ...`, `render::passes::backdrop`).
+fn ladder_bytes(scene: &Scene) -> u64 {
+    scene.c.state.renderer.gpu.poll();
+    Report::of(&scene.c.state.renderer.gpu)
+        .items
+        .iter()
+        .filter(|i| i.what.starts_with("backdrop"))
+        .map(|i| i.bytes)
+        .sum()
+}
+
+/// Whether each output keeps a pyramid, and whether it has the
+/// full-resolution levels.
+fn pyramids(scene: &mut Scene) -> Vec<Option<bool>> {
+    scene
+        .c
+        .state
+        .backend
+        .as_headless_mut()
+        .expect("a headless compositor")
+        .render_states()
+        .map(|s| s.pyramid_kind())
+        .collect()
+}
+
+/// The next frame drawn in full.
+fn full_frame(scene: &mut Scene) -> RgbaImage {
+    scene.c.state.backend.forget_frames();
+    scene.c.state.mark_changed();
+    scene.frame();
+    scene.c.frame()
+}
+
+/// The bar's blur (22 px) reads no full-resolution level: the pyramid has
+/// none, takes about half the memory, and the frame is the same, byte for
+/// byte, as one drawn with them.
+#[test]
+fn the_ladder_without_its_finest_levels_draws_the_same_picture() {
+    let mut scene = scenes::desktop("vram-same", "640x360", true, false);
+    scene.c.state.renderer.verify_damage = true;
+    let half = full_frame(&mut scene);
+    assert_eq!(pyramids(&mut scene), [Some(false)]);
+    let half_bytes = ladder_bytes(&scene);
+
+    scene.c.state.renderer.set_fine_ladder(true);
+    let fine = full_frame(&mut scene);
+    assert_eq!(pyramids(&mut scene), [Some(true)]);
+    let fine_bytes = ladder_bytes(&scene);
+    assert!(
+        half.pixels == fine.pixels,
+        "the frame differs without the ladder's full-resolution levels"
+    );
+    // 640x360 (640x384 padded): about 9 MB with them, 4 without (the
+    // damage check's reference has a ladder too).
+    assert!(
+        half_bytes * 10 < fine_bytes * 6,
+        "the ladder took {half_bytes} bytes without its finest levels, {fine_bytes} with them"
+    );
+    assert_eq!(scene.c.state.renderer.gpu_errors.total, 0);
+}
+
+/// A blur that reads the full-resolution levels (here the bar's, held
+/// under 2 px by `max_blur_sigma`) gets a pyramid that has them at once;
+/// it keeps them while such blurs come and go, and lets go of them
+/// `FINE_GRACE_FRAMES` frames after the last.
+#[test]
+fn a_fine_blur_gets_the_finest_levels_and_they_go_later() {
+    use limen::render::passes::material::FINE_GRACE_FRAMES;
+    let mut scene = scenes::desktop("vram-fine", "320x200", true, true);
+    scene.c.state.renderer.verify_damage = true;
+    full_frame(&mut scene);
+    assert_eq!(pyramids(&mut scene), [Some(false)]);
+
+    scene.c.state.renderer.max_blur_sigma = Some(1.5);
+    full_frame(&mut scene);
+    assert_eq!(
+        pyramids(&mut scene),
+        [Some(true)],
+        "no fine levels for a fine blur"
+    );
+
+    // The blinking cursor's frames (painted in part: a full repaint
+    // forgets the pyramid), checked against full repaints.
+    scene.c.state.renderer.max_blur_sigma = None;
+    scene.frame();
+    assert_eq!(
+        pyramids(&mut scene),
+        [Some(true)],
+        "the fine levels went at once"
+    );
+    let mut frames = 1;
+    while pyramids(&mut scene) == [Some(true)] {
+        scene.frame();
+        frames += 1;
+        assert!(
+            frames <= FINE_GRACE_FRAMES + 2,
+            "the fine levels stayed {frames} frames"
+        );
+    }
+    assert!(
+        frames >= FINE_GRACE_FRAMES,
+        "the fine levels went after {frames} frames"
+    );
+    full_frame(&mut scene);
+    assert_eq!(pyramids(&mut scene), [Some(false)]);
+    assert_eq!(scene.c.state.renderer.gpu_errors.total, 0);
+}
