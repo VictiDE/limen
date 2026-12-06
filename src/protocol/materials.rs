@@ -153,8 +153,10 @@ pub struct MaterialRegion {
     /// is the built-in material.
     pub shader: Option<u64>,
     /// The shader's parameters: linear light and premultiplied alpha for
-    /// colours (version 5).
+    /// colours (version 5; 128 of them settable below version 6).
     pub params: [[f32; 4]; PARAMETERS],
+    /// The version of its `limen_material_region_v1` (0: not a client's).
+    pub version: u32,
 }
 
 impl MaterialRegion {
@@ -202,6 +204,7 @@ impl MaterialRegion {
             fillet: 0.0,
             shader: None,
             params: [[0.0; 4]; PARAMETERS],
+            version: 0,
         }
     }
 }
@@ -340,13 +343,20 @@ pub struct ShaderRecord {
     hash: u64,
     /// It was answered `ready` and is drawn (not switched off).
     pub ready: bool,
+    /// It declares its own outline (`material_outline`): a region of
+    /// version 6 draws nothing while it is not used.
+    pub outline: bool,
 }
 
 /// What an output's last frame showed of client shaders.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ShaderShown {
+    /// An animated shader that is not paced: a frame each refresh.
     pub animated: bool,
     pub pointer: bool,
+    /// The paced ones drawn (version 6): a frame at each step of their
+    /// time.
+    pub paced: Vec<u64>,
 }
 
 /// The globals and the compositor-side switches of both protocols.
@@ -423,6 +433,33 @@ impl MaterialsState {
     /// frame.
     pub fn animated_shown(&self) -> bool {
         self.shown.values().any(|s| s.animated)
+    }
+
+    /// Whether a paced client shader (version 6) was drawn by an output's
+    /// last frame.
+    pub fn paced_shown(&self) -> bool {
+        self.shown.values().any(|s| !s.paced.is_empty())
+    }
+
+    /// When the time of a paced shader (version 6) that `output`'s last
+    /// drawn frame showed next moves, after `now` (the backend's clock):
+    /// none if it showed none, or with reduced motion (the time stands).
+    pub fn next_pace_step(
+        &self,
+        output: &str,
+        programs: &std::collections::HashMap<u64, crate::render::passes::material::ProgramInfo>,
+        now: std::time::Duration,
+        reduced_motion: bool,
+    ) -> Option<std::time::Duration> {
+        if reduced_motion {
+            return None;
+        }
+        self.shown
+            .get(output)?
+            .paced
+            .iter()
+            .filter_map(|id| programs.get(id)?.next_step(now))
+            .min()
     }
 
     pub fn high_contrast(&self) -> bool {
@@ -681,7 +718,7 @@ impl Dispatch<LimenSurfaceMaterialsV1, Arc<MaterialsObject>> for Limen {
         match request {
             limen_surface_materials_v1::Request::GetRegion { id } => {
                 let region_id = NEXT_REGION_ID.fetch_add(1, Ordering::Relaxed);
-                init.init(
+                let region = init.init(
                     id,
                     RegionObject {
                         id: region_id,
@@ -695,7 +732,10 @@ impl Dispatch<LimenSurfaceMaterialsV1, Arc<MaterialsObject>> for Limen {
                             .get::<SurfaceMaterials>()
                             .pending()
                             .regions
-                            .push(MaterialRegion::new(region_id));
+                            .push(MaterialRegion {
+                                version: region.version(),
+                                ..MaterialRegion::new(region_id)
+                            });
                     });
                 }
             }
@@ -791,13 +831,16 @@ impl Dispatch<LimenMaterialRegionV1, RegionObject> for Limen {
                 return invalid("the fillet");
             }
             Request::SetParameter { index, .. } | Request::SetParameterColour { index, .. }
-                if *index as usize >= PARAMETERS =>
+                if *index as usize
+                    >= limen_protocols::materials::shader::parameters(region.version()) =>
             {
+                let has = limen_protocols::materials::shader::parameters(region.version());
                 region.post_error(
                     Error::InvalidParameter,
                     format!(
-                        "parameter {index}: a region has {PARAMETERS}, 0 to {}",
-                        PARAMETERS - 1
+                        "parameter {index}: a region of version {} has {has}, 0 to {}",
+                        region.version(),
+                        has.saturating_sub(1)
                     ),
                 );
                 return;
@@ -1002,6 +1045,10 @@ impl Dispatch<LimenMaterialShaderV1, ShaderObject> for Limen {
         data: &ShaderObject,
     ) {
         state.materials.shaders.remove(&data.id);
+        // Destroyed: its regions are the built-in glass, outline or not.
+        if state.renderer.material.dark.remove(&data.id) {
+            state.mark_changed();
+        }
         if state.renderer.material.program_info.contains_key(&data.id) {
             state.renderer.material.remove_program(data.id);
             // Its regions are built-in glass from the next frame.
@@ -1071,6 +1118,10 @@ impl Limen {
             &name
         };
         let mut hash = None;
+        // Whether the source declares its own outline, as far as it can be
+        // read (a region of version 6 then draws nothing while it is not
+        // used).
+        let mut outline = false;
         let checked = (|| {
             if !self.materials.shaders_allowed {
                 return Err(SHADERS_OFF.to_owned());
@@ -1093,20 +1144,35 @@ impl Limen {
                 ));
             }
             let text = read_source(source, size)?;
+            outline = text.contains("fn material_outline");
             let h = source_hash(&text);
             hash = Some(h);
             if let Some(why) = self.materials.tripped.get(&h) {
                 return Err(why.clone());
             }
-            crate::render::effects::material::wrap(&text)
-                .map(|(module, cost)| (module, cost.outline))
+            let (module, cost) = crate::render::effects::material::wrap(&text)?;
+            outline = cost.outline;
+            // Version 6: a time in steps, frames at most as often.
+            let fps = if flags & ShaderFlags::Paced.bits() != 0 {
+                if flags & ShaderFlags::Animated.bits() == 0 {
+                    return Err(
+                        "it is paced but not animated: `paced` paces the time of an animated shader"
+                            .to_owned(),
+                    );
+                }
+                Some(crate::render::effects::material::pace(&cost)?)
+            } else {
+                None
+            };
+            Ok((module, fps))
         })();
-        let outline = checked.as_ref().is_ok_and(|(_, o)| *o);
+        let fps = checked.as_ref().ok().and_then(|(_, f)| *f);
         let checked = checked.map(|(module, _)| module);
         let info = crate::render::passes::material::ProgramInfo {
             outline,
             animated: flags & ShaderFlags::Animated.bits() != 0,
             pointer: flags & ShaderFlags::Pointer.bits() != 0,
+            fps,
             created: self.backend.now(),
         };
         let result = checked.and_then(|module| {
@@ -1127,6 +1193,7 @@ impl Limen {
                         name,
                         hash: hash.unwrap_or_default(),
                         ready: true,
+                        outline,
                     },
                 );
             }
@@ -1138,6 +1205,9 @@ impl Limen {
                 };
                 resource.failed(message.clone());
                 self.report_shader_error(hash, &message);
+                if outline {
+                    self.renderer.material.dark.insert(id);
+                }
                 self.materials.shaders.insert(
                     id,
                     ShaderRecord {
@@ -1146,6 +1216,7 @@ impl Limen {
                         name,
                         hash: hash.unwrap_or_default(),
                         ready: false,
+                        outline,
                     },
                 );
             }
@@ -1180,6 +1251,9 @@ impl Limen {
                 record
                     .resource
                     .failed(format!("{}: {SHADERS_OFF}", record.name));
+                if record.outline {
+                    self.renderer.material.dark.insert(id);
+                }
             }
         }
         self.mark_changed();
@@ -1218,6 +1292,9 @@ impl Limen {
             return;
         }
         record.ready = false;
+        if record.outline {
+            self.renderer.material.dark.insert(id);
+        }
         let message = format!("{}: {why}", record.name);
         record.resource.failed(message.clone());
         let hash = record.hash;
@@ -1245,11 +1322,23 @@ impl Limen {
         // A frame that changed nothing (or was not drawn) shows what the
         // last one showed.
         if rendered {
+            let programs = &self.renderer.material.program_info;
+            let paced = shown
+                .drawn
+                .iter()
+                .filter(|id| {
+                    programs
+                        .get(id)
+                        .is_some_and(|p| p.animated && p.fps.is_some())
+                })
+                .copied()
+                .collect();
             self.materials.shown.insert(
                 output.to_owned(),
                 ShaderShown {
                     animated: shown.animated,
                     pointer: shown.pointer,
+                    paced,
                 },
             );
             self.materials.last_drawn = shown.drawn;

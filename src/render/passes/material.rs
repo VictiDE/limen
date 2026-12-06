@@ -250,7 +250,8 @@ pub struct CustomDraw {
     /// The region's parameters, linear and premultiplied for colours.
     pub params: [[f32; 4]; crate::protocol::materials::PARAMETERS],
     /// Seconds since the shader was made; 0 unless it is animated, and 0
-    /// with reduced motion.
+    /// with reduced motion; for a paced one (version 6), rounded down to a
+    /// step.
     pub time: f32,
     /// The pointer, logical pixels from the box's corner, when the shader
     /// reads it and the pointer is on this output.
@@ -270,8 +271,30 @@ pub struct ProgramInfo {
     pub outline: bool,
     pub animated: bool,
     pub pointer: bool,
+    /// Paced (version 6): the steps its time moves in a second.
+    pub fps: Option<f32>,
     /// When it was made, on the backend's clock.
     pub created: std::time::Duration,
+}
+
+impl ProgramInfo {
+    /// Its time at `now`: seconds since it was made, for a paced one
+    /// rounded down to a multiple of 1/N s.
+    pub fn time_at(&self, now: std::time::Duration) -> f32 {
+        let t = now.saturating_sub(self.created).as_secs_f64();
+        match self.fps {
+            Some(n) => ((t * f64::from(n)).floor() / f64::from(n)) as f32,
+            None => t as f32,
+        }
+    }
+
+    /// When a paced one's time next moves, after `now`.
+    pub fn next_step(&self, now: std::time::Duration) -> Option<std::time::Duration> {
+        let n = f64::from(self.fps?);
+        let t = now.saturating_sub(self.created).as_secs_f64();
+        let next = ((t * n).floor() + 1.0) / n;
+        Some(self.created + std::time::Duration::from_secs_f64(next))
+    }
 }
 
 /// What building a frame's glass needs beyond the surfaces: the
@@ -281,6 +304,9 @@ pub struct GlassContext<'a> {
     pub high_contrast: bool,
     /// The usable material shaders, by id.
     pub programs: &'a std::collections::HashMap<u64, ProgramInfo>,
+    /// Shaders with their own outline that are not used (version 6: their
+    /// regions draw nothing), by id.
+    pub dark: &'a std::collections::HashSet<u64>,
     /// The frame's time on the backend's clock.
     pub now: std::time::Duration,
     /// The pointer in this frame's pixels, when it is on its output.
@@ -291,6 +317,8 @@ pub struct GlassContext<'a> {
 /// No programs: for frames that draw no client shader.
 static NO_PROGRAMS: std::sync::LazyLock<std::collections::HashMap<u64, ProgramInfo>> =
     std::sync::LazyLock::new(std::collections::HashMap::new);
+static NO_DARK: std::sync::LazyLock<std::collections::HashSet<u64>> =
+    std::sync::LazyLock::new(std::collections::HashSet::new);
 
 impl GlassContext<'static> {
     /// Glass as the protocol's built-in material only.
@@ -298,6 +326,7 @@ impl GlassContext<'static> {
         Self {
             high_contrast,
             programs: &NO_PROGRAMS,
+            dark: &NO_DARK,
             now: std::time::Duration::ZERO,
             pointer: None,
             reduced_motion: false,
@@ -629,6 +658,15 @@ pub fn glass_of(
         let Some(shape) = region.shape else {
             continue;
         };
+        // Version 6: a shader with its own outline that is not used draws
+        // nothing (its box is not its shape); not in high contrast, where
+        // every region is the fill.
+        if region.version >= limen_protocols::materials::PACED_SINCE
+            && !high_contrast
+            && region.shader.is_some_and(|id| context.dark.contains(&id))
+        {
+            continue;
+        }
         let region_opacity = opacity * region.opacity.clamp(0.0, 1.0) as f32;
         if !(shape.width > 0.0 && shape.height > 0.0) || region_opacity <= 0.0 {
             continue;
@@ -704,7 +742,7 @@ pub fn glass_of(
             .and_then(|id| context.programs.get(&id).map(|p| (id, p)))
             .map(|(id, p)| {
                 let time = if p.animated && !context.reduced_motion {
-                    context.now.saturating_sub(p.created).as_secs_f32()
+                    p.time_at(context.now)
                 } else {
                     0.0
                 };
@@ -1315,7 +1353,8 @@ impl Watch {
 /// What a frame drew of client shaders.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct CustomShown {
-    /// An animated one was drawn: frames keep coming.
+    /// An animated one that is not paced was drawn: frames keep coming.
+    /// (A paced one, version 6, is among `drawn`: a frame at its steps.)
     pub animated: bool,
     /// One that reads the pointer is on the output (drawn or not): a
     /// pointer motion asks for a frame.
@@ -1546,6 +1585,9 @@ pub struct MaterialPass {
     programs: std::collections::HashMap<u64, CustomProgram>,
     /// The usable ones, for building glass.
     pub program_info: std::collections::HashMap<u64, ProgramInfo>,
+    /// Shaders with their own outline that are not used (failed, switched
+    /// off): a region of version 6 given one draws nothing.
+    pub dark: std::collections::HashSet<u64>,
     pub watch: Watch,
     /// What the frame being encoded draws of client shaders.
     pub shown: CustomShown,
@@ -1727,6 +1769,7 @@ impl MaterialPass {
             custom_slots: Vec::new(),
             programs: std::collections::HashMap::new(),
             program_info: std::collections::HashMap::new(),
+            dark: std::collections::HashSet::new(),
             watch: Watch::new(gpu),
             shown: CustomShown::default(),
             frame: MaterialFrame::default(),
@@ -2069,7 +2112,7 @@ impl MaterialPass {
                 drawn += 1;
                 if let Some(id) = program {
                     let info = self.programs[&id].info;
-                    self.shown.animated |= info.animated;
+                    self.shown.animated |= info.animated && info.fps.is_none();
                     if !self.shown.drawn.contains(&id) {
                         self.shown.drawn.push(id);
                     }

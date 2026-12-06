@@ -396,6 +396,9 @@ pub struct Limen {
     /// When frames are asked for again after the card had no memory
     /// (`render::memory`), and the timer.
     memory_retry: Option<(std::time::Instant, RegistrationToken)>,
+    /// The timer of a paced material shader's next step (version 6): when it
+    /// is due, on the real clock.
+    pace_timer: Option<(std::time::Instant, RegistrationToken)>,
     /// The client-facing protocols beyond the core (`protocol::clients`).
     pub clients: crate::protocol::clients::ClientProtocols,
     /// Panics caught while handling a client's requests (`crate::guard`).
@@ -714,6 +717,7 @@ impl Limen {
             power: crate::output::power::PowerState::new(),
             retire_timer: None,
             memory_retry: None,
+            pace_timer: None,
             limits: Default::default(),
             frame_callbacks: Default::default(),
             clients,
@@ -931,6 +935,32 @@ impl Limen {
         }
     }
 
+    /// A paced material shader (version 6) was drawn: a frame when its time
+    /// next moves, `wait` from now, and not before. One timer for all of
+    /// them, the earliest step; nothing else asks for it, so once no frame
+    /// draws one (it is hidden, its output is off or locked away) there is
+    /// no next step and the timer is not armed again.
+    fn pace_frames_in(&mut self, wait: Duration) {
+        let at = std::time::Instant::now() + wait;
+        if let Some((due, token)) = self.pace_timer.take() {
+            if due <= at {
+                self.pace_timer = Some((due, token));
+                return;
+            }
+            self.loop_handle.remove(token);
+        }
+        let timer = Timer::from_duration(wait);
+        match self.loop_handle.insert_source(timer, |_, _, state| {
+            crate::wakes::woke("material-pace");
+            state.pace_timer = None;
+            state.mark_changed();
+            TimeoutAction::Drop
+        }) {
+            Ok(token) => self.pace_timer = Some((at, token)),
+            Err(err) => tracing::error!("cannot insert the material pace timer: {err}"),
+        }
+    }
+
     /// The debug socket's `wakes`: what woke limen and asked it for frames
     /// so far (`crate::wakes`), each client's commits, and what is armed
     /// now (timers that come back by themselves, frames due).
@@ -977,6 +1007,7 @@ impl Limen {
             "retire_timer": self.retire_timer.is_some(),
             "retire_waiting": self.renderer.retirement.waiting(),
             "frame_retry": self.memory_retry.is_some(),
+            "material_pace": self.pace_timer.is_some(),
             "frame_sweep": self.frame_callbacks.sweeping(),
             "frame_callbacks_watched": self.frame_callbacks.watched(),
             "capture_poll": self.capture_polling(),
@@ -1033,6 +1064,7 @@ impl Limen {
         self.backend.advance_clock(by);
         if self.scene.is_moving()
             || self.materials.animated_shown()
+            || self.materials.paced_shown()
             || self.window_shaders.animated_shown()
         {
             self.mark_changed();
@@ -1524,11 +1556,32 @@ impl Limen {
         // watchdog's verdicts.
         let animated_shader =
             self.material_frame_done(&output.name(), shown, outcome == FrameOutcome::Rendered);
+        // A paced one (version 6): what the last drawn frame of this output
+        // showed, also when this one changed nothing (a step not reached
+        // yet). Not on an output that does not present: its frames stop.
+        let paced_next = if self.backend.output_presents(output) {
+            let now = self.backend.now().max(self.renderer.material.frame.now);
+            self.materials.next_pace_step(
+                &output.name(),
+                &self.renderer.material.program_info,
+                now,
+                self.clients.appearance.reduced_motion,
+            )
+        } else {
+            None
+        };
         // Keep frames coming while anything moves, or an animated client
         // shader was drawn. With the manual clock, time stands still
         // between steps, so the next step asks instead.
         if (moving || animated_shader) && !self.backend.clock_is_manual() {
             self.mark_changed();
+        } else if let Some(next) = paced_next
+            && outcome != FrameOutcome::Failed
+            && !self.backend.clock_is_manual()
+        {
+            // A paced one (version 6): the next frame when its time moves.
+            let wait = next.saturating_sub(self.backend.now());
+            self.pace_frames_in(wait.max(Duration::from_millis(1)));
         }
         self.stats.cpu_time += started.elapsed();
     }

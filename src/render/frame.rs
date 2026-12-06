@@ -626,6 +626,7 @@ fn render_attempt(
     let glass_context = material::GlassContext {
         high_contrast,
         programs: &renderer.material.program_info,
+        dark: &renderer.material.dark,
         now: frame.now,
         pointer,
         reduced_motion: frame.reduced_motion,
