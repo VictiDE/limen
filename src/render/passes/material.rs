@@ -1454,6 +1454,10 @@ pub struct GlassOutputState {
     /// [`Self::fit`]).
     frames_since_fine: u32,
     frames_since_glass: u32,
+    /// The frame time (`FrameView::now`) of the last frame that read the
+    /// full-resolution levels, and of the last frame planned.
+    fine_at: Option<std::time::Duration>,
+    now: std::time::Duration,
 }
 
 /// Frames after the last that read the full-resolution levels of the
@@ -1464,6 +1468,13 @@ pub struct GlassOutputState {
 /// the damage check's reference render, which sees the same frames,
 /// decides the same.
 pub const FINE_GRACE_FRAMES: u32 = 600;
+
+/// The same grace in time: the full-resolution levels also go at the first
+/// frame drawn this long after the last that read them. An output at rest
+/// draws a frame now and then (a clock, a cursor's blink stopping): counted
+/// in frames alone, levels read once (the lock face's glass) stayed for
+/// hours. Still nothing wakes limen for it.
+pub const FINE_GRACE_TIME: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Frames without any glass on the output after which its pyramid goes (a
 /// full-screen window over everything, every glass surface closed), counted
@@ -1482,6 +1493,8 @@ impl Default for GlassOutputState {
             // its frame reads them.
             frames_since_fine: u32::MAX,
             frames_since_glass: 0,
+            fine_at: None,
+            now: std::time::Duration::ZERO,
         }
     }
 }
@@ -1490,14 +1503,17 @@ impl GlassOutputState {
     /// Before a frame's repaint is planned: lets go of the pyramid when it
     /// is of the wrong kind for `plan` (no full-resolution levels where
     /// the frame reads them; full-resolution levels nothing read for
-    /// [`FINE_GRACE_FRAMES`]), or no frame had glass for
-    /// [`IDLE_GLASS_FRAMES`]. The capture it held is then forgotten, so
-    /// the frame takes its captures again, into a pyramid of the right
-    /// kind made by [`encode_layers`]. With `always_fine`, every pyramid
-    /// has them (`MaterialPass::fine_ladder`).
-    pub fn fit(&mut self, plan: &LayerPlan, always_fine: bool) {
+    /// [`FINE_GRACE_FRAMES`] or [`FINE_GRACE_TIME`], whichever comes
+    /// first), or no frame had glass for [`IDLE_GLASS_FRAMES`]. The capture
+    /// it held is then forgotten, so the frame takes its captures again,
+    /// into a pyramid of the right kind made by [`encode_layers`]. With
+    /// `always_fine`, every pyramid has them (`MaterialPass::fine_ladder`).
+    /// `now` is the frame's time.
+    pub fn fit(&mut self, plan: &LayerPlan, always_fine: bool, now: std::time::Duration) {
+        self.now = now;
         if always_fine || plan.captures.iter().any(|c| needs_fine(c.steps)) {
             self.frames_since_fine = 0;
+            self.fine_at = Some(now);
         } else {
             self.frames_since_fine = self.frames_since_fine.saturating_add(1);
         }
@@ -1510,7 +1526,7 @@ impl GlassOutputState {
             return;
         };
         let stale = if pyramid.fine {
-            self.frames_since_fine > FINE_GRACE_FRAMES
+            !self.wants_fine()
         } else {
             self.frames_since_fine == 0
         };
@@ -1521,7 +1537,10 @@ impl GlassOutputState {
 
     /// Whether a pyramid made now is to have the full-resolution levels.
     fn wants_fine(&self) -> bool {
-        self.frames_since_fine <= FINE_GRACE_FRAMES
+        let recent = self
+            .fine_at
+            .is_some_and(|at| self.now.saturating_sub(at) <= FINE_GRACE_TIME);
+        self.frames_since_fine <= FINE_GRACE_FRAMES && recent
     }
 
     /// Lets go of the pyramid and what reads it; the next capture is taken
