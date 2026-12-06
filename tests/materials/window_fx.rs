@@ -33,10 +33,13 @@ fn bg() -> [u8; 3] {
 /// What the window manager does to one window's effects object.
 type FxChange = Box<dyn Fn(&LimenWindowEffectsV1)>;
 
+/// A window by its app id, and where it goes (x, y, width, height).
+type Place = (&'static str, (i32, i32, i32, i32));
+
 /// The test window manager's places and pending effect changes.
 #[derive(Default)]
 struct Plan {
-    places: Vec<(&'static str, (i32, i32, i32, i32))>,
+    places: Vec<Place>,
     effects: Vec<(&'static str, FxChange)>,
     /// Windows put on top, once.
     on_top: Vec<&'static str>,
