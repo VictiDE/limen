@@ -25,6 +25,56 @@ pub struct Quad<'a> {
     /// The texture has no alpha channel.
     pub opaque: bool,
     pub clip: Option<QuadClip>,
+    /// A window's effects on this quad (`scene::fx`).
+    pub fx: QuadFx,
+}
+
+/// What a quad draws beyond its texture: nothing, a window's colour
+/// operations, or a window's shadow (then no texture is read). Values are
+/// in the working image's pixels and linear light.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum QuadFx {
+    #[default]
+    None,
+    /// Saturation, brightness, tint (rgb, amount), dim (rgb, amount).
+    Color {
+        saturation: f32,
+        brightness: f32,
+        tint: [f32; 4],
+        dim: [f32; 4],
+    },
+    /// The shape that casts it is the quad's clip; σ, spread and offset in
+    /// pixels, the colour premultiplied.
+    Shadow {
+        sigma: f32,
+        spread: f32,
+        offset: [f32; 2],
+        color: [f32; 4],
+    },
+}
+
+impl QuadFx {
+    /// `params.w` and the three vectors of the instance.
+    fn encode(&self) -> (f32, [[f32; 4]; 3]) {
+        match *self {
+            QuadFx::None => (0.0, [[0.0; 4]; 3]),
+            QuadFx::Color {
+                saturation,
+                brightness,
+                tint,
+                dim,
+            } => (1.0, [[saturation, brightness, 0.0, 0.0], tint, dim]),
+            QuadFx::Shadow {
+                sigma,
+                spread,
+                offset,
+                color,
+            } => (
+                2.0,
+                [[sigma, spread, offset[0], offset[1]], color, [0.0; 4]],
+            ),
+        }
+    }
 }
 
 /// The texture coordinates across a quad, an affine map: the top-left
@@ -69,6 +119,8 @@ struct QuadInstance {
     clip_radii: [f32; 4],
     /// u, v along the height; unused. Last, as location 5.
     src_y: [f32; 4],
+    /// [`QuadFx`], locations 6 to 8.
+    fx: [[f32; 4]; 3],
 }
 
 #[repr(C)]
@@ -112,6 +164,9 @@ pub struct ComposePass {
     pub texture_layout: wgpu::BindGroupLayout,
     pub sampler: wgpu::Sampler,
     instances: Option<wgpu::Buffer>,
+    /// A transparent texel's bind group, for quads that read no texture
+    /// (a window's shadow).
+    pub blank: wgpu::BindGroup,
 }
 
 impl ComposePass {
@@ -174,6 +229,9 @@ impl ComposePass {
                             3 => Float32x4,
                             4 => Float32x4,
                             5 => Float32x4,
+                            6 => Float32x4,
+                            7 => Float32x4,
+                            8 => Float32x4,
                         ],
                     })],
                 },
@@ -257,6 +315,41 @@ impl ComposePass {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let blank_texture = crate::render::accounting::texture(
+            device,
+            crate::render::accounting::Kind::Renderer,
+            "compose pass",
+            "blank texel",
+            &wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+        );
+        let blank_view = blank_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let blank = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("blank texel"),
+            layout: &texture_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&blank_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
         Self {
             pipeline,
             replace_pipeline,
@@ -266,6 +359,7 @@ impl ComposePass {
             texture_layout,
             sampler,
             instances: None,
+            blank,
         }
     }
 
@@ -289,18 +383,22 @@ impl ComposePass {
 
         let instances: Vec<QuadInstance> = quads
             .iter()
-            .map(|q| QuadInstance {
-                dst: q.dst,
-                src: [q.src.origin[0], q.src.origin[1], q.src.x[0], q.src.x[1]],
-                src_y: [q.src.y[0], q.src.y[1], 0.0, 0.0],
-                params: [
-                    q.opacity,
-                    if q.opaque { 1.0 } else { 0.0 },
-                    if q.clip.is_some() { 1.0 } else { 0.0 },
-                    0.0,
-                ],
-                clip_rect: q.clip.map(|c| c.rect).unwrap_or_default(),
-                clip_radii: q.clip.map(|c| c.radii).unwrap_or_default(),
+            .map(|q| {
+                let (mode, fx) = q.fx.encode();
+                QuadInstance {
+                    dst: q.dst,
+                    src: [q.src.origin[0], q.src.origin[1], q.src.x[0], q.src.x[1]],
+                    src_y: [q.src.y[0], q.src.y[1], 0.0, 0.0],
+                    params: [
+                        q.opacity,
+                        if q.opaque { 1.0 } else { 0.0 },
+                        if q.clip.is_some() { 1.0 } else { 0.0 },
+                        mode,
+                    ],
+                    clip_rect: q.clip.map(|c| c.rect).unwrap_or_default(),
+                    clip_radii: q.clip.map(|c| c.radii).unwrap_or_default(),
+                    fx,
+                }
             })
             .collect();
         let bytes: &[u8] = bytemuck::cast_slice(&instances);
@@ -401,7 +499,10 @@ impl ComposePass {
             if rects.is_empty() {
                 continue;
             }
-            let replace = quad.opaque && quad.opacity >= 1.0 && quad.clip.is_none();
+            let replace = quad.opaque
+                && quad.opacity >= 1.0
+                && quad.clip.is_none()
+                && !matches!(quad.fx, QuadFx::Shadow { .. });
             if replacing != Some(replace) {
                 pass.set_pipeline(if replace {
                     &self.replace_pipeline

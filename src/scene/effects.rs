@@ -297,7 +297,11 @@ impl Scene {
     /// each animation's quads stay together where two go in at one place.
     pub fn frame_effects(&self, surfaces: &[SceneSurface], now: Duration) -> Vec<FrameEffect> {
         let mut out = Vec::new();
-        if self.effects.is_empty() || self.lock.is_locked() {
+        if self.lock.is_locked() {
+            return out;
+        }
+        self.window_shader_effects(surfaces, now, &mut out);
+        if self.effects.is_empty() {
             return out;
         }
         let of_node = |owner: Owner, id: NodeId| match owner {
@@ -355,6 +359,7 @@ impl Scene {
                 prev: Vec::new(),
                 geometry: [p.origin[0], p.origin[1], size[0], size[1]],
                 values: values(progress, raw, elapsed, c.timed.seed, size, size, size),
+                program: None,
             });
         }
         let live = |id: NodeId| {
@@ -391,6 +396,7 @@ impl Scene {
                 prev: Vec::new(),
                 geometry: [origin[0], origin[1], size[0], size[1]],
                 values: values(progress, raw, elapsed, t.seed, size, size, size),
+                program: None,
             });
         }
         for (id, r) in &self.effects.resize {
@@ -458,9 +464,81 @@ impl Scene {
                     [r.from[0] * scale, r.from[1] * scale],
                     [r.to[0] * scale, r.to[1] * scale],
                 ),
+                program: None,
             });
         }
         out
+    }
+}
+
+impl Scene {
+    /// Windows drawn through their window shader (`scene::fx`), in this
+    /// frame: shown, not opening or resizing (the animation's shader draws
+    /// them then), and not covered everywhere by opaque surfaces.
+    /// `time` is the shader's (`window_shader_time`): its seconds when it
+    /// is animated, else 0.
+    fn window_shader_effects(
+        &self,
+        surfaces: &[SceneSurface],
+        now: Duration,
+        out: &mut Vec<FrameEffect>,
+    ) {
+        if !self.toplevels().any(|w| w.fx.shader.is_some()) {
+            return;
+        }
+        let occluded = super::occlusion::occluded_windows(surfaces);
+        for node in self.toplevels() {
+            let Some(program) = node.fx.shader else {
+                continue;
+            };
+            if !node.is_visible()
+                || occluded.contains(&node.id)
+                || self.effects.open.iter().any(|(n, _)| *n == node.id)
+                || self.effects.resize.iter().any(|(n, _)| *n == node.id)
+            {
+                continue;
+            }
+            let id = node.id;
+            let Some(first) = surfaces.iter().position(
+                |s| matches!(s.owner, Owner::Window(n) | Owner::Decoration(n) if n == id),
+            ) else {
+                continue;
+            };
+            let count = surfaces[first..]
+                .iter()
+                .take_while(
+                    |s| matches!(s.owner, Owner::Window(n) | Owner::Decoration(n) if n == id),
+                )
+                .count();
+            let props = self.sampled(&node.props);
+            let content = node.committed_size();
+            let transform = self.transform(&props, content);
+            let (origin, factor, _) = transform.parts();
+            let size = [
+                f64::from(content.w) * factor[0],
+                f64::from(content.h) * factor[1],
+            ];
+            let time = self
+                .window_shader_time
+                .get(&program)
+                .map_or(0.0, |start| now.saturating_sub(*start).as_secs_f32());
+            out.push(FrameEffect {
+                kind: EffectKind::Window,
+                at: first,
+                live: first..first + count,
+                frozen: Vec::new(),
+                prev: Vec::new(),
+                geometry: [origin[0], origin[1], size[0], size[1]],
+                values: EffectValues {
+                    time,
+                    size: size.map(|v| v as f32),
+                    size_from: size.map(|v| v as f32),
+                    size_to: size.map(|v| v as f32),
+                    ..Default::default()
+                },
+                program: Some(program),
+            });
+        }
     }
 }
 

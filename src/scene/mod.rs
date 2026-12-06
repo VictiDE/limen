@@ -13,9 +13,12 @@
 //! - [`occlusion`]: windows covered everywhere by opaque surfaces.
 //! - [`effects`]: window animations drawn through the user's shaders: when
 //!   they run and what each frame draws.
+//! - [`fx`]: effects the window manager has drawn on windows of any client
+//!   (corners, shadow, blur, dim, colour, a shader).
 
 pub mod capture;
 pub mod effects;
+pub mod fx;
 pub mod lock;
 pub mod node;
 pub mod occlusion;

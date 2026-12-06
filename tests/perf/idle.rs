@@ -77,7 +77,7 @@ fn idle(c: &mut Compositor, secs: f64) -> (f64, u64) {
 }
 
 /// As [`idle`], each turn waiting up to `turn`.
-fn idle_turns(c: &mut Compositor, secs: f64, turn: Duration) -> (f64, u64) {
+pub(crate) fn idle_turns(c: &mut Compositor, secs: f64, turn: Duration) -> (f64, u64) {
     let (switches, drawn, started) = (thread_switches(), frames(c), Instant::now());
     let deadline = started + Duration::from_secs_f64(secs);
     while let Some(left) = deadline.checked_duration_since(Instant::now()) {
@@ -99,7 +99,7 @@ fn at_rest(c: &mut Compositor) -> f64 {
 
 /// Wake-ups the loop's thread may have in ten seconds at rest: the test's
 /// own turn and two to spare.
-const AT_REST_IN_TEN_SECONDS: f64 = 5.0;
+pub(crate) const AT_REST_IN_TEN_SECONDS: f64 = 5.0;
 
 fn spec(size: (u32, u32), scale: f64, at: (i32, i32)) -> OutputSpec {
     OutputSpec {

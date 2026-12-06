@@ -148,7 +148,7 @@ impl Limen {
 
     /// Whether a window's objects still take requests: the session is
     /// current and the window is not closed.
-    fn wm_window_live(&self, session: u64, id: NodeId) -> bool {
+    pub(crate) fn wm_window_live(&self, session: u64, id: NodeId) -> bool {
         self.wm
             .current(session)
             .and_then(|s| s.window(id))
@@ -237,6 +237,9 @@ impl Dispatch<LimenWindowV1, ObjectData> for Limen {
                 }
                 Request::GetView { id } => {
                     data_init.init(id, ObjectData::new(0, NodeId(0)));
+                }
+                Request::GetEffects { id } => {
+                    data_init.init(id, super::effects::EffectsData::new(0, NodeId(0)));
                 }
                 _ => {}
             }
@@ -352,6 +355,17 @@ impl Dispatch<LimenWindowV1, ObjectData> for Limen {
                         node: None,
                     });
                 }
+            }
+            Request::GetEffects { id: new } => {
+                if !state.wm_get_effects(session, id) {
+                    window.post_error(
+                        limen_window_v1::Error::EffectsExist,
+                        "the window has an effects object",
+                    );
+                    data_init.init(new, super::effects::EffectsData::new(0, NodeId(0)));
+                    return;
+                }
+                data_init.init(new, super::effects::EffectsData::new(session, id));
             }
             Request::Destroy => {}
             _ => {}

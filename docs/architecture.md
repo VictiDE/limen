@@ -64,7 +64,8 @@ limen/
   · color.rs           transfer functions; linear blending
   · capture.rs         reading frames back (screenshots); screen capture itself is in capture/
   ·   effects/         window animations through user shaders: wrapping and checking (shader.rs), pipelines,
-                       the offscreen layers, snapshots of windows (docs/animation-shaders.md)
+                       the offscreen layers, snapshots of windows (docs/animation-shaders.md); window shaders
+                       of the window manager (docs/window-effects.md)
       passes/
   ·     compose.rs     surfaces into the linear working image
   ·     backdrop.rs    the blurred copy of what is behind (a Gaussian ladder), per capture
@@ -80,7 +81,9 @@ limen/
   · occlusion.rs       windows opaque surfaces cover everywhere (their frame callbacks are throttled)
   · lock.rs            the session lock in the scene: only lock surfaces while locked
   · capture.rs         a window's surfaces drawn alone, for window capture
-  · effects.rs         window animations under way: open, close (a snapshot), resize; what a frame draws of them
+  · effects.rs         window animations under way: open, close (a snapshot), resize; what a frame draws of them,
+                       and the window shaders of shown windows
+  · fx.rs              effects over windows (corners, shadow, blur, dim, colour) on a window's surfaces
     motion/
   · spring.rs          damped springs of unit mass, solved exactly, with velocity
   · timed.rs           duration along a CSS cubic Bézier
@@ -106,7 +109,7 @@ limen/
   · shell_ext.rs       xdg dialog, toplevel icon, system bell
   · foreign.rs         xdg-foreign: parents across clients (served by limen, not smithay)
   · security.rs        wp_security_context_v1; the predicate for privileged globals
-  · wm.rs, wm/         limen_window_management_v1
+  · wm.rs, wm/         limen_window_management_v1 (wm/effects.rs: effects over windows and window shaders)
   · materials.rs       limen_materials_v1 and ext-background-effect-v1
   · lock.rs            ext-session-lock-v1: who may lock and unlock, `locked`, input taken away
   · limits.rs          per-client limits on what a client can make limen hold (docs/limits.md); objects per client
@@ -163,6 +166,8 @@ See Damage below for which pixels a frame repaints. The output scale is a fracti
 ## Window management
 
 `protocol/wm.rs` serves `limen_window_management_v1` (see `limen-protocols/docs/window-management.md`), at its sixth revision.
+
+**Effects over windows** (capability `window_effects`, `protocol/wm/effects.rs`, `scene/fx.rs`): the window manager gives a window rounded corners, a shadow, blur behind it, dim, colour changes and a window shader; limen draws them in the compose, material and effect passes, never on a window captured alone, never while locked. The design, the costs and what is tested: [window-effects.md](window-effects.md).
 
 - **Revision and capabilities.** The global is advertised at the revision (`limen_protocols::window_management::REVISION`, 6). A window manager that binds another version (one of an earlier revision binds 1) gets the `revision` error, whose message names both, and a warning in limen's log; it is sent nothing else and does not become the window manager, so the one of the right revision can bind next. The first event of a bound manager is `capabilities` (`wm::CAPABILITIES`: `nested_popups`, the popup chains below), also sent to every client binding `limen_material_manager_v1` at version 2.
 - **Proposal serials** (`protocol/wm/proposals.rs`). `propose_size` carries the window manager's serial, and `dimensions` the serial of the proposal the committed size answers. Every toplevel configure limen sends goes through `proposals::send_configure`/`send_pending_configure`, which record, in the surface's data, the newest proposal at the moment each configure goes out (a proposal that sends no configure, because the window was told that size already, stands for the last configure if it is not acknowledged yet). On a commit with a new buffer (`window_pre_commit`) the configure the window acknowledged since its previous buffer commit (smithay's `configure_serial`) gives the serial; none acknowledged, or one sent before this window manager's first proposal, gives 0. `dimensions` goes out when the size changes (the buffer held, below) and when a commit of the same size answers a newer proposal than the one last reported (not held). A window manager that binds starts with every window's serial at 0.

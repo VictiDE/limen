@@ -26,6 +26,7 @@ mod protocol;
 mod shaders;
 mod showcase;
 mod tone;
+mod window_fx;
 mod wm;
 
 use harness::Compositor;

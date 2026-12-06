@@ -277,6 +277,9 @@ pub struct ToplevelNode {
     /// its minimized bit included: what taskbars are told
     /// (`protocol::toplevel_management`).
     pub wm_states: u32,
+    /// The effects the window manager has drawn on it
+    /// (`limen_window_effects_v1`, `scene::fx`).
+    pub fx: super::fx::WindowFx,
 }
 
 impl ToplevelNode {

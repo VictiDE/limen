@@ -362,6 +362,8 @@ pub struct Limen {
     /// The kiosk's program, once started.
     pub(crate) kiosk_child: Option<crate::kiosk::KioskChild>,
     pub materials: MaterialsState,
+    /// Window shaders (`limen_window_shader_v1`).
+    pub(crate) window_shaders: crate::protocol::wm::effects::WindowShaders,
     pub dmabuf_state: DmabufState,
     /// The dmabuf and explicit-sync globals; empty when the GPU cannot
     /// import dmabufs.
@@ -689,6 +691,7 @@ impl Limen {
             deferred_popups: Vec::new(),
             withheld_globals: Arc::default(),
             materials,
+            window_shaders: Default::default(),
             dmabuf_state: DmabufState::new(),
             dmabuf: DmabufGlobals::default(),
             capture,
@@ -1028,7 +1031,10 @@ impl Limen {
     /// `Options::manual_clock`) and asks for a frame if anything moves.
     pub fn advance_clock(&mut self, by: Duration) {
         self.backend.advance_clock(by);
-        if self.scene.is_moving() || self.materials.animated_shown() {
+        if self.scene.is_moving()
+            || self.materials.animated_shown()
+            || self.window_shaders.animated_shown()
+        {
             self.mark_changed();
         }
     }

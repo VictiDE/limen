@@ -303,6 +303,21 @@ fn outline(
     Ok(Some(handle))
 }
 
+/// The material shaders' static limits on another kind of shader (a window
+/// shader, `effects::shader::wrap_window`): what one call of `function`
+/// costs, `reads` being limen's functions that each count as one read.
+pub(crate) fn limits(
+    module: &naga::Module,
+    text: &str,
+    user_len: usize,
+    function: naga::Handle<naga::Function>,
+    reads: &'static [&'static str],
+) -> Result<Cost, String> {
+    let mut analysis = Analysis::new(module, text, user_len);
+    analysis.reads = reads;
+    analysis.function(function)
+}
+
 /// The static limits, function by function (each once; WGSL has no
 /// recursion, so the calls form no cycle).
 struct Analysis<'m> {
@@ -310,6 +325,8 @@ struct Analysis<'m> {
     text: &'m str,
     user_len: usize,
     done: HashMap<naga::Handle<naga::Function>, Cost>,
+    /// limen's functions that count as one read each.
+    reads: &'static [&'static str],
 }
 
 /// A number a constant expression of the shader evaluates to.
@@ -418,6 +435,7 @@ impl<'m> Analysis<'m> {
             text,
             user_len,
             done: HashMap::new(),
+            reads: &["backdrop", "backdrop_blur"],
         }
     }
 
@@ -433,9 +451,7 @@ impl<'m> Analysis<'m> {
         let function = &self.module.functions[f];
         let name = function.name.as_deref().unwrap_or("");
         // limen's stand-ins: each is one read.
-        if matches!(name, "backdrop" | "backdrop_blur")
-            && self.at(self.module.functions.get_span(f)).is_empty()
-        {
+        if self.reads.contains(&name) && self.at(self.module.functions.get_span(f)).is_empty() {
             return Ok(Cost {
                 reads: 1,
                 steps: 1,

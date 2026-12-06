@@ -67,6 +67,8 @@ pub struct EffectShaders {
     /// The latest error of a client's material shader
     /// (`protocol::materials`), said in the same file.
     material: Option<String>,
+    /// The latest error of a window shader (`protocol::wm::effects`).
+    window: Option<String>,
 }
 
 impl Default for EffectShaders {
@@ -80,6 +82,7 @@ impl Default for EffectShaders {
             status_path: None,
             errors_reported: 0,
             material: None,
+            window: None,
         }
     }
 }
@@ -109,7 +112,18 @@ impl EffectShaders {
                 m.replace(['\n', '\r'], " ")
             ));
         }
+        // A window shader the window manager gave that was refused or
+        // switched off: the latest.
+        if let Some(m) = &self.window {
+            out.push_str(&format!("window error {}\n", m.replace(['\n', '\r'], " ")));
+        }
         out
+    }
+
+    /// Records the latest window shader error and rewrites the file.
+    pub fn set_window_error(&mut self, message: Option<String>) {
+        self.window = message;
+        self.write_status();
     }
 
     /// Records the latest material shader error and rewrites the file.
@@ -195,6 +209,7 @@ impl Limen {
                 EffectKind::Open => &shaders.open,
                 EffectKind::Close => &shaders.close,
                 EffectKind::Resize => &shaders.resize,
+                EffectKind::Window => continue,
             };
             let state = &mut self.effect_shaders.kinds[kind.index()];
             state.value = value.clone();
