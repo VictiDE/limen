@@ -1298,7 +1298,8 @@ impl Limen {
         let message = format!("{}: {why}", record.name);
         record.resource.failed(message.clone());
         let hash = record.hash;
-        self.materials.tripped.insert(hash, message.clone());
+        // Without the name: a shader made again from it is named as it is.
+        self.materials.tripped.insert(hash, why.to_owned());
         self.materials.shaders_switched_off += 1;
         self.report_shader_error(Some(hash), &message);
         self.mark_changed();
