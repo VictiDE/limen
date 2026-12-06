@@ -171,19 +171,26 @@ of effect repaints exactly what it touches, and nothing at rest.
   (`ext-image-copy-capture` of a toplevel) draws the client's own surfaces
   without any effect (`Scene::window_alone`: no blur, shadow, clip, colour
   or shader), over nothing: a translucent window captured alone never shows
-  what is behind it. Tested (`window_capture_shows_nothing_behind_a_blurred_window`).
+  what is behind it. Tested (`tests/capture/effects.rs`,
+  `a_window_with_effects_captured_alone_shows_only_its_own_pixels`).
 - **The lock.** While locked only lock surfaces are drawn
   (`Scene::visible_surfaces`), so no window, no shadow, no glass under a
   window and no window shader is drawn or sampled; `frame_effects` makes
-  none while locked. The effects state stays in the scene and comes back at
-  unlock. Tested with recorded frames.
+  none while locked, so an animated window shader asks for no frame. The
+  effects state stays in the scene and comes back at unlock. Tested
+  (`nothing_of_a_window_with_effects_is_drawn_while_locked`): every pixel
+  of the locked frame is the lock surface's, no window shader is drawn and
+  no backdrop read after the lock, and no frame comes from the shader.
 - **Fullscreen.** metator sends no effect for a fullscreen window unless
   `[effects] fullscreen = true`; a window with no effect is drawn exactly as
-  before, so direct scan-out takes it as before. Tested: a fullscreen
-  dmabuf window with rules that would give it every effect still scans out
-  (`backend::drm::planes` decision on the frame's quads, scenarios
-  `scanout`), and an opaque window with no effect costs nothing extra
-  (same passes, same pixels).
+  before, so direct scan-out takes it as before. Tested
+  (`a_full_screen_window_without_effects_is_still_scanned_out`): the
+  frame's scan-out quads with an effects object at nothing (what metator
+  sends a fullscreen window) equal those without one, and
+  `backend::drm::planes::direct_scanout` takes them (the window's quad
+  standing for an opaque dmabuf: lavapipe exports none); rounded corners
+  or dim make it refuse, and taking them away makes it take the frame
+  again.
 - **X11.** xwayland-satellite's windows are toplevels like others and match
   rules by their class (app id) and title. Override-redirect windows (menus,
   tooltips placed by the program) come as popups of their toplevel or as
@@ -213,8 +220,10 @@ Measured numbers are in the tables at the end (lavapipe, the build host);
 
 - **Idle**: effects add no timer and no frame. A window with effects at
   rest is drawn when it or what is behind it changes, as without them
-  (`tests/perf`: limen wakes 0 times in 10 s at rest with effects
-  configured on six windows, beside the debug socket's own request).
+  (`tests/perf/window_fx.rs`: six windows with blur, corners and shadows,
+  ten seconds at rest, no frame and no more wake-ups than without; an
+  animated window shader runs only while a window using it is shown,
+  `tests/materials/window_fx.rs`).
 - **Opaque window, no effect**: nothing changes in its draw (same quad,
   same pipeline; the colour transform is skipped by a flag), and with
   effects configured for other windows only those pay.
@@ -226,8 +235,11 @@ Measured numbers are in the tables at the end (lavapipe, the build host);
   handful of bytes per quad). A window shader keeps the output's two
   animation layers (2 × the working image: 2 × 17 MiB at 1080p) while a
   window using it is on that output; they go with the first frame without
-  one. Every image is in `gpu-memory` under its kind and owner; the guard
-  `tests/perf/vram.rs` covers a scene with effects.
+  one. Every image is in `gpu-memory` under its kind and owner; the
+  1×1 texel the shadow quads bind is the renderer's (`blank texel`, 4
+  bytes). `tests/perf/window_fx.rs` checks the bounds below on six
+  windows; the standard scene of `tests/perf/vram.rs` stays within its
+  bound.
 
 ## Not done, and why
 
