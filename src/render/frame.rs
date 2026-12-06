@@ -147,6 +147,25 @@ impl OutputRenderState {
         self.carry.clear();
     }
 
+    /// Lets go of every image the output keeps between frames: for an
+    /// output powered off, whose next frame is drawn in full anyway (the
+    /// wake forgets the last). The working image, the glass pyramid, the
+    /// animation layers and the damage check's reference go; screen
+    /// captures of the output wait for its next frame, as they do while it
+    /// draws none.
+    pub fn release(&mut self) {
+        self.forget();
+        self.working = None;
+        self.effect_layers = None;
+        self.shadow = None;
+        self.shadow_target = None;
+    }
+
+    /// Whether it keeps a working image (tests).
+    pub fn has_working_image(&self) -> bool {
+        self.working.is_some()
+    }
+
     /// The working image of the last rendered frame (linear light) and the
     /// present pass's bind group that reads the output's frame from it
     /// (turned by the output's transform): what screen capture converts

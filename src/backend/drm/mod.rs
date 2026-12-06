@@ -2956,6 +2956,10 @@ impl DrmBackend {
         if let Some(s) = o.surface.as_mut() {
             s.swapchain.reset_states();
         }
+        // Dark: none of its images is needed until it wakes, whose frame
+        // is drawn in full (`OutputRenderState::release`). The scan-out
+        // images stay: the wake's modeset shows one at once.
+        o.render_state.release();
         o.machine.powered_off();
     }
 
