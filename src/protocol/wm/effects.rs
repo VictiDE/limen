@@ -166,6 +166,13 @@ impl Limen {
     /// window manager, logged once, said in the status file; the windows
     /// using it are drawn without it.
     pub(crate) fn switch_off_window_shader(&mut self, id: u64, why: &str) {
+        self.switch_off_window_shader_as(id, why, false);
+    }
+
+    /// [`Self::switch_off_window_shader`], `slow`: by the watchdog's time
+    /// budget, logged as a warning (a software renderer under load meets it
+    /// with any shader).
+    fn switch_off_window_shader_as(&mut self, id: u64, why: &str, slow: bool) {
         self.renderer.effects.remove_window_program(id);
         self.scene.window_shader_time.remove(&id);
         let Some(record) = self.window_shaders.records.get_mut(&id) else {
@@ -175,7 +182,11 @@ impl Limen {
             return;
         }
         record.off = true;
-        tracing::error!("a window shader was switched off: {why}");
+        if slow {
+            tracing::warn!("a window shader was switched off: {why}");
+        } else {
+            tracing::error!("a window shader was switched off: {why}");
+        }
         record.resource.failed(why.to_owned());
         self.effect_shaders.set_window_error(Some(why.to_owned()));
         for node in self.scene.toplevels_mut() {
@@ -204,7 +215,7 @@ impl Limen {
         }
         let budget = self.renderer.material.watch.budget;
         for id in slow {
-            self.switch_off_window_shader(
+            self.switch_off_window_shader_as(
                 *id,
                 &format!(
                     "frames drawing it took more than {:.1} ms of the GPU, {} times in its last {} frames; switched off",
@@ -212,6 +223,7 @@ impl Limen {
                     crate::render::passes::material::WATCH_STRIKES,
                     crate::render::passes::material::WATCH_WINDOW,
                 ),
+                true,
             );
         }
         let drawn = self.renderer.effects.take_window_drawn();
