@@ -9,17 +9,13 @@
 //!   shader the output's two animation layers (tested, with the table
 //!   printed).
 //! - Frame time (ignored by default, run on purpose): full repaints of the
-//!   same scene with and without effects, wall and GPU time.
+//!   same scene with and without effects: limen's CPU time and the GPU time.
 //!
 //! ```text
 //! cargo test --release --test perf -- --ignored --nocapture window_effects_frame_time
 //! ```
 
-use std::{
-    cell::Cell,
-    rc::Rc,
-    time::{Duration, Instant},
-};
+use std::{cell::Cell, rc::Rc, time::Duration};
 
 use limen::render::accounting::{Kind, Report};
 
@@ -216,16 +212,17 @@ fn window_effects_frame_time() {
     ] {
         let mut c = scene(&format!("perf-winfx-time-{}", rows.len()), fx);
         let timer = c.state.renderer.enable_gpu_timer();
-        let mut wall = Vec::new();
+        let mut cpu = Vec::new();
         let mut gpu = Vec::new();
         for i in 0..frames + 10 {
             // Painted in full: the damage tracker forgets the last frame.
             c.state.backend.reset_damage();
             c.state.backend.forget_frames();
-            let start = Instant::now();
+            let rendered = c.state.stats.rendered;
+            let cpu_before = c.state.stats.cpu_time;
             c.state.mark_changed();
             c.step(FRAME);
-            let t = start.elapsed();
+            assert_eq!(c.state.stats.rendered, rendered + 1, "one frame a step");
             let g: Duration = c
                 .state
                 .renderer
@@ -234,7 +231,7 @@ fn window_effects_frame_time() {
                 .into_iter()
                 .sum();
             if i >= 10 {
-                wall.push(t.as_secs_f64() * 1000.0);
+                cpu.push((c.state.stats.cpu_time - cpu_before).as_secs_f64() * 1000.0);
                 gpu.push(g.as_secs_f64() * 1000.0);
             }
         }
@@ -243,8 +240,8 @@ fn window_effects_frame_time() {
             v[v.len() / 2]
         };
         rows.push(format!(
-            "| {name} | {:.1} | {} |",
-            median(wall),
+            "| {name} | {:.2} | {} |",
+            median(cpu),
             if timer {
                 format!("{:.1}", median(gpu))
             } else {
@@ -253,7 +250,7 @@ fn window_effects_frame_time() {
         ));
     }
     eprintln!(
-        "\n{frames} full repaints each, 1280x720, medians\n| scene | frame ms (wall) | GPU ms |\n|---|---|---|"
+        "\n{frames} full repaints each, 1280x720, medians\n| scene | CPU ms (limen's frame work) | GPU ms (lavapipe: the rasterizer) |\n|---|---|---|"
     );
     for r in &rows {
         eprintln!("{r}");
