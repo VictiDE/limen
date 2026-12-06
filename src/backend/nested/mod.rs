@@ -870,6 +870,10 @@ impl NestedBackend {
     ) -> Option<(RenderTarget<'_>, &mut OutputRenderState)> {
         let device = &self.device;
         let o = self.outputs.iter_mut().find(|o| &o.output == output)?;
+        if o.render_state.owner.is_empty() {
+            // For the GPU memory report (`render::accounting`).
+            o.render_state.owner = o.output.name();
+        }
         let size = o.geometry.physical();
         let format = o
             .presenter
@@ -881,20 +885,26 @@ impl NestedBackend {
             .as_ref()
             .is_none_or(|(t, _)| (t.width(), t.height()) != size || t.format() != format);
         if fresh {
-            let texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("nested frame"),
-                size: wgpu::Extent3d {
-                    width: size.0,
-                    height: size.1,
-                    depth_or_array_layers: 1,
+            let texture = crate::render::accounting::texture(
+                device,
+                crate::render::accounting::Kind::Output,
+                &o.output.name(),
+                "nested frame",
+                &wgpu::TextureDescriptor {
+                    label: None,
+                    size: wgpu::Extent3d {
+                        width: size.0,
+                        height: size.1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
                 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            });
+            );
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
             o.frame = Some((texture, view));
         }

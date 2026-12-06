@@ -29,6 +29,7 @@
 //! | `power off\|on [OUTPUT]` | powers every output (or the one named) off until the next input, or on again (`output::power`); `state`'s `power` says which are off |
 //! | `switch lid closed\|open`, `switch tablet-mode on\|off` | with `LIMEN_TEST_HOOKS=1` only: the laptop lid's or a convertible's tablet-mode switch, as libinput sends it |
 //! | `test-alloc-fail import\|blur\|frame\|capture N` | with `LIMEN_TEST_HOOKS=1` only: the next N allocations of that class report that the card is out of memory (`render::memory`; 0 ends it); `state`'s `gpu.memory` counts what was refused |
+//! | `gpu-memory [table]` | limen's GPU memory item by item (`render::accounting`): every texture and buffer of wgpu's allocator by kind, owner, purpose, format, size and mips, the allocator's blocks (reserved, used, the largest free range), memory outside the allocator (scan-out images, clients' dmabufs), totals by kind; `table` as text |
 //! | `memory [trim]` | malloc's counts (`state`'s `memory`: bytes in use, free in the arenas, mapped on their own, the arenas' total, how many arenas; `rust_live`: the bytes Rust holds, apart from the C libraries; `upload_scratch`: the shm upload buffer among them; `heap`); with `trim`, after giving malloc's free pages back |
 //! | `record-frames` | from now on every rendered frame is read back and kept (slow; tests) |
 //! | `recorded-frames DIR` | writes the kept frames as `DIR/frame-N.png` and forgets them; the reply lists each with `number`, `locked` and `confirmed` |
@@ -602,6 +603,21 @@ impl Limen {
                 Ok(json!({ "frames": list }))
             }
             ["memory"] => Ok(json!({ "memory": self.memory_json() })),
+            // limen's GPU memory item by item (`render::accounting`): the
+            // report as JSON, or as the table people read (printed as text
+            // by `limen debug NAME gpu-memory table`).
+            ["gpu-memory"] => {
+                self.renderer.gpu.poll();
+                Ok(json!({
+                    "gpu_memory": crate::render::accounting::Report::of(&self.renderer.gpu).json()
+                }))
+            }
+            ["gpu-memory", "table"] => {
+                self.renderer.gpu.poll();
+                Ok(json!({
+                    "table": crate::render::accounting::Report::of(&self.renderer.gpu).table()
+                }))
+            }
             // What woke limen and asked for frames, as counters that only
             // grow (`crate::wakes`): read twice and compare.
             ["wakes"] => Ok(self.wakes_json()),
@@ -620,7 +636,8 @@ impl Limen {
                  key CODE press|release, pointer X Y, button CODE press|release, \
                  motion DX DY, scroll DX DY, scroll stop, axis ..., gesture KIND PHASE ..., layout N, \
                  output-add SPEC, output-remove NAME, output-set NAME SPEC, \
-                 power off|on [OUTPUT], record-frames, recorded-frames DIR, memory [trim], wakes)"
+                 power off|on [OUTPUT], record-frames, recorded-frames DIR, memory [trim], \
+                 gpu-memory [table], wakes)"
             ),
         }
     }
@@ -976,7 +993,17 @@ pub fn call(name: &str, request: &str) -> anyhow::Result<bool> {
     writeln!(stream, "{request}")?;
     let mut reply = String::new();
     BufReader::new(&stream).read_line(&mut reply)?;
-    print!("{reply}");
-    let value: Value = serde_json::from_str(&reply).context("the reply is not JSON")?;
+    let value: Value = match serde_json::from_str(&reply) {
+        Ok(value) => value,
+        Err(e) => {
+            print!("{reply}");
+            return Err(e).context("the reply is not JSON");
+        }
+    };
+    // A table for people is printed as text.
+    match value["table"].as_str() {
+        Some(table) if value["ok"] == Value::Bool(true) => print!("{table}"),
+        _ => print!("{reply}"),
+    }
     Ok(value["ok"] == Value::Bool(true))
 }

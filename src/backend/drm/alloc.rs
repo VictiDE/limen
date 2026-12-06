@@ -101,6 +101,9 @@ pub struct ScanoutImage {
     pub gbm: Option<gbm::BufferObject<()>>,
     /// The `VkImage` (owned by wgpu-hal), for ownership barriers.
     pub raw: vk::Image,
+    /// The memory it takes (Vulkan's requirement; for GBM, its planes'
+    /// strides by its height), for the GPU memory report.
+    pub allocation_bytes: u64,
 }
 
 /// Which way a scan-out image's ownership moves.
@@ -563,7 +566,19 @@ pub fn allocate_vulkan(
         allocator: Allocator::Vulkan,
         gbm: None,
         raw: image,
+        allocation_bytes: requirements.size,
     })
+}
+
+/// What a dmabuf's planes take: each plane's stride by the height, from
+/// its offset (the last plane's end; an estimate where the driver pads).
+fn dmabuf_bytes(dmabuf: &Dmabuf) -> u64 {
+    dmabuf
+        .planes
+        .iter()
+        .map(|p| u64::from(p.offset) + u64::from(p.stride) * u64::from(dmabuf.size.1))
+        .max()
+        .unwrap_or(0)
 }
 
 /// Imports a single-plane dmabuf as a wgpu texture. `initial` is the state
@@ -690,6 +705,7 @@ pub fn allocate_gbm<T: AsFd>(
         planes = ?dmabuf.planes,
         "allocated a scan-out image with GBM"
     );
+    let allocation_bytes = dmabuf_bytes(&dmabuf);
     Ok(ScanoutImage {
         raw: raw_image(&texture),
         texture,
@@ -698,5 +714,6 @@ pub fn allocate_gbm<T: AsFd>(
         format: *format,
         allocator: Allocator::Gbm,
         gbm: Some(bo),
+        allocation_bytes,
     })
 }

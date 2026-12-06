@@ -1140,12 +1140,18 @@ impl Watch {
             })
         });
         let resolve = timed.then(|| {
-            gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("material shader timestamps"),
-                size: u64::from(2 * WATCH_PAIRS) * 8,
-                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            })
+            crate::render::accounting::buffer(
+                &gpu.device,
+                crate::render::accounting::Kind::Material,
+                "material pass",
+                "material shader timestamps",
+                &wgpu::BufferDescriptor {
+                    label: None,
+                    size: u64::from(2 * WATCH_PAIRS) * 8,
+                    usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                },
+            )
         });
         Self {
             queries,
@@ -1193,12 +1199,18 @@ impl Watch {
         let n = self.pairs.len() as u32;
         encoder.resolve_query_set(queries, 0..2 * n, resolve, 0);
         let buffer = self.spare.pop().unwrap_or_else(|| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("material shader timestamps readback"),
-                size: u64::from(2 * WATCH_PAIRS) * 8,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
+            crate::render::accounting::buffer(
+                device,
+                crate::render::accounting::Kind::Material,
+                "material pass",
+                "material shader timestamps readback",
+                &wgpu::BufferDescriptor {
+                    label: None,
+                    size: u64::from(2 * WATCH_PAIRS) * 8,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                },
+            )
         });
         encoder.copy_buffer_to_buffer(resolve, 0, &buffer, 0, u64::from(2 * n) * 8);
         self.pending.push(Pending {
@@ -1574,12 +1586,18 @@ impl MaterialPass {
             });
         let custom_uniforms = Self::custom_buffer(device, CUSTOM_AT_FIRST);
         let custom_group = Self::custom_group(device, &custom_layout, &custom_uniforms);
-        let globals = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("material globals"),
-            size: std::mem::size_of::<Globals>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let globals = crate::render::accounting::buffer(
+            device,
+            crate::render::accounting::Kind::Material,
+            "material pass",
+            "material globals",
+            &wgpu::BufferDescriptor {
+                label: None,
+                size: std::mem::size_of::<Globals>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            },
+        );
         let members = Self::members_buffer(device, MEMBERS_AT_FIRST);
         let fill_group = Self::fill_group(device, &fill_layout, &globals, &members);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -1619,12 +1637,18 @@ impl MaterialPass {
     }
 
     fn custom_buffer(device: &wgpu::Device, count: u64) -> wgpu::Buffer {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("material shader uniforms"),
-            size: count * CUSTOM_STRIDE,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        })
+        crate::render::accounting::buffer(
+            device,
+            crate::render::accounting::Kind::Material,
+            "material pass",
+            "material shader uniforms",
+            &wgpu::BufferDescriptor {
+                label: None,
+                size: count * CUSTOM_STRIDE,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            },
+        )
     }
 
     fn custom_group(
@@ -1741,12 +1765,18 @@ impl MaterialPass {
     }
 
     fn members_buffer(device: &wgpu::Device, count: u64) -> wgpu::Buffer {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("material group members"),
-            size: count * std::mem::size_of::<Member>() as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        })
+        crate::render::accounting::buffer(
+            device,
+            crate::render::accounting::Kind::Material,
+            "material pass",
+            "material group members",
+            &wgpu::BufferDescriptor {
+                label: None,
+                size: count * std::mem::size_of::<Member>() as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            },
+        )
     }
 
     fn fill_group(
@@ -1837,12 +1867,18 @@ impl MaterialPass {
             .as_ref()
             .is_some_and(|b| b.size() >= bytes.len() as u64);
         if !fits {
-            self.instances = Some(gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("material regions"),
-                size: (bytes.len() as u64).next_power_of_two().max(1024),
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }));
+            self.instances = Some(crate::render::accounting::buffer(
+                &gpu.device,
+                crate::render::accounting::Kind::Material,
+                "material pass",
+                "material regions",
+                &wgpu::BufferDescriptor {
+                    label: None,
+                    size: (bytes.len() as u64).next_power_of_two().max(1024),
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                },
+            ));
         }
         gpu.queue
             .write_buffer(self.instances.as_ref().unwrap(), 0, bytes);
@@ -1976,6 +2012,8 @@ impl Renderer {
 /// The working image of one frame.
 #[derive(Debug, Clone, Copy)]
 pub struct Working<'a> {
+    /// Whose images these are (`render::accounting`).
+    pub owner: &'a str,
     pub texture: &'a wgpu::Texture,
     pub view: &'a wgpu::TextureView,
     pub size: (u32, u32),
@@ -2381,7 +2419,9 @@ pub fn encode_layers(
         state.bind_group = None;
         state.persisted = None;
         let (made, oom) = crate::render::memory::catch_oom(device, || {
-            renderer.backdrop.pyramid(device, working.size)
+            renderer
+                .backdrop
+                .pyramid(device, working.owner, working.size)
         });
         if oom
             || renderer

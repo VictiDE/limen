@@ -229,12 +229,18 @@ impl ComposePass {
             multiview_mask: None,
             cache: None,
         });
-        let globals = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("compose globals"),
-            size: std::mem::size_of::<Globals>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let globals = crate::render::accounting::buffer(
+            device,
+            crate::render::accounting::Kind::Renderer,
+            "compose pass",
+            "compose globals",
+            &wgpu::BufferDescriptor {
+                label: None,
+                size: std::mem::size_of::<Globals>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            },
+        );
         let globals_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("compose globals"),
             layout: &globals_layout,
@@ -304,12 +310,18 @@ impl ComposePass {
                 .as_ref()
                 .is_some_and(|b| b.size() >= bytes.len() as u64);
             if !fits {
-                self.instances = Some(device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("compose quads"),
-                    size: (bytes.len() as u64).next_power_of_two().max(1024),
-                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }));
+                self.instances = Some(crate::render::accounting::buffer(
+                    device,
+                    crate::render::accounting::Kind::Renderer,
+                    "compose pass",
+                    "compose quads",
+                    &wgpu::BufferDescriptor {
+                        label: None,
+                        size: (bytes.len() as u64).next_power_of_two().max(1024),
+                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    },
+                ));
             }
             queue.write_buffer(self.instances.as_ref().unwrap(), 0, bytes);
         }

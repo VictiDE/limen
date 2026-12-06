@@ -311,6 +311,7 @@ impl Importer<'_> {
     /// it is known: only that is uploaded into a reused texture.
     pub fn import_buffer(
         &self,
+        owner: &str,
         buffer: &Buffer,
         commit: CommitCounter,
         previous: Option<SurfaceTexture>,
@@ -329,7 +330,7 @@ impl Importer<'_> {
                     }
                     p => p,
                 };
-                self.import_shm(buffer, source, previous, damage)
+                self.import_shm(owner, buffer, source, previous, damage)
             }
             Some(BufferType::Dma) => {
                 // Even the same wl_buffer committed again: the previous
@@ -343,7 +344,7 @@ impl Importer<'_> {
                 if let Some(p) = previous {
                     self.retirement.retire(p);
                 }
-                self.import_single_pixel(buffer, source)
+                self.import_single_pixel(owner, buffer, source)
             }
             _ => Err(ImportError::Unknown),
         }
@@ -375,6 +376,7 @@ impl Importer<'_> {
     /// (premultiplied, like every client pixel).
     fn import_single_pixel(
         &self,
+        owner: &str,
         buffer: &WlBuffer,
         source: ImportedFrom,
     ) -> Result<SurfaceTexture, ImportError> {
@@ -382,26 +384,32 @@ impl Importer<'_> {
             .map_err(|_| ImportError::Unknown)?;
         let [r, g, b, a] = pixel.rgba8888();
         let opaque = !pixel.has_alpha();
-        let texture = self.create_texture((1, 1));
+        let texture = self.create_texture(owner, (1, 1));
         self.write(&texture, &[b, g, r, a], [0, 0, 1, 1], 4);
         Ok(self.shm_texture(texture, None, (1, 1), opaque, source))
     }
 
-    fn create_texture(&self, size: (u32, u32)) -> wgpu::Texture {
-        self.gpu.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("shm surface"),
-            size: wgpu::Extent3d {
-                width: size.0,
-                height: size.1,
-                depth_or_array_layers: 1,
+    fn create_texture(&self, owner: &str, size: (u32, u32)) -> wgpu::Texture {
+        crate::render::accounting::texture(
+            &self.gpu.device,
+            crate::render::accounting::Kind::Surface,
+            owner,
+            "shm surface",
+            &wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: size.0,
+                    height: size.1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Bgra8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
             },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Bgra8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        })
+        )
     }
 
     /// Writes BGRA rows (`stride` bytes apart) into the rectangle x, y,
@@ -476,6 +484,7 @@ impl Importer<'_> {
     /// into a new texture.
     fn import_shm(
         &self,
+        owner: &str,
         buffer: &WlBuffer,
         source: ImportedFrom,
         previous: Option<SurfaceTexture>,
@@ -515,7 +524,7 @@ impl Importer<'_> {
         };
         let (texture, bind_group) = match reused {
             Some((t, b)) => (t, Some(b)),
-            None => (self.create_texture(size), None),
+            None => (self.create_texture(owner, size), None),
         };
         let mut scratch = self.scratch.lock().unwrap();
         let mut largest = 0;

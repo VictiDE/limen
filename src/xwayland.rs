@@ -160,7 +160,7 @@ pub fn free_display(tmp: &Path, first: u32) -> Option<u32> {
 }
 
 /// Unblocks every signal, in a child between fork and exec: limen blocks
-/// SIGINT, SIGTERM and SIGHUP in every thread (they reach its event loop
+/// SIGINT, SIGTERM, SIGHUP and SIGUSR2 in every thread (they reach its event loop
 /// through a signalfd) and a child inherits the mask, so without this the
 /// satellite's `PR_SET_PDEATHSIG` and a kiosk program's SIGTERM would wait
 /// forever. Only async-signal-safe calls.

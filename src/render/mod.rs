@@ -4,6 +4,7 @@
 //! ([`WORKING_FORMAT`]) and then converted into the output's format by the
 //! present pass. See `docs/architecture.md` for the order of passes.
 
+pub mod accounting;
 pub mod capture;
 pub mod color;
 pub mod damage;

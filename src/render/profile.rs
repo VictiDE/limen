@@ -85,18 +85,30 @@ impl GpuTimer {
         // Resolved queries must start on a 256-byte boundary: one such
         // stride per slot.
         let size = u64::from(SLOTS) * wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT;
-        let resolve = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("frame timestamps"),
-            size,
-            usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("frame timestamps readback"),
-            size,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let resolve = crate::render::accounting::buffer(
+            &gpu.device,
+            crate::render::accounting::Kind::Debug,
+            "renderer",
+            "frame timestamps",
+            &wgpu::BufferDescriptor {
+                label: None,
+                size,
+                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            },
+        );
+        let readback = crate::render::accounting::buffer(
+            &gpu.device,
+            crate::render::accounting::Kind::Debug,
+            "renderer",
+            "frame timestamps readback",
+            &wgpu::BufferDescriptor {
+                label: None,
+                size,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            },
+        );
         Some(Self {
             queries,
             resolve,

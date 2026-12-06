@@ -29,20 +29,26 @@ pub(crate) fn reference_target<'a>(
         .as_ref()
         .is_some_and(|(t, _)| (t.width(), t.height()) == like.size && t.format() == like.format);
     if !fits {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("reference target"),
-            size: wgpu::Extent3d {
-                width: like.size.0,
-                height: like.size.1,
-                depth_or_array_layers: 1,
+        let texture = crate::render::accounting::texture(
+            device,
+            crate::render::accounting::Kind::Verify,
+            "damage check",
+            "reference target",
+            &wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: like.size.0,
+                    height: like.size.1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: like.format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
             },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: like.format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
+        );
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         *slot = Some((texture, view));
     }
