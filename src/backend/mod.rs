@@ -572,6 +572,17 @@ impl Backend {
         }
     }
 
+    /// Lets go of what every output keeps only to make later frames
+    /// cheaper (`OutputRenderState::trim`: glass pyramids, animation
+    /// layers): the card short of memory, `memory trim`.
+    pub fn trim(&mut self) {
+        match self {
+            Self::Headless(b) => b.trim(),
+            Self::Drm(b) => b.trim(),
+            Self::Nested(b) => b.trim(),
+        }
+    }
+
     /// The GPU device `old` was lost: makes a new one for the backend's
     /// GPU, and everything of the backend's that lived on the old one
     /// again on it (images; the next frame of every output paints in full).

@@ -1497,6 +1497,11 @@ impl Limen {
         // again when its wait is over.
         if self.renderer.memory.take_lean_change() {
             self.backend.forget_frames();
+            if self.renderer.memory.lean() {
+                // Short of memory: what only makes frames cheaper goes
+                // too, on every output.
+                self.backend.trim();
+            }
             self.mark_changed();
         }
         if let Some(at) = self.renderer.memory.take_retry() {

@@ -213,3 +213,24 @@ fn a_full_screen_video_leaves_no_ladder() {
     assert_eq!(ladder_bytes(&scene), 0);
     assert_eq!(scene.c.state.renderer.gpu_errors.total, 0);
 }
+
+/// `memory trim` (and the card short of memory) lets go of the glass
+/// ladders; the next frames make them again and draw the same.
+#[test]
+fn trimming_lets_go_of_the_ladders() {
+    let mut scene = scenes::desktop("vram-trim", "640x360", true, false);
+    scene.c.state.renderer.verify_damage = true;
+    let before = full_frame(&mut scene);
+    assert!(ladder_bytes(&scene) > 0);
+    scene.c.state.backend.trim();
+    assert_eq!(pyramids(&mut scene), [None]);
+    assert_eq!(
+        ladder_bytes(&scene),
+        0,
+        "the ladder's images are still there"
+    );
+    let after = full_frame(&mut scene);
+    assert_eq!(pyramids(&mut scene), [Some(false)]);
+    assert!(before.pixels == after.pixels, "the frame changed");
+    assert_eq!(scene.c.state.renderer.gpu_errors.total, 0);
+}

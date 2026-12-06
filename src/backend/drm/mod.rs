@@ -1112,6 +1112,13 @@ impl DrmBackend {
         }
     }
 
+    /// See [`super::Backend::trim`].
+    pub fn trim(&mut self) {
+        for o in &mut self.outputs {
+            o.render_state.trim();
+        }
+    }
+
     pub fn schedule_frame(&mut self, _handle: &LoopHandle<'static, Limen>) {
         for i in 0..self.outputs.len() {
             self.outputs[i].machine.request_frame();

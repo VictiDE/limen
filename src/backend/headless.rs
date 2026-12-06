@@ -824,6 +824,13 @@ impl HeadlessBackend {
             o.render_state.forget();
         }
     }
+
+    /// See [`super::Backend::trim`].
+    pub fn trim(&mut self) {
+        for o in &mut self.outputs {
+            o.render_state.trim();
+        }
+    }
 }
 
 /// Gives an output its global while it is plugged in and enabled, and
