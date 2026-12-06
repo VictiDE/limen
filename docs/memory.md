@@ -165,6 +165,147 @@ steps to 320 and 448 MB in the walks and came down when the allocator
 freed its blocks (found in a soak run): wgpu's allocator's high-water mark on a
 software device.
 
+## GPU memory
+
+### How to look
+
+`limen debug NAME gpu-memory table` (or `gpu-memory` for JSON) lists every
+texture and buffer limen has in wgpu's allocator, item by item
+(`render::accounting`): its kind (`output`: working images, glass ladders,
+backend targets; `material`: the material pass's buffers; `effects`:
+animation layers; `surface`: shm surfaces' copies; `cursor`; `capture`;
+`scanout`; `renderer`; `verify`: the damage check's reference; `debug`;
+`wgpu`: wgpu's own, unlabelled), its owner (an output, `window 3
+wl_surface@45`, a capture session), what it is, its format, size and mips.
+Each is labelled `limen|KIND|OWNER|WHAT|FORMAT|WxH|MIPS` when made, and the
+report reads gpu-allocator's own report back: nothing is tracked while
+limen runs, and the items add up to the allocator's `allocated` by
+construction (the table's last line checks it, against wgpu's own counters
+too). Then the allocator's blocks (each block's size, use and largest free
+range: what it reserved, and how fragmented), what limen allocated outside
+the allocator (DRM scan-out images, three per output) and, counted apart,
+the clients' dmabufs it reads (theirs, not limen's). Not counted anywhere:
+the driver's own memory (contexts, pipelines, command buffers) and the
+nested backend's swapchain.
+
+A session without a debug socket: `kill -USR2 PID` writes the same as
+`SOCKET.gpu-memory.txt` and `.json` next to limen's Wayland socket (mode
+0600). `limen --features` lists `gpu-memory-report` where that works; an
+older limen dies of SIGUSR2.
+
+On lavapipe the device memory is also `memfd:allocation` in
+`/proc/PID/smaps`, which matches the report's total (reserved). On a card,
+`nvidia-smi` gives the process's total, which adds the driver's own.
+
+### What was measured, and done
+
+Measured on lavapipe (2026-12-06), release builds, with victi-shell's
+real scenes driven by its e2e harness (`Session` of `tests/e2e/run.py`,
+headless, a private runtime directory): two 1920x1080 outputs, the bar's
+glass islands, the dock, the desktop widgets, six stub windows (one full
+screen), the window animation shaders on (open, close, resize), the
+overview, the launcher and the notification centre (a drop sheet) opened
+once, the lock face (victi-lock with `test-auth`) once, then at rest, dark
+(`power off`), woken and after `memory trim`. "Held" is what the
+allocator reserved (limen's GPU memory); "allocated" what its items take.
+**A card's numbers differ**: on a card the clients' surfaces are their own
+dmabufs (the 75 to 99 MiB of `surface` here are shm copies only lavapipe's
+clients need), DRM adds three scan-out images per output (8 MiB each at
+1080p, outside the allocator), and the driver's own memory is not counted.
+
+| point | before: held (allocated) MiB | after: held (allocated) MiB | output images, before → after |
+|---|---|---|---|
+| start | 448 (242) | 312 (242) | 208 → 208 |
+| six windows, one full screen | 448 (287) | 328 (287) | 208 → 208 |
+| overview open | 448 (303) | 360 (303) | 208 → 208 |
+| launcher open | 448 (289) | 328 (289) | 208 → 208 |
+| drop sheet open | 448 (291) | 328 (291) | 208 → 208 |
+| locked | 448 (308) | 284 (223) | 208 → 123 |
+| at rest | 448 (284) | 268 (199) | 208 → 123 |
+| dark | 448 (284) | 136 (92) | 208 → 16 |
+| after `memory trim` | 448 (284) | 170 (125) | 208 → 50 |
+
+limen woke once in 10 s at rest in both (the debug socket's own request).
+
+What took it, before (at rest): per output the working image (17 MiB:
+`Rgba16Float`, 2048x1080 with the 128 pixels composed across the seam to
+the other output), the glass ladder (78 MiB: base 17, scratch 17, chains A
+and B 23 each, 7 mips at 2048x1088), and the headless backend's target (8);
+the clients' shm copies; and 164 MiB of the allocator's 128 MiB blocks
+holding nothing.
+
+The reductions, each its own commit:
+
+1. **Allocator blocks of 16, then 32 MiB** (`render::device::MEMORY_HINTS`;
+   wgpu's default takes 128 MiB device blocks, growing to 256, and 64 MiB
+   host blocks, and keeps the first of each): held − allocated went from
+   164 to 69 MiB at rest, 448 → 312 MiB at the start. Allocations larger
+   than a block get their own, of their size. Blocks of 4 MiB were tried
+   first and held less (211 MiB at rest, 12 of them free), but wgpu stages
+   every shm upload in a host allocation of its own, and one larger than a
+   host block is a `vkAllocateMemory` (on lavapipe a memfd mapped and
+   zeroed) each time: a full 1440p shm frame cost 14 to 18 ms of CPU
+   instead of 3.6 to 5, and the shell's e2e glide check failed twice under
+   load; with these blocks 3.9 to 6.5 ms (the perf bench's `video-1440`
+   painted in full). Risk: an upload larger than 16 MiB (a whole 4K shm
+   frame) still gets its own staging allocation; more blocks mean more
+   `vkAllocateMemory` calls; not measured on a card. Smaller blocks would
+   need limen to stage shm uploads itself (a staging belt kept between
+   frames), not done.
+2. **The ladder without its full-resolution levels** unless a blur under
+   2.83 px reads them (`render::passes::backdrop::Pyramid::fine`): 78 → 37
+   MiB per 1080p output, the same picture bit for bit (the materials
+   suite's pixel tests, `tests/perf/vram.rs`). A pyramid keeps the levels
+   600 frames after the last capture that read them. Found here: a
+   client's material shader (version 5: the desktop widgets' ring) reads
+   every σ below its blur, so the output that shows one keeps the fine
+   levels while it does (the "before lock" rows; after the lock's
+   `forget` the ring was under a window).
+3. **Dark outputs keep no images** (`OutputRenderState::release`): working
+   image, ladder, animation layers; 268 → 136 MiB. Their next frame is
+   drawn in full anyway. The DRM scan-out images stay.
+4. **An output with no glass for 120 frames lets go of its ladder** (a
+   full-screen window over every glass surface, high contrast); not
+   reached in the walk above (both outputs kept glass on screen); 37 MiB
+   per 1080p output where it is (`tests/perf/vram.rs`).
+5. **Trim when short of memory** and on `memory trim`
+   (`OutputRenderState::trim`): every ladder and animation layer; 268 →
+   170 MiB.
+
+Looked at and left (not limen's memory, or no gain):
+
+- **Damage history**: rectangles only, no image copies.
+- **One pyramid per output**, already shared by every glass and capture on
+  it; captures with several areas reuse it.
+- **Animation layers** (two working-size images) exist only while an
+  animation runs; never at rest.
+- **MSAA**: none (sample count 1 everywhere).
+- **Cursor and icon images**: under 0.1 MiB.
+- **Material shader pipelines**: no memory in the allocator (driver
+  memory).
+- **Clients' dmabufs**: theirs; listed apart (count and size).
+- **Cheaper formats**: the working image and ladder are `Rgba16Float`
+  because the glass is composed in linear light; `Rg11b10Ufloat` would
+  halve them but has no alpha and 6- and 5-bit mantissas, which band in
+  dark gradients under glass. Not changed: the picture would change, so
+  it would need a `[render]` setting, and its default would stay the
+  exact one.
+
+What is left, largest first: the working image and the ladder's base,
+17 MiB each per 1080p output (the base is the full output, though most
+captures read a strip: sizing it to the captures' areas would save most
+of it, at the cost of a pyramid made again when they grow); the ladder's
+scratch (8.5); DRM's three scan-out images (24).
+
+### Bounded
+
+`tests/perf/vram.rs`: the standard scene (two 1920x1080 outputs, each with
+a wallpaper, a glass bar and windows) stays within what it took when the
+bound was set plus 5 %; the ladder without its finest levels draws the same
+picture byte for byte, and gets them for a fine blur and lets go of them
+600 frames after; dark outputs, outputs without glass for 120 frames and
+`memory trim` keep no ladder.
+
 ## The card out of memory at a modeset
 
 See `docs/gpu-errors.md`, "The card out of memory": scan-out buffers the
@@ -182,4 +323,9 @@ LIMEN_MEMORY_TRACE=1 LIMEN_MEMORY_CYCLES=40 cargo test --test memory -- --nocapt
 # a running limen's heap
 limen debug NAME memory
 limen debug NAME memory trim
+# its GPU memory, item by item
+limen debug NAME gpu-memory table
+kill -USR2 PID   # writes SOCKET.gpu-memory.txt and .json
+# the GPU memory bounds (lavapipe)
+VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json cargo test --test perf vram -- --nocapture
 ```
