@@ -359,3 +359,197 @@ fn material_shaders_rest_unless_animated_and_shown() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// What woke limen's loop for a paced shader's steps so far
+/// (`crate::wakes`, `material-pace`).
+fn pace_wakes() -> u64 {
+    limen::wakes::json()["woke"]["material-pace"]
+        .as_u64()
+        .unwrap_or(0)
+}
+
+/// Pace wake-ups and frames drawn in `secs` of the loop left alone.
+fn paced(c: &mut Compositor, secs: f64) -> (u64, u64) {
+    let wakes = pace_wakes();
+    let (_, drawn) = idle_turns(c, secs, Duration::from_millis(20));
+    (pace_wakes() - wakes, drawn)
+}
+
+/// Version 6: a paced shader (`flags=animated+paced`, `MATERIAL_FPS` 20)
+/// wakes limen 20 times a second while it is shown, one frame each, and
+/// not at all while it is off screen, covered by an opaque window, its
+/// output is off, or the session is locked; an animated shader beside it
+/// makes frames on its own, the pace timer then has nothing to do.
+#[test]
+fn a_paced_shader_wakes_limen_at_its_pace_and_only_while_shown() {
+    const FPS: u64 = 20;
+    let dir = std::env::temp_dir().join(format!("limen-perf-paced-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let paced_file = dir.join("paced.wgsl");
+    std::fs::write(
+        &paced_file,
+        format!(
+            "const MATERIAL_FPS: f32 = {FPS}.0;\nfn material_outline(p: vec2<f32>) -> f32 {{\n    return length(p - vec2<f32>(150.0, 100.0)) - 80.0 - 5.0 * sin(material_time() * 3.0);\n}}\nfn material(m: MaterialIn) -> vec4<f32> {{\n    return vec4<f32>(vec3<f32>(fract(material_time())), 1.0);\n}}\n"
+        ),
+    )
+    .unwrap();
+    let animated = dir.join("animated.wgsl");
+    std::fs::write(
+        &animated,
+        "fn material(m: MaterialIn) -> vec4<f32> {\n    return vec4<f32>(vec3<f32>(fract(m.time)), 1.0);\n}\n",
+    )
+    .unwrap();
+    let mut c = Compositor::start_with("perf-paced", |o| {
+        o.fallback_placement = true;
+        o.size = (1280, 720);
+        o.material_budget = Duration::from_secs(2);
+    });
+    let first = c.spawn_client(&[
+        "--window",
+        "back=c84040",
+        "--window",
+        "paced=00000000",
+        "--material",
+        &format!(
+            "inset=0;shader={};flags=animated+paced",
+            paced_file.display()
+        ),
+    ]);
+    c.wait_for_windows_shown(&["back", "paced"]);
+    c.run_until("the shader's answer", |c| {
+        c.client(first).has_line("shader paced.wgsl ready")
+    });
+    let id = c.window_id("paced");
+    let shown_at = smithay::utils::Rectangle::new((100, 100).into(), (300, 200).into());
+    c.state.set_window_geometry(id, shown_at);
+    c.run_for(Duration::from_millis(500));
+
+    let secs = 3.0;
+    let (wakes, drawn) = paced(&mut c, secs);
+    eprintln!(
+        "a paced shader of {FPS} a second, shown: {wakes} wake-ups, {drawn} frames in {secs} s"
+    );
+    let want = (FPS as f64 * secs) as u64;
+    assert!(
+        wakes <= want + 1 && wakes * 10 >= want * 8,
+        "{wakes} pace wake-ups in {secs} s; {want} wanted"
+    );
+    assert!(
+        drawn <= want + 2 && drawn * 10 >= want * 7,
+        "{drawn} frames in {secs} s"
+    );
+
+    // Off every output: nothing.
+    c.state.set_window_geometry(
+        id,
+        smithay::utils::Rectangle::new((5000, 5000).into(), (300, 200).into()),
+    );
+    c.run_for(Duration::from_millis(300));
+    let (wakes, drawn) = paced(&mut c, 2.0);
+    eprintln!("off screen: {wakes} wake-ups, {drawn} frames in 2 s");
+    assert_eq!((wakes, drawn), (0, 0), "while it is off screen");
+    c.state.set_window_geometry(id, shown_at);
+    c.run_for(Duration::from_millis(300));
+    let (wakes, _) = paced(&mut c, 1.0);
+    assert!(wakes >= FPS / 2, "only {wakes} once back");
+
+    // Covered by an opaque window: nothing.
+    let cover = c.spawn_client(&["--window", "cover=208020"]);
+    c.wait_for_windows_shown(&["cover"]);
+    let cover_id = c.window_id("cover");
+    c.state.set_window_geometry(
+        cover_id,
+        smithay::utils::Rectangle::new((0, 0).into(), (1280, 720).into()),
+    );
+    c.run_for(Duration::from_millis(500));
+    let (wakes, drawn) = paced(&mut c, 2.0);
+    eprintln!("covered: {wakes} wake-ups, {drawn} frames in 2 s");
+    assert_eq!((wakes, drawn), (0, 0), "while it is covered");
+    c.client(cover).terminate();
+    c.run_until("the cover gone", |c| {
+        !c.state
+            .scene
+            .toplevels()
+            .any(|n| n.app_id().as_deref() == Some("cover"))
+    });
+    c.run_for(Duration::from_millis(300));
+
+    // Its output off: nothing.
+    c.state.power_off_monitors("the test");
+    c.run_for(Duration::from_millis(300));
+    let (wakes, drawn) = paced(&mut c, 2.0);
+    eprintln!("output off: {wakes} wake-ups, {drawn} frames in 2 s");
+    assert_eq!((wakes, drawn), (0, 0), "while its output is off");
+    c.state.power_on_monitors("the test");
+    c.run_for(Duration::from_millis(300));
+    let (wakes, _) = paced(&mut c, 1.0);
+    assert!(wakes >= FPS / 2, "only {wakes} once on");
+
+    // Locked: nothing (the lock's own surfaces are all that is drawn).
+    c.state.scene.lock.lock();
+    c.state.mark_changed();
+    c.run_for(Duration::from_millis(300));
+    let (wakes, drawn) = paced(&mut c, 2.0);
+    eprintln!("locked: {wakes} wake-ups, {drawn} frames in 2 s");
+    assert_eq!(wakes, 0, "while locked");
+    assert!(drawn <= 1, "{drawn} frames while locked");
+    c.state.scene.lock.unlock();
+    c.state.mark_changed();
+    c.run_for(Duration::from_millis(300));
+
+    // An animated shader beside it: frames each refresh, of the same
+    // clock; the pace timer is not needed.
+    let second = c.spawn_client(&[
+        "--window",
+        "anim=00000000",
+        "--material",
+        &format!("inset=10;shader={};flags=animated", animated.display()),
+    ]);
+    c.run_until("the animated window", |c| {
+        c.client(second).has_line("shader animated.wgsl ready")
+            && c.state
+                .scene
+                .toplevels()
+                .any(|n| n.app_id().as_deref() == Some("anim") && n.is_visible())
+    });
+    let anim = c.window_id("anim");
+    c.state.set_window_geometry(
+        anim,
+        smithay::utils::Rectangle::new((600, 100).into(), (300, 200).into()),
+    );
+    c.run_for(Duration::from_millis(300));
+    let (wakes, drawn) = paced(&mut c, 2.0);
+    eprintln!("beside an animated one: {wakes} pace wake-ups, {drawn} frames in 2 s");
+    assert!(wakes <= 2, "{wakes} pace wake-ups while frames come anyway");
+    assert!(drawn >= 4, "only {drawn} frames with an animated shader");
+    c.client(second).terminate();
+    c.run_until("the animated window gone", |c| {
+        !c.state
+            .scene
+            .toplevels()
+            .any(|n| n.app_id().as_deref() == Some("anim"))
+    });
+    c.run_for(Duration::from_millis(300));
+    let (wakes, _) = paced(&mut c, 1.0);
+    assert!(wakes >= FPS / 2, "only {wakes} after the animated one went");
+    assert!(
+        c.state.wakes_json()["armed"]["material_pace"]
+            .as_bool()
+            .unwrap_or(false)
+    );
+
+    // Gone: nothing left armed.
+    c.client(first).terminate();
+    c.run_until("the window gone", |c| {
+        c.state.scene.toplevels().count() == 0
+    });
+    c.run_for(Duration::from_millis(300));
+    let (wakes, drawn) = paced(&mut c, 1.0);
+    assert_eq!((wakes, drawn), (0, 0), "after the client went");
+    assert!(
+        !c.state.wakes_json()["armed"]["material_pace"]
+            .as_bool()
+            .unwrap_or(true)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
