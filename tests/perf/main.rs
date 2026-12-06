@@ -22,6 +22,9 @@
 //!   drawn without blur, a frame keeps the last one and backs off;
 //! - `dark.rs`: monitors powered off: busy clients throttled, limen's loop
 //!   near idle, a fresh frame at the wake;
+//! - `vram.rs`: limen's GPU memory (`render::accounting`): the glass
+//!   ladder without its finest levels unless a blur reads them, the same
+//!   picture without them;
 //! - `idle.rs`: a still desktop after mixed use (outputs, windows, glass,
 //!   gamma, dmabufs, power) leaves the loop as idle as a fresh one, and what
 //!   a frame costs in wake-ups of the process's threads (found in a soak run).
@@ -47,3 +50,4 @@ mod errors;
 mod idle;
 mod memory;
 mod scenes;
+mod vram;

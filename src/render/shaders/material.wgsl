@@ -49,7 +49,10 @@ struct limen_Globals {
     // The sharp copy has the output's size; the ladder is padded.
     base_size: vec2<f32>,
     pyramid_size: vec2<f32>,
-    _pad: vec2<f32>,
+    // The chains' first level: their mip 0 is this level (1 when the
+    // pyramid has no full-resolution levels, which nothing then reads).
+    chain_first: f32,
+    _pad: f32,
 }
 
 @group(0) @binding(0) var<uniform> limen_globals: limen_Globals;
@@ -303,7 +306,7 @@ fn limen_bspline(t: texture_2d<f32>, p: vec2<f32>, level: u32) -> vec3<f32> {
     let g1 = w2 + w3;
     let h0 = (i - 0.5 + w1 / g0) / size;
     let h1 = (i + 1.5 + w3 / g1) / size;
-    let lod = f32(level);
+    let lod = f32(level) - limen_globals.chain_first;
     let s00 = textureSampleLevel(t, limen_backdrop_sampler, vec2<f32>(h0.x, h0.y), lod).rgb;
     let s10 = textureSampleLevel(t, limen_backdrop_sampler, vec2<f32>(h1.x, h0.y), lod).rgb;
     let s01 = textureSampleLevel(t, limen_backdrop_sampler, vec2<f32>(h0.x, h1.y), lod).rgb;

@@ -174,6 +174,12 @@ impl OutputRenderState {
         &self.last_damage
     }
 
+    /// Whether the output keeps a glass pyramid, and whether that has the
+    /// full-resolution levels (tests).
+    pub fn pyramid_kind(&self) -> Option<bool> {
+        self.glass.pyramid_kind()
+    }
+
     /// Whether this output keeps the offscreen pictures of window
     /// animations (only while it draws one).
     pub fn has_effect_layers(&self) -> bool {
@@ -942,6 +948,9 @@ fn render_attempt(
         size,
         high_contrast || renderer.material.lean,
     );
+    // The pyramid of the right kind for this frame's glass (before the
+    // repaint is planned: a pyramid let go of takes its captures again).
+    state.glass.fit(&plan, renderer.material.fine_ladder);
     // Surfaces in both frames: (this frame, last frame).
     let matched: Vec<(usize, usize)> = match &previous_keys {
         Some(previous) => keys

@@ -285,28 +285,63 @@ struct Pass {
 }
 
 /// The ladder textures of one output, and the passes that fill them.
+///
+/// A *fine* pyramid has the chains' full-resolution levels (A0, B0, the
+/// steps of σ 1.41 and 2) and a full-size scratch image. Without them (the
+/// usual case: any blur from 2.83 px up reads none of them) the chains
+/// start at level 1 and the scratch image is half as wide: about half the
+/// memory (36 instead of 78 MB at 1920x1080). Every level that exists is
+/// computed and read exactly as in a fine pyramid (the same sizes; texture
+/// coordinates differ by powers of two only), so the picture is the same.
 #[derive(Debug)]
 pub struct Pyramid {
     /// The output's size.
     pub size: (u32, u32),
     /// The chains' level-0 size: `size` rounded up to a multiple of 64.
     pub padded: (u32, u32),
+    /// Whether the chains have level 0 (see above).
+    pub fine: bool,
     base: wgpu::Texture,
     pub base_view: wgpu::TextureView,
     _scratch: wgpu::Texture,
     scratch_view: wgpu::TextureView,
     _a: wgpu::Texture,
     _b: wgpu::Texture,
-    /// All mips, for sampling.
+    /// All mips, for sampling: mip 0 is level [`Self::first_level`].
     pub a_view: wgpu::TextureView,
     pub b_view: wgpu::TextureView,
-    a_mips: Vec<wgpu::TextureView>,
-    b_mips: Vec<wgpu::TextureView>,
+    /// Each level's view, by level (`None` below the first).
+    a_mips: Vec<Option<wgpu::TextureView>>,
+    b_mips: Vec<Option<wgpu::TextureView>>,
     _params: wgpu::Buffer,
-    /// Horizontal and vertical pass of each step, by step.
-    a_passes: Vec<[Pass; 2]>,
-    b_passes: Vec<[Pass; 2]>,
+    /// Horizontal and vertical pass of each step, by level (`None` where
+    /// the pyramid cannot make it: A0, B0 and A1 from A0 without level 0).
+    a_passes: Vec<Option<[Pass; 2]>>,
+    b_passes: Vec<Option<[Pass; 2]>>,
     a1_from_base: [Pass; 2],
+}
+
+impl Pyramid {
+    /// The chains' first level: 0 in a fine pyramid, else 1.
+    pub fn first_level(&self) -> u32 {
+        u32::from(!self.fine)
+    }
+
+    fn pass(&self, step: Step) -> &[Pass; 2] {
+        let pass = match step {
+            Step::A(j) => self.a_passes[j as usize].as_ref(),
+            Step::A1FromBase => Some(&self.a1_from_base),
+            Step::B(j) => self.b_passes[j as usize].as_ref(),
+        };
+        pass.expect("a pyramid without level 0 is only used for blurs that do not read it")
+    }
+}
+
+/// Whether captures of the ladder steps `steps` read the full-resolution
+/// levels (steps 1 and 2: σ below 2.83 output pixels), which only a fine
+/// [`Pyramid`] has.
+pub fn needs_fine(steps: u32) -> bool {
+    steps & 0b110 != 0
 }
 
 /// A capture: what is copied and blurred, in output pixels.
@@ -417,9 +452,21 @@ impl BackdropPass {
         }
     }
 
-    /// Creates the ladder textures for an output of `size` pixels.
-    pub fn pyramid(&self, device: &wgpu::Device, owner: &str, size: (u32, u32)) -> Pyramid {
+    /// Creates the ladder textures for an output of `size` pixels, with the
+    /// full-resolution levels if `fine` (see [`Pyramid`]).
+    pub fn pyramid(
+        &self,
+        device: &wgpu::Device,
+        owner: &str,
+        size: (u32, u32),
+        fine: bool,
+    ) -> Pyramid {
         let padded = (size.0.div_ceil(PAD) * PAD, size.1.div_ceil(PAD) * PAD);
+        let first = u32::from(!fine);
+        // Without level 0 nothing writes the scratch image wider than half
+        // the padded width (A1 from the base: half wide, full height).
+        let scratch_size = (padded.0 >> first, padded.1);
+        let chain_size = (padded.0 >> first, padded.1 >> first);
         let texture = |what: &str, size: (u32, u32), mips: u32, usage: wgpu::TextureUsages| {
             crate::render::accounting::texture(
                 device,
@@ -450,14 +497,27 @@ impl BackdropPass {
             1,
             wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
         );
-        let scratch = texture("backdrop scratch", padded, 1, sampled_target);
-        let a = texture("backdrop chain A", padded, LEVELS, sampled_target);
-        let b = texture("backdrop chain B", padded, LEVELS, sampled_target);
+        let scratch = texture("backdrop scratch", scratch_size, 1, sampled_target);
+        let a = texture(
+            "backdrop chain A",
+            chain_size,
+            LEVELS - first,
+            sampled_target,
+        );
+        let b = texture(
+            "backdrop chain B",
+            chain_size,
+            LEVELS - first,
+            sampled_target,
+        );
+        // The view of level j (mip j - first).
         let mip_view = |t: &wgpu::Texture, j: u32| {
-            t.create_view(&wgpu::TextureViewDescriptor {
-                base_mip_level: j,
-                mip_level_count: Some(1),
-                ..Default::default()
+            (j >= first).then(|| {
+                t.create_view(&wgpu::TextureViewDescriptor {
+                    base_mip_level: j - first,
+                    mip_level_count: Some(1),
+                    ..Default::default()
+                })
             })
         };
         let base_view = base.create_view(&Default::default());
@@ -484,13 +544,21 @@ impl BackdropPass {
             size: (u32, u32),
             texel: (u32, u32),
         }
-        let mut a_specs: Vec<[Spec<'_>; 2]> = Vec::new();
-        let mut b_specs: Vec<[Spec<'_>; 2]> = Vec::new();
+        let mut a_specs: Vec<Option<[Spec<'_>; 2]>> = Vec::new();
+        let mut b_specs: Vec<Option<[Spec<'_>; 2]>> = Vec::new();
         for j in 0..LEVELS {
             let lj = level(j);
             let t = 1u32 << j;
-            if j == 0 {
-                a_specs.push([
+            if j < first {
+                a_specs.push(None);
+                b_specs.push(None);
+                continue;
+            }
+            if j == first && first > 0 {
+                // A1 is made from the base alone (`a1_from_base`).
+                a_specs.push(None);
+            } else if j == 0 {
+                a_specs.push(Some([
                     Spec {
                         input: &base_view,
                         in_valid: size,
@@ -505,7 +573,7 @@ impl BackdropPass {
                     Spec {
                         input: &scratch_view,
                         in_valid: (padded.0, size.1),
-                        in_texture: padded,
+                        in_texture: scratch_size,
                         horizontal: false,
                         halving: false,
                         sigma: STORED_A,
@@ -513,12 +581,14 @@ impl BackdropPass {
                         size: padded,
                         texel: (1, 1),
                     },
-                ]);
+                ]));
             } else {
                 let above = level(j - 1);
-                a_specs.push([
+                a_specs.push(Some([
                     Spec {
-                        input: &a_mips[j as usize - 1],
+                        input: a_mips[j as usize - 1]
+                            .as_ref()
+                            .expect("the level above exists"),
                         in_valid: above,
                         in_texture: above,
                         horizontal: true,
@@ -531,7 +601,7 @@ impl BackdropPass {
                     Spec {
                         input: &scratch_view,
                         in_valid: (lj.0, above.1),
-                        in_texture: padded,
+                        in_texture: scratch_size,
                         horizontal: false,
                         halving: true,
                         sigma: STEP_DOWN,
@@ -539,11 +609,11 @@ impl BackdropPass {
                         size: lj,
                         texel: (t, t),
                     },
-                ]);
+                ]));
             }
-            b_specs.push([
+            b_specs.push(Some([
                 Spec {
-                    input: &a_mips[j as usize],
+                    input: a_mips[j as usize].as_ref().expect("the level exists"),
                     in_valid: lj,
                     in_texture: lj,
                     horizontal: true,
@@ -556,7 +626,7 @@ impl BackdropPass {
                 Spec {
                     input: &scratch_view,
                     in_valid: lj,
-                    in_texture: padded,
+                    in_texture: scratch_size,
                     horizontal: false,
                     halving: false,
                     sigma: STEP_ACROSS,
@@ -564,7 +634,7 @@ impl BackdropPass {
                     size: lj,
                     texel: (t, t),
                 },
-            ]);
+            ]));
         }
 
         let level1 = level(1);
@@ -583,7 +653,7 @@ impl BackdropPass {
             Spec {
                 input: &scratch_view,
                 in_valid: (level1.0, size.1),
-                in_texture: padded,
+                in_texture: scratch_size,
                 horizontal: false,
                 halving: true,
                 sigma: BASE_TO_A1,
@@ -597,6 +667,7 @@ impl BackdropPass {
         let all_specs: Vec<&Spec<'_>> = a_specs
             .iter()
             .chain(&b_specs)
+            .flatten()
             .chain(std::iter::once(&a1_spec))
             .flatten()
             .collect();
@@ -675,8 +746,14 @@ impl BackdropPass {
             }
         };
         // Same order as `all_specs`, so the offsets match.
-        let a_passes: Vec<[Pass; 2]> = a_specs.iter().map(|[h, v]| [build(h), build(v)]).collect();
-        let b_passes: Vec<[Pass; 2]> = b_specs.iter().map(|[h, v]| [build(h), build(v)]).collect();
+        let a_passes: Vec<Option<[Pass; 2]>> = a_specs
+            .iter()
+            .map(|s| s.as_ref().map(|[h, v]| [build(h), build(v)]))
+            .collect();
+        let b_passes: Vec<Option<[Pass; 2]>> = b_specs
+            .iter()
+            .map(|s| s.as_ref().map(|[h, v]| [build(h), build(v)]))
+            .collect();
         let a1_from_base = [build(&a1_spec[0]), build(&a1_spec[1])];
         drop(a_specs);
         drop(b_specs);
@@ -684,6 +761,7 @@ impl BackdropPass {
         Pyramid {
             size,
             padded,
+            fine,
             base,
             base_view,
             _scratch: scratch,
@@ -758,12 +836,7 @@ impl BackdropPass {
 
         let mut passes = 0;
         for step in steps_for(capture.steps) {
-            let pair = match step {
-                Step::A(j) => &pyramid.a_passes[j as usize],
-                Step::A1FromBase => &pyramid.a1_from_base,
-                Step::B(j) => &pyramid.b_passes[j as usize],
-            };
-            for pass in pair {
+            for pass in pyramid.pass(step) {
                 if self.encode_pass(encoder, pyramid, pass, &[grown], stats) {
                     passes += 1;
                 }
@@ -851,11 +924,7 @@ impl BackdropPass {
                 .iter()
                 .filter_map(|b| clip([b[0], b[1] - pass_reach, b[2], b[3] + pass_reach]))
                 .collect();
-            let [h, v] = match step {
-                Step::A(j) => &pyramid.a_passes[j as usize],
-                Step::A1FromBase => &pyramid.a1_from_base,
-                Step::B(j) => &pyramid.b_passes[j as usize],
-            };
+            let [h, v] = pyramid.pass(step);
             if self.encode_pass(encoder, pyramid, h, &first, stats) {
                 passes += 1;
             }
@@ -891,10 +960,15 @@ impl BackdropPass {
         if scissors.is_empty() {
             return false;
         }
+        fn level(mips: &[Option<wgpu::TextureView>], j: u32) -> &wgpu::TextureView {
+            mips[j as usize]
+                .as_ref()
+                .expect("passes only write levels the pyramid has")
+        }
         let view = match pass.target {
             Target::Scratch => &pyramid.scratch_view,
-            Target::A(j) => &pyramid.a_mips[j as usize],
-            Target::B(j) => &pyramid.b_mips[j as usize],
+            Target::A(j) => level(&pyramid.a_mips, j),
+            Target::B(j) => level(&pyramid.b_mips, j),
         };
         let mut render = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("backdrop pass"),
