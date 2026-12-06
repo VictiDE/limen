@@ -60,6 +60,27 @@ pub const GPU_WAIT: Duration = Duration::from_secs(10);
 /// How long creating the device may take before limen gives up on it.
 pub const DEVICE_CREATION: Duration = Duration::from_secs(60);
 
+/// The size of the memory blocks wgpu's allocator (gpu-allocator) places
+/// textures and buffers in: 16 MiB, then 32 MiB from the second block of a
+/// memory type on; host blocks (the staging of uploads) half of that.
+/// wgpu's default (`MemoryHints::Performance`) takes blocks of 128 MiB,
+/// growing to 256, and host blocks of 64, the first of each kept for the
+/// device's life: after the glass ladder and dark outputs were trimmed,
+/// most of that was free space (164 MiB of it at rest in the two-output
+/// walk of `docs/memory.md`). Allocations larger than a block get one of
+/// their own, of their size, given back when they go.
+///
+/// Not smaller: wgpu stages every `write_texture` (a shm surface's upload)
+/// in a host allocation of its own, and one larger than a host block is a
+/// `vkAllocateMemory` of its own each time. With 4 MiB blocks a full
+/// 1440p shm frame (14.7 MB) cost 14 to 18 ms of CPU against 3.6 to 5
+/// with wgpu's default; with these blocks 3.9 to 6.5 (lavapipe, the perf
+/// bench's `video-1440` painted in full, 2026-12-06). An upload larger than
+/// 16 MiB (a whole 4K shm frame) still gets its own.
+pub const MEMORY_HINTS: wgpu::MemoryHints = wgpu::MemoryHints::Manual {
+    suballocated_device_memory_block_size: (16 << 20)..(32 << 20),
+};
+
 #[derive(Debug)]
 pub struct GpuDevice {
     pub instance: wgpu::Instance,
@@ -171,6 +192,7 @@ impl GpuDevice {
                 & (wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF
                     | wgpu::Features::TIMESTAMP_QUERY),
             required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+            memory_hints: MEMORY_HINTS,
             ..Default::default()
         };
         let (device, queue, extras) = open_device(&adapter, &descriptor)?;
