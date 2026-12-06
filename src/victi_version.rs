@@ -27,6 +27,10 @@
 //! replaced since it started. [`parts`] lists the programs of an
 //! installation, the build of each and of each running copy: `victi-session
 //! --version --all` prints it ([`table`]), the Settings About page shows it.
+//! The running copies are those of the caller's session only ([`in_session`]:
+//! `VICTI_SESSION_PID`, which the launcher gives every part), so a second
+//! session of the same user (a `just try` window, a test session) is not
+//! taken for a stale part of this one.
 //!
 //! VictiDE's programs share no crate for this: the same file is
 //! `src/victi_version.rs` of every program crate, every such crate has the
@@ -250,7 +254,7 @@ pub struct Part {
     pub path: Option<PathBuf>,
     /// The installed build (`None`: not installed, or built before stamps).
     pub installed: Option<Stamp>,
-    /// Its running copies (this user's, not this process).
+    /// Its running copies (this user's, in this session, not this process).
     pub running: Vec<Running>,
 }
 
@@ -276,7 +280,7 @@ pub fn prefix() -> Option<PathBuf> {
 /// The parts: installed below `prefix` (else found on `PATH`), and running.
 pub fn parts(prefix: Option<&Path>) -> Vec<Part> {
     let names: Vec<&str> = PARTS.iter().map(|p| p.0).collect();
-    let running = running(&names);
+    let running = running(&names, own_session());
     PARTS
         .iter()
         .map(|&(program, package, rel)| {
@@ -311,9 +315,51 @@ fn on_path(name: &str) -> Option<PathBuf> {
     })
 }
 
-/// This user's processes (but this one) running one of `names`, with the
-/// program's name: from `/proc/PID/exe`, which only the owner can read.
-fn running(names: &[&str]) -> Vec<(String, Running)> {
+/// The variable that names a session: the launcher's pid, which it gives
+/// every part (victi-session's docs/session.md) and the user manager's and
+/// D-Bus's activation environment.
+pub const SESSION_VAR: &str = "VICTI_SESSION_PID";
+
+/// The session this process is in: `VICTI_SESSION_PID` when it names a
+/// running `victi-session`. None (started outside a session, or the
+/// variable is stale): every process of the user counts.
+pub fn own_session() -> Option<u32> {
+    let pid: u32 = std::env::var(SESSION_VAR).ok()?.trim().parse().ok()?;
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    let exe = exe.to_string_lossy();
+    let file = exe.strip_suffix(" (deleted)").unwrap_or(&exe);
+    (file.rsplit('/').next() == Some("victi-session")).then_some(pid)
+}
+
+/// The value of `name` in a process's environment (`/proc/PID/environ`:
+/// `NAME=VALUE` entries, NUL separated).
+pub fn environ_value<'a>(environ: &'a [u8], name: &str) -> Option<&'a [u8]> {
+    environ.split(|&b| b == 0).find_map(|v| {
+        v.strip_prefix(name.as_bytes())?.strip_prefix(b"=")
+    })
+}
+
+/// Whether process `pid`, whose environment is `environ` (None: it cannot
+/// be read), is in `session` (the launcher's pid; None: every process is).
+/// In it: the launcher itself and every process that carries its
+/// `VICTI_SESSION_PID`, whoever started it (a part, a program a key binding
+/// started, a D-Bus-activated portal). A process another launcher started
+/// carries that one's pid; one started outside any session carries none.
+/// An environment that cannot be read is not counted against it.
+pub fn in_session(session: Option<u32>, pid: u32, environ: Option<&[u8]>) -> bool {
+    let (Some(s), Some(env)) = (session, environ) else {
+        return true;
+    };
+    pid == s
+        || environ_value(env, SESSION_VAR)
+            .and_then(|v| std::str::from_utf8(v).ok()?.trim().parse::<u32>().ok())
+            == Some(s)
+}
+
+/// This user's processes (but this one) running one of `names` in
+/// `session` ([`in_session`]), with the program's name: from
+/// `/proc/PID/exe`, which only the owner can read.
+fn running(names: &[&str], session: Option<u32>) -> Vec<(String, Running)> {
     let me = std::process::id();
     let Ok(dir) = std::fs::read_dir("/proc") else {
         return Vec::new();
@@ -334,6 +380,10 @@ fn running(names: &[&str]) -> Vec<(String, Running)> {
         };
         let name = file.rsplit('/').next().unwrap_or_default().to_owned();
         if pid == me || !names.contains(&name.as_str()) {
+            continue;
+        }
+        let environ = std::fs::read(e.path().join("environ")).ok();
+        if !in_session(session, pid, environ.as_deref()) {
             continue;
         }
         // The first stamp of the binary's own package is picked by parts();
@@ -628,5 +678,34 @@ mod victi_version_tests {
         let t = table(&[part], None);
         assert!(t.contains("Restart the session"), "{t}");
         assert!(t.contains("0.3.0 aaaaaaa (pid 1, file replaced)"), "{t}");
+    }
+
+    #[test]
+    fn only_the_callers_session_is_counted() {
+        let env = |v: &str| v.replace(' ', "\0").into_bytes();
+        let ours = env("HOME=/h WAYLAND_DISPLAY=wayland-1 VICTI_SESSION_PID=100 PATH=/bin");
+        let other = env("HOME=/h WAYLAND_DISPLAY=wayland-2 VICTI_SESSION_PID=200");
+        let none = env("HOME=/h WAYLAND_DISPLAY=wayland-1");
+        assert_eq!(environ_value(&ours, "VICTI_SESSION_PID"), Some(&b"100"[..]));
+        assert_eq!(environ_value(&ours, "VICTI_SESSION"), None);
+        assert_eq!(environ_value(&none, "VICTI_SESSION_PID"), None);
+        // In a session: its parts, and its launcher (which has no variable of its own).
+        assert!(in_session(Some(100), 5, Some(&ours)));
+        assert!(in_session(Some(100), 100, Some(&none)));
+        // Another session's parts, and a program started outside any session.
+        assert!(!in_session(Some(100), 6, Some(&other)));
+        assert!(!in_session(Some(100), 7, Some(&none)));
+        assert!(!in_session(Some(100), 200, Some(&other)));
+        // An environment that cannot be read is not held against it.
+        assert!(in_session(Some(100), 8, None));
+        // Outside a session (no launcher named): every process.
+        assert!(in_session(None, 6, Some(&other)));
+        assert!(in_session(None, 7, Some(&none)));
+        // This test runs in no session of its own: whatever the variable
+        // says, it names no running victi-session here unless one is.
+        if let Some(s) = own_session() {
+            let exe = std::fs::read_link(format!("/proc/{s}/exe")).unwrap();
+            assert!(exe.to_string_lossy().contains("victi-session"), "{}", exe.display());
+        }
     }
 }
