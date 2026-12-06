@@ -282,7 +282,7 @@ impl Dispatch<LimenWindowEffectsV1, EffectsData> for Limen {
                 .current(session)
                 .is_some_and(|s| s.update.is_some());
             if in_update {
-                state.wm_push(session, Op::WindowFx(window, WindowFx::default()));
+                state.wm_push(session, Op::WindowFx(window, Box::default()));
             } else if let Some(node) = state.scene.node_mut(window) {
                 node.fx = WindowFx::default();
                 state.mark_changed();
@@ -404,7 +404,7 @@ impl Dispatch<LimenWindowEffectsV1, EffectsData> for Limen {
             _ => return,
         }
         *data.pending.lock().unwrap() = fx;
-        state.wm_push(session, Op::WindowFx(window, fx));
+        state.wm_push(session, Op::WindowFx(window, Box::new(fx)));
     }
 }
 

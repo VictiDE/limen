@@ -31,7 +31,7 @@ pub enum Op {
     Opacity(NodeId, f64),
     Clip(NodeId, Option<ClipValue>),
     /// `limen_window_effects_v1`: everything set for the window so far.
-    WindowFx(NodeId, super::fx::WindowFx),
+    WindowFx(NodeId, Box<super::fx::WindowFx>),
     Show(NodeId),
     Hide(NodeId),
     PlaceTop(NodeId),
@@ -220,7 +220,7 @@ impl Limen {
                 }
                 Op::WindowFx(id, fx) => {
                     if let Some(node) = self.scene.node_mut(id) {
-                        node.fx = fx;
+                        node.fx = *fx;
                     }
                 }
                 Op::Show(id) => {
