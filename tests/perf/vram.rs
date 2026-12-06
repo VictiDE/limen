@@ -116,6 +116,54 @@ fn a_fine_blur_gets_the_finest_levels_and_they_go_later() {
     assert_eq!(scene.c.state.renderer.gpu_errors.total, 0);
 }
 
+/// An output at rest draws a frame now and then: the full-resolution
+/// levels a fine blur read once go at the first frame `FINE_GRACE_TIME`
+/// after it, however few frames came between (the lock
+/// face's glass left them for hours, 85 MiB at 2560x1440); a frame before
+/// that keeps them.
+#[test]
+fn the_finest_levels_go_by_time_too() {
+    use limen::render::passes::material::FINE_GRACE_TIME;
+    use std::time::Duration;
+    let mut scene = scenes::desktop("vram-fine-time", "320x200", true, true);
+    scene.c.state.renderer.verify_damage = true;
+    scene.c.state.renderer.max_blur_sigma = Some(1.5);
+    full_frame(&mut scene);
+    assert_eq!(pyramids(&mut scene), [Some(true)]);
+    let fine_bytes = ladder_bytes(&scene);
+    scene.c.state.renderer.max_blur_sigma = None;
+    scene.frame();
+    // Half the grace in time, a frame: kept.
+    scene.c.state.advance_clock(FINE_GRACE_TIME / 2);
+    scene.frame();
+    assert_eq!(
+        pyramids(&mut scene),
+        [Some(true)],
+        "the fine levels went before their time"
+    );
+    // Past it, with a handful of frames since the last fine blur.
+    scene
+        .c
+        .state
+        .advance_clock(FINE_GRACE_TIME / 2 + Duration::from_millis(100));
+    scene.frame();
+    assert_eq!(
+        pyramids(&mut scene),
+        [Some(false)],
+        "the fine levels stayed past FINE_GRACE_TIME"
+    );
+    let half_bytes = ladder_bytes(&scene);
+    assert!(
+        half_bytes * 10 < fine_bytes * 6,
+        "the ladder took {fine_bytes} bytes with its finest levels, {half_bytes} after they went"
+    );
+    // A fine blur again gets them again at once.
+    scene.c.state.renderer.max_blur_sigma = Some(1.5);
+    full_frame(&mut scene);
+    assert_eq!(pyramids(&mut scene), [Some(true)]);
+    assert_eq!(scene.c.state.renderer.gpu_errors.total, 0);
+}
+
 /// The bytes of every image an output keeps between frames: its working
 /// image, glass ladder and animation layers (`Kind::Output` and
 /// `Kind::Effects`; the headless backend's own target apart).

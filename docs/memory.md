@@ -256,7 +256,11 @@ The reductions, each its own commit:
    2.83 px reads them (`render::passes::backdrop::Pyramid::fine`): 78 → 37
    MiB per 1080p output, the same picture bit for bit (the materials
    suite's pixel tests, `tests/perf/vram.rs`). A pyramid keeps the levels
-   600 frames after the last capture that read them. Found here: a
+   600 frames after the last capture that read them, and no later than the
+   first frame 10 s after it (`FINE_GRACE_TIME`): an output at rest draws a
+   frame a minute or so, and counted in frames alone, levels the lock
+   face's glass read once stayed for hours (208 MiB of
+   output images at rest instead of 123). Found here: a
    client's material shader (version 5: the desktop widgets' ring) reads
    every σ below its blur, so the output that shows one keeps the fine
    levels while it does (the "before lock" rows; after the lock's
@@ -322,7 +326,7 @@ difference is the driver's own memory).
 a wallpaper, a glass bar and windows) stays within what it took when the
 bound was set plus 5 %; the ladder without its finest levels draws the same
 picture byte for byte, and gets them for a fine blur and lets go of them
-600 frames after; dark outputs, outputs without glass for 120 frames and
+600 frames or 10 s after, whichever comes first; dark outputs, outputs without glass for 120 frames and
 `memory trim` keep no ladder.
 
 ### Effects over windows
