@@ -299,14 +299,18 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
 /// The log filter: `RUST_LOG`, else `info`. wgpu logs details of the
 /// adapter at info ("Found N cooperative matrix configurations supported by
 /// wgpu") every time a device is made; those targets are
-/// kept at warn unless `RUST_LOG` names one of them.
+/// kept at warn unless `RUST_LOG` names one of them. calloop warns of an
+/// event that came for a source removed in the same dispatch ("Received an
+/// event for non-existent source": a client gone, an output unplugged), which
+/// it then drops, as it should; kept at error the same way (a joint
+/// test).
 fn log_filter() -> tracing_subscriber::EnvFilter {
-    const QUIET: &str = "wgpu_hal=warn,wgpu_core=warn,naga=warn";
+    const QUIET: &str = "wgpu_hal=warn,wgpu_core=warn,naga=warn,calloop=error";
     let spec = std::env::var("RUST_LOG")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "info".into());
-    let spec = if spec.contains("wgpu") || spec.contains("naga") {
+    let spec = if spec.contains("wgpu") || spec.contains("naga") || spec.contains("calloop") {
         spec
     } else {
         format!("{spec},{QUIET}")
