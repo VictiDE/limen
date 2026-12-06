@@ -154,12 +154,15 @@ impl Limen {
         let old_renderer = std::mem::replace(&mut self.renderer, renderer);
         // Window animation shaders: made again on the new device.
         let sources = old_renderer.effects.sources();
+        // Window shaders (`protocol::wm::effects`) too.
+        let window_sources = old_renderer.effects.window_sources();
         // Client material shaders too, but those drawn in the last frame.
         let programs = old_renderer.material.program_sources();
         let suspects = std::mem::take(&mut self.materials.last_drawn);
         // Buffers the old renderer still held for the GPU go back now.
         drop(old_renderer);
         self.effects_device_replaced(sources);
+        self.window_shaders_device_replaced(window_sources);
         self.material_shaders_device_replaced(programs, suspects);
         self.clients.cursor.forget_uploads();
         self.capture_device_replaced();

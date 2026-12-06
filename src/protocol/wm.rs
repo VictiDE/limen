@@ -103,6 +103,7 @@
 //! before limen said it is gone is not announced again to that window
 //! manager: its entry stays, marked closed, until the thing itself is gone.
 
+pub(crate) mod effects;
 pub(crate) mod objects;
 mod process;
 pub(crate) mod proposals;
@@ -238,7 +239,8 @@ pub(crate) const CAPABILITIES: limen_window_manager_v1::Capabilities =
         .union(limen_window_manager_v1::Capabilities::PointerRegions)
         .union(limen_window_manager_v1::Capabilities::Workspaces)
         .union(limen_window_manager_v1::Capabilities::ToplevelManagement)
-        .union(limen_window_manager_v1::Capabilities::OutputDetails);
+        .union(limen_window_manager_v1::Capabilities::OutputDetails)
+        .union(limen_window_manager_v1::Capabilities::WindowEffects);
 
 /// The features whose events a window manager must ask for
 /// (`enable_features`).
@@ -360,6 +362,8 @@ pub(crate) struct WindowEntry {
     /// either way nothing more is sent and requests are ignored.
     closed: bool,
     node: Option<LimenNodeV1>,
+    /// It has an effects object (`limen_window_effects_v1`).
+    effects: bool,
 }
 
 /// What a previous window manager (or the fallback placement) left of a
@@ -920,6 +924,24 @@ impl Dispatch<LimenWindowManagerV1, ManagerData> for Limen {
             }
             Request::GetWorkspace { id, workspace_id } => {
                 state.wm_get_workspace(session, id, workspace_id, data_init);
+            }
+            Request::CreateWindowShader {
+                id,
+                source,
+                size,
+                flags,
+            } => {
+                let shader_id = state.next_window_shader_id();
+                let resource = data_init.init(id, effects::WindowShaderData { id: shader_id });
+                if state.wm.current(session).is_none() {
+                    resource.failed("not the current window manager".to_owned());
+                    return;
+                }
+                let bits = match flags {
+                    WEnum::Value(v) => v.bits(),
+                    WEnum::Unknown(v) => v,
+                };
+                state.create_window_shader(resource, shader_id, source, size, bits & 1 != 0);
             }
             Request::GetGroup { id } => {
                 if state.wm.current(session).is_none() {
@@ -2769,6 +2791,7 @@ impl Limen {
                     reported: None,
                     closed: false,
                     node: None,
+                    effects: false,
                 });
             }
         }

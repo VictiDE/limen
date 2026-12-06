@@ -126,6 +126,7 @@ pub fn function_name(kind: EffectKind) -> &'static str {
         EffectKind::Open => "open_color",
         EffectKind::Close => "close_color",
         EffectKind::Resize => "resize_color",
+        EffectKind::Window => "window_effect",
     }
 }
 
@@ -160,6 +161,125 @@ pub fn wrap(kind: EffectKind, source: &str) -> Result<String, String> {
         "{source}\n{INTERFACE}{}",
         PRELUDE.replace("{KIND}", name.trim_end_matches("_color"))
     );
+    validate(&whole, source.len())?;
+    Ok(whole)
+}
+
+/// A window shader's interface (`docs/window-effects.md`).
+const WINDOW_INTERFACE: &str = r#"
+struct WindowEffect {
+    size: vec2<f32>,
+    time: f32,
+    scale: f32,
+}
+"#;
+
+const WINDOW_STUBS: &str = r#"
+fn window_picture(coords: vec2<f32>) -> vec4<f32> {
+    return vec4<f32>(coords, 0.0, 0.0);
+}
+"#;
+
+/// The window shader's prelude: the animation layers' bindings and
+/// sampling, and its entry points. `sizes.xy` is the window's size in
+/// pixels, `timing.z` the time, `sizes_to.z` the output's scale.
+const WINDOW_PRELUDE: &str = r#"
+struct LimenEffect {
+    canvas: vec4<f32>,
+    geometry: vec4<f32>,
+    image: vec4<f32>,
+    timing: vec4<f32>,
+    sizes: vec4<f32>,
+    sizes_to: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> limen_effect: LimenEffect;
+@group(0) @binding(1) var limen_sampler: sampler;
+@group(0) @binding(2) var limen_next: texture_2d<f32>;
+@group(0) @binding(3) var limen_prev: texture_2d<f32>;
+
+fn window_picture(coords: vec2<f32>) -> vec4<f32> {
+    let p = limen_effect.geometry.xy + coords * limen_effect.geometry.zw;
+    let size = limen_effect.image.xy;
+    if !(all(p >= vec2<f32>(0.0)) && all(p <= size)) {
+        return vec4<f32>(0.0);
+    }
+    return textureSampleLevel(limen_next, limen_sampler, p / size, 0.0);
+}
+
+@vertex
+fn limen_vs(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+    let corner = vec2<f32>(f32(index & 1u), f32((index >> 1u) & 1u));
+    let pixel = limen_effect.canvas.xy + corner * limen_effect.canvas.zw;
+    let size = limen_effect.image.xy;
+    return vec4<f32>(pixel.x / size.x * 2.0 - 1.0, 1.0 - pixel.y / size.y * 2.0, 0.0, 1.0);
+}
+
+@fragment
+fn limen_fs(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    let geometry = limen_effect.geometry;
+    let coords = (position.xy - geometry.xy) / max(geometry.zw, vec2<f32>(1e-3));
+    let w = WindowEffect(limen_effect.sizes.xy, limen_effect.timing.z, limen_effect.sizes_to.z);
+    let c = window_effect(coords, w);
+    if !(all(c == c)) {
+        return vec4<f32>(0.0);
+    }
+    return vec4<f32>(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(60000.0)), clamp(c.a, 0.0, 1.0));
+}
+"#;
+
+/// The most `window_picture` reads a window shader makes per pixel.
+pub const MAX_WINDOW_READS: u64 = 16;
+
+/// Checks a window shader (`fn window_effect(coords: vec2<f32>, w:
+/// WindowEffect) -> vec4<f32>`) as material shaders are checked: the
+/// subset, the loops, at most [`MAX_WINDOW_READS`] reads of the picture.
+/// Returns the whole module, or what is wrong.
+pub fn wrap_window(source: &str) -> Result<String, String> {
+    if source.len() > MAX_SOURCE {
+        return Err(format!(
+            "the shader is {} bytes; at most {MAX_SOURCE}",
+            source.len()
+        ));
+    }
+    let (module, checked) = parse_user(source, &format!("{WINDOW_INTERFACE}{WINDOW_STUBS}"))?;
+    refuse_foreign(
+        &module,
+        &checked,
+        source.len(),
+        "it reads the window through `window_picture`",
+    )?;
+    let wanted = "fn window_effect(coords: vec2<f32>, w: WindowEffect) -> vec4<f32>";
+    let Some((handle, function)) = module
+        .functions
+        .iter()
+        .find(|(_, f)| f.name.as_deref() == Some("window_effect"))
+    else {
+        return Err(format!("the shader has no `{wanted}`"));
+    };
+    let vector = |ty: naga::Handle<naga::Type>, n: naga::VectorSize| matches!(module.types[ty].inner, naga::TypeInner::Vector { size, scalar } if size == n && scalar == naga::Scalar::F32);
+    let fits = function.arguments.len() == 2
+        && vector(function.arguments[0].ty, naga::VectorSize::Bi)
+        && module.types[function.arguments[1].ty].name.as_deref() == Some("WindowEffect")
+        && function
+            .result
+            .as_ref()
+            .is_some_and(|r| vector(r.ty, naga::VectorSize::Quad));
+    if !fits {
+        return Err(format!(
+            "{}`window_effect` must be `{wanted}`",
+            place(&checked, source.len(), module.functions.get_span(handle))
+        ));
+    }
+    let cost =
+        super::material::limits(&module, &checked, source.len(), handle, &["window_picture"])?;
+    if cost.reads > MAX_WINDOW_READS {
+        return Err(format!(
+            "`window_effect` reads the picture {} times per pixel (a call in a loop counts once per step); at most {MAX_WINDOW_READS}",
+            cost.reads
+        ));
+    }
+    let whole = format!("{source}\n{WINDOW_INTERFACE}{WINDOW_PRELUDE}");
     validate(&whole, source.len())?;
     Ok(whole)
 }
@@ -322,6 +442,25 @@ mod tests {
     use super::*;
 
     const FADE: &str = "fn open_color(coords: vec2<f32>, anim: WindowAnim) -> vec4<f32> {\n    return window_picture(coords) * anim.progress;\n}\n";
+
+    #[test]
+    fn window_shaders_are_checked_like_material_shaders() {
+        let good = "fn window_effect(coords: vec2<f32>, w: WindowEffect) -> vec4<f32> {\n    let c = window_picture(coords);\n    return vec4<f32>(c.rgb * (0.5 + 0.5 * sin(w.time)), c.a);\n}\n";
+        let whole = wrap_window(good).unwrap();
+        assert!(whole.starts_with(good));
+        assert!(whole.contains("let c = window_effect(coords, w);"));
+        let wrong =
+            "fn window_effect(coords: vec2<f32>) -> vec4<f32> { return window_picture(coords); }";
+        assert!(wrap_window(wrong).unwrap_err().contains("must be"));
+        let looping = "fn window_effect(coords: vec2<f32>, w: WindowEffect) -> vec4<f32> {\n    var c = vec4<f32>(0.0);\n    loop { c += window_picture(coords); if c.a > 1.0 { break; } }\n    return c;\n}\n";
+        assert!(wrap_window(looping).is_err());
+        let greedy = "fn window_effect(coords: vec2<f32>, w: WindowEffect) -> vec4<f32> {\n    var c = vec4<f32>(0.0);\n    for (var i = 0; i < 32; i++) { c += window_picture(coords + vec2<f32>(f32(i) * 0.01, 0.0)); }\n    return c / 32.0;\n}\n";
+        let err = wrap_window(greedy).unwrap_err();
+        assert!(err.contains("32 times"), "{err}");
+        let resource = "@group(0) @binding(0) var t: texture_2d<f32>;\nfn window_effect(coords: vec2<f32>, w: WindowEffect) -> vec4<f32> { return window_picture(coords); }";
+        assert!(wrap_window(resource).is_err());
+        assert!(naga::front::wgsl::parse_str(&whole).is_ok());
+    }
 
     #[test]
     fn a_good_shader_is_wrapped() {

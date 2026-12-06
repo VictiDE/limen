@@ -158,6 +158,34 @@ pub struct MaterialRegion {
 }
 
 impl MaterialRegion {
+    /// The glass of a window's blur behind it (`scene::fx`): a rounded
+    /// rectangle in the surface's logical pixels, blurred by `sigma`, the
+    /// backdrop's saturation, a tint (sRGB rgb and amount). Not a client's
+    /// region: id 0.
+    pub fn window_blur(
+        rect: [f64; 4],
+        radii: [f64; 4],
+        sigma: f64,
+        tint: [f64; 4],
+        saturation: f64,
+    ) -> Self {
+        let mut region = Self::new(0);
+        region.shape = Some(RoundedRect {
+            x: rect[0],
+            y: rect[1],
+            width: rect[2],
+            height: rect[3],
+            radii,
+        });
+        region.blur = sigma;
+        region.tint = Tint {
+            rgba: [tint[0], tint[1], tint[2], 1.0],
+            amount: tint[3],
+        };
+        region.saturation = (saturation, 0.0);
+        region
+    }
+
     fn new(id: u64) -> Self {
         Self {
             id,
@@ -985,7 +1013,7 @@ impl Dispatch<LimenMaterialShaderV1, ShaderObject> for Limen {
 /// Reads `size` bytes of a shader's source from `fd`: a regular file (a
 /// memfd is one), read at its start without blocking on anything the
 /// client controls; UTF-8.
-fn read_source(fd: std::os::fd::OwnedFd, size: u32) -> Result<String, String> {
+pub(crate) fn read_source(fd: std::os::fd::OwnedFd, size: u32) -> Result<String, String> {
     use std::os::unix::fs::FileExt;
     let size = size as usize;
     let max = crate::render::effects::material::MAX_SOURCE;
@@ -1228,7 +1256,17 @@ impl Limen {
         }
         let animated = self.materials.shown.get(output).is_some_and(|s| s.animated);
         let budget = self.renderer.material.watch.budget;
-        for id in self.renderer.material.watch.collect() {
+        let window_bit = crate::render::passes::material::WINDOW_SHADER_IDS;
+        let (windows, materials): (Vec<u64>, Vec<u64>) = self
+            .renderer
+            .material
+            .watch
+            .collect()
+            .into_iter()
+            .partition(|id| id & window_bit != 0);
+        let windows: Vec<u64> = windows.into_iter().map(|id| id & !window_bit).collect();
+        let animated_window = self.window_shaders_frame_done(output, rendered, &windows);
+        for id in materials {
             self.switch_off_material_shader(
                 id,
                 &format!(
@@ -1239,7 +1277,7 @@ impl Limen {
                 ),
             );
         }
-        animated
+        animated || animated_window
     }
 
     /// A new device: the client shaders' pipelines are made again on it

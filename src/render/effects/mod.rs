@@ -39,15 +39,19 @@ use crate::{
     scene::{SceneClip, SceneSurface},
 };
 
-/// The three animations a shader can draw.
+/// The three animations a shader can draw, and a window drawn through its
+/// window shader (`scene::fx`, `docs/window-effects.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum EffectKind {
     Open,
     Close,
     Resize,
+    /// Not an animation: a window's own shader, by the effect's program.
+    Window,
 }
 
 impl EffectKind {
+    /// The animations (`[motion.shaders]`).
     pub const ALL: [EffectKind; 3] = [EffectKind::Open, EffectKind::Close, EffectKind::Resize];
 
     pub fn index(self) -> usize {
@@ -60,6 +64,7 @@ impl EffectKind {
             EffectKind::Open => "open",
             EffectKind::Close => "close",
             EffectKind::Resize => "resize",
+            EffectKind::Window => "window",
         }
     }
 }
@@ -94,6 +99,9 @@ pub struct FrozenSurface {
     pub confined: bool,
     pub regions: Vec<MaterialRegion>,
     pub blur: Vec<Rectangle<i32, Logical>>,
+    /// What it got of its window's effects (`scene::fx`), in its own
+    /// pixels.
+    pub fx: Option<Arc<crate::scene::fx::SurfaceFx>>,
 }
 
 /// A window's surfaces as they were at one moment, ready to be drawn again
@@ -165,6 +173,7 @@ impl Snapshot {
                     confined: s.bounds.is_some(),
                     regions,
                     blur,
+                    fx: s.fx.clone(),
                 })
             });
             if let Some(frozen) = frozen {
@@ -216,6 +225,8 @@ pub struct FrameEffect {
     /// The window geometry as drawn now, global logical coordinates.
     pub geometry: [f64; 4],
     pub values: EffectValues,
+    /// A window shader's id (`EffectKind::Window`).
+    pub program: Option<u64>,
 }
 
 /// Where a quad of a frame with animations is drawn.
@@ -232,6 +243,8 @@ pub enum LayerTarget {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EffectDraw {
     pub kind: EffectKind,
+    /// A window shader's id (`EffectKind::Window`).
+    pub program: Option<u64>,
     /// Its uniforms' slot.
     pub slot: u32,
     /// What it covers in the working image.
@@ -304,6 +317,11 @@ pub struct EffectPass {
     sampler: wgpu::Sampler,
     uniforms: wgpu::Buffer,
     programs: [Option<Program>; 3],
+    /// Window shaders (`limen_window_shader_v1`), by id.
+    window_programs: std::collections::HashMap<u64, Program>,
+    /// Window shaders drawn by the frames since [`Self::take_window_drawn`],
+    /// and whether one of them is animated.
+    window_drawn: Vec<u64>,
     /// Layers alive, all outputs together.
     images: Arc<AtomicUsize>,
     /// Kinds whose frame the GPU rejected (switched off until their source
@@ -311,6 +329,9 @@ pub struct EffectPass {
     pub rejected: [bool; 3],
     /// Animations drawn through a shader so far.
     pub drawn: u64,
+    /// Window shaders whose frame the GPU rejected (switched off; `Limen`
+    /// reports them).
+    pub window_refused: Vec<u64>,
 }
 
 impl EffectPass {
@@ -371,9 +392,12 @@ impl EffectPass {
             sampler,
             uniforms,
             programs: [None, None, None],
+            window_programs: std::collections::HashMap::new(),
+            window_drawn: Vec::new(),
             images: Arc::new(AtomicUsize::new(0)),
             rejected: [false; 3],
             drawn: 0,
+            window_refused: Vec::new(),
         }
     }
 
@@ -396,11 +420,23 @@ impl EffectPass {
             return Ok(());
         }
         *slot = None;
+        let pipeline = self.pipeline(gpu, kind.name(), &source)?;
+        self.programs[kind.index()] = Some(Program { source, pipeline });
+        Ok(())
+    }
+
+    /// A pipeline from a wrapped module, inside an error scope.
+    fn pipeline(
+        &self,
+        gpu: &GpuDevice,
+        label: &str,
+        source: &str,
+    ) -> Result<wgpu::RenderPipeline, String> {
         let device = &gpu.device;
         let scope = super::errors::Scope::push(device);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(kind.name()),
-            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(&source)),
+            label: Some(label),
+            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(source)),
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("window animation"),
@@ -438,13 +474,63 @@ impl EffectPass {
                 .collect::<Vec<_>>()
                 .join("; "));
         }
-        *slot = Some(Program { source, pipeline });
-        Ok(())
+        Ok(pipeline)
     }
 
     /// Whether `kind` has a pipeline the GPU has not rejected.
     pub fn has(&self, kind: EffectKind) -> bool {
-        self.programs[kind.index()].is_some() && !self.rejected[kind.index()]
+        kind != EffectKind::Window
+            && self.programs[kind.index()].is_some()
+            && !self.rejected[kind.index()]
+    }
+
+    /// Whether this effect can be drawn: its animation's or its window
+    /// shader's pipeline is there.
+    pub fn has_effect(&self, e: &FrameEffect) -> bool {
+        match e.program {
+            Some(id) => self.window_programs.contains_key(&id),
+            None => self.has(e.kind),
+        }
+    }
+
+    /// Makes the pipeline of window shader `id` from a module
+    /// [`shader::wrap_window`] gave, inside an error scope.
+    pub fn set_window_program(
+        &mut self,
+        gpu: &GpuDevice,
+        id: u64,
+        source: Arc<str>,
+    ) -> Result<(), String> {
+        if self
+            .window_programs
+            .get(&id)
+            .is_some_and(|p| p.source == source)
+        {
+            return Ok(());
+        }
+        self.window_programs.remove(&id);
+        let pipeline = self.pipeline(gpu, "window shader", &source)?;
+        self.window_programs
+            .insert(id, Program { source, pipeline });
+        Ok(())
+    }
+
+    /// Window shader `id` is drawn no more (destroyed, switched off).
+    pub fn remove_window_program(&mut self, id: u64) {
+        self.window_programs.remove(&id);
+    }
+
+    /// The window shaders' sources, to make them again on a new device.
+    pub fn window_sources(&self) -> Vec<(u64, Arc<str>)> {
+        self.window_programs
+            .iter()
+            .map(|(id, p)| (*id, p.source.clone()))
+            .collect()
+    }
+
+    /// The window shaders drawn since the last call.
+    pub fn take_window_drawn(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.window_drawn)
     }
 
     /// The sources of the pipelines, to make them again on a new device.
@@ -575,6 +661,9 @@ impl EffectPass {
 
     /// Draws one animation from `layers` into `target` (the working image,
     /// of `size` pixels), over what is there.
+    /// A window shader's pass is timed with `timestamps` (the material
+    /// shaders' watchdog, `passes::material::Watch`), when given.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -583,8 +672,13 @@ impl EffectPass {
         layers: &EffectLayers,
         draw: &EffectDraw,
         stats: &mut FrameStats,
+        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) {
-        let Some(program) = self.programs[draw.kind.index()].as_ref() else {
+        let program = match draw.program {
+            Some(id) => self.window_programs.get(&id),
+            None => self.programs[draw.kind.index()].as_ref(),
+        };
+        let Some(program) = program else {
             return;
         };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -598,6 +692,7 @@ impl EffectPass {
                     store: wgpu::StoreOp::Store,
                 },
             })],
+            timestamp_writes: timestamps,
             ..Default::default()
         });
         stats.pass();
@@ -613,6 +708,11 @@ impl EffectPass {
         pass.draw(0..4, 0..1);
         stats.draw(draw.canvas.area());
         self.drawn += 1;
+        if let Some(id) = draw.program
+            && !self.window_drawn.contains(&id)
+        {
+            self.window_drawn.push(id);
+        }
     }
 }
 

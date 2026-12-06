@@ -710,6 +710,7 @@ impl Limen {
                     "icon": crate::protocol::shell_ext::window_extras(node.wl_surface()).icon_name,
                     "parent": node.toplevel().parent().and_then(|p| self.scene.node_for_surface(&p)).map(|id| id.0),
                     "glass": glass_json(node.wl_surface()),
+                    "effects": effects_json(&node.fx),
                     // The window's own xdg_popups (menus, X11 popups through the
                     // satellite): where from the window's content origin, and
                     // how large.
@@ -1009,4 +1010,26 @@ pub fn call(name: &str, request: &str) -> anyhow::Result<bool> {
         _ => print!("{reply}"),
     }
     Ok(value["ok"] == Value::Bool(true))
+}
+
+/// A window's effects (`scene::fx`), `null` when it has none.
+fn effects_json(fx: &crate::scene::fx::WindowFx) -> serde_json::Value {
+    if fx.is_none() {
+        return serde_json::Value::Null;
+    }
+    json!({
+        "radii": fx.radii,
+        "outset": fx.outset,
+        "shadow": fx.shadow.map(|s| json!({
+            "color": s.color, "radius": s.radius, "offset": s.offset, "spread": s.spread,
+        })),
+        "blur": fx.blur.map(|b| json!({
+            "sigma": b.sigma, "tint": b.tint, "saturation": b.saturation,
+        })),
+        "dim": fx.dim.map(|d| json!({ "amount": d.amount, "color": d.color })),
+        "color": fx.color.map(|c| json!({
+            "saturation": c.saturation, "brightness": c.brightness, "tint": c.tint,
+        })),
+        "shader": fx.shader,
+    })
 }

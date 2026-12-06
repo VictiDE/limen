@@ -1090,6 +1090,9 @@ const WATCH_IN_FLIGHT: usize = 4;
 pub const WATCH_WINDOW: usize = 10;
 /// ...and how many of them over the budget switch it off.
 pub const WATCH_STRIKES: usize = 3;
+/// Window shaders (`scene::fx`) are watched under their id with this bit
+/// set, apart from the clients' material shaders.
+pub const WINDOW_SHADER_IDS: u64 = 1 << 63;
 /// The GPU time a shader's draws may take in one frame.
 pub const DEFAULT_BUDGET: std::time::Duration = std::time::Duration::from_millis(6);
 
@@ -1176,7 +1179,7 @@ impl Watch {
     }
 
     /// The timestamps of a pass drawing `program`, if one is free.
-    fn pair(&mut self, program: u64) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
+    pub(crate) fn pair(&mut self, program: u64) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
         let queries = self.queries.as_ref()?;
         if self.pairs.len() as u32 >= WATCH_PAIRS || self.pending.len() >= WATCH_IN_FLIGHT {
             return None;
@@ -2677,6 +2680,11 @@ pub fn encode_layers(
                         &mut renderer.frame_stats,
                     );
                     if let Some(k) = e.ends[b - 1] {
+                        // A window shader is timed by the material shaders'
+                        // watchdog, under an id of its own range.
+                        let timestamps = e.draws[k]
+                            .program
+                            .and_then(|id| renderer.material.watch.pair(WINDOW_SHADER_IDS | id));
                         renderer.effects.draw(
                             encoder,
                             working.view,
@@ -2684,6 +2692,7 @@ pub fn encode_layers(
                             e.layers,
                             &e.draws[k],
                             &mut renderer.frame_stats,
+                            timestamps,
                         );
                         effects_left -= 1;
                         if effects_left > 0 {
