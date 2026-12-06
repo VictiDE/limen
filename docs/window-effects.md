@@ -241,6 +241,36 @@ Measured numbers are in the tables at the end (lavapipe, the build host);
   windows; the standard scene of `tests/perf/vram.rs` stays within its
   bound.
 
+### Measured (lavapipe, the build host, 2026-12-06)
+
+`tests/perf/window_fx.rs`, release build: one 1280x720 output, a striped
+full-screen window and six translucent windows of 380x300; every frame
+painted in full (the damage tracker reset), medians of 60. The GPU time is
+lavapipe's rasterizer on the processor (timestamp queries), on a shared
+host under a load of 15 to 20: compare the two rows, not the numbers with
+a card's.
+
+| six windows | limen's CPU ms a frame | GPU ms a frame |
+|---|---|---|
+| no effect | 0.19 | 3.9 |
+| blur (σ 12) + rounded corners + shadow each | 0.58 | 28.2 |
+
+An earlier run under more load gave 5.9 and 37.3 GPU ms. Almost all of
+the difference is the blur: its ladder is built for the whole output once
+a frame and each window's glass reads it, and lavapipe pays per pixel; the
+shadow is one more quad per window and the corners a few instructions.
+Real frames are rarely full repaints: with damage tracking, a frame where
+one window changes redraws its damage and what blur reaches from it.
+
+| six windows, 1280x720 | output images MiB | allocated MiB |
+|---|---|---|
+| no effect | 7.0 | 23.4 |
+| blur, corners, shadow | 22.8 | 39.2 |
+| and an animated window shader | 36.9 | 47.1 |
+
+At rest (ten seconds, six windows with blur, corners and shadows): no
+frame, and the loop's thread woke no more often than without effects.
+
 ## Not done, and why
 
 - No per-window blur ladder or "blur only behind the window" capture: the
