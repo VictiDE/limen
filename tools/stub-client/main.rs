@@ -435,6 +435,7 @@ impl MaterialSpec {
                         flags |= match f.trim() {
                             "animated" => 1,
                             "pointer" => 2,
+                            "paced" => 4,
                             _ => return Err(bad("flags")),
                         };
                     }
@@ -563,6 +564,9 @@ struct Args {
     gamma_output: Option<String>,
     /// `--watch`: toplevels, workspaces, pointer.
     watch: Vec<String>,
+    /// `--materials-version`: bind `limen_material_manager_v1` at most at
+    /// this version (as an older client would).
+    materials_version: Option<u32>,
 }
 
 fn parse_pair<T: std::str::FromStr>(v: &str, separator: char) -> Option<(T, T)> {
@@ -618,6 +622,13 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                     out.windows.last_mut().map(|w| &mut w.pattern)
                 };
                 *target.ok_or("--pattern comes after a --window or --layer")? = pattern;
+            }
+            "--materials-version" => {
+                out.materials_version = Some(
+                    value("--materials-version")?
+                        .parse()
+                        .map_err(|_| "--materials-version takes a number")?,
+                );
             }
             "--material" => {
                 let spec = MaterialSpec::parse(&value("--material")?)?;
@@ -1063,8 +1074,10 @@ fn run(args: Args) -> Result<(), String> {
     let material_manager: Option<LimenMaterialManagerV1> = globals
         .bind(
             &qh,
-            if wants_shaders {
-                1..=5
+            if let Some(v) = args.materials_version {
+                1..=v.max(1)
+            } else if wants_shaders {
+                1..=limen_protocols::materials::VERSION
             } else if wants_groups {
                 1..=4
             } else {

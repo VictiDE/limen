@@ -1,4 +1,4 @@
-//! A client's material shader (`limen_materials_v1` version 5): checked and
+//! A client's material shader (`limen_materials_v1` versions 5 and 6): checked and
 //! wrapped into a whole WGSL module that draws a region with it
 //! (limen-protocols `docs/material-shaders.md`, limen's
 //! `docs/material-shaders.md`).
@@ -54,7 +54,7 @@ struct limen_Custom {
     reach: vec4<f32>,
     // x: flags; y: the highest ladder step read.
     bits: vec4<u32>,
-    params: array<vec4<f32>, 128>,
+    params: array<vec4<f32>, MATERIAL_PARAMETERS>,
 }
 
 @group(1) @binding(0) var<uniform> limen_custom: limen_Custom;
@@ -72,6 +72,12 @@ fn material_param(i: u32) -> vec4<f32> {
         return vec4<f32>(0.0);
     }
     return limen_custom.params[i];
+}
+
+// The time `MaterialIn` has (version 6), where there is none: in
+// `material_outline` too.
+fn material_time() -> f32 {
+    return limen_custom.values.x;
 }
 
 fn limen_in_params() -> array<vec4<f32>, 8> {
@@ -187,7 +193,7 @@ pub const FRAGMENT_ENTRY: &str = "limen_fs_material";
 pub const OUTLINE_FRAGMENT_ENTRY: &str = "limen_fs_material_outline";
 
 /// What a shader that passed costs at most, as counted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Cost {
     /// `backdrop`/`backdrop_blur` calls per invocation.
     pub reads: u64,
@@ -195,6 +201,10 @@ pub struct Cost {
     pub steps: u64,
     /// It supplies its own outline (`material_outline`).
     pub outline: bool,
+    /// What it declares as `MATERIAL_FPS` (version 6, `paced`): its value
+    /// (not a number when it is not a plain number), `None` when it
+    /// declares none.
+    pub fps: Option<f32>,
 }
 
 /// Checks the client's `source` and returns the whole module to compile
@@ -229,6 +239,7 @@ pub fn wrap(source: &str) -> Result<(String, Cost), String> {
         }
         cost.outline = true;
     }
+    cost.fps = declared_fps(&module);
     if cost.reads > MAX_BACKDROP_READS {
         return Err(format!(
             "`material` reads the backdrop {} times per pixel (a call in a loop counts once per step); at most {MAX_BACKDROP_READS}",
@@ -242,6 +253,42 @@ pub fn wrap(source: &str) -> Result<(String, Cost), String> {
     );
     validate(&whole, source.len())?;
     Ok((whole, cost))
+}
+
+/// The value of the shader's `const MATERIAL_FPS` (version 6, `paced`),
+/// if it declares one: a number, or what it is instead.
+fn declared_fps(module: &naga::Module) -> Option<f32> {
+    let (_, c) = module
+        .constants
+        .iter()
+        .find(|(_, c)| c.name.as_deref() == Some(interface::FPS))?;
+    let value = match &module.global_expressions[c.init] {
+        naga::Expression::Literal(l) => literal(l),
+        _ => None,
+    };
+    Some(value.map_or(f32::NAN, |v| v as f32))
+}
+
+/// How many steps a second a `paced` shader moves in (version 6): its
+/// `MATERIAL_FPS`, which must be there and within
+/// [`interface::MIN_FPS`] to [`interface::MAX_FPS`].
+pub fn pace(cost: &Cost) -> Result<f32, String> {
+    let (min, max) = (interface::MIN_FPS, interface::MAX_FPS);
+    match cost.fps {
+        None => Err(format!(
+            "a paced shader declares `const {}: f32 = N;` with N from {min} to {max} steps a second; this one has none",
+            interface::FPS
+        )),
+        Some(n) if (min..=max).contains(&n) => Ok(n),
+        Some(n) if n.is_nan() => Err(format!(
+            "`{}` is not a plain number; a paced shader moves {min} to {max} steps a second",
+            interface::FPS
+        )),
+        Some(n) => Err(format!(
+            "`{}` is {n}; a paced shader moves {min} to {max} steps a second",
+            interface::FPS
+        )),
+    }
 }
 
 /// `fn material(m: MaterialIn) -> vec4<f32>`, or what is wrong.
@@ -456,6 +503,7 @@ impl<'m> Analysis<'m> {
                 reads: 1,
                 steps: 1,
                 outline: false,
+                fps: None,
             });
         }
         let cost = self.block(function, &function.body, 1)?;
@@ -474,6 +522,7 @@ impl<'m> Analysis<'m> {
             reads: 0,
             steps: 1,
             outline: false,
+            fps: None,
         };
         let statements: Vec<(&naga::Statement, &naga::Span)> = block.span_iter().collect();
         for (k, &(statement, span)) in statements.iter().enumerate() {
@@ -486,6 +535,7 @@ impl<'m> Analysis<'m> {
                         reads: a.reads + r.reads,
                         steps: a.steps.max(r.steps),
                         outline: false,
+                        fps: None,
                     }
                 }
                 naga::Statement::Switch { cases, .. } => {
@@ -493,6 +543,7 @@ impl<'m> Analysis<'m> {
                         reads: 0,
                         steps: 1,
                         outline: false,
+                        fps: None,
                     };
                     for case in cases {
                         let c = self.block(function, &case.body, outer)?;
@@ -518,6 +569,7 @@ impl<'m> Analysis<'m> {
                         reads: (b.reads + c.reads).saturating_mul(n),
                         steps: n.saturating_mul(b.steps.max(c.steps)),
                         outline: false,
+                        fps: None,
                     }
                 }
                 naga::Statement::Call { function: f, .. } => {
@@ -921,6 +973,37 @@ fn material(m: MaterialIn) -> vec4<f32> {
 }
 ";
         wrap(source).unwrap();
+    }
+
+    /// Version 6: `material_time()` is callable in the outline, and a
+    /// paced shader's `MATERIAL_FPS` is read and held to 1 to 30.
+    #[test]
+    fn the_time_in_an_outline_and_a_pace() {
+        let source = "const MATERIAL_FPS: f32 = 20.0;
+fn material_outline(p: vec2<f32>) -> f32 {
+    return length(p - vec2<f32>(50.0)) - 40.0 - sin(material_time() * 2.0);
+}
+fn material(m: MaterialIn) -> vec4<f32> { return vec4<f32>(fract(material_time())); }
+";
+        let (whole, cost) = wrap(source).unwrap();
+        assert!(whole.contains("fn material_time() -> f32"));
+        assert_eq!(pace(&cost), Ok(20.0));
+        let (_, none) = wrap(INVERT).unwrap();
+        assert!(pace(&none).unwrap_err().contains("has none"));
+        for (fps, why) in [("0.5", "0.5"), ("31.0", "31"), ("1e9", "1000000000")] {
+            let (_, c) = wrap(&format!("const MATERIAL_FPS: f32 = {fps};\n{INVERT}")).unwrap();
+            let e = pace(&c).unwrap_err();
+            assert!(e.contains(why) && e.contains("1 to 30"), "{fps}: {e}");
+        }
+        // The shader may not declare the compositor's `material_time`.
+        assert!(
+            wrap(&format!(
+                "fn material_time() -> f32 {{ return 1.0; }}\n{INVERT}"
+            ))
+            .is_err()
+        );
+        // Parameters past 127 are read (a region of version 6 has 256).
+        wrap("fn material(m: MaterialIn) -> vec4<f32> { return material_param(255u); }").unwrap();
     }
 
     #[test]
