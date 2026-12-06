@@ -212,6 +212,7 @@ pub const PARTS: &[(&str, &str, &str)] = &[
     ("victi-config", "victi-config", "bin/victi-config"),
     ("victi-session", "victi-session", "bin/victi-session"),
     ("victi-settings", "victi-settings", "bin/victi-settings"),
+    ("victi-look", "victi-look", "bin/victi-look"),
     ("victi-hypr", "victi-hypr", "lib/victi/compat/bin/victi-hypr"),
 ];
 
