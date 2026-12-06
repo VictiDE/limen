@@ -38,7 +38,9 @@ use limen_protocols::window_management::client::{
     limen_pointer_binding_v1::{self, LimenPointerBindingV1},
     limen_seat_v1::{self, LimenSeatV1},
     limen_shell_surface_v1::{self, LimenShellSurfaceV1},
+    limen_window_effects_v1::LimenWindowEffectsV1,
     limen_window_manager_v1::{self, LimenWindowManagerV1},
+    limen_window_shader_v1::{self, LimenWindowShaderV1},
     limen_window_v1::{self, LimenWindowV1},
     limen_workspace_v1::{self, LimenWorkspaceV1},
 };
@@ -90,6 +92,8 @@ pub struct WmWindow {
     pub pid: Option<(i32, u32, u32)>,
     pub closed: bool,
     pub node: Option<LimenNodeV1>,
+    /// Its effects object (capability `window_effects`), made on first use.
+    pub effects: Option<LimenWindowEffectsV1>,
 }
 
 #[derive(Debug)]
@@ -437,6 +441,16 @@ impl WmState {
             .clone()
     }
 
+    /// The effects object of window `index`, made on first use.
+    #[allow(dead_code)]
+    pub fn effects(&mut self, index: usize, qh: &QueueHandle<WmState>) -> LimenWindowEffectsV1 {
+        let window = &mut self.windows[index];
+        window
+            .effects
+            .get_or_insert_with(|| window.object.get_effects(qh, ()))
+            .clone()
+    }
+
     /// Places a window: position and proposed size.
     pub fn place(&mut self, app_id: &str, qh: &QueueHandle<WmState>, rect: (i32, i32, i32, i32)) {
         let Some(index) = self.window_index(app_id) else {
@@ -706,6 +720,7 @@ impl Dispatch<LimenWindowManagerV1, ()> for WmState {
                     pid: None,
                     closed: false,
                     node: None,
+                    effects: None,
                 });
             }
             Event::Output { id } => {
@@ -1081,6 +1096,58 @@ impl Dispatch<LimenNodeV1, Tag> for WmState {
         if let limen_node_v1::Event::DirectStarted { x, y } = event {
             state.direct_started.push((x, y));
         }
+    }
+}
+
+wayland_client::delegate_noop!(WmState: ignore LimenWindowEffectsV1);
+
+/// Window shaders' answers go to the log: `shader ready`, `shader failed
+/// MESSAGE`.
+impl Dispatch<LimenWindowShaderV1, Tag> for WmState {
+    fn event(
+        state: &mut Self,
+        _: &LimenWindowShaderV1,
+        event: limen_window_shader_v1::Event,
+        _: &Tag,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            limen_window_shader_v1::Event::Ready => state.log.push("shader ready".into()),
+            limen_window_shader_v1::Event::Failed { message } => {
+                state.log.push(format!("shader failed {message}"))
+            }
+            _ => {}
+        }
+    }
+}
+
+impl WmState {
+    /// A window shader from `source`, through a memfd.
+    #[allow(dead_code)]
+    pub fn window_shader(
+        &self,
+        qh: &QueueHandle<WmState>,
+        source: &str,
+        animated: bool,
+    ) -> LimenWindowShaderV1 {
+        use std::io::Write;
+        let fd = rustix::fs::memfd_create("window-shader", rustix::fs::MemfdFlags::CLOEXEC)
+            .expect("memfd");
+        let mut file = std::fs::File::from(fd);
+        file.write_all(source.as_bytes()).unwrap();
+        let flags = if animated {
+            limen_window_manager_v1::WindowShaderFlags::Animated
+        } else {
+            limen_window_manager_v1::WindowShaderFlags::None
+        };
+        self.manager.as_ref().unwrap().create_window_shader(
+            std::os::fd::AsFd::as_fd(&file),
+            source.len() as u32,
+            flags,
+            qh,
+            Tag,
+        )
     }
 }
 
