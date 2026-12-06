@@ -12,6 +12,7 @@
 
 mod client;
 mod dmabuf;
+mod effects;
 #[path = "../../tools/stub-client/gpu.rs"]
 mod gpu;
 #[path = "../scenarios/harness.rs"]
