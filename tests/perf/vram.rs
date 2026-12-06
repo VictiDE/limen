@@ -1,6 +1,7 @@
 //! limen's GPU memory (`render::accounting`, `docs/memory.md`): the glass
 //! ladder has its full-resolution levels only while a blur reads them, and
-//! draws the same picture without them; dark outputs keep no images.
+//! draws the same picture without them; outputs that are dark, or have
+//! had no glass for a while, keep none.
 
 use limen::render::{accounting::Report, capture::RgbaImage};
 
@@ -161,5 +162,54 @@ fn dark_outputs_keep_no_images() {
         woken.pixels == lit.pixels,
         "the frame after the wake is not the one before"
     );
+    assert_eq!(scene.c.state.renderer.gpu_errors.total, 0);
+}
+
+/// Frames without glass (high contrast draws none) let go of the output's
+/// pyramid `IDLE_GLASS_FRAMES` frames later; glass coming back makes it
+/// again.
+#[test]
+fn an_output_without_glass_lets_go_of_its_ladder() {
+    use limen::render::passes::material::IDLE_GLASS_FRAMES;
+    let mut scene = scenes::desktop("vram-no-glass", "320x200", true, true);
+    scene.c.state.renderer.verify_damage = true;
+    full_frame(&mut scene);
+    assert_eq!(pyramids(&mut scene), [Some(false)]);
+    scene.c.state.set_high_contrast(true);
+    let mut frames = 0;
+    while pyramids(&mut scene) != [None] {
+        scene.frame();
+        frames += 1;
+        assert!(
+            frames <= IDLE_GLASS_FRAMES + 2,
+            "the ladder stayed {frames} frames without glass"
+        );
+    }
+    assert!(
+        frames > IDLE_GLASS_FRAMES,
+        "the ladder went after {frames} frames"
+    );
+    assert_eq!(
+        ladder_bytes(&scene),
+        0,
+        "the ladder's images are still there"
+    );
+    scene.c.state.set_high_contrast(false);
+    full_frame(&mut scene);
+    assert_eq!(pyramids(&mut scene), [Some(false)]);
+    assert_eq!(scene.c.state.renderer.gpu_errors.total, 0);
+}
+
+/// Under a full-screen video that hides the glass bar, the output keeps
+/// no ladder for long.
+#[test]
+fn a_full_screen_video_leaves_no_ladder() {
+    use limen::render::passes::material::IDLE_GLASS_FRAMES;
+    let mut scene = scenes::video_over("vram-video", "640x360", true);
+    for _ in 0..IDLE_GLASS_FRAMES + 2 {
+        scene.frame();
+    }
+    assert_eq!(pyramids(&mut scene), [None]);
+    assert_eq!(ladder_bytes(&scene), 0);
     assert_eq!(scene.c.state.renderer.gpu_errors.total, 0);
 }
