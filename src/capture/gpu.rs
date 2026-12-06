@@ -362,6 +362,8 @@ pub struct DmabufTarget {
     pub size: (u32, u32),
     pub fourcc: Fourcc,
     pub modifier: u64,
+    /// Counted in the GPU memory report as the capturing client's memory.
+    _accounting: crate::render::accounting::ExternalToken,
 }
 
 impl std::fmt::Debug for DmabufTarget {
@@ -610,7 +612,17 @@ impl TargetImporter {
             srgb_view = srgb.is_some(),
             "imported a capture target"
         );
+        let accounting = gpu.external.add(crate::render::accounting::External {
+            kind: crate::render::accounting::Kind::Capture,
+            owner: "a capturing client's dmabuf".into(),
+            what: "capture target (imported)".into(),
+            format: format!("{:?}", format.code),
+            size: (width, height),
+            bytes: crate::render::accounting::image_bytes((width, height), 4),
+            ours: false,
+        });
         Ok(DmabufTarget {
+            _accounting: accounting,
             _texture: texture,
             view,
             format: view_format,
@@ -1013,13 +1025,18 @@ impl<T> CaptureGpu<T> {
                         self.staging.insert(input.size, made);
                     }
                     if pooled.is_none() {
-                        self.readbacks
-                            .push(device.create_buffer(&wgpu::BufferDescriptor {
-                                label: Some("capture readback"),
+                        self.readbacks.push(crate::render::accounting::buffer(
+                            device,
+                            crate::render::accounting::Kind::Capture,
+                            "screen capture",
+                            "capture readback",
+                            &wgpu::BufferDescriptor {
+                                label: None,
                                 size,
                                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                                 mapped_at_creation: false,
-                            }));
+                            },
+                        ));
                     }
                 });
                 let fault = (!staged || pooled.is_none())
@@ -1059,12 +1076,18 @@ impl<T> CaptureGpu<T> {
                 );
                 let buffer = match self.readbacks.iter().position(|b| b.size() == size) {
                     Some(i) => self.readbacks.swap_remove(i),
-                    None => device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("capture readback"),
-                        size,
-                        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                        mapped_at_creation: false,
-                    }),
+                    None => crate::render::accounting::buffer(
+                        device,
+                        crate::render::accounting::Kind::Capture,
+                        "screen capture",
+                        "capture readback",
+                        &wgpu::BufferDescriptor {
+                            label: None,
+                            size,
+                            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                            mapped_at_creation: false,
+                        },
+                    ),
                 };
                 encoder.copy_texture_to_buffer(
                     wgpu::TexelCopyTextureInfo {
@@ -1240,20 +1263,26 @@ const OUT_OF_MEMORY: &str = "the card is out of memory";
 
 /// A staging image for shm captures of `size`, and its view.
 fn make_staging(device: &wgpu::Device, size: (u32, u32)) -> (wgpu::Texture, wgpu::TextureView) {
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("capture staging"),
-        size: wgpu::Extent3d {
-            width: size.0,
-            height: size.1,
-            depth_or_array_layers: 1,
+    let texture = crate::render::accounting::texture(
+        device,
+        crate::render::accounting::Kind::Capture,
+        "screen capture",
+        "capture staging",
+        &wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: SHM_STAGING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
         },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: SHM_STAGING,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
+    );
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     (texture, view)
 }

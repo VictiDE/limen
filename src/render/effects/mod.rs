@@ -353,12 +353,18 @@ impl EffectPass {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("window animation uniforms"),
-            size: UNIFORM_STRIDE * MAX_EFFECTS_PER_FRAME as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let uniforms = super::accounting::buffer(
+            device,
+            super::accounting::Kind::Effects,
+            "renderer",
+            "window animation uniforms",
+            &wgpu::BufferDescriptor {
+                label: None,
+                size: UNIFORM_STRIDE * MAX_EFFECTS_PER_FRAME as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            },
+        );
         Self {
             layout,
             pipeline_layout,
@@ -453,24 +459,35 @@ impl EffectPass {
 
     /// An output's layers of `size`, made now (`None` if the card has no
     /// memory for them).
-    pub fn make_layers(&self, device: &wgpu::Device, size: (u32, u32)) -> Option<EffectLayers> {
+    pub fn make_layers(
+        &self,
+        device: &wgpu::Device,
+        owner: &str,
+        size: (u32, u32),
+    ) -> Option<EffectLayers> {
         let ((next, prev), oom) = super::memory::catch_oom(device, || {
-            let make = |label| {
-                device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d {
-                        width: size.0,
-                        height: size.1,
-                        depth_or_array_layers: 1,
+            let make = |what| {
+                super::accounting::texture(
+                    device,
+                    super::accounting::Kind::Effects,
+                    owner,
+                    what,
+                    &wgpu::TextureDescriptor {
+                        label: None,
+                        size: wgpu::Extent3d {
+                            width: size.0,
+                            height: size.1,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: WORKING_FORMAT,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                            | wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
                     },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: WORKING_FORMAT,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                        | wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                })
+                )
             };
             (
                 make("window animation picture"),

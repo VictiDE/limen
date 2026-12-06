@@ -151,12 +151,18 @@ pub fn read_texture_rows(gpu: &GpuDevice, texture: &wgpu::Texture) -> anyhow::Re
     let padded_row =
         row_bytes.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
 
-    let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("frame readback"),
-        size: u64::from(padded_row) * u64::from(height),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
+    let buffer = crate::render::accounting::buffer(
+        &gpu.device,
+        crate::render::accounting::Kind::Debug,
+        "screenshot",
+        "frame readback",
+        &wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(padded_row) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        },
+    );
     let mut encoder = gpu
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor {

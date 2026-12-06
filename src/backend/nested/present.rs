@@ -480,12 +480,18 @@ impl Shm {
         let padded = (size.0 * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
             * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         if self.staging.as_ref().is_none_or(|(_, s, _)| *s != size) {
-            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("nested shm staging"),
-                size: u64::from(padded) * u64::from(size.1),
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            });
+            let buffer = crate::render::accounting::buffer(
+                device,
+                crate::render::accounting::Kind::Output,
+                "nested backend",
+                "nested shm staging",
+                &wgpu::BufferDescriptor {
+                    label: None,
+                    size: u64::from(padded) * u64::from(size.1),
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                },
+            );
             self.staging = Some((buffer, size, padded));
         }
         let (staging, _, padded) = self.staging.as_ref().unwrap();

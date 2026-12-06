@@ -86,6 +86,10 @@ const HISTORY: usize = 4;
 /// What the renderer keeps per output between frames.
 #[derive(Debug, Default)]
 pub struct OutputRenderState {
+    /// Whose images these are, for the GPU memory report
+    /// (`render::accounting`): the output's name (set by the backend), or
+    /// a window capture's.
+    pub owner: String,
     working: Option<WorkingImage>,
     damage: DamageTracker,
     glass: GlassOutputState,
@@ -118,6 +122,14 @@ pub struct OutputRenderState {
 }
 
 impl OutputRenderState {
+    /// A new state whose images are reported as `owner`'s.
+    pub fn owned_by(owner: String) -> Self {
+        Self {
+            owner,
+            ..Self::default()
+        }
+    }
+
     /// Makes the next frame paint in full.
     pub fn reset_damage(&mut self) {
         self.damage.reset();
@@ -729,7 +741,10 @@ fn render_attempt(
         && effects.iter().any(|e| renderer.effects.has(e.kind));
     if want_layers && state.effect_layers.as_ref().is_none_or(|l| l.size != size) {
         state.effect_layers = None;
-        state.effect_layers = renderer.effects.make_layers(&renderer.gpu.device, size);
+        state.effect_layers =
+            renderer
+                .effects
+                .make_layers(&renderer.gpu.device, &state.owner, size);
     }
     let have_layers = want_layers && state.effect_layers.is_some();
     // Where each one's shader draws: the picture and a margin of a quarter
@@ -871,7 +886,7 @@ fn render_attempt(
         .as_ref()
         .is_none_or(|w| w.size != size || w.params != params)
     {
-        state.working = Some(create_working_image(renderer, size, params));
+        state.working = Some(create_working_image(renderer, &state.owner, size, params));
         damage = Damage::Full;
     }
     // Only the cursor changed: nothing is composed, the present pass
@@ -982,6 +997,7 @@ fn render_attempt(
             &mut state.glass,
             &mut encoder,
             Working {
+                owner: &state.owner,
                 texture: &working.texture,
                 view: &working.view,
                 size,
@@ -1289,14 +1305,17 @@ pub fn scanout_quads(
 
 fn create_working_image(
     renderer: &Renderer,
+    owner: &str,
     size: (u32, u32),
     params: PresentParams,
 ) -> WorkingImage {
-    let texture = renderer
-        .gpu
-        .device
-        .create_texture(&wgpu::TextureDescriptor {
-            label: Some("working image"),
+    let texture = super::accounting::texture(
+        &renderer.gpu.device,
+        super::accounting::Kind::Output,
+        owner,
+        "working image",
+        &wgpu::TextureDescriptor {
+            label: None,
             size: wgpu::Extent3d {
                 width: size.0,
                 height: size.1,
@@ -1311,7 +1330,8 @@ fn create_working_image(
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
-        });
+        },
+    );
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     let present_input = renderer.present.input(&renderer.gpu.device, &view, params);
     WorkingImage {
@@ -1320,6 +1340,26 @@ fn create_working_image(
         texture,
         view,
         present_input,
+    }
+}
+
+/// Who a surface's texture is for, in the GPU memory report
+/// (`render::accounting`): its role, node and `wl_surface`.
+fn surface_owner(surface: &SceneSurface) -> String {
+    use crate::scene::tree::Owner;
+    let (role, node) = match surface.owner {
+        Owner::Window(n) => ("window", Some(n)),
+        Owner::Decoration(n) => ("decoration", Some(n)),
+        Owner::Shell(n) => ("shell", Some(n)),
+        Owner::View(n) => ("view", Some(n)),
+        Owner::Layer(n) => ("layer", Some(n)),
+        Owner::Cursor => ("cursor", None),
+        Owner::Lock => ("lock", None),
+    };
+    let id = surface.surface.id().protocol_id();
+    match node {
+        Some(n) => format!("{role} {} wl_surface@{id}", n.0),
+        None => format!("{role} wl_surface@{id}"),
     }
 }
 
@@ -1414,6 +1454,7 @@ fn prepare_surface(
             // In an error scope of its own: a buffer the GPU refuses (too
             // large, for one) is this surface's failure, not the frame's.
             let previous = slot.take();
+            let owner = surface_owner(surface);
             // What the surface shows if the card has no memory for the new
             // buffer (shared handles: a reused texture is the same one,
             // which an upload the card refused left as it was).
@@ -1447,7 +1488,7 @@ fn prepare_surface(
                             view_formats: &[],
                         });
                 }
-                importer.import_buffer(buffer, commit, previous, damage.as_deref())
+                importer.import_buffer(&owner, buffer, commit, previous, damage.as_deref())
             });
             let oom = fault || crate::render::memory::out_of_memory(&errors);
             if oom {

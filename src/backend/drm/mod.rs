@@ -169,6 +169,8 @@ pub struct DrmOptions {
 struct Slot {
     image: ScanoutImage,
     fb: Option<Framebuffer>,
+    /// Counted in the GPU memory report (`render::accounting`).
+    _accounting: crate::render::accounting::ExternalToken,
     /// Released to the foreign queue family (KMS) after its last frame;
     /// acquired back before the next one draws into it.
     released: std::cell::Cell<bool>,
@@ -1720,6 +1722,10 @@ impl DrmBackend {
         output: &Output,
     ) -> Option<(RenderTarget<'_>, &mut OutputRenderState)> {
         let o = self.outputs.iter_mut().find(|o| &o.output == output)?;
+        if o.render_state.owner.is_empty() {
+            // For the GPU memory report (`render::accounting`).
+            o.render_state.owner = o.output.name();
+        }
         let drawing = o.surface.as_ref().and_then(|s| {
             s.drawing
                 .map(|d| (&s.swapchain.buffer(d).image, s.swapchain.age(d)))
@@ -1753,20 +1759,26 @@ impl DrmBackend {
             .as_ref()
             .is_none_or(|(t, _)| (t.width(), t.height()) != size)
         {
-            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("offscreen"),
-                size: wgpu::Extent3d {
-                    width: size.0,
-                    height: size.1,
-                    depth_or_array_layers: 1,
+            let texture = crate::render::accounting::texture(
+                &self.device,
+                crate::render::accounting::Kind::Output,
+                &o.output.name(),
+                "offscreen",
+                &wgpu::TextureDescriptor {
+                    label: None,
+                    size: wgpu::Extent3d {
+                        width: size.0,
+                        height: size.1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Bgra8Unorm,
+                    usage: alloc::SCANOUT_USAGE,
+                    view_formats: &[],
                 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Bgra8Unorm,
-                usage: alloc::SCANOUT_USAGE,
-                view_formats: &[],
-            });
+            );
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
             o.fallback = Some((texture, view));
         }
@@ -2533,7 +2545,7 @@ impl DrmBackend {
             for &allocator in &allocators {
                 let swapchain = match oom::with_memory_freed(
                     self,
-                    |b| b.allocate(allocator, choice, size),
+                    |b| b.allocate(&info.name, allocator, choice, size),
                     Self::free_for_scanout,
                 ) {
                     Ok(s) => s,
@@ -2607,6 +2619,7 @@ impl DrmBackend {
 
     fn allocate(
         &self,
+        output: &str,
         allocator: Allocator,
         choice: &FormatChoice,
         size: (u32, u32),
@@ -2646,7 +2659,21 @@ impl DrmBackend {
                     ));
                 }
             };
+            let accounting = self.gpu.external.add(crate::render::accounting::External {
+                kind: crate::render::accounting::Kind::Scanout,
+                owner: output.to_string(),
+                what: format!("scan-out image ({allocator:?})"),
+                format: format!(
+                    "{} {}",
+                    image.dmabuf.fourcc,
+                    modifier_name(image.dmabuf.modifier)
+                ),
+                size,
+                bytes: image.allocation_bytes,
+                ours: true,
+            });
             slots.push(Slot {
+                _accounting: accounting,
                 image,
                 fb: Some(fb),
                 released: std::cell::Cell::new(false),

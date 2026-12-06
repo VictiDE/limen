@@ -418,23 +418,29 @@ impl BackdropPass {
     }
 
     /// Creates the ladder textures for an output of `size` pixels.
-    pub fn pyramid(&self, device: &wgpu::Device, size: (u32, u32)) -> Pyramid {
+    pub fn pyramid(&self, device: &wgpu::Device, owner: &str, size: (u32, u32)) -> Pyramid {
         let padded = (size.0.div_ceil(PAD) * PAD, size.1.div_ceil(PAD) * PAD);
-        let texture = |label: &str, size: (u32, u32), mips: u32, usage: wgpu::TextureUsages| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d {
-                    width: size.0,
-                    height: size.1,
-                    depth_or_array_layers: 1,
+        let texture = |what: &str, size: (u32, u32), mips: u32, usage: wgpu::TextureUsages| {
+            crate::render::accounting::texture(
+                device,
+                crate::render::accounting::Kind::Output,
+                owner,
+                what,
+                &wgpu::TextureDescriptor {
+                    label: None,
+                    size: wgpu::Extent3d {
+                        width: size.0,
+                        height: size.1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: mips,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: WORKING_FORMAT,
+                    usage,
+                    view_formats: &[],
                 },
-                mip_level_count: mips,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: WORKING_FORMAT,
-                usage,
-                view_formats: &[],
-            })
+            )
         };
         let sampled_target =
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
@@ -615,12 +621,18 @@ impl BackdropPass {
             bytes[offset..offset + std::mem::size_of::<BlurParams>()]
                 .copy_from_slice(bytemuck::bytes_of(&params));
         }
-        let params = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("backdrop pass parameters"),
-            size: bytes.len() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: true,
-        });
+        let params = crate::render::accounting::buffer(
+            device,
+            crate::render::accounting::Kind::Output,
+            owner,
+            "backdrop pass parameters",
+            &wgpu::BufferDescriptor {
+                label: None,
+                size: bytes.len() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: true,
+            },
+        );
         params
             .slice(..)
             .get_mapped_range_mut()

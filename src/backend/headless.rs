@@ -464,6 +464,10 @@ impl HeadlessBackend {
         output: &Output,
     ) -> Option<(RenderTarget<'_>, &mut OutputRenderState)> {
         let o = self.outputs.iter_mut().find(|o| &o.output == output)?;
+        if o.render_state.owner.is_empty() {
+            // For the GPU memory report (`render::accounting`).
+            o.render_state.owner = o.output.name();
+        }
         if let Some(ring) = &mut o.ring {
             // A frame that drew nothing gave its image back unused.
             if let Some(slot) = ring.drawing.take() {
@@ -889,20 +893,26 @@ fn check_size(gpu: &GpuDevice, size: (u32, u32)) -> anyhow::Result<()> {
 }
 
 fn output_target(gpu: &GpuDevice, size: (u32, u32)) -> (wgpu::Texture, wgpu::TextureView) {
-    let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("headless output"),
-        size: wgpu::Extent3d {
-            width: size.0,
-            height: size.1,
-            depth_or_array_layers: 1,
+    let target = crate::render::accounting::texture(
+        &gpu.device,
+        crate::render::accounting::Kind::Output,
+        "headless backend",
+        "headless output",
+        &wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: HEADLESS_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
         },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: HEADLESS_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
+    );
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
     (target, view)
 }

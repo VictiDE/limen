@@ -14,7 +14,6 @@
 use std::collections::HashMap;
 
 use smithay::utils::Transform;
-use wgpu::util::DeviceExt;
 
 use crate::render::{OutputEncoding, Transfer, damage::Rect};
 
@@ -129,20 +128,26 @@ impl PresentPass {
             immediate_size: 0,
         });
         // A transparent texel to bind where there is no cursor.
-        let blank = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("no cursor"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
+        let blank = crate::render::accounting::texture(
+            device,
+            crate::render::accounting::Kind::Renderer,
+            "present pass",
+            "no cursor",
+            &wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Bgra8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
             },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Bgra8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
+        );
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &blank,
@@ -209,11 +214,17 @@ impl PresentPass {
             0,
         ];
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_ne_bytes()).collect();
-        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("present params"),
-            contents: &bytes,
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
+        let uniform = crate::render::accounting::buffer_init(
+            device,
+            crate::render::accounting::Kind::Output,
+            "present pass",
+            "present params",
+            &wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents: &bytes,
+                usage: wgpu::BufferUsages::UNIFORM,
+            },
+        );
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("present input"),
             layout: &self.layout,
@@ -369,11 +380,17 @@ fn cursor_params(
         words[3] = 1.0f32.to_bits();
     }
     let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_ne_bytes()).collect();
-    let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("present cursor"),
-        contents: &bytes,
-        usage: wgpu::BufferUsages::UNIFORM,
-    });
+    let uniform = crate::render::accounting::buffer_init(
+        device,
+        crate::render::accounting::Kind::Cursor,
+        "present pass",
+        "present cursor",
+        &wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: &bytes,
+            usage: wgpu::BufferUsages::UNIFORM,
+        },
+    );
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("present cursor"),
         layout,

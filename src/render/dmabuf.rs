@@ -348,6 +348,8 @@ pub struct DmabufTexture {
     /// An acquire barrier has been recorded for it (the frame's first
     /// acquires are forgotten again when the frame fails).
     acquired: AtomicBool,
+    /// Counted in the GPU memory report as a client's memory.
+    _accounting: super::accounting::ExternalToken,
 }
 
 impl DmabufTexture {
@@ -625,7 +627,17 @@ impl DmabufImporter {
             planes,
             "imported a dmabuf"
         );
+        let accounting = gpu.external.add(super::accounting::External {
+            kind: super::accounting::Kind::Surface,
+            owner: "a client's dmabuf".into(),
+            what: "dmabuf surface (imported)".into(),
+            format: format!("{:?}", format.code),
+            size: (width, height),
+            bytes: super::accounting::image_bytes((width, height), 4),
+            ours: false,
+        });
         Ok(DmabufTexture {
+            _accounting: accounting,
             texture,
             bind_group,
             size: (width, height),

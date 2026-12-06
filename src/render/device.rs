@@ -84,6 +84,8 @@ pub struct GpuDevice {
     lost: std::sync::Arc<AtomicBool>,
     /// Test hook: the next submission finds the device lost.
     lose_on_submit: AtomicBool,
+    /// GPU memory outside wgpu's allocator (`render::accounting`).
+    pub external: std::sync::Arc<super::accounting::ExternalMemory>,
 }
 
 /// Ids of devices ([`GpuDevice::id`]).
@@ -214,6 +216,7 @@ impl GpuDevice {
             id: NEXT_DEVICE.fetch_add(1, Ordering::Relaxed),
             lost,
             lose_on_submit: AtomicBool::new(false),
+            external: Default::default(),
         })
     }
 

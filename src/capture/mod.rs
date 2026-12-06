@@ -656,9 +656,9 @@ pub fn frame_rendered(
                     continue;
                 }
                 let session = capture.sessions.get_mut(&session_id).unwrap();
-                let state = session
-                    .window
-                    .get_or_insert_with(OutputRenderState::default);
+                let state = session.window.get_or_insert_with(|| {
+                    OutputRenderState::owned_by(format!("window capture {session_id:?}"))
+                });
                 let outcome = render_working(
                     renderer,
                     state,

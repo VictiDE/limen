@@ -92,8 +92,14 @@ pub fn run_to_exit(options: Options, extras: RunExtras) -> anyhow::Result<Option
     // Block the signals before any other thread exists (the GPU driver starts
     // some), so that they all inherit the mask and the signals reach the loop.
     // SIGHUP would otherwise kill limen without its teardown.
-    let signals = Signals::new(&[Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP])
-        .context("blocking signals")?;
+    // SIGUSR2 writes the GPU memory report (`render::accounting`).
+    let signals = Signals::new(&[
+        Signal::SIGINT,
+        Signal::SIGTERM,
+        Signal::SIGHUP,
+        Signal::SIGUSR2,
+    ])
+    .context("blocking signals")?;
     // More descriptors before anything opens one;
     // programs limen starts get the original limit back.
     if let Some(original) = protocol::limits::raise_fd_limit() {
@@ -110,6 +116,15 @@ pub fn run_to_exit(options: Options, extras: RunExtras) -> anyhow::Result<Option
         .handle()
         .insert_source(signals, |event, _, state| {
             crate::wakes::woke("signal");
+            if event.signal() == Signal::SIGUSR2 {
+                match render::accounting::write_report(&state.renderer.gpu, &state.socket_path) {
+                    Ok(path) => {
+                        tracing::info!(path = %path.display(), "wrote the GPU memory report")
+                    }
+                    Err(err) => tracing::warn!("writing the GPU memory report: {err}"),
+                }
+                return;
+            }
             // In kiosk mode the program gets it, and limen exits with it.
             if state.kiosk_forward_signal(event.signal() as i32) {
                 return;

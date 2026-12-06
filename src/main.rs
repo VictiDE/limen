@@ -133,6 +133,9 @@ const FEATURES: &[&str] = &[
     "drm-keep-frame",
     // --high-contrast.
     "high-contrast",
+    // The GPU memory report: SIGUSR2 writes SOCKET.gpu-memory.txt and .json
+    // next to the Wayland socket; the debug socket's `gpu-memory [table]`.
+    "gpu-memory-report",
 ];
 
 /// What the command line asks for.
