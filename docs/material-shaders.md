@@ -1,4 +1,4 @@
-# Material shaders (`limen_materials_v1` version 5)
+# Material shaders (`limen_materials_v1` versions 5 and 6)
 
 A client's WGSL function drawn in a region instead of the built-in
 glass. The protocol, the shader's interface and the trust rule are
@@ -120,6 +120,24 @@ parsing and validating the client's code and the whole module with naga,
 then the pipeline. The glass's WGSL is in every module, so a shader of a
 few lines costs what validating `material.wgsl` costs; a client making
 shaders in a loop is bounded by the 16 live objects.
+
+## Version 6: paced shaders, `material_time()`, 256 parameters
+
+- **Paced** (`create_shader` with `animated` and `paced`; `render::effects::material::pace` reads `const MATERIAL_FPS: f32 = N;`, 1 to 30, from naga's IR; anything else is `failed`, never a protocol error): `ProgramInfo::fps`; the time the region's uniform gets is `ProgramInfo::time_at` (the backend's clock since the shader was made, rounded down to a multiple of 1/N). After every frame of an output that presents, `MaterialsState::next_pace_step` says when the time of a paced shader that frame drew next moves; `State::pace_frames_in` arms one calloop timer for the earliest (`wakes` counts it as `material-pace`, `armed.material_pace`), whose firing marks the scene changed. The frame then draws the next step; damage tracking compares the region's `CustomDraw` (time included), so only a region whose step moved is drawn again. Nothing is armed while no output's last frame drew a paced shader: off every output, covered by an opaque window (not drawn), an output powered off (no frame), the session locked (only the lock is drawn), or with reduced motion (the time stands at 0). An unpaced animated shader keeps making a frame each refresh, and then the pace timer has nothing to do. Captures do not drive frames: a capture waiting for damage gets the next step's frame when it comes.
+- **One clock**: every shader's time is the backend's (`backend.now()`), as the window shaders' (`window_effects`) is; a paced and an animated shader drawn in one frame read the same moment, the paced one rounded down.
+- **`material_time()`**: `limen_custom.values.x`, callable from `material` and `material_outline`; 0 unless `animated`, as `m.time` is.
+- **256 parameters** a region of version 6 (`MaterialRegion::version`, from `get_region`; `set_parameter` past `parameters(version) − 1` is `invalid_parameter`); the uniform slot is 4160 bytes (4352 aligned) for every region, of either version.
+- **No pane for an outline not used**: a shader with its own outline that failed, was switched off by the watchdog, or by `[render] material_shaders = false`, is in `MaterialPass::dark`; a region of version 6 using it is left out of the frame (its box is not its shape). A region of version 5 draws the built-in glass in its box, as before. A destroyed shader leaves `dark`.
+- `[render] material_shaders = false`: the manager global is offered at version 4, without shaders, as before.
+
+Measured (lavapipe, debug build, the host at load 30 to 45; tests in the round):
+
+| | |
+|---|---|
+| paced at 20 a second, shown (`perf`, `a_paced_shader_wakes_limen_at_its_pace_and_only_while_shown`, 3 s) | 60 pace wake-ups, 60 frames |
+| off every output, covered, its output off, locked (2 s each) | 0 wake-ups, 0 frames (at most one frame when locking) |
+| beside an animated shader (2 s) | 0 pace wake-ups, 120 frames (the animated one's) |
+| an output capture asking frame after frame, paced at 5 (`capture`, 2 s) | 11 frames captured, 11 pace wake-ups |
 
 ## Needs the real GPU (RTX 4060), not done here
 
