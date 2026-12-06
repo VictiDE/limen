@@ -20,12 +20,17 @@ const SWAP_ANIMATED: &str = "fn window_effect(coords: vec2<f32>, w: WindowEffect
 }
 ";
 
+const FRAME: Duration = Duration::from_micros(16_667);
+
 /// A red backdrop over the whole output and a transparent window in the
 /// middle with rounded corners, a shadow, blur behind it and, if `shader`,
 /// an animated window shader, given by the test window manager.
 fn scene(name: &str, shader: bool) -> Compositor {
+    // An animated shader asks for a frame at every refresh: its frames
+    // come from the manual clock, so that the loop is ever at rest.
     let mut c = Compositor::start_with(name, |o| {
         o.size = SIZE;
+        o.manual_clock = shader;
     });
     let wm = c.connect_wm();
     let given = Rc::new(Cell::new(false));
@@ -111,18 +116,27 @@ fn nothing_of_a_window_with_effects_is_drawn_while_locked() {
     let mut c = scene("capture-effects-locked", true);
     c.run_until("the shader drawn", |c| c.state.renderer.effects.drawn > 0);
     let drawn = c.state.renderer.effects.drawn;
-    c.run_for(Duration::from_millis(100));
+    for _ in 0..3 {
+        c.step(FRAME);
+    }
     assert!(
         c.state.renderer.effects.drawn > drawn,
         "the animated shader is drawn while shown"
     );
     let _lock = lock_session(&mut c);
-    c.run_for(Duration::from_millis(50));
+    c.step(FRAME);
     let drawn = c.state.renderer.effects.drawn;
     let glass = c.state.renderer.material_stats();
-    c.run_for(Duration::from_millis(300));
+    let rendered = c.state.stats.rendered;
+    for _ in 0..10 {
+        c.step(FRAME);
+    }
     c.state.schedule_frame();
     c.run_until("a frame", |c| c.state.frame_done());
+    assert!(
+        c.state.stats.rendered <= rendered + 1,
+        "the animated shader of a window behind the lock still asks for frames"
+    );
     let frame = c.frame();
     c.save(&frame, "locked");
     let blue = [

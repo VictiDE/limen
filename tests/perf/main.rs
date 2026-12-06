@@ -25,6 +25,8 @@
 //! - `vram.rs`: limen's GPU memory (`render::accounting`): the glass
 //!   ladder without its finest levels unless a blur reads them, the same
 //!   picture without them;
+//! - `window_fx.rs`: effects over windows at rest, their GPU memory, and
+//!   (ignored) their frame time;
 //! - `idle.rs`: a still desktop after mixed use (outputs, windows, glass,
 //!   gamma, dmabufs, power) leaves the loop as idle as a fresh one, and what
 //!   a frame costs in wake-ups of the process's threads (found in a soak run).
@@ -51,3 +53,4 @@ mod idle;
 mod memory;
 mod scenes;
 mod vram;
+mod window_fx;
