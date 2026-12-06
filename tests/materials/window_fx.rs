@@ -589,3 +589,100 @@ fn still_windows_with_effects_draw_nothing_more() {
     assert_eq!(c.state.stats.rendered, before.0);
     assert_eq!(c.state.renderer.material_stats(), before.1);
 }
+
+/// The quads direct scan-out decides from (`backend::drm::planes`), for
+/// the frame as it is now, with the full-screen window's quad standing for
+/// an opaque client dmabuf of the output's size.
+fn scanout(
+    c: &Compositor,
+    size: (u32, u32),
+) -> (Vec<limen::backend::drm::planes::ScanoutQuad>, bool) {
+    use limen::backend::drm::{formats::PlaneFormats, planes};
+    let surfaces = c.state.scene.visible_surfaces();
+    let quads: Vec<_> = limen::render::frame::scanout_quads(
+        &c.state.renderer,
+        &surfaces,
+        &[],
+        limen::render::frame::FrameView::plain(1.0),
+    )
+    .into_iter()
+    .map(|(q, _)| q)
+    .collect();
+    let xr24 = u32::from_le_bytes(*b"XR24");
+    let mut plane = PlaneFormats::default();
+    plane.formats.insert(xr24, vec![0]);
+    let whole = [0.0, 0.0, size.0 as f32, size.1 as f32];
+    let as_dmabuf: Vec<_> = quads
+        .iter()
+        .cloned()
+        .map(|mut q| {
+            if q.dst == whole && !q.cursor {
+                q.dmabuf = Some((xr24, 0, size));
+                q.opaque = true;
+            }
+            q
+        })
+        .collect();
+    let direct = planes::direct_scanout(&as_dmabuf, size, false, false, false, &plane).is_ok();
+    (quads, direct)
+}
+
+/// A full-screen window: what metator sends it (every effect at nothing,
+/// `[effects] fullscreen = false`) leaves its quads as they are without an
+/// effects object, so direct scan-out still takes it; corners or a shadow
+/// make the frame composed.
+#[test]
+fn a_full_screen_window_without_effects_is_still_scanned_out() {
+    const SIZE: (u32, u32) = (320, 240);
+    let (mut c, wm, plan) = start("winfx-scanout", |o| o.size = SIZE);
+    plan.borrow_mut().places.push(("full", (0, 0, 320, 240)));
+    c.spawn_client(&["--window", "full=ff0000"]);
+    c.wait_for_windows_shown(&["full"]);
+    update(&mut c, wm);
+    let (plain, direct) = scanout(&c, SIZE);
+    assert!(direct, "no direct scan-out without effects: {plain:?}");
+
+    // Every effect at nothing, as metator sends a full-screen window.
+    effect(&plan, "full", |fx| {
+        fx.set_corner_radius(0.0, 0.0, 0.0, 0.0);
+        fx.set_shadow(0, 0.0, 0.0, 0.0, 0.0);
+        fx.set_blur(0.0, 0, 1.0);
+        fx.set_dim(0.0, 0);
+        fx.set_color(1.0, 1.0, 0);
+        fx.set_shader(None);
+    });
+    update(&mut c, wm);
+    let (neutral, direct) = scanout(&c, SIZE);
+    assert_eq!(
+        neutral, plain,
+        "an effects object at nothing changed the frame"
+    );
+    assert!(direct);
+
+    effect(&plan, "full", |fx| fx.set_corner_radius(8.0, 8.0, 8.0, 8.0));
+    update(&mut c, wm);
+    let (rounded, direct) = scanout(&c, SIZE);
+    assert!(!direct, "rounded corners scanned out: {rounded:?}");
+
+    effect(&plan, "full", |fx| {
+        fx.set_corner_radius(0.0, 0.0, 0.0, 0.0);
+        fx.set_dim(0.3, 0xff00_0000);
+    });
+    update(&mut c, wm);
+    let (dimmed, direct) = scanout(&c, SIZE);
+    assert!(!direct, "a dimmed window scanned out: {dimmed:?}");
+
+    effect(&plan, "full", |fx| {
+        fx.set_dim(0.0, 0);
+        fx.set_shadow(0x8000_0000, 20.0, 0.0, 4.0, 0.0);
+    });
+    update(&mut c, wm);
+    let (shadowed, _) = scanout(&c, SIZE);
+    assert!(shadowed.len() > plain.len(), "no shadow quad: {shadowed:?}");
+
+    effect(&plan, "full", |fx| fx.set_shadow(0, 0.0, 0.0, 0.0, 0.0));
+    update(&mut c, wm);
+    let (back, direct) = scanout(&c, SIZE);
+    assert_eq!(back, plain);
+    assert!(direct);
+}
