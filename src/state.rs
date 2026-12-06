@@ -242,6 +242,12 @@ pub struct ClientState {
     pub withheld: Arc<Vec<String>>,
     /// Its commits, and those that asked for a frame callback (`wakes`).
     pub activity: crate::wakes::ClientActivity,
+    /// Whether clients' material shaders were allowed when it connected
+    /// (`limen.toml` `[render] material_shaders`): which of the two
+    /// material manager globals it sees, for its whole life, so that a
+    /// global it was told of stays one it may bind (`protocol::materials`'
+    /// `ManagerGlobal`). `None`: allowed.
+    pub material_shaders: Option<bool>,
 }
 
 impl ClientData for ClientState {
@@ -769,6 +775,7 @@ impl Limen {
             state.watch_shared_config(&dir);
             let (config, extras) = crate::config::load_with_extras(&dir);
             state.outputs.primary_entry = extras.primary;
+            state.set_material_shaders(extras.material_shaders());
             state.apply_config_at_start(&config);
             state.watch_config(dir);
         }

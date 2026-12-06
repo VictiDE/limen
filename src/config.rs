@@ -28,6 +28,7 @@
 //! | `high_contrast` | live: materials become opaque fills, and clients hear it (`limen_material_manager_v1.contrast`, the background-effect capabilities); `--high-contrast` keeps it on |
 //! | `[render]` `gpu = "software"` | at start (headless) |
 //! | `[render]` `max_blur_radius` (largest blur σ, logical pixels) | live |
+//! | `[render]` `material_shaders` (clients' material shaders, `limen_materials_v1` version 5; default `true`; read by limen itself until `victi-config` has the key, see [`Extras`]) | live: off, every shader in use and every new one is answered `failed` (its regions are the built-in glass) and clients that connect afterwards see the manager at version 4, without shaders; on again, clients that connect afterwards see version 5 |
 //! | `[xwayland]` enabled, command | at start (with `--xwayland`) |
 
 //!
@@ -208,6 +209,16 @@ pub fn default_dir() -> Option<PathBuf> {
 pub struct Extras {
     /// The index of the `[[output]]` entry marked primary.
     pub primary: Option<usize>,
+    /// `[render] material_shaders`: whether clients' material shaders are
+    /// allowed (absent: they are).
+    pub material_shaders: Option<bool>,
+}
+
+impl Extras {
+    /// Whether clients' material shaders are allowed.
+    pub fn material_shaders(&self) -> bool {
+        self.material_shaders.unwrap_or(true)
+    }
 }
 
 /// Takes the keys of [`Extras`] out of a `limen.toml` text: the text
@@ -239,20 +250,32 @@ pub fn split_extras(text: &str) -> Result<(String, Extras), String> {
             }
         }
     }
-    // Blank `primary = ...` lines inside `[[output]]` tables.
+    match table.get("render").and_then(|r| r.get("material_shaders")) {
+        None => {}
+        Some(toml::Value::Boolean(on)) => extras.material_shaders = Some(*on),
+        Some(other) => {
+            return Err(format!(
+                "limen.toml: [render] material_shaders must be true or false, not {other}"
+            ));
+        }
+    }
+    // Blank `primary = ...` lines inside `[[output]]` tables and
+    // `material_shaders = ...` inside `[render]`.
     let mut in_output = false;
+    let mut in_render = false;
     let mut out = String::with_capacity(text.len());
     for line in text.split_inclusive('\n') {
         let trimmed = line.trim_start();
         if trimmed.starts_with('[') {
             in_output = trimmed.starts_with("[[output]]");
+            in_render = trimmed.starts_with("[render]");
         }
         let key = trimmed
             .split('=')
             .next()
             .map(str::trim)
             .filter(|_| trimmed.contains('='));
-        if in_output && key == Some("primary") {
+        if (in_output && key == Some("primary")) || (in_render && key == Some("material_shaders")) {
             out.push_str(if line.ends_with('\n') { "\n" } else { "" });
         } else {
             out.push_str(line);
@@ -505,9 +528,11 @@ impl Limen {
     }
 
     /// Applies `limen.toml`'s settings and what limen reads of it itself
-    /// ([`Extras`]: the primary output).
+    /// ([`Extras`]: the primary output, whether clients' material shaders
+    /// are allowed).
     pub fn apply_settings(&mut self, config: &LimenConfig, extras: &Extras) {
         self.outputs.primary_entry = extras.primary;
+        self.set_material_shaders(extras.material_shaders());
         self.apply_config(config);
     }
 
@@ -709,6 +734,22 @@ EndSection
         // A key named primary elsewhere is not touched.
         let (other, extras) = split_extras("[appearance]\nprimary = true\n").unwrap();
         assert!(other.contains("primary") && extras.primary.is_none());
+    }
+
+    #[test]
+    fn material_shaders_are_read_beside_victi_config() {
+        let text = "version = 1\n[render]\nmax_blur_radius = 24\nmaterial_shaders = false\n[[output]]\nname = \"DP-1\"\n";
+        let (stripped, extras) = split_extras(text).unwrap();
+        assert_eq!(extras.material_shaders, Some(false));
+        assert!(!extras.material_shaders());
+        assert!(!stripped.contains("material_shaders"));
+        assert_eq!(stripped.lines().count(), text.lines().count());
+        let config =
+            victi_config::load_str::<LimenConfig>(Path::new("limen.toml"), &stripped).unwrap();
+        assert_eq!(config.render.max_blur_radius, Some(24));
+        // Absent: allowed; not a boolean: an error.
+        assert!(split_extras("version = 1\n").unwrap().1.material_shaders());
+        assert!(split_extras("[render]\nmaterial_shaders = \"no\"\n").is_err());
     }
 
     #[test]

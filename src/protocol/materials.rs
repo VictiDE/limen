@@ -324,7 +324,14 @@ pub struct ShaderShown {
 /// The globals and the compositor-side switches of both protocols.
 #[derive(Debug)]
 pub struct MaterialsState {
+    /// The manager at version 5 (material shaders) and at version 4 (none):
+    /// a client sees the one `[render] material_shaders` says when its
+    /// registry is made ([`ManagerGlobal`]).
     _manager_global: GlobalId,
+    _manager_global_without_shaders: GlobalId,
+    /// Whether clients' material shaders are allowed (`limen.toml`
+    /// `[render] material_shaders`, default on).
+    shaders_allowed: bool,
     _background_effect_global: GlobalId,
     managers: Vec<LimenMaterialManagerV1>,
     effect_managers: Vec<ExtBackgroundEffectManagerV1>,
@@ -353,10 +360,16 @@ pub struct MaterialsState {
 impl MaterialsState {
     pub fn new(dh: &DisplayHandle, high_contrast: bool) -> Self {
         Self {
-            _manager_global: dh.create_global::<Limen, LimenMaterialManagerV1, ()>(
+            _manager_global: dh.create_global::<Limen, LimenMaterialManagerV1, ManagerGlobal>(
                 limen_protocols::materials::VERSION,
-                (),
+                ManagerGlobal { shaders: true },
             ),
+            _manager_global_without_shaders: dh
+                .create_global::<Limen, LimenMaterialManagerV1, ManagerGlobal>(
+                    SHADER_VERSION - 1,
+                    ManagerGlobal { shaders: false },
+                ),
+            shaders_allowed: true,
             _background_effect_global: dh
                 .create_global::<Limen, ExtBackgroundEffectManagerV1, ()>(1, ()),
             managers: Vec::new(),
@@ -503,13 +516,32 @@ fn release_effect_object(object: &EffectObject) {
     });
 }
 
-impl GlobalDispatch<LimenMaterialManagerV1, ()> for Limen {
+/// Why a shader is refused while they are forbidden.
+const SHADERS_OFF: &str = "material shaders are turned off in this compositor (limen.toml: [render] material_shaders = false); the regions are drawn with the built-in glass";
+
+/// The version in which `limen_material_manager_v1` has material shaders
+/// (`create_shader`).
+const SHADER_VERSION: u32 = 5;
+
+/// Which of the two manager globals this is: with material shaders
+/// (version 5) or without (version 4). A client sees the one that matched
+/// `[render] material_shaders` when it connected, for its whole life
+/// (`ClientState::material_shaders`: a global it was told of stays one it
+/// may bind), so a client that looks at the version never tries a shader
+/// limen would refuse; one that connected while they were allowed is
+/// answered `failed` after they are forbidden.
+#[derive(Debug)]
+pub struct ManagerGlobal {
+    shaders: bool,
+}
+
+impl GlobalDispatch<LimenMaterialManagerV1, ManagerGlobal> for Limen {
     fn bind(
         state: &mut Self,
         _dh: &DisplayHandle,
         _client: &Client,
         resource: New<LimenMaterialManagerV1>,
-        _data: &(),
+        _data: &ManagerGlobal,
         init: &mut DataInit<'_, Self>,
     ) {
         let manager = init.init(resource, ());
@@ -523,6 +555,14 @@ impl GlobalDispatch<LimenMaterialManagerV1, ()> for Limen {
         }
         state.materials.send_contrast(&manager);
         state.materials.managers.push(manager);
+    }
+
+    fn can_view(client: Client, global: &ManagerGlobal) -> bool {
+        let shown = client
+            .get_data::<crate::state::ClientState>()
+            .and_then(|data| data.material_shaders)
+            .unwrap_or(true);
+        global.shaders == shown
     }
 }
 
@@ -1004,6 +1044,9 @@ impl Limen {
         };
         let mut hash = None;
         let checked = (|| {
+            if !self.materials.shaders_allowed {
+                return Err(SHADERS_OFF.to_owned());
+            }
             if !crate::protocol::security::may_see(client, "limen_material_shader_v1") {
                 return Err(
                     "a sandboxed client may not run shaders in the compositor; its regions are drawn with the built-in glass"
@@ -1079,6 +1122,44 @@ impl Limen {
                 );
             }
         }
+    }
+
+    /// Allows or forbids clients' material shaders (`limen.toml` `[render]
+    /// material_shaders`, live). Forbidden: every shader in use is
+    /// answered `failed` and its regions are the built-in glass from the
+    /// next frame, `create_shader` is answered `failed`, and clients that
+    /// connect from then on see the manager at version 4, without shaders.
+    /// Allowed again: clients that connect from then on see version 5;
+    /// those that connected while they were allowed may make shaders
+    /// again.
+    pub fn set_material_shaders(&mut self, allowed: bool) {
+        if self.materials.shaders_allowed == allowed {
+            return;
+        }
+        self.materials.shaders_allowed = allowed;
+        tracing::info!(allowed, "clients' material shaders");
+        if allowed {
+            return;
+        }
+        let ids: Vec<u64> = self.materials.shaders.keys().copied().collect();
+        for id in ids {
+            self.renderer.material.remove_program(id);
+            let Some(record) = self.materials.shaders.get_mut(&id) else {
+                continue;
+            };
+            if record.ready {
+                record.ready = false;
+                record
+                    .resource
+                    .failed(format!("{}: {SHADERS_OFF}", record.name));
+            }
+        }
+        self.mark_changed();
+    }
+
+    /// Whether clients' material shaders are allowed (tests).
+    pub fn material_shaders_allowed(&self) -> bool {
+        self.materials.shaders_allowed
     }
 
     /// Says a shader's error once per source: in the log at error level

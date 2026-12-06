@@ -391,6 +391,7 @@ impl Limen {
             socket: crate::protocol::wm::socket_inode(fd.as_fd()),
             gone: Some(Arc::clone(&self.clients.selection.client_gone)),
             withheld: Arc::clone(&self.withheld_globals),
+            material_shaders: Some(self.material_shaders_allowed()),
             ..ClientState::default()
         };
         match self

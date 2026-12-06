@@ -64,6 +64,7 @@ step of the clock asks for the frame.
 
 | Check | Where | Answer |
 |---|---|---|
+| material shaders forbidden in the settings (`limen.toml` `[render] material_shaders = false`; default allowed; live). Clients that connect while they are forbidden are shown `limen_material_manager_v1` at version 4, which has no `create_shader`, so a client that looks at the version falls back by itself (two globals; each client sees the one that matched the setting when it connected, for its whole life, `ManagerGlobal::can_view`); turning it off also stops every shader in use | `create_material_shader`, `set_material_shaders` | `failed` ("material shaders are turned off ..."), its regions built-in glass |
 | sandboxed client (`security::may_see(client, "limen_material_shader_v1")`: a security context, or a test's withheld name) | `create_material_shader` | `failed`, its regions built-in glass |
 | more than 16 live shader objects of one client (failed ones count while they live) | same | `failed` |
 | the source not a regular file or memfd (a pipe could keep limen waiting), shorter than `size`, larger than 64 KiB, not UTF-8 | `read_source` | `failed` |
