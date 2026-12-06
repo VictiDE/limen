@@ -97,7 +97,7 @@ pub const MAX_SATURATION: f64 = 2.0;
 pub const MAX_SHADERS_PER_CLIENT: usize = 16;
 
 /// A shader's parameters: `vec4<f32>` slots of a region.
-pub const PARAMETERS: usize = limen_protocols::materials::shader::PARAMETERS;
+pub const PARAMETERS: usize = limen_protocols::materials::shader::PARAMETERS_V6;
 
 /// A rounded rectangle in surface-local logical coordinates, fractional
 /// (`wl_fixed`). Radii are as the client sent them; the renderer clamps
