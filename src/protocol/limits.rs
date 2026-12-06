@@ -499,6 +499,7 @@ impl Limen {
         // What a test withholds from clients from now on
         // (`protocol::security::WITHHOLDABLE`).
         data.withheld = std::sync::Arc::clone(&self.withheld_globals);
+        data.material_shaders = Some(self.material_shaders_allowed());
         let pid = rustix::net::sockopt::socket_peercred(&stream)
             .ok()
             .map(|c| c.pid.as_raw_nonzero().get());

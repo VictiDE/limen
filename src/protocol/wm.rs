@@ -1089,6 +1089,7 @@ impl Limen {
                 privileged: true,
                 gone: Some(Arc::clone(&self.clients.selection.client_gone)),
                 withheld: Arc::clone(&self.withheld_globals),
+                material_shaders: Some(self.material_shaders_allowed()),
                 ..ClientState::default()
             };
             match self.display_handle.insert_client(stream, Arc::new(data)) {

@@ -144,3 +144,73 @@ impl Dispatch<LimenMaterialShaderV1, u32> for ClientState {
 delegate_noop!(ClientState: ignore LimenMaterialManagerV1);
 delegate_noop!(ClientState: LimenSurfaceMaterialsV1);
 delegate_noop!(ClientState: LimenMaterialRegionV1);
+
+fn write_config(dir: &std::path::Path, text: &str) {
+    // Written aside and renamed in, as editors do.
+    let tmp = dir.join(".limen.toml.tmp");
+    std::fs::write(&tmp, text).unwrap();
+    std::fs::rename(&tmp, dir.join("limen.toml")).unwrap();
+}
+
+/// The version of the material manager `client` was shown.
+fn manager_version(client: &TestClient) -> Vec<u32> {
+    client
+        .state
+        .globals
+        .iter()
+        .filter(|(_, i, _)| i == "limen_material_manager_v1")
+        .map(|(_, _, v)| *v)
+        .collect()
+}
+
+/// `limen.toml` `[render] material_shaders = false`: clients are shown the
+/// manager at version 4 (no shaders: a well-behaved client does not try),
+/// a client that bound version 5 is answered `failed`, never a protocol
+/// error, and shaders in use stop; live, both ways.
+#[test]
+fn material_shaders_can_be_forbidden_in_the_settings() {
+    let dir = std::env::temp_dir().join(format!("limen-shaders-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    write_config(&dir, "[render]\nmaterial_shaders = false\n");
+    let mut c = Compositor::start_with("material-shaders-off", |o| {
+        o.fallback_placement = true;
+        o.clients.config.dir = Some(dir.clone());
+    });
+    assert!(!c.state.material_shaders_allowed());
+    let mut early = TestClient::connect(&mut c);
+    assert_eq!(manager_version(&early), [4]);
+
+    // Allowed again, live: a new client sees version 5 and makes one.
+    write_config(&dir, "[render]\nmaterial_shaders = true\n");
+    c.run_until("shaders allowed", |c| c.state.material_shaders_allowed());
+    let mut client = TestClient::connect(&mut c);
+    assert_eq!(manager_version(&client), [5]);
+    let _shader = create(&client, INVERT, 1);
+    client.roundtrip(&mut c).unwrap();
+    assert!(client.state.has("shader 1 ready"), "{:?}", client.state.log);
+    assert_eq!(c.state.renderer.material_programs(), 1);
+    // The client that came while they were off keeps version 4.
+    early.roundtrip(&mut c).unwrap();
+    assert_eq!(manager_version(&early), [4]);
+
+    // Forbidden again, live: the shader in use stops, a new one is
+    // refused, the client stays connected.
+    write_config(&dir, "[render]\nmaterial_shaders = false\n");
+    c.run_until("shaders forbidden", |c| !c.state.material_shaders_allowed());
+    client.roundtrip(&mut c).unwrap();
+    let stopped = client.state.with_prefix("shader 1 failed");
+    assert_eq!(stopped.len(), 1, "{:?}", client.state.log);
+    assert!(stopped[0].contains("turned off"), "{stopped:?}");
+    assert_eq!(c.state.renderer.material_programs(), 0);
+    let _refused = create(&client, INVERT, 2);
+    client.roundtrip(&mut c).unwrap();
+    let refused = client.state.with_prefix("shader 2 failed");
+    assert_eq!(refused.len(), 1, "{:?}", client.state.log);
+    assert!(
+        refused[0].contains("material_shaders = false"),
+        "{refused:?}"
+    );
+    assert!(!client.state.has("shader 2 ready"));
+    client.roundtrip(&mut c).unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
