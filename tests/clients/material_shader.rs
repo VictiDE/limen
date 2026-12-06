@@ -1,4 +1,4 @@
-//! Material shaders (`limen_materials_v1` version 5) and trust: a client
+//! Material shaders (`limen_materials_v1` versions 5 and 6) and trust: a client
 //! in a sandbox (a security context, as Flatpak makes one) is answered
 //! `failed`, never a protocol error, and its regions keep the built-in
 //! glass; an ordinary client's shader is made.
@@ -52,7 +52,7 @@ fn a_sandboxed_client_s_shader_is_refused() {
     );
 
     let (mut app, _close) = sandboxed_client(&mut c, &mut ordinary);
-    // The global is there for it, at version 5, as for anyone.
+    // The global is there for it, at its version, as for anyone.
     assert!(app.has_global("limen_material_manager_v1"));
     let _theirs = create(&app, INVERT, 2);
     app.roundtrip(&mut c).unwrap();
@@ -165,7 +165,7 @@ fn manager_version(client: &TestClient) -> Vec<u32> {
 
 /// `limen.toml` `[render] material_shaders = false`: clients are shown the
 /// manager at version 4 (no shaders: a well-behaved client does not try),
-/// a client that bound version 5 is answered `failed`, never a protocol
+/// a client that bound version 5 or 6 is answered `failed`, never a protocol
 /// error, and shaders in use stop; live, both ways.
 #[test]
 fn material_shaders_can_be_forbidden_in_the_settings() {
@@ -180,11 +180,16 @@ fn material_shaders_can_be_forbidden_in_the_settings() {
     let mut early = TestClient::connect(&mut c);
     assert_eq!(manager_version(&early), [4]);
 
-    // Allowed again, live: a new client sees version 5 and makes one.
+    // Allowed again, live: a new client sees version 6 (paced shaders)
+    // and makes one.
     write_config(&dir, "[render]\nmaterial_shaders = true\n");
     c.run_until("shaders allowed", |c| c.state.material_shaders_allowed());
     let mut client = TestClient::connect(&mut c);
-    assert_eq!(manager_version(&client), [5]);
+    assert_eq!(
+        manager_version(&client),
+        [limen_protocols::materials::VERSION]
+    );
+    assert_eq!(limen_protocols::materials::VERSION, 6);
     let _shader = create(&client, INVERT, 1);
     client.roundtrip(&mut c).unwrap();
     assert!(client.state.has("shader 1 ready"), "{:?}", client.state.log);
