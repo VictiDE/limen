@@ -369,6 +369,8 @@ impl Region {
 pub enum SurfaceKey {
     Surface(ObjectId, u32),
     Cursor(u32),
+    /// The shadow of a window (`scene::fx`), drawn before this surface.
+    Shadow(ObjectId, u32),
 }
 
 /// One drawn surface, as far as damage is concerned.
@@ -385,6 +387,8 @@ pub struct DrawnSurface {
     pub opaque: bool,
     pub opacity: f32,
     pub clip: Option<QuadClip>,
+    /// A window's effects on the quad (colour, or the quad is a shadow).
+    pub fx: crate::render::passes::compose::QuadFx,
     /// The glass drawn under the surface, if any, with the surface's
     /// opacity and clip applied. Glass reads what is behind it, so a change
     /// anywhere in a region's dependency area must dirty the region (see
@@ -518,6 +522,7 @@ pub fn diff(old: &FrameDescription, new: &FrameDescription, contents: &[Option<R
             || was.opaque != s.opaque
             || was.opacity != s.opacity
             || was.clip != s.clip
+            || was.fx != s.fx
             || was.glass != s.glass;
         if moved {
             let mut region = Region::from_rect(was.bounds());

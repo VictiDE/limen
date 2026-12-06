@@ -72,6 +72,9 @@ pub struct SceneSurface {
     /// coordinates: the surface is drawn and hit only inside it. Popups
     /// are never confined.
     pub bounds: Option<[f64; 4]>,
+    /// What it gets of its window's effects (`scene::fx`); never looked at
+    /// by hit testing.
+    pub fx: Option<std::sync::Arc<super::fx::SurfaceFx>>,
 }
 
 impl SceneSurface {
@@ -231,6 +234,10 @@ pub struct Scene {
     pub lock: super::lock::SceneLock,
     /// Window animations drawn through shaders (`scene::effects`).
     pub effects: super::effects::SceneEffects,
+    /// When each animated window shader began (`scene::fx`), on the motion
+    /// clock: its time is the seconds since. Shaders that are not animated
+    /// are not here (their time is 0).
+    pub window_shader_time: std::collections::HashMap<u64, Duration>,
 }
 
 impl Default for Scene {
@@ -256,6 +263,7 @@ impl Scene {
             layer_zones: Vec::new(),
             lock: super::lock::SceneLock::default(),
             effects: Default::default(),
+            window_shader_time: Default::default(),
         }
     }
 
@@ -286,6 +294,7 @@ impl Scene {
             decorations: Vec::new(),
             tag: None,
             wm_states: 0,
+            fx: Default::default(),
         });
         self.stacking.push(id);
         id
@@ -910,7 +919,9 @@ fn push_window_with(
     // origin is that far up and left of it.
     let window_geometry = node.window.geometry();
     let origin = Point::default() - window_geometry.loc;
+    let content_start = out.len();
     push_surface_tree(out, node.wl_surface(), origin, &transform, clip, owner);
+    let content = content_start..out.len();
     for d in node.decorations.iter().filter(|d| d.above) {
         push_surface_tree(out, &d.surface, d.offset, &transform, None, decoration);
     }
@@ -944,6 +955,24 @@ fn push_window_with(
                 decoration,
             );
         }
+    }
+    if !node.fx.is_none() {
+        let (origin, factor, _) = transform.parts();
+        let size = node.committed_size();
+        let geometry = [
+            origin[0],
+            origin[1],
+            f64::from(size.w) * factor[0],
+            f64::from(size.h) * factor[1],
+        ];
+        let all = start..out.len();
+        super::fx::apply(
+            out,
+            &super::fx::WindowRanges { all, content },
+            &node.fx,
+            geometry,
+            factor,
+        );
     }
 }
 
@@ -1297,6 +1326,7 @@ pub(super) fn push_surface_tree(
                     clip,
                     owner,
                     bounds: None,
+                    fx: None,
                 });
             }
         },

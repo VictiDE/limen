@@ -28,12 +28,15 @@ use super::{
     import::{ImportError, ImportedFrom, Importer, SurfaceTextureSlot},
     memory::ImportShort,
     passes::{
-        compose::{Quad, QuadClip, UvMap},
+        compose::{Quad, QuadClip, QuadFx, UvMap},
         material::{self, Cover, GlassOutputState, Repaint, Repainting, SurfaceMapping, Working},
         present::{PresentCursor, PresentParams},
     },
 };
-use crate::scene::SceneSurface;
+use crate::scene::{
+    SceneSurface,
+    fx::{LocalShadow, LocalShape, SurfaceFx},
+};
 
 /// The buffer contents last refused by the import (`ImportedFrom`), in the
 /// surface's data map: drawn as nothing, not tried again until the client
@@ -445,6 +448,13 @@ fn render(
             if !with_effects && !effects.is_empty() && attempt == Attempt::Full {
                 // Accepted once the animations were left out.
                 for e in effects {
+                    if let Some(id) = e.program {
+                        // A window shader: switched off for good
+                        // (`Limen::window_shaders_refused` says so).
+                        renderer.effects.remove_window_program(id);
+                        renderer.effects.window_refused.push(id);
+                        continue;
+                    }
                     if !renderer.effects.rejected[e.kind.index()] {
                         tracing::error!(
                             animation = e.kind.name(),
@@ -642,6 +652,24 @@ fn render_attempt(
                     // Keys of their own: a resize draws the same surfaces
                     // live too.
                     frozen_keys += 1;
+                    if let Some(shadow) = d.surface.fx.as_ref().and_then(|f| f.shadow.as_ref()) {
+                        let key = SurfaceKey::Shadow(d.surface.id.clone(), u32::MAX - frozen_keys);
+                        if let Some(p) = prepare_shadow(
+                            &renderer.compose.blank,
+                            key,
+                            &d.surface.id,
+                            shadow,
+                            d.dst,
+                            d.surface.logical_size,
+                            d.opacity,
+                            d.bounds,
+                            &view,
+                            offset,
+                        ) {
+                            prepared.push(p);
+                            layer_of.push(Some((k, target)));
+                        }
+                    }
                     let key = SurfaceKey::Surface(d.surface.id.clone(), u32::MAX - frozen_keys);
                     if let Some(p) =
                         prepare_frozen(&importer, d, key, &view, offset, &glass_context)
@@ -660,8 +688,31 @@ fn render_attempt(
             continue;
         }
         let n = drawn_before.entry(id.clone()).or_insert(0);
-        let key = SurfaceKey::Surface(id, *n);
+        let key = SurfaceKey::Surface(id.clone(), *n);
+        let shadow_key = SurfaceKey::Shadow(id.clone(), *n);
         *n += 1;
+        let layer = effects
+            .iter()
+            .position(|e| e.live.contains(&i))
+            .map(|k| (k, LayerTarget::Next));
+        // A window's shadow, before its lowest surface.
+        if let Some(shadow) = surface.fx.as_ref().and_then(|f| f.shadow.as_ref())
+            && let Some(p) = prepare_shadow(
+                &renderer.compose.blank,
+                shadow_key,
+                &id,
+                shadow,
+                surface.dst,
+                surface.logical_size,
+                surface.opacity,
+                surface.bounds,
+                &view,
+                offset,
+            )
+        {
+            prepared.push(p);
+            layer_of.push(layer);
+        }
         let previous = last.get(&key).copied();
         if let Some(p) = prepare_surface(
             &importer,
@@ -673,12 +724,7 @@ fn render_attempt(
             &glass_context,
         ) {
             prepared.push(p);
-            layer_of.push(
-                effects
-                    .iter()
-                    .position(|e| e.live.contains(&i))
-                    .map(|k| (k, LayerTarget::Next)),
-            );
+            layer_of.push(layer);
         }
     }
     drop(last);
@@ -773,7 +819,7 @@ fn render_attempt(
     // The layers, made by the first frame that needs them (`None` when the
     // card has no memory for them: the windows are then drawn as usual).
     let want_layers = layer_of.iter().any(Option::is_some)
-        && effects.iter().any(|e| renderer.effects.has(e.kind));
+        && effects.iter().any(|e| renderer.effects.has_effect(e));
     if want_layers && state.effect_layers.as_ref().is_none_or(|l| l.size != size) {
         state.effect_layers = None;
         state.effect_layers =
@@ -790,7 +836,7 @@ fn render_attempt(
         .zip(effects)
         .map(|(quads, e)| {
             let (first, last) = (*quads)?;
-            if !have_layers || !renderer.effects.has(e.kind) {
+            if !have_layers || !renderer.effects.has_effect(e) {
                 return None;
             }
             let g = to_pixels(e.geometry);
@@ -842,6 +888,7 @@ fn render_attempt(
         effect_ends[*last] = Some(effect_draws.len());
         effect_draws.push(EffectDraw {
             kind: e.kind,
+            program: e.program,
             slot: effect_uniforms.len() as u32,
             canvas: *canvas,
         });
@@ -937,6 +984,7 @@ fn render_attempt(
             opacity: p.drawn.opacity,
             opaque: p.drawn.opaque,
             clip: p.drawn.clip,
+            fx: p.drawn.fx,
         })
         .collect();
 
@@ -1300,6 +1348,34 @@ pub fn scanout_quads(
             let dmabuf = smithay::wayland::dmabuf::get_dmabuf(&buffer).ok()?.clone();
             Some((dmabuf, buffer))
         });
+        if let Some(shadow) = surface.fx.as_ref().and_then(|f| f.shadow.as_ref())
+            && let Some(s) = prepare_shadow(
+                &renderer.compose.blank,
+                SurfaceKey::Shadow(surface.surface.id(), 0),
+                &surface.surface.id(),
+                shadow,
+                surface.dst,
+                surface.logical_size,
+                surface.opacity,
+                surface.bounds,
+                &view,
+                offset,
+            )
+        {
+            out.push((
+                ScanoutQuad {
+                    dst: local(s.drawn.dst),
+                    cursor: false,
+                    dmabuf: None,
+                    opaque: false,
+                    opacity: s.drawn.opacity,
+                    clipped: true,
+                    glass: false,
+                    plain: false,
+                },
+                None,
+            ));
+        }
         let d = p.drawn;
         let covered = p.cover.iter().any(|c| c.contains(&Rect::around(d.dst)));
         out.push((
@@ -1316,7 +1392,8 @@ pub fn scanout_quads(
                 }),
                 opaque: d.opaque || covered,
                 opacity: d.opacity,
-                clipped: d.clip.is_some(),
+                // A window's colour is drawn by the compose pass only.
+                clipped: d.clip.is_some() || d.fx != QuadFx::None,
                 glass: !d.glass.is_empty(),
                 plain: d.uv == UvMap::rect([0.0, 0.0, 1.0, 1.0]),
             },
@@ -1611,6 +1688,8 @@ fn prepare_surface(
             },
             radii: c.radii.map(|v| (v * scale) as f32),
         });
+        let fx = surface.fx.as_deref();
+        let clip = with_corner_clip(clip, fx, dst, surface.logical_size);
         let transform = renderer_state.buffer_transform();
         let full_uv = surface_uv(view.src, buffer_size, transform, texture.y_inverted);
         let uv = match crop {
@@ -1664,19 +1743,193 @@ fn prepare_surface(
                 opaque: texture.opaque,
                 opacity,
                 clip,
-                glass: material::surface_glass(
-                    states,
-                    SurfaceMapping {
+                fx: quad_fx(fx),
+                glass: {
+                    let mapping = SurfaceMapping {
                         dst,
                         logical: surface.logical_size,
                         opacity,
                         clip,
                         bounds: crop,
-                    },
-                    glass,
-                ),
+                    };
+                    let mut regions = window_blur(fx, mapping, glass);
+                    regions.extend(material::surface_glass(states, mapping, glass));
+                    regions
+                },
             },
         })
+    })
+}
+
+/// The colour operations of a window's surface as the compose pass takes
+/// them (`scene::fx`).
+fn quad_fx(fx: Option<&SurfaceFx>) -> QuadFx {
+    match fx.and_then(|f| f.color) {
+        Some(c) => QuadFx::Color {
+            saturation: c.saturation,
+            brightness: c.brightness,
+            tint: c.tint,
+            dim: c.dim,
+        },
+        None => QuadFx::None,
+    }
+}
+
+/// A shape in a surface's logical pixels, in the working image's pixels,
+/// for a surface drawn at `dst` whose logical size is `logical`.
+fn shape_pixels(shape: &LocalShape, dst: [f32; 4], logical: [f64; 2]) -> QuadClip {
+    let sx = f64::from(dst[2]) / logical[0].max(1e-9);
+    let sy = f64::from(dst[3]) / logical[1].max(1e-9);
+    let m = 0.5 * (sx + sy);
+    let [x, y, w, h] = shape.rect;
+    QuadClip {
+        rect: [
+            (f64::from(dst[0]) + x * sx) as f32,
+            (f64::from(dst[1]) + y * sy) as f32,
+            (w * sx) as f32,
+            (h * sy) as f32,
+        ],
+        radii: shape.radii.map(|r| (r * m) as f32),
+    }
+}
+
+/// The node's clip and a window's corner clip as one rounded rectangle:
+/// their intersection, each corner rounded by the larger radius of the two
+/// clips whose corner it is.
+fn with_corner_clip(
+    clip: Option<QuadClip>,
+    fx: Option<&SurfaceFx>,
+    dst: [f32; 4],
+    logical: [f64; 2],
+) -> Option<QuadClip> {
+    let Some(shape) = fx.and_then(|f| f.clip.as_ref()) else {
+        return clip;
+    };
+    let corner = shape_pixels(shape, dst, logical);
+    let Some(node) = clip else {
+        return Some(corner);
+    };
+    let edges = |c: &QuadClip| {
+        [
+            c.rect[0],
+            c.rect[1],
+            c.rect[0] + c.rect[2],
+            c.rect[1] + c.rect[3],
+        ]
+    };
+    let (a, b) = (edges(&node), edges(&corner));
+    let r = [
+        a[0].max(b[0]),
+        a[1].max(b[1]),
+        a[2].min(b[2]),
+        a[3].min(b[3]),
+    ];
+    let rect = [r[0], r[1], (r[2] - r[0]).max(0.0), (r[3] - r[1]).max(0.0)];
+    // top-left, top-right, bottom-right, bottom-left: which edges meet there.
+    let corners = [(0, 1), (2, 1), (2, 3), (0, 3)];
+    let near = |x: f32, y: f32| (x - y).abs() < 0.5;
+    let mut radii = [0.0f32; 4];
+    for (i, (ex, ey)) in corners.iter().enumerate() {
+        for (c, e) in [(&node, a), (&corner, b)] {
+            if near(e[*ex], r[*ex]) && near(e[*ey], r[*ey]) {
+                radii[i] = radii[i].max(c.radii[i]);
+            }
+        }
+    }
+    Some(QuadClip { rect, radii })
+}
+
+/// The glass of a window's blur behind it (`scene::fx`): one built-in glass
+/// region in the surface's shape, under its own regions.
+fn window_blur(
+    fx: Option<&SurfaceFx>,
+    mapping: SurfaceMapping,
+    context: &material::GlassContext<'_>,
+) -> Vec<material::GlassRegion> {
+    let Some(blur) = fx.and_then(|f| f.blur.as_ref()) else {
+        return Vec::new();
+    };
+    let region = crate::protocol::materials::MaterialRegion::window_blur(
+        blur.shape.rect,
+        blur.shape.radii,
+        blur.sigma,
+        blur.tint,
+        blur.saturation,
+    );
+    material::glass_of(&[region], &[], mapping, context)
+}
+
+/// A window's shadow as a quad of its own (`QuadFx::Shadow`), drawn before
+/// the surface it belongs to: the shape (in the surface's logical pixels)
+/// moved, grown and blurred, over the pixels it reaches.
+#[allow(clippy::too_many_arguments)]
+fn prepare_shadow(
+    blank: &wgpu::BindGroup,
+    key: SurfaceKey,
+    id: &ObjectId,
+    shadow: &LocalShadow,
+    surface_dst: [f64; 4],
+    logical: [f64; 2],
+    opacity: f32,
+    bounds: Option<[f64; 4]>,
+    frame_view: &FrameView,
+    offset: [f64; 2],
+) -> Option<Prepared> {
+    if opacity <= 0.0 || logical[0] <= 0.0 || logical[1] <= 0.0 {
+        return None;
+    }
+    let dst = working_rect(surface_dst, frame_view, offset);
+    if dst[2] <= 0.0 || dst[3] <= 0.0 {
+        return None;
+    }
+    let shape = shape_pixels(&shadow.shape, dst, logical);
+    let m = 0.5 * (f64::from(dst[2]) / logical[0] + f64::from(dst[3]) / logical[1]);
+    let sigma = (shadow.sigma * m) as f32;
+    let spread = (shadow.spread * m) as f32;
+    let dx = (shadow.offset[0] * m) as f32;
+    let dy = (shadow.offset[1] * m) as f32;
+    // Where it reaches: the moved, grown shape and three σ, on whole pixels.
+    let reach = spread + 3.0 * sigma + 1.0;
+    let x0 = (shape.rect[0] + dx.min(0.0) - reach).floor();
+    let y0 = (shape.rect[1] + dy.min(0.0) - reach).floor();
+    let x1 = (shape.rect[0] + shape.rect[2] + dx.max(0.0) + reach).ceil();
+    let y1 = (shape.rect[1] + shape.rect[3] + dy.max(0.0) + reach).ceil();
+    let mut quad = [x0, y0, x1 - x0, y1 - y0];
+    if let Some(b) = bounds {
+        let b = working_rect(b, frame_view, offset);
+        let (bx0, by0) = (b[0].max(quad[0]), b[1].max(quad[1]));
+        let bx1 = (b[0] + b[2]).min(quad[0] + quad[2]);
+        let by1 = (b[1] + b[3]).min(quad[1] + quad[3]);
+        if bx1 <= bx0 || by1 <= by0 {
+            return None;
+        }
+        quad = [bx0, by0, bx1 - bx0, by1 - by0];
+    }
+    Some(Prepared {
+        bind_group: blank.clone(),
+        dmabuf: None,
+        content_damage: None,
+        cover: Cover::default(),
+        drawn: DrawnSurface {
+            key,
+            contents: ImportedFrom {
+                buffer: id.clone(),
+                commit: Default::default(),
+            },
+            dst: quad,
+            src: Default::default(),
+            uv: UvMap::rect([0.0; 4]),
+            opaque: false,
+            opacity,
+            clip: Some(shape),
+            fx: QuadFx::Shadow {
+                sigma,
+                spread,
+                offset: [dx, dy],
+                color: shadow.color,
+            },
+            glass: Vec::new(),
+        },
     })
 }
 
@@ -1737,6 +1990,8 @@ fn prepare_frozen(
         },
         radii: c.radii.map(|v| (v * scale) as f32),
     });
+    let fx = frozen.fx.as_deref();
+    let clip = with_corner_clip(clip, fx, dst, frozen.logical_size);
     let uv = match crop {
         None => frozen.uv,
         Some(c) => crop_uv(&frozen.uv, dst, c),
@@ -1756,18 +2011,24 @@ fn prepare_frozen(
             opaque: texture.opaque,
             opacity,
             clip,
-            glass: material::glass_of(
-                &frozen.regions,
-                &frozen.blur,
-                SurfaceMapping {
+            fx: quad_fx(fx),
+            glass: {
+                let mapping = SurfaceMapping {
                     dst,
                     logical: frozen.logical_size,
                     opacity,
                     clip,
                     bounds: crop,
-                },
-                glass,
-            ),
+                };
+                let mut regions = window_blur(fx, mapping, glass);
+                regions.extend(material::glass_of(
+                    &frozen.regions,
+                    &frozen.blur,
+                    mapping,
+                    glass,
+                ));
+                regions
+            },
         },
     })
 }
@@ -1968,6 +2229,7 @@ pub fn import_cursor_surface(
         clip: None,
         owner: crate::scene::Owner::Cursor,
         bounds: None,
+        fx: None,
     };
     let size = crate::scene::tree::surface_size(surface);
     if size.w <= 0 || size.h <= 0 {

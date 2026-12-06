@@ -325,6 +325,28 @@ picture byte for byte, and gets them for a fine blur and lets go of them
 600 frames after; dark outputs, outputs without glass for 120 frames and
 `memory trim` keep no ladder.
 
+### Effects over windows
+
+What effects over windows take (`docs/window-effects.md`), measured by
+`tests/perf/window_fx.rs` on lavapipe (2026-12-06): one 1280x720 output,
+a striped full-screen window and six translucent windows, after three
+frames; "output images" are the working image, the glass ladder and the
+animation layers (`Kind::Output` and `Kind::Effects`).
+
+| six windows | output images MiB | allocated MiB |
+|---|---|---|
+| no effect | 7.0 | 23.4 |
+| blur (σ 12), rounded corners, shadow | 22.8 | 39.2 |
+| and an animated window shader | 36.9 | 47.1 |
+
+Corners, shadows, dim and colour take nothing (the shadow quads bind the
+renderer's 4-byte `blank texel`). Blur makes the output's glass ladder
+without its finest levels (15.8 MiB here, 2.25 working images; about 37
+MiB at 1080p), shared with every other glass of the output, as a bar's
+glass would. A window shader keeps the output's two animation layers (two
+working images: 14.1 MiB here, 34 at 1080p) while a window using it is on
+the output. The test bounds each at those sizes.
+
 ## The card out of memory at a modeset
 
 See `docs/gpu-errors.md`, "The card out of memory": scan-out buffers the
