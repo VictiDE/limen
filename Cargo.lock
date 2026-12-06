@@ -1682,6 +1682,7 @@ version = "0.3.0-dev"
 dependencies = [
  "notify",
  "serde",
+ "sha2",
  "toml",
 ]
 
