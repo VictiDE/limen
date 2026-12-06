@@ -1,6 +1,6 @@
 //! limen's GPU memory (`render::accounting`, `docs/memory.md`): the glass
 //! ladder has its full-resolution levels only while a blur reads them, and
-//! draws the same picture without them.
+//! draws the same picture without them; dark outputs keep no images.
 
 use limen::render::{accounting::Report, capture::RgbaImage};
 
@@ -112,5 +112,54 @@ fn a_fine_blur_gets_the_finest_levels_and_they_go_later() {
     );
     full_frame(&mut scene);
     assert_eq!(pyramids(&mut scene), [Some(false)]);
+    assert_eq!(scene.c.state.renderer.gpu_errors.total, 0);
+}
+
+/// The bytes of every image an output keeps between frames: its working
+/// image, glass ladder and animation layers (`Kind::Output` and
+/// `Kind::Effects`; the headless backend's own target apart).
+fn output_bytes(scene: &Scene) -> u64 {
+    use limen::render::accounting::Kind;
+    scene.c.state.renderer.gpu.poll();
+    Report::of(&scene.c.state.renderer.gpu)
+        .items
+        .iter()
+        .filter(|i| matches!(i.kind, Some(Kind::Output | Kind::Effects)))
+        .filter(|i| i.what != "headless output")
+        .map(|i| i.bytes)
+        .sum()
+}
+
+/// Monitors powered off let go of every image their outputs keep between
+/// frames; the wake draws the same frame again, in full.
+#[test]
+fn dark_outputs_keep_no_images() {
+    let mut scene = scenes::desktop("vram-dark", "640x360", true, false);
+    scene.c.state.renderer.verify_damage = true;
+    let lit = full_frame(&mut scene);
+    let kept = output_bytes(&scene);
+    // The working image (640x360) and the ladder at least.
+    assert!(kept > 640 * 360 * 8, "{kept} bytes kept while lit");
+
+    scene.c.state.power_off_monitors("a test");
+    let states: Vec<bool> = scene
+        .c
+        .state
+        .backend
+        .as_headless_mut()
+        .unwrap()
+        .render_states()
+        .map(|s| s.has_working_image() || s.pyramid_kind().is_some())
+        .collect();
+    assert_eq!(states, [false], "a dark output kept its images");
+    let dark = output_bytes(&scene);
+    assert!(dark < 64 * 1024, "{dark} bytes kept while dark");
+
+    scene.c.state.power_on_monitors("a test");
+    let woken = full_frame(&mut scene);
+    assert!(
+        woken.pixels == lit.pixels,
+        "the frame after the wake is not the one before"
+    );
     assert_eq!(scene.c.state.renderer.gpu_errors.total, 0);
 }

@@ -398,6 +398,10 @@ impl HeadlessBackend {
             o.powered = on;
             if on {
                 o.render_state.forget();
+            } else {
+                // Dark: none of its images is needed until it wakes
+                // (`OutputRenderState::release`).
+                o.render_state.release();
             }
         }
         true
