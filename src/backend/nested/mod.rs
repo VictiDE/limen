@@ -1051,6 +1051,13 @@ impl NestedBackend {
         }
     }
 
+    /// See [`super::Backend::trim`].
+    pub fn trim(&mut self) {
+        for o in &mut self.outputs {
+            o.render_state.trim();
+        }
+    }
+
     /// A frame of `output` showed no change, so nothing was committed and
     /// no frame callback will pace the next one: that waits a refresh of
     /// the host (`Backend::frame_unchanged`). Without it, while anything

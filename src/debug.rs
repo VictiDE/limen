@@ -30,7 +30,7 @@
 //! | `switch lid closed\|open`, `switch tablet-mode on\|off` | with `LIMEN_TEST_HOOKS=1` only: the laptop lid's or a convertible's tablet-mode switch, as libinput sends it |
 //! | `test-alloc-fail import\|blur\|frame\|capture N` | with `LIMEN_TEST_HOOKS=1` only: the next N allocations of that class report that the card is out of memory (`render::memory`; 0 ends it); `state`'s `gpu.memory` counts what was refused |
 //! | `gpu-memory [table]` | limen's GPU memory item by item (`render::accounting`): every texture and buffer of wgpu's allocator by kind, owner, purpose, format, size and mips, the allocator's blocks (reserved, used, the largest free range), memory outside the allocator (scan-out images, clients' dmabufs), totals by kind; `table` as text |
-//! | `memory [trim]` | malloc's counts (`state`'s `memory`: bytes in use, free in the arenas, mapped on their own, the arenas' total, how many arenas; `rust_live`: the bytes Rust holds, apart from the C libraries; `upload_scratch`: the shm upload buffer among them; `heap`); with `trim`, after giving malloc's free pages back |
+//! | `memory [trim]` | malloc's counts (`state`'s `memory`: bytes in use, free in the arenas, mapped on their own, the arenas' total, how many arenas; `rust_live`: the bytes Rust holds, apart from the C libraries; `upload_scratch`: the shm upload buffer among them; `heap`); with `trim`, after letting go of what only makes frames cheaper (every output's glass ladder and animation layers, `OutputRenderState::trim`) and giving malloc's free pages back |
 //! | `record-frames` | from now on every rendered frame is read back and kept (slow; tests) |
 //! | `recorded-frames DIR` | writes the kept frames as `DIR/frame-N.png` and forgets them; the reply lists each with `number`, `locked` and `confirmed` |
 //!
@@ -622,8 +622,11 @@ impl Limen {
             // grow (`crate::wakes`): read twice and compare.
             ["wakes"] => Ok(self.wakes_json()),
             ["memory", "trim"] => {
-                // What the GPU device let go of is freed first (wgpu
-                // destroys what was dropped when it is next polled).
+                // What only makes frames cheaper goes (glass pyramids,
+                // animation layers: made again when needed), and what the
+                // GPU device let go of is freed first (wgpu destroys what
+                // was dropped when it is next polled).
+                self.backend.trim();
                 self.renderer.gpu.poll();
                 crate::heap::trim();
                 Ok(json!({ "memory": self.memory_json() }))

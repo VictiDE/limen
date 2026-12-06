@@ -147,6 +147,18 @@ impl OutputRenderState {
         self.carry.clear();
     }
 
+    /// Lets go of what the output keeps only to make later frames cheaper:
+    /// the glass pyramid (the next capture is taken in full), the animation
+    /// layers and the damage check's reference, all made again by the
+    /// frames that need them. For the card short of memory and
+    /// `memory trim`.
+    pub fn trim(&mut self) {
+        self.glass.release();
+        self.effect_layers = None;
+        self.shadow = None;
+        self.shadow_target = None;
+    }
+
     /// Lets go of every image the output keeps between frames: for an
     /// output powered off, whose next frame is drawn in full anyway (the
     /// wake forgets the last). The working image, the glass pyramid, the
@@ -154,11 +166,9 @@ impl OutputRenderState {
     /// captures of the output wait for its next frame, as they do while it
     /// draws none.
     pub fn release(&mut self) {
+        self.trim();
         self.forget();
         self.working = None;
-        self.effect_layers = None;
-        self.shadow = None;
-        self.shadow_target = None;
     }
 
     /// Whether it keeps a working image (tests).
