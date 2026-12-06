@@ -234,3 +234,87 @@ fn trimming_lets_go_of_the_ladders() {
     assert!(before.pixels == after.pixels, "the frame changed");
     assert_eq!(scene.c.state.renderer.gpu_errors.total, 0);
 }
+
+/// The standard scene's GPU memory, as `gpu-memory` accounts it: two
+/// 1920x1080 outputs, each with a wallpaper, a glass bar and windows (one
+/// a blinking terminal). Fails if it grows past what it was when the
+/// reductions of `docs/memory.md` ("GPU memory") were made, plus a margin:
+/// what grows it should be looked at, and the bound moved on purpose.
+#[test]
+fn the_standard_scene_stays_within_its_gpu_memory() {
+    let mut scene = scenes::two_outputs("vram-standard", (1920, 1080), (1920, 1080));
+    for _ in 0..6 {
+        scene.frame();
+    }
+    scene.c.state.renderer.gpu.poll();
+    let report = Report::of(&scene.c.state.renderer.gpu);
+    eprintln!("{}", report.table());
+    let mib = |b: u64| b as f64 / f64::from(1u32 << 20);
+    // The report adds up: every allocation is an item.
+    assert_eq!(
+        report.items.iter().map(|i| i.bytes).sum::<u64>(),
+        report.allocated
+    );
+    // Everything of limen's is labelled; wgpu's own (its zero buffer) is
+    // small.
+    let unlabelled: u64 = report
+        .items
+        .iter()
+        .filter(|i| i.kind.is_none())
+        .map(|i| i.bytes)
+        .sum();
+    assert!(unlabelled < 1 << 20, "{unlabelled} bytes not limen's");
+    assert_eq!(pyramids(&mut scene), [Some(false), Some(false)]);
+    // On lavapipe the device memory is the process's `memfd:allocation`
+    // mappings: at least the allocator's blocks (and, run alone, about 13
+    // MiB more of lavapipe's own; other tests' devices add theirs).
+    if let Some(memfd) = lavapipe_memory() {
+        eprintln!(
+            "lavapipe device memory of the process {:.1} MiB, this device's blocks {:.1} MiB",
+            mib(memfd),
+            mib(report.reserved)
+        );
+        assert!(
+            memfd >= report.reserved,
+            "lavapipe has {memfd} bytes, the allocator {} in its blocks",
+            report.reserved
+        );
+    }
+    let (allocated, reserved) = (mib(report.allocated), mib(report.ours_total()));
+    assert!(
+        allocated <= STANDARD_ALLOCATED_MIB * 1.05,
+        "the standard scene allocates {allocated:.1} MiB, more than {STANDARD_ALLOCATED_MIB} MiB + 5 %"
+    );
+    assert!(
+        reserved <= STANDARD_RESERVED_MIB * 1.05,
+        "the standard scene holds {reserved:.1} MiB, more than {STANDARD_RESERVED_MIB} MiB + 5 %"
+    );
+}
+
+/// What the standard scene allocated and held when the bound was set
+/// (2026-12-06, lavapipe: 147.2 MiB allocated, 187.5 held in blocks of
+/// 16 and 32 MiB; with wgpu's default blocks 192, with blocks of 4 MiB
+/// 159; before the reductions the same scene's ladders alone took 83 MiB
+/// more).
+const STANDARD_ALLOCATED_MIB: f64 = 148.0;
+const STANDARD_RESERVED_MIB: f64 = 190.0;
+
+/// The bytes of this process's `memfd:allocation` mappings: lavapipe's
+/// device memory (none on another driver).
+fn lavapipe_memory() -> Option<u64> {
+    let smaps = std::fs::read_to_string("/proc/self/smaps").ok()?;
+    let mut total = 0;
+    let mut current = false;
+    let mut any = false;
+    for line in smaps.lines() {
+        let mut words = line.split_whitespace();
+        let first = words.next().unwrap_or("");
+        if first.contains('-') && !first.ends_with(':') {
+            current = line.contains("memfd:allocation");
+            any |= current;
+        } else if current && first == "Size:" {
+            total += words.next()?.parse::<u64>().ok()? * 1024;
+        }
+    }
+    any.then_some(total)
+}
