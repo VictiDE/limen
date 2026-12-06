@@ -423,6 +423,63 @@ fn a_material_shader_captured_alone_reads_no_other_window() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A paced material shader (`limen_materials_v1` version 6, 5 steps a
+/// second) under an output capture that asks for frame after frame: the
+/// capture gets one frame per step, no more, and the steps wake limen no
+/// more often than without it: a capture does not drive frames.
+#[test]
+fn a_capture_does_not_drive_a_paced_shader_s_frames() {
+    let dir = std::env::temp_dir().join(format!("limen-capture-paced-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let shader = dir.join("paced.wgsl");
+    std::fs::write(
+        &shader,
+        "const MATERIAL_FPS: f32 = 5.0;\nfn material(m: MaterialIn) -> vec4<f32> {\n    return vec4<f32>(vec3<f32>(fract(material_time())), 1.0);\n}\n",
+    )
+    .unwrap();
+    let mut c = start("capture-paced");
+    let client = c.spawn_client(&[
+        "--window",
+        "glass=00000000",
+        "--material",
+        &format!("inset=0;shader={};flags=animated+paced", shader.display()),
+    ]);
+    c.wait_for_windows(&["glass"]);
+    move_window(&mut c, "glass", rect(60, 40, 200, 160));
+    c.run_until("the shader's answer", |c| {
+        c.client(client).has_line("shader paced.wgsl ready")
+    });
+    c.run_for(Duration::from_millis(300));
+    let wakes = || {
+        limen::wakes::json()["woke"]["material-pace"]
+            .as_u64()
+            .unwrap_or(0)
+    };
+    let mut capture = CaptureClient::connect(&mut c);
+    let source = capture.output_source(&mut c);
+    let session = capture.session(&mut c, &source, false);
+    let (_, events) = capture.capture_shm(&mut c, &session, wl_shm::Format::Xrgb8888);
+    assert!(events.ready);
+    let (before, started) = (wakes(), std::time::Instant::now());
+    let mut frames = 0;
+    while started.elapsed() < Duration::from_secs(2) {
+        let (_, events) = capture.capture_shm(&mut c, &session, wl_shm::Format::Xrgb8888);
+        assert!(events.ready, "{events:?}");
+        frames += 1;
+    }
+    let secs = started.elapsed().as_secs_f64();
+    let woke = wakes() - before;
+    eprintln!("captured {frames} frames and {woke} pace wake-ups in {secs:.2} s");
+    let most = (5.0 * secs).ceil() as u64 + 1;
+    assert!(
+        frames as u64 <= most,
+        "{frames} captured frames in {secs:.2} s at 5 steps a second"
+    );
+    assert!(woke <= most, "{woke} pace wake-ups in {secs:.2} s");
+    assert!(frames >= 5, "only {frames} captured frames in {secs:.2} s");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Copies pictures of a test to `$LIMEN_CAPTURE_PICTURES`, if set.
 pub fn copy_to_scratchpad(_c: &Compositor, test: &str, labels: &[&str]) {
     let Some(dir) = std::env::var_os("LIMEN_CAPTURE_PICTURES") else {

@@ -642,3 +642,258 @@ fn material(m: MaterialIn) -> vec4<f32> {
         px(&frame, 455, 500)
     );
 }
+
+/// [`scene`], the stub client given `client_args` too (`--materials-version
+/// 5`: a client of version 5).
+fn scene_with(
+    name: &str,
+    configure: impl FnOnce(&mut limen::Options),
+    materials: &[&str],
+    client_args: &[&str],
+) -> Compositor {
+    let mut c = crate::glass_scene_with_client_args(
+        name,
+        SIZE,
+        |o| {
+            o.material_budget = Duration::from_secs(2);
+            configure(o);
+        },
+        &[
+            SceneWindow::backdrop("stripes", SIZE),
+            SceneWindow::glass("glass", rect(0, 0, SIZE.0 as i32, SIZE.1 as i32), materials),
+        ],
+        client_args,
+    );
+    let shaders = materials.iter().filter(|m| m.contains("shader=")).count();
+    c.run_until("the shaders' answers", |c| {
+        c.client(0)
+            .lines()
+            .iter()
+            .filter(|l| l.starts_with("shader "))
+            .count()
+            >= shaders
+    });
+    c.settle();
+    c
+}
+
+/// Version 6: a paced shader's time moves in steps of 1/N s (here 4 a
+/// second), read through `material_time()` by its outline as by its
+/// colour, while an animated one beside it moves on every frame; with
+/// the same clock, both read the same time at a step.
+#[test]
+fn a_paced_shader_s_time_moves_in_steps_and_moves_its_outline() {
+    let paced = shader_file(
+        "paced",
+        "paced.wgsl",
+        "const MATERIAL_FPS: f32 = 4.0;
+// A box 100 px tall whose right edge goes 100 px further each second.
+fn material_outline(p: vec2<f32>) -> f32 {
+    let right = 100.0 + 100.0 * material_time();
+    return max(max(-p.x, p.x - right), abs(p.y - 50.0) - 50.0);
+}
+fn material(m: MaterialIn) -> vec4<f32> {
+    return vec4<f32>(fract(material_time()), 0.0, 0.0, 1.0);
+}
+",
+    );
+    let smooth = shader_file("paced", "smooth.wgsl", CLOCK);
+    let mut c = scene(
+        "shader-paced",
+        |o| o.manual_clock = true,
+        &[
+            &format!("rect=20,400,400,100;radius=0;shader={paced};flags=animated+paced"),
+            &format!("rect=520,400,100,100;shader={smooth};flags=animated"),
+        ],
+    );
+    assert!(answer(&mut c, "paced.wgsl").ends_with("ready"));
+    let red = |c: &Compositor, x: u32| px(&c.frame(), x, 450)[0];
+    // At 0: red 0, the box 100 px wide (to x = 120).
+    assert!(red(&c, 70) < 0.01, "{}", red(&c, 70));
+    assert!(
+        close(px(&c.frame(), 160, 450), [1.0, 0.0, 0.0], 0.02),
+        "the red block past the box"
+    );
+    // 0.15 s: still the first step; the smooth one has moved on.
+    c.step(Duration::from_millis(150));
+    assert!(red(&c, 70) < 0.01, "{}", red(&c, 70));
+    let s = red(&c, 570);
+    assert!((s - 0.15).abs() < 0.03, "the smooth one: {s}");
+    // 0.30 s: the second step, 0.25; the box reaches x = 145.
+    c.step(Duration::from_millis(150));
+    let r = red(&c, 70);
+    assert!((r - 0.25).abs() < 0.02, "{r}");
+    let frame = c.frame();
+    c.save(&frame, "step2");
+    assert!(
+        close(px(&frame, 140, 450), [0.25, 0.0, 0.0], 0.03),
+        "{:?}",
+        px(&frame, 140, 450)
+    );
+    assert!(
+        close(px(&frame, 150, 450), [1.0, 0.0, 0.0], 0.02),
+        "{:?}",
+        px(&frame, 150, 450)
+    );
+    // 0.49 s: no step; 0.50 s: the third.
+    c.step(Duration::from_millis(190));
+    assert!((red(&c, 70) - 0.25).abs() < 0.02);
+    c.step(Duration::from_millis(10));
+    assert!((red(&c, 70) - 0.5).abs() < 0.02, "{}", red(&c, 70));
+    // With reduced motion it stands at 0, as any animated shader's.
+    c.state.clients.appearance.reduced_motion = true;
+    c.state.mark_changed();
+    c.step(Duration::from_millis(250));
+    assert!(red(&c, 70) < 0.01);
+}
+
+/// Version 6: `paced` needs `MATERIAL_FPS` from 1 to 30 and `animated`;
+/// otherwise `failed` (never a protocol error), saying why, and the region
+/// draws the built-in glass (a blue tint here: these shaders have no
+/// outline of their own).
+#[test]
+fn a_paced_shader_without_a_pace_fails() {
+    let none = shader_file("unpaced", "none.wgsl", CLOCK);
+    let fast = shader_file(
+        "unpaced",
+        "fast.wgsl",
+        &format!("const MATERIAL_FPS: f32 = 60.0;\n{CLOCK}"),
+    );
+    let still = shader_file(
+        "unpaced",
+        "still.wgsl",
+        &format!("const MATERIAL_FPS: f32 = 10.0;\n{CLOCK}"),
+    );
+    let mut c = scene(
+        "shader-unpaced",
+        |_| {},
+        &[
+            &format!("rect=20,400,100,100;tint=0000ff,1;shader={none};flags=animated+paced"),
+            &format!("rect=270,400,100,100;tint=0000ff,1;shader={fast};flags=animated+paced"),
+            &format!("rect=520,400,100,100;tint=0000ff,1;shader={still};flags=paced"),
+        ],
+    );
+    let a = answer(&mut c, "none.wgsl");
+    assert!(
+        a.contains("failed") && a.contains("MATERIAL_FPS") && a.contains("has none"),
+        "{a}"
+    );
+    let b = answer(&mut c, "fast.wgsl");
+    assert!(
+        b.contains("failed") && b.contains("is 60") && b.contains("1 to 30"),
+        "{b}"
+    );
+    let s = answer(&mut c, "still.wgsl");
+    assert!(s.contains("failed") && s.contains("not animated"), "{s}");
+    let frame = c.frame();
+    for x in [70, 320, 570] {
+        assert!(
+            close(px(&frame, x, 450), [0.0, 0.0, 1.0], 0.02),
+            "{x}: {:?}",
+            px(&frame, x, 450)
+        );
+    }
+}
+
+/// Version 6: a region has 256 parameters; a shader reads the last.
+#[test]
+fn a_region_of_version_6_has_256_parameters() {
+    let source = "fn material(m: MaterialIn) -> vec4<f32> {
+    return vec4<f32>(material_param(200u).xyz, 1.0) + vec4<f32>(material_param(255u).xyz, 0.0);
+}
+";
+    let path = shader_file("params256", "far.wgsl", source);
+    let c = scene(
+        "shader-params256",
+        |_| {},
+        &[&format!(
+            "rect=500,40,200,100;shader={path};param=200,0.25,0,0,0;param=255,0,0.5,0,0"
+        )],
+    );
+    let frame = c.frame();
+    assert!(
+        close(px(&frame, 600, 90), [0.25, 0.5, 0.0], 0.01),
+        "{:?}",
+        px(&frame, 600, 90)
+    );
+}
+
+/// A heavy shader with its own outline switched off by the watchdog:
+/// `failed` once, with why, said once in the status file. Its region of
+/// version 6 draws nothing (its box is not its shape: the backdrop shows),
+/// while a client of version 5 gets the built-in glass in the box, as
+/// version 5 says.
+#[test]
+fn an_outline_shader_switched_off_leaves_no_pane_at_version_6() {
+    let heavy = "fn material_outline(p: vec2<f32>) -> f32 {
+    return length(p - vec2<f32>(150.0, 150.0)) - 120.0;
+}
+fn material(m: MaterialIn) -> vec4<f32> {
+    var acc = 0.0;
+    for (var i = 0; i < 16; i++) {
+        for (var j = 0; j < 16; j++) {
+            let p = m.position * (0.01 + f32(i) * 0.001) + vec2<f32>(f32(j), m.time);
+            acc += sin(p.x * 3.1 + cos(p.y * 1.7)) * exp(-0.01 * f32(j))
+                + pow(abs(sin(p.y)), 1.5) + atan2(p.x, p.y + 1.0) + log(2.0 + cos(p.x * p.y));
+        }
+    }
+    return vec4<f32>(fract(acc * 0.001), 0.0, 0.0, 1.0);
+}
+";
+    for version in [6, 5] {
+        let path = shader_file("dark", &format!("heavy{version}.wgsl"), heavy);
+        let file = format!("heavy{version}.wgsl");
+        let args = ["--materials-version", if version == 6 { "6" } else { "5" }];
+        let mut c = scene_with(
+            &format!("shader-dark-{version}"),
+            |o| {
+                o.material_budget = Duration::from_millis(15);
+                o.manual_clock = true;
+            },
+            &[&format!(
+                "rect=520,380,300,300;radius=0;tint=0000ff,1;shader={path};flags=animated"
+            )],
+            &args,
+        );
+        if !c.state.renderer.material_watch().available() {
+            eprintln!("no timestamps on this device: nothing to switch off");
+            return;
+        }
+        let mut steps = 0;
+        while !answer(&mut c, &file).contains("failed") {
+            steps += 1;
+            assert!(steps < 40, "not switched off after {steps} frames");
+            c.step(Duration::from_millis(16));
+        }
+        let a = answer(&mut c, &file);
+        assert!(
+            a.contains("more than 15.0 ms") && a.contains("switched off"),
+            "{a}"
+        );
+        assert_eq!(c.state.materials.shaders_switched_off, 1);
+        let status =
+            std::fs::read_to_string(c.state.effect_shaders.status_path.clone().unwrap()).unwrap();
+        assert!(
+            status.contains("material error ") && status.contains(&file),
+            "{status}"
+        );
+        c.step(Duration::from_millis(16));
+        let frame = c.frame();
+        c.save(&frame, &format!("after-v{version}"));
+        // v6: nothing drawn over the yellow block, which the box covers
+        // (x 750 to 820); v5: the box's built-in glass is the blue tint.
+        let y = px(&frame, 800, 530);
+        if version == 6 {
+            assert!(close(y, [1.0, 1.0, 0.0], 0.02), "v6: the backdrop, {y:?}");
+        } else {
+            assert!(close(y, [0.0, 0.0, 1.0], 0.02), "v5: the pane, {y:?}");
+        }
+        // Nothing more is asked: no frames once it is off.
+        let rendered = c.state.stats.rendered;
+        c.run_for(Duration::from_millis(200));
+        assert_eq!(
+            c.state.stats.rendered, rendered,
+            "frames after the switch-off"
+        );
+    }
+}
