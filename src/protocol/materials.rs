@@ -1137,7 +1137,7 @@ impl Limen {
                     format!("{shown}: {message}")
                 };
                 resource.failed(message.clone());
-                self.report_shader_error(hash, &message);
+                self.report_shader_error(hash, &message, false);
                 self.materials.shaders.insert(
                     id,
                     ShaderRecord {
@@ -1191,17 +1191,25 @@ impl Limen {
     }
 
     /// Says a shader's error once per source: in the log at error level
-    /// and in the status file (`<socket>.shaders`, `material error …`).
-    fn report_shader_error(&mut self, hash: Option<u64>, message: &str) {
+    /// (warning for `slow`: the watchdog's time budget, which a software
+    /// renderer under load meets with any shader) and
+    /// in the status file (`<socket>.shaders`, `material error …`).
+    fn report_shader_error(&mut self, hash: Option<u64>, message: &str, slow: bool) {
         if let Some(h) = hash
             && !self.materials.reported.insert(h)
         {
             return;
         }
         self.materials.shader_errors += 1;
-        tracing::error!(
-            "material shader: {message}; its regions are drawn with the built-in glass"
-        );
+        if slow {
+            tracing::warn!(
+                "material shader: {message}; its regions are drawn with the built-in glass"
+            );
+        } else {
+            tracing::error!(
+                "material shader: {message}; its regions are drawn with the built-in glass"
+            );
+        }
         self.effect_shaders
             .set_material_error(Some(message.to_owned()));
     }
@@ -1210,6 +1218,12 @@ impl Limen {
     /// the next frame, its client hears `failed`, its source stays off for
     /// the session, and the error is reported once.
     pub(crate) fn switch_off_material_shader(&mut self, id: u64, why: &str) {
+        self.switch_off_material_shader_as(id, why, false);
+    }
+
+    /// [`Self::switch_off_material_shader`], `slow`: by the watchdog's time
+    /// budget (logged as a warning).
+    fn switch_off_material_shader_as(&mut self, id: u64, why: &str, slow: bool) {
         self.renderer.material.remove_program(id);
         let Some(record) = self.materials.shaders.get_mut(&id) else {
             return;
@@ -1223,7 +1237,7 @@ impl Limen {
         let hash = record.hash;
         self.materials.tripped.insert(hash, message.clone());
         self.materials.shaders_switched_off += 1;
-        self.report_shader_error(Some(hash), &message);
+        self.report_shader_error(Some(hash), &message, slow);
         self.mark_changed();
     }
 
@@ -1267,7 +1281,7 @@ impl Limen {
         let windows: Vec<u64> = windows.into_iter().map(|id| id & !window_bit).collect();
         let animated_window = self.window_shaders_frame_done(output, rendered, &windows);
         for id in materials {
-            self.switch_off_material_shader(
+            self.switch_off_material_shader_as(
                 id,
                 &format!(
                     "frames drawing it took more than {:.1} ms of the GPU, {} times in its last {} frames; switched off until its source changes",
@@ -1275,6 +1289,7 @@ impl Limen {
                     crate::render::passes::material::WATCH_STRIKES,
                     crate::render::passes::material::WATCH_WINDOW,
                 ),
+                true,
             );
         }
         animated || animated_window
