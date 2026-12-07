@@ -22,6 +22,7 @@
 //! | `key CODE press\|release` | a key event by Linux code, as from a keyboard |
 //! | `pointer X Y` | moves the pointer to a global position |
 //! | `button CODE press\|release` | a pointer button by Linux code (`BTN_LEFT` = 272) |
+//! | `under X Y` | what a press at that global point reaches, as drawn now: `{"under": {"window": ID} \| {"decoration": ID} \| {"shell": ID} \| {"layer": ID, "namespace": NS} \| {"lock": true} \| null, "local": [X, Y]}` (the topmost surface whose input region holds it) |
 //! | `motion DX DY` | moves the pointer by a delta, as a mouse does (relative motion, constraints) |
 //! | `scroll DX DY` | scrolls by DX, DY logical pixels (a finger on a touchpad) |
 //! | `scroll stop` | the fingers lifted (`axis_stop` on both axes, source finger: where a client's kinetic scrolling begins) |
@@ -418,6 +419,28 @@ impl Limen {
                 });
                 Ok(json!({}))
             }
+            ["under", x, y] => {
+                // What a press at that global point would reach, as drawn
+                // now: the topmost surface whose input region holds it.
+                let point = smithay::utils::Point::from((number(x)?, number(y)?));
+                let Some((s, local)) = self.scene.surface_under(point) else {
+                    return Ok(json!({ "under": null }));
+                };
+                use crate::scene::tree::Owner;
+                let what = match s.owner {
+                    Owner::Window(id) => json!({ "window": id.0 }),
+                    Owner::Decoration(id) => json!({ "decoration": id.0 }),
+                    Owner::Shell(id) => json!({ "shell": id.0 }),
+                    Owner::View(id) => json!({ "view": id.0 }),
+                    Owner::Layer(id) => json!({
+                        "layer": id.0,
+                        "namespace": self.scene.layer(id).map(|l| l.surface.namespace()),
+                    }),
+                    Owner::Cursor => json!({ "cursor": true }),
+                    Owner::Lock => json!({ "lock": true }),
+                };
+                Ok(json!({ "under": what, "local": [local.x, local.y] }))
+            }
             ["motion", dx, dy] => {
                 let (dx, dy) = (number(dx)?, number(dy)?);
                 self.inject(InputEvent::PointerRelative {
@@ -637,7 +660,7 @@ impl Limen {
                  screenshot-displayed PATH [OUTPUT], \
                  screenshot-layout PATH [SCALE], dump DIR, \
                  key CODE press|release, pointer X Y, button CODE press|release, \
-                 motion DX DY, scroll DX DY, scroll stop, axis ..., gesture KIND PHASE ..., layout N, \
+                 under X Y, motion DX DY, scroll DX DY, scroll stop, axis ..., gesture KIND PHASE ..., layout N, \
                  output-add SPEC, output-remove NAME, output-set NAME SPEC, \
                  power off|on [OUTPUT], record-frames, recorded-frames DIR, memory [trim], \
                  gpu-memory [table], wakes)"
