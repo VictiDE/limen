@@ -55,8 +55,28 @@ impl Drop for Timed {
     }
 }
 
+thread_local! {
+    /// A source other than the input devices' woke the loop since the last
+    /// [`take_other_woke`]. The event loop's thread's own: every source runs
+    /// on it, and in tests each compositor's loop runs on its test's thread.
+    static OTHER_WOKE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// The input devices' sources: a dispatch woken only by them may be one of
+/// pointer motion alone (`Limen::after_dispatch`).
+const INPUT_SOURCES: &[&str] = &["loop", "drm-libinput", "test-feed"];
+
+/// Whether a source other than the input devices' woke the loop since the
+/// last call.
+pub fn take_other_woke() -> bool {
+    OTHER_WOKE.replace(false)
+}
+
 /// One dispatch of `source`.
 pub fn woke(source: &'static str) {
+    if !INPUT_SOURCES.contains(&source) {
+        OTHER_WOKE.set(true);
+    }
     if let Ok(mut m) = WOKE.lock() {
         *m.entry(source).or_default() += 1;
     }

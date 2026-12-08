@@ -311,16 +311,25 @@ impl Limen {
     /// The pointer moved: a drawn cursor or a drag icon needs a new frame,
     /// unless the cursor is on cursor planes, which follow it after the
     /// dispatch without one (`crate::cursor_plane`).
+    ///
+    /// Called once after a dispatch that moved the pointer, whatever the
+    /// number of motions (`input::pointer`). The frame it asks for changes
+    /// nothing under the pointer (the cursor and the shaders that read it
+    /// take no input): it does not make the surface under the pointer due
+    /// to be picked again.
     pub(crate) fn cursor_moved(&mut self) {
+        let picked = self.input.repicked_generation == self.generation;
         // A client shader that reads the pointer is drawn again.
         if self.materials.pointer_shown() {
             self.mark_changed();
         }
-        if self.clients.selection.dnd_icon.is_none() && self.cursor_plane_moved() {
-            return;
+        if self.clients.selection.dnd_icon.is_some() || !self.cursor_plane_moved() {
+            if self.clients.cursor.draw || self.clients.selection.dnd_icon.is_some() {
+                self.mark_changed();
+            }
         }
-        if self.clients.cursor.draw || self.clients.selection.dnd_icon.is_some() {
-            self.mark_changed();
+        if picked {
+            self.input.repicked_generation = self.generation;
         }
     }
 

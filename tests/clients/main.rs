@@ -32,6 +32,7 @@ mod material_shader;
 mod output_management;
 mod output_power;
 mod outputs;
+mod pointer_rate;
 mod popup;
 mod proposals;
 mod seat;

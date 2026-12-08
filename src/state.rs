@@ -818,6 +818,15 @@ impl Limen {
         crate::wakes::woke("loop");
         let _timed = crate::wakes::timed("after-dispatch");
         self.feed_after_dispatch();
+        // A dispatch that brought nothing but pointer motion (a mouse at
+        // 8000 reports a second wakes the loop that often) does only what
+        // motion needs (`input::pointer`).
+        let other = crate::wakes::take_other_woke();
+        let other_input = std::mem::take(&mut self.input.other_input);
+        if !other && !other_input && self.after_motion_only_dispatch() {
+            crate::wakes::count("motion-only-dispatches", 1);
+            return;
+        }
         self.gpu_loss_check();
         self.arrange_fallback();
         self.popups.cleanup();
@@ -835,6 +844,8 @@ impl Limen {
             output.cleanup();
         }
         self.lock_after_dispatch();
+        // The cursor's frame and the motion told to clients (coalesced).
+        self.pointer_after_dispatch();
         self.motion_in_the_dark();
         self.exclusive_guard_keyboard();
         self.popup_grab_check();

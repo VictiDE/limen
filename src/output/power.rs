@@ -78,6 +78,11 @@ impl PowerState {
     }
 
     /// Whether limen powered `output` off.
+    /// Whether limen powered any output off (input powers it on again).
+    pub fn any_off(&self) -> bool {
+        !self.off.is_empty()
+    }
+
     pub fn is_off(&self, output: &Output) -> bool {
         self.off.contains(output)
     }

@@ -706,6 +706,7 @@ impl Limen {
             && self.wm.held() == 0
             && self.input.hold.is_none()
             && self.input.queue.is_empty()
+            && !self.input.motion.pending()
     }
 
     /// The scene as JSON.
