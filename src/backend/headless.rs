@@ -148,8 +148,11 @@ impl TestInput for Limen {
         self.inject(InputEvent::Key { code, pressed });
     }
 
+    /// A motion, told at once (`Limen::pointer_motion_now`): as the first
+    /// motion after a pause is.
     fn pointer_to(&mut self, x: f64, y: f64) {
         self.inject(InputEvent::PointerMotion { x, y });
+        self.pointer_motion_now();
     }
 
     fn button(&mut self, button: u32, pressed: bool) {

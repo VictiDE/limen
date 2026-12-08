@@ -268,6 +268,17 @@ impl Limen {
         true
     }
 
+    /// What the end of a dispatch and of the motion's period do, at once:
+    /// the cursor moved and the motion that waits told to clients. For
+    /// tests, which check what clients hear rather than the pace
+    /// (`tests/clients/pointer_rate.rs` checks the pace).
+    pub fn pointer_motion_now(&mut self) {
+        if std::mem::take(&mut self.input.motion.cursor_moved) {
+            self.cursor_moved();
+        }
+        self.flush_pointer_motion();
+    }
+
     /// Tells clients the motion that waits: the relative motion summed, the
     /// pointer's position (one hit test), a frame. Before any other input
     /// event, and paced after dispatches (`pointer_after_dispatch`).

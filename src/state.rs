@@ -1083,6 +1083,9 @@ impl Limen {
             && !self.backend.frame_pending()
             && !self.clients.cursor.plane.motion_due()
             && self.materials.pointer_timer.is_none()
+            // Pointer motion not yet drawn or told (`input::pointer`).
+            && !self.input.motion.cursor_moved
+            && !self.input.motion.pending()
     }
 
     /// Whether a change waits for a frame of `output`.
