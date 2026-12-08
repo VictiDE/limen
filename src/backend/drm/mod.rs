@@ -576,9 +576,12 @@ impl DrmBackend {
 
         // Event sources.
         handle
-            .insert_source(notifier, |event, _, state| match event {
-                SessionEvent::PauseSession => pause(state),
-                SessionEvent::ActivateSession => resume(state),
+            .insert_source(notifier, |event, _, state| {
+                crate::wakes::woke("drm-session");
+                match event {
+                    SessionEvent::PauseSession => pause(state),
+                    SessionEvent::ActivateSession => resume(state),
+                }
             })
             .map_err(|e| anyhow::anyhow!("inserting the session source: {e}"))?;
         handle
@@ -589,13 +592,16 @@ impl DrmBackend {
             .map_err(|e| anyhow::anyhow!("inserting the libinput source: {e}"))?;
         let udev = UdevBackend::new(&seat).context("watching udev")?;
         handle
-            .insert_source(udev, move |event, _, state| match event {
-                UdevEvent::Changed { device_id } if device_id == dev => hotplug(state),
-                UdevEvent::Removed { device_id } if device_id == dev => {
-                    tracing::error!("the DRM device was removed; stopping");
-                    state.loop_signal.stop();
+            .insert_source(udev, move |event, _, state| {
+                crate::wakes::woke("drm-udev");
+                match event {
+                    UdevEvent::Changed { device_id } if device_id == dev => hotplug(state),
+                    UdevEvent::Removed { device_id } if device_id == dev => {
+                        tracing::error!("the DRM device was removed; stopping");
+                        state.loop_signal.stop();
+                    }
+                    _ => {}
                 }
-                _ => {}
             })
             .map_err(|e| anyhow::anyhow!("inserting the udev source: {e}"))?;
         let events_fd = backend

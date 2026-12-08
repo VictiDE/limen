@@ -381,6 +381,7 @@ impl Limen {
         let inserted =
             self.loop_handle
                 .insert_source(Timer::from_duration(delay), move |_, _, state| {
+                    crate::wakes::woke("xwayland-restart");
                     start(state);
                     TimeoutAction::Drop
                 });

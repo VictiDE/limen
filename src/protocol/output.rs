@@ -59,6 +59,7 @@ pub(crate) fn retire_global(
     let later = global.clone();
     let dh = display.clone();
     let timer = handle.insert_source(Timer::from_duration(REMOVE_AFTER), move |_, _, _| {
+        crate::wakes::woke("output-global-removal");
         remove_keeping_name(&dh, later.clone());
         TimeoutAction::Drop
     });
