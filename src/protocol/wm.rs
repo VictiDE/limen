@@ -2216,6 +2216,16 @@ impl Limen {
     /// The window under the pointer as the window manager may be told it:
     /// one it has a live object for. `None` while tracking is off or a
     /// pointer operation runs (nothing to report then).
+    /// The pointer entered or left a declared region (a hot corner) since
+    /// the window manager was told.
+    pub(crate) fn wm_pointer_region_changed(&self) -> bool {
+        let Some(session) = &self.wm.session else {
+            return false;
+        };
+        self.pointer_region_now()
+            .is_some_and(|now| now != session.reported_pointer_region)
+    }
+
     fn trackable_pointer_window(&self) -> Option<Option<NodeId>> {
         let session = self.wm.session.as_ref()?;
         // While locked the pointer is the lock's: nothing is reported.
@@ -2225,8 +2235,12 @@ impl Limen {
         {
             return None;
         }
+        // As picked with the motion told to clients, or when the scene
+        // changed under a still pointer (`input::pointer`): no hit test of
+        // its own after every dispatch.
         let window = self
-            .window_under_pointer()
+            .input
+            .pointer_window
             .filter(|id| session.window(*id).is_some_and(|w| !w.closed));
         Some(window)
     }
@@ -2497,7 +2511,7 @@ impl Limen {
             FocusTarget::Window(id) => Some(id),
             _ => None,
         };
-        let under_pointer = self.window_under_pointer();
+        let under_pointer = self.input.pointer_window;
         // The declared region under the pointer (hot corners).
         let pointer_region = self.pointer_region_now();
         // Paused during a pointer operation, and while locked (the pointer

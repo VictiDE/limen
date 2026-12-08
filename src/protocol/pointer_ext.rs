@@ -27,7 +27,7 @@ use smithay::{
         pointer::{
             GestureHoldBeginEvent, GestureHoldEndEvent, GesturePinchBeginEvent,
             GesturePinchEndEvent, GesturePinchUpdateEvent, GestureSwipeBeginEvent,
-            GestureSwipeEndEvent, GestureSwipeUpdateEvent, PointerHandle, RelativeMotionEvent,
+            GestureSwipeEndEvent, GestureSwipeUpdateEvent, PointerHandle,
         },
         touch::{DownEvent, MotionEvent as TouchMotionEvent, UpEvent},
     },
@@ -226,27 +226,15 @@ impl Limen {
     }
 
     /// The pointer moved by a delta (`delta_unaccel`: before acceleration).
+    /// The relative motion is summed with what waits to be sent and the
+    /// pointer moves, within its constraint; clients hear of both with the
+    /// next motion told (`input::pointer`, coalescing).
     pub(crate) fn handle_pointer_relative(&mut self, delta: [f64; 2], delta_unaccel: [f64; 2]) {
-        let Some(pointer) = self.pointer_handle() else {
+        if self.pointer_handle().is_none() {
             return;
-        };
-        let point: Point<f64, Logical> = (self.input.pointer[0], self.input.pointer[1]).into();
+        }
         if self.input.pointer_op.is_none() {
-            let focus = self
-                .scene
-                .surface_under(point)
-                .map(|(surface, local)| (surface.surface, point - local));
-            let utime = u64::from(self.input.time_ms()) * 1000;
-            crate::wakes::pointer_sent(focus.as_ref().map(|(s, _)| s), 1);
-            pointer.relative_motion(
-                self,
-                focus,
-                &RelativeMotionEvent {
-                    delta: (delta[0], delta[1]).into(),
-                    delta_unaccel: (delta_unaccel[0], delta_unaccel[1]).into(),
-                    utime,
-                },
-            );
+            self.add_relative_motion(delta, delta_unaccel);
         }
         let constraint = self.active_constraint();
         if !matches!(constraint, Active::Locked)
@@ -265,10 +253,8 @@ impl Limen {
             .nearest_in_layout((point.x + delta[0], point.y + delta[1]).into());
         let mut next = [inside.x, inside.y];
         match constraint {
-            Active::Locked => {
-                pointer.frame(self);
-                return;
-            }
+            // The relative motion still goes (with its frame).
+            Active::Locked => return,
             Active::Confined {
                 rect,
                 logical,
@@ -287,7 +273,6 @@ impl Limen {
                     ));
                     if !region.contains(local) {
                         // Moving out of the region: stay.
-                        pointer.frame(self);
                         return;
                     }
                 }

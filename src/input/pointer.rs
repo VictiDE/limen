@@ -3,7 +3,23 @@
 //!
 //! Hit testing uses where surfaces are drawn (node position, box fitting and
 //! scale, the clip) and their input regions.
+//!
+//! Motion is coalesced (`docs/performance.md`, "The pointer at a mouse's
+//! report rate"): each motion event moves the pointer (and the drawn
+//! cursor, and a pointer operation) at once, but clients hear of it at most
+//! once per frame period of the output under the pointer, at the end of the
+//! dispatch that brought it or at the end of the period: one hit test, one
+//! `wl_pointer.motion` with the latest position, the relative motion summed
+//! since the last time (never dropped), one `frame`. Anything else from the
+//! seat (a button, an axis, a key, a gesture, a touch) first sends the
+//! motion waiting, so the order clients see is the order it happened in.
 
+use std::time::{Duration, Instant};
+
+use calloop::{
+    RegistrationToken,
+    timer::{TimeoutAction, Timer},
+};
 use smithay::{
     backend::input::{Axis, AxisSource, ButtonState},
     input::pointer::{AxisFrame, ButtonEvent, ClickGrab, MotionEvent},
@@ -18,6 +34,46 @@ use crate::{
 
 /// How far back the release velocity of a pointer operation looks.
 const VELOCITY_WINDOW: f64 = 0.1;
+
+/// The frame period when no output says its rate.
+const DEFAULT_PERIOD: Duration = Duration::from_micros(16_667);
+
+/// Idle notifications hear of pointer motion at most this often (a key, a
+/// button and the motion told to clients tell them at once): smithay
+/// takes their timers out of the loop and puts them back each time.
+const IDLE_NOTIFY_EVERY: Duration = Duration::from_millis(50);
+
+/// Pointer motion not yet told to clients (see the module documentation).
+#[derive(Debug, Default)]
+pub struct PendingMotion {
+    /// The pointer moved since clients were last told where it is.
+    pub moved: bool,
+    /// Relative motion since it was last sent, summed: accelerated (x, y)
+    /// and raw (x, y); and how many events that was.
+    pub relative: Option<[f64; 4]>,
+    pub relative_events: u64,
+    /// What the last relative motion sent could not carry: the protocol's
+    /// numbers are 24.8 fixed point, so each sum goes rounded to 1/256 and
+    /// the rest goes with the next one (over any number of motions the
+    /// client's sum stays within 1/512 of the device's).
+    pub relative_rest: [f64; 4],
+    /// The cursor moved in this dispatch: one frame is asked for after it.
+    pub cursor_moved: bool,
+    /// Activity not yet told to idle notifications, and when they last were.
+    pub idle_due: bool,
+    pub idle_told: Option<Instant>,
+    /// When clients were last told.
+    pub flushed: Option<Instant>,
+    /// The timer that tells them at the end of the period.
+    pub timer: Option<RegistrationToken>,
+}
+
+impl PendingMotion {
+    /// Something waits to be told.
+    pub fn pending(&self) -> bool {
+        self.moved || self.relative.is_some() || self.idle_due
+    }
+}
 
 /// What [`Limen::repick_pointer`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +95,14 @@ pub struct PointerBindingSpec {
     pub modifiers: u32,
 }
 
+/// The window a surface of `owner` belongs to, if any.
+fn owner_window(owner: Owner) -> Option<NodeId> {
+    match owner {
+        Owner::Window(id) | Owner::Decoration(id) => Some(id),
+        Owner::Shell(_) | Owner::View(_) | Owner::Layer(_) | Owner::Cursor | Owner::Lock => None,
+    }
+}
+
 impl Limen {
     pub(crate) fn active_modifiers(&self) -> u32 {
         self.seat
@@ -55,12 +119,7 @@ impl Limen {
     /// surface, or nothing.
     pub(crate) fn window_under_pointer(&self) -> Option<NodeId> {
         let point: Point<f64, Logical> = (self.input.pointer[0], self.input.pointer[1]).into();
-        match self.scene.surface_under(point)?.0.owner {
-            Owner::Window(id) | Owner::Decoration(id) => Some(id),
-            Owner::Shell(_) | Owner::View(_) | Owner::Layer(_) | Owner::Cursor | Owner::Lock => {
-                None
-            }
-        }
+        owner_window(self.scene.surface_under(point)?.0.owner)
     }
 
     pub(crate) fn handle_pointer_motion(&mut self, x: f64, y: f64) {
@@ -78,13 +137,199 @@ impl Limen {
         {
             self.input.pointer_trail.pop_front();
         }
-        self.cursor_moved();
+        // The cursor is drawn where the pointer is: one frame after the
+        // dispatch, however many motions it brought.
+        self.input.motion.cursor_moved = true;
         if let Some(op) = &mut self.input.pointer_op {
             op.delta = [x - op.start[0], y - op.start[1]];
             op.moved = true;
             return;
         }
-        self.update_pointer_focus();
+        self.input.motion.moved = true;
+    }
+
+    /// The relative motion of one event, summed with what waits (sent with
+    /// the next motion told to clients).
+    pub(crate) fn add_relative_motion(&mut self, delta: [f64; 2], delta_unaccel: [f64; 2]) {
+        let m = &mut self.input.motion;
+        let sum = m.relative.get_or_insert([0.0; 4]);
+        sum[0] += delta[0];
+        sum[1] += delta[1];
+        sum[2] += delta_unaccel[0];
+        sum[3] += delta_unaccel[1];
+        m.relative_events += 1;
+    }
+
+    /// Pointer motion: idle notifications hear of it now if they have not
+    /// for a while, else with the motion told to clients.
+    pub(crate) fn idle_activity_from_motion(&mut self) {
+        let m = &mut self.input.motion;
+        if m.idle_told.is_some_and(|t| t.elapsed() < IDLE_NOTIFY_EVERY) {
+            m.idle_due = true;
+            return;
+        }
+        m.idle_due = false;
+        m.idle_told = Some(Instant::now());
+        self.idle_activity();
+    }
+
+    /// Activity other than motion: idle notifications hear of it now.
+    pub(crate) fn idle_activity_now(&mut self) {
+        self.input.motion.idle_due = false;
+        self.input.motion.idle_told = Some(Instant::now());
+        self.idle_activity();
+    }
+
+    /// The frame period of the output under the pointer.
+    fn motion_period(&self) -> Duration {
+        let point: Point<f64, Logical> = (self.input.pointer[0], self.input.pointer[1]).into();
+        self.scene
+            .output_at(point)
+            .and_then(|o| o.current_mode())
+            .map(|m| m.refresh)
+            .filter(|r| *r > 0)
+            .map_or(DEFAULT_PERIOD, |mhz| {
+                Duration::from_nanos(1_000_000_000_000 / u64::from(mhz.unsigned_abs()))
+            })
+    }
+
+    /// After every dispatch: the cursor's frame, and the motion told to
+    /// clients if a frame period has passed since they were last told,
+    /// else at its end.
+    pub(crate) fn pointer_after_dispatch(&mut self) {
+        if std::mem::take(&mut self.input.motion.cursor_moved) {
+            self.cursor_moved();
+        }
+        if !self.input.motion.pending() || self.input.motion.timer.is_some() {
+            return;
+        }
+        let period = self.motion_period();
+        let due = self
+            .input
+            .motion
+            .flushed
+            .map_or(Duration::ZERO, |t| period.saturating_sub(t.elapsed()));
+        if due.is_zero() {
+            self.flush_pointer_motion();
+            return;
+        }
+        let timer = self
+            .loop_handle
+            .insert_source(Timer::from_duration(due), |_, _, state| {
+                crate::wakes::woke("pointer-motion");
+                state.input.motion.timer = None;
+                state.flush_pointer_motion();
+                TimeoutAction::Drop
+            });
+        match timer {
+            Ok(token) => self.input.motion.timer = Some(token),
+            Err(err) => {
+                tracing::error!("cannot insert the pointer motion timer: {err}");
+                self.flush_pointer_motion();
+            }
+        }
+    }
+
+    /// After a dispatch that brought only pointer motion (no other input, no
+    /// client request, no timer: see `Limen::after_dispatch`), what the
+    /// motion needs: the cursor's frame, the motion told to clients when it
+    /// is due, the pointer's watches, the clients' sockets flushed. False
+    /// (and the whole of `after_dispatch` runs) when the motion may have
+    /// changed more: a pointer operation the window manager follows, a
+    /// pointer region (hot corner) entered or left, a drag, a popup grab,
+    /// a capture following the pointer, the lock, and the dispatch that
+    /// tells clients (focus may move).
+    pub(crate) fn after_motion_only_dispatch(&mut self) -> bool {
+        if self.input.pointer_op.is_some()
+            || self.input.popup_grab.is_some()
+            || self.clients.selection.dnd_icon.is_some()
+            || self.scene.lock.is_locked()
+            || self.capture.has_sessions()
+            || self.wm_pointer_region_changed()
+        {
+            return false;
+        }
+        let telling = self.input.motion.pending()
+            && self.input.motion.timer.is_none()
+            && self
+                .input
+                .motion
+                .flushed
+                .is_none_or(|t| t.elapsed() >= self.motion_period());
+        if telling {
+            return false;
+        }
+        self.pointer_after_dispatch();
+        self.cursor_plane_after_dispatch();
+        self.pointer_position_after_dispatch();
+        if let Err(err) = self.display_handle.flush_clients() {
+            tracing::warn!("flushing clients: {err}");
+        }
+        true
+    }
+
+    /// Tells clients the motion that waits: the relative motion summed, the
+    /// pointer's position (one hit test), a frame. Before any other input
+    /// event, and paced after dispatches (`pointer_after_dispatch`).
+    pub(crate) fn flush_pointer_motion(&mut self) {
+        if !self.input.motion.pending() {
+            return;
+        }
+        if let Some(token) = self.input.motion.timer.take() {
+            self.loop_handle.remove(token);
+        }
+        if std::mem::take(&mut self.input.motion.idle_due) {
+            self.input.motion.idle_told = Some(Instant::now());
+            self.idle_activity();
+        }
+        let relative = self.input.motion.relative.take();
+        let moved = std::mem::take(&mut self.input.motion.moved);
+        if relative.is_none() && !moved {
+            return;
+        }
+        crate::wakes::count("pointer-flushes", 1);
+        self.input.motion.flushed = Some(Instant::now());
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        if let Some(sum) = relative
+            && self.input.pointer_op.is_none()
+        {
+            let rest = &mut self.input.motion.relative_rest;
+            let mut sent = [0.0; 4];
+            for i in 0..4 {
+                let v = sum[i] + rest[i];
+                sent[i] = (v * 256.0).round() / 256.0;
+                rest[i] = v - sent[i];
+            }
+            let [dx, dy, ux, uy] = sent;
+            let point: Point<f64, Logical> = (self.input.pointer[0], self.input.pointer[1]).into();
+            let focus = self
+                .scene
+                .surface_under(point)
+                .map(|(surface, local)| (surface.surface, point - local));
+            let utime = u64::from(self.input.time_ms()) * 1000;
+            crate::wakes::pointer_sent(focus.as_ref().map(|(s, _)| s), 1);
+            pointer.relative_motion(
+                self,
+                focus,
+                &smithay::input::pointer::RelativeMotionEvent {
+                    delta: (dx, dy).into(),
+                    delta_unaccel: (ux, uy).into(),
+                    utime,
+                },
+            );
+        }
+        if moved && self.input.pointer_op.is_none() {
+            // Motion, frame, and the constraint under the pointer.
+            self.update_pointer_focus();
+            // What was picked is the scene as it is now.
+            self.input.repicked_generation = self.generation;
+        } else {
+            crate::wakes::pointer_sent(pointer.current_focus().as_ref(), 1);
+            pointer.frame(self);
+        }
+        self.popup_gone();
     }
 
     /// Sends the pointer's position to the surface under it.
@@ -93,15 +338,17 @@ impl Limen {
             return;
         };
         let point: Point<f64, Logical> = (self.input.pointer[0], self.input.pointer[1]).into();
+        // Where the pointer is now is told here.
+        self.input.motion.moved = false;
         let focus = if self.input.pointer_op.is_some() {
             None
         } else {
             // smithay gives the client `location - focus origin`; with the
             // origin chosen this way that is the surface-local point, also
             // for scaled nodes.
-            self.scene
-                .surface_under(point)
-                .map(|(surface, local)| (surface.surface, point - local))
+            let under = self.scene.surface_under(point);
+            self.input.pointer_window = under.as_ref().and_then(|(s, _)| owner_window(s.owner));
+            under.map(|(surface, local)| (surface.surface, point - local))
         };
         let focus_surface = focus.as_ref().map(|(s, _)| s.clone());
         if focus_surface.is_none() && self.input.pointer_focus.is_some() {
@@ -138,6 +385,10 @@ impl Limen {
     /// change of the scene, and once per frame while something moves (the
     /// frame asks for it: [`Self::repick_after_motion`]).
     pub(crate) fn repick_pointer_if_due(&mut self) {
+        // Motion waiting to be told picks the surface when it is.
+        if self.input.motion.moved {
+            return;
+        }
         let due = std::mem::take(&mut self.input.repick_due)
             || self.input.repicked_generation != self.generation;
         if !due {
@@ -178,17 +429,18 @@ impl Limen {
         let Some(pointer) = self.seat.get_pointer() else {
             return Repick::Unchanged;
         };
-        if self.input.pointer_op.is_some()
-            || pointer.is_grabbed()
-            || !self.input.pressed_buttons.is_empty()
-        {
+        if self.input.pointer_op.is_some() {
             return Repick::Unchanged;
         }
         let point: Point<f64, Logical> = (self.input.pointer[0], self.input.pointer[1]).into();
-        let under = self
-            .scene
-            .surface_under(point)
-            .map(|(surface, local)| (surface.surface, point - local));
+        let under = self.scene.surface_under(point);
+        // The window under the pointer, as the window manager is told it,
+        // follows the scene also during a grab.
+        self.input.pointer_window = under.as_ref().and_then(|(s, _)| owner_window(s.owner));
+        if pointer.is_grabbed() || !self.input.pressed_buttons.is_empty() {
+            return Repick::Unchanged;
+        }
+        let under = under.map(|(surface, local)| (surface.surface, point - local));
         let current = pointer.current_focus();
         let unchanged = under.as_ref().map(|(s, _)| s) == current.as_ref()
             && under == self.input.pointer_focus_at;
@@ -390,6 +642,8 @@ impl Limen {
 
     /// Starts or ends a pointer operation (from the window manager's update).
     pub(crate) fn set_pointer_op(&mut self, active: bool) {
+        // What moved before the operation goes to the clients first.
+        self.flush_pointer_motion();
         // While locked the pointer is the lock's: no operation starts.
         let active = active && !self.scene.lock.is_locked();
         match (active, self.input.pointer_op.is_some()) {

@@ -60,6 +60,14 @@ pub enum InputEvent {
     Touch(crate::protocol::pointer_ext::Touch),
 }
 
+/// Pointer motion, absolute or relative: coalesced (`pointer`).
+fn is_motion(event: &InputEvent) -> bool {
+    matches!(
+        event,
+        InputEvent::PointerMotion { .. } | InputEvent::PointerRelative { .. }
+    )
+}
+
 /// What the window manager gave keyboard focus to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FocusTarget {
@@ -152,6 +160,13 @@ pub struct InputState {
     pub switches: switches::Switches,
     /// A test's pointer at a mouse's report rate (`feed`).
     pub feed: feed::Feed,
+    /// Pointer motion not yet told to clients (`pointer`).
+    pub motion: pointer::PendingMotion,
+    /// An input event other than pointer motion came in this dispatch.
+    pub other_input: bool,
+    /// The window under the pointer when the surface under it was last
+    /// picked: what the window manager is told (`pointer_window`).
+    pub pointer_window: Option<NodeId>,
     /// Milliseconds for input event timestamps.
     start: Option<std::time::Instant>,
 }
@@ -172,7 +187,14 @@ impl Limen {
         crate::wakes::count("input-events", 1);
         let _timed = crate::wakes::timed("input");
         self.power_wake(&event);
-        self.idle_activity();
+        if is_motion(&event) && !self.power.any_off() {
+            self.idle_activity_from_motion();
+        } else {
+            // Anything but motion may change anything: the whole of
+            // `after_dispatch` runs after it.
+            self.input.other_input = true;
+            self.idle_activity_now();
+        }
         if self.input.hold.is_some() {
             self.input.queue.push_back(event);
             return;
@@ -181,6 +203,22 @@ impl Limen {
     }
 
     fn process_input(&mut self, event: InputEvent) {
+        if is_motion(&event) {
+            // Coalesced: told to clients after the dispatch (`pointer`).
+            match event {
+                InputEvent::PointerMotion { x, y } => self.handle_pointer_motion(x, y),
+                InputEvent::PointerRelative {
+                    dx,
+                    dy,
+                    dx_unaccel,
+                    dy_unaccel,
+                } => self.handle_pointer_relative([dx, dy], [dx_unaccel, dy_unaccel]),
+                _ => {}
+            }
+            return;
+        }
+        // Motion before this event reaches clients before it.
+        self.flush_pointer_motion();
         match event {
             InputEvent::Key { code, pressed } => self.handle_key(code, pressed),
             InputEvent::PointerMotion { x, y } => self.handle_pointer_motion(x, y),

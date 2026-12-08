@@ -130,6 +130,28 @@ With the cursor on a cursor plane a pointer move is no frame: the plane's positi
 
 On DRM each composed step is also a page flip of the primary plane and up to one frame per refresh of every visible window's frame callbacks (at 240 Hz, 240 a second per window while the mouse moves).
 
+## The pointer at a mouse's report rate
+
+A gaming mouse reports up to 8000 times a second, and libinput hands limen each report as an event; an 8000 Hz mouse wakes limen's loop that often whatever limen does. What limen does with each one is kept small, and what it tells clients is paced by frames, not by reports (`input::pointer`):
+
+- **Each motion event** moves the pointer, the drawn cursor and a pointer operation at once (the cursor of the next frame, a window under an interactive move, is never late), sums the relative motion and counts the activity for idle notifications. No hit test, no event to a client, no log line.
+- **After the dispatch**, one frame is asked for the cursor (if it is drawn into frames or a client shader reads the pointer), however many motions the dispatch brought. A frame asked for the cursor does not make the surfaces under the pointer due to be picked again (it changes nothing under it).
+- **Clients hear of the motion** at most once per frame period of the output under the pointer: at the end of the dispatch if a period has passed since they were last told, else when it ends (one timer, `pointer-motion` in `wakes`). Then: one hit test, one `wl_pointer.motion` with the latest position and one `frame`; `zwp_relative_pointer_v1.relative_motion` with everything summed since the last time (never dropped; the protocol's numbers are 24.8 fixed point, so each sum goes rounded to 1/256 and the rest goes with the next, and over any number of motions a client's sum stays within 1/512 of the device's); the window manager's pointer window (focus follows the mouse) and `limen_pointer_position_v1` positions from the same moment (the latter were already paced to the fastest output). Latency: at most one frame period, and none for the first motion after a pause.
+- **Order is kept**: any other event from the seat (a button, an axis, a key, a gesture, a touch, a pointer operation starting) first sends the motion waiting, so a button arrives after the motion that led to it, at the position it was pressed at.
+- **A dispatch that brought pointer motion and nothing else** (no other source woke the loop, no other input; the motion not due to be told; no pointer operation, drag, popup grab, capture, lock, or hot corner crossed) does only what motion needs: the cursor's frame or plane, the pointer's watches, the clients' sockets flushed. The rest of `after_dispatch` runs in the next dispatch that brings anything else, at the latest when the motion is told (`wakes` counts `motion-only-dispatches`).
+- **Idle notifications** hear of motion at most every 50 ms (smithay takes their timers out of the loop and puts them back on every notification); a key or a button tells them at once.
+
+Measured on the headless backend with the test feed (`test-feed-motion RATE SECONDS RADIUS [BATCH]` on the debug socket with `LIMEN_TEST_HOOKS=1`: a thread of its own queues relative motions along a circle at the rate asked for, which the loop takes as it takes libinput's, all that is queued in one dispatch) and frames that draw nothing (`test-render stub`, so that lavapipe's drawing does not hide what handling the pointer costs), two outputs (60 and 100 Hz), the cursor drawn into frames, release build, victi-shell's `run.py --pointer-load 4 --render-stub` (and `--with-vitreus`). At 8000 motions a second over a window and over the Vitreus look's wallpaper (the 60 Hz output; the client is told 57 times a second, with three hit tests each):
+
+| | limen's thread, CPU | hit tests a second | events to the client a second | the client's wake-ups a second |
+|---|---|---|---|---|
+| over a window, before | 31 % | 30 010 | 22 739 | (a test client) |
+| over a window, after | 7.8 % | 172 | 171 | (a test client) |
+| over the Vitreus wallpaper, before | 29 % | 30 067 | 22 841 | 30 647 (14.7 % CPU) |
+| over the Vitreus wallpaper, after | 7.6 % | 171 | 266 | 754 (1.4 % CPU) |
+
+At rest, before and after: no frame, about one turn of the loop a second. `tests/clients/pointer_rate.rs` holds it: 8000 motions a second for a second reach the client as at most one motion a frame period, with at most three hit tests each, no more frames than the refresh rate, relative motion summed within 1/256 of what was fed, and nothing sent, drawn or armed once the mouse is still; a button comes after the motions before it, at their last position.
+
 ## Memory
 
 Per output: the working image, `Rgba16Float` (8 bytes a pixel: 29.5 MB at 2560x1440, 66 MB at 3840x2160), the output's images (three on DRM), and with glass the ladder: base, scratch and two mip chains, padded to multiples of 64 pixels. Without its full-resolution levels (any blur from 2.83 px: the usual case) the chains start at half resolution and the scratch image is half as wide, about 2.2 times the working image (36 MB at 1920x1080); with them (a blur under 2.83 px read in the last 600 frames and 10 s) about 4.7 times (78 MB). An output that has drawn no glass for 120 frames, or is powered off, keeps no ladder; a dark one no working image either. The damage check's reference images exist only in that mode. Window captures have their own working image (and ladder if the window has glass). The debug socket's `gpu-memory table` lists all of it, item by item ([memory.md](memory.md), "GPU memory").

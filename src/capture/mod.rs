@@ -397,6 +397,12 @@ struct ToplevelEntry {
 const WLR_ACTIVE: Duration = Duration::from_secs(1);
 
 impl CaptureState {
+    /// Whether any capture session (of an output, a window, the cursor)
+    /// is running: they follow the pointer after every dispatch.
+    pub fn has_sessions(&self) -> bool {
+        !self.sessions.is_empty() || !self.cursor_sessions.is_empty()
+    }
+
     /// Creates the globals.
     pub fn new(dh: &DisplayHandle, renderer: &Renderer) -> Self {
         source::create_globals(dh);

@@ -238,6 +238,8 @@ pub struct Scene {
     /// clock: its time is the seconds since. Shaders that are not animated
     /// are not here (their time is 0).
     pub window_shader_time: std::collections::HashMap<u64, Duration>,
+    /// Hit tests so far ([`Self::surface_under`]; tests bound them).
+    pub hit_tests: std::sync::atomic::AtomicU64,
 }
 
 impl Default for Scene {
@@ -264,6 +266,7 @@ impl Scene {
             lock: super::lock::SceneLock::default(),
             effects: Default::default(),
             window_shader_time: Default::default(),
+            hit_tests: Default::default(),
         }
     }
 
@@ -1166,6 +1169,8 @@ impl Scene {
         point: Point<f64, Logical>,
     ) -> Option<(SceneSurface, Point<f64, Logical>)> {
         crate::wakes::count("hit-tests", 1);
+        self.hit_tests
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let surfaces = self.visible_surfaces();
         // Views and the cursor never take input.
         surfaces
