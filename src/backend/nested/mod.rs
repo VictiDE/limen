@@ -615,12 +615,18 @@ impl NestedBackend {
         handle
             .insert_source(
                 Generic::new(fd, Interest::READ, PollMode::Level),
-                |_, _, state| Ok(host_readable(state)),
+                |_, _, state| {
+                    crate::wakes::woke("nested-host");
+                    Ok(host_readable(state))
+                },
             )
             .map_err(|e| anyhow::anyhow!("inserting the host connection: {e}"))?;
         let (ping, ping_source) = make_ping().context("making the frame ping")?;
         handle
-            .insert_source(ping_source, |_, _, state| frames_due(state))
+            .insert_source(ping_source, |_, _, state| {
+                crate::wakes::woke("nested-frames");
+                frames_due(state)
+            })
             .map_err(|e| anyhow::anyhow!("inserting the frame ping: {e}"))?;
 
         let mut backend = Self {

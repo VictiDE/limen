@@ -229,7 +229,10 @@ impl Limen {
             .loop_handle
             .insert_source(
                 Generic::new(channel, Interest::READ, PollMode::Level),
-                |_, channel, state| Ok(state.launcher_readable(channel)),
+                |_, channel, state| {
+                    crate::wakes::woke("launcher");
+                    Ok(state.launcher_readable(channel))
+                },
             )
             .map_err(|e| anyhow::anyhow!("inserting the launcher channel: {e}"))?;
         self.launcher = Some(Launcher {

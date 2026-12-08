@@ -122,6 +122,7 @@ impl Limen {
                 let token =
                     self.loop_handle
                         .insert_source(Timer::from_duration(wait), |_, _, state| {
+                            crate::wakes::woke("gpu-recovery");
                             state.gpu_recovery.retry = None;
                             state.gpu_try_recover();
                             TimeoutAction::Drop
