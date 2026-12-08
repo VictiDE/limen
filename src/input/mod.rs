@@ -10,6 +10,7 @@
 //! timeout passes), so that the window manager can change focus or bindings
 //! without racing later input.
 
+pub mod feed;
 pub mod focus;
 pub mod gesture;
 pub mod keyboard;
@@ -149,6 +150,8 @@ pub struct InputState {
     pub keyboard_locks: u32,
     /// Lid and tablet-mode switches (`input::switches`).
     pub switches: switches::Switches,
+    /// A test's pointer at a mouse's report rate (`feed`).
+    pub feed: feed::Feed,
     /// Milliseconds for input event timestamps.
     start: Option<std::time::Instant>,
 }
@@ -166,6 +169,8 @@ impl Limen {
     pub fn inject(&mut self, event: InputEvent) {
         // Monitors powered off come on again; the event then goes where it
         // would have gone (`output::power`).
+        crate::wakes::count("input-events", 1);
+        let _timed = crate::wakes::timed("input");
         self.power_wake(&event);
         self.idle_activity();
         if self.input.hold.is_some() {

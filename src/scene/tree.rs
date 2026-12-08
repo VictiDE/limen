@@ -1165,6 +1165,7 @@ impl Scene {
         &self,
         point: Point<f64, Logical>,
     ) -> Option<(SceneSurface, Point<f64, Logical>)> {
+        crate::wakes::count("hit-tests", 1);
         let surfaces = self.visible_surfaces();
         // Views and the cursor never take input.
         surfaces

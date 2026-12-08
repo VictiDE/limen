@@ -441,6 +441,37 @@ impl Limen {
                 };
                 Ok(json!({ "under": what, "local": [local.x, local.y] }))
             }
+            // Test hook: relative motions at a mouse's report rate
+            // (`input::feed`), from a thread of their own as libinput's
+            // device would make them; `status` says what was fed.
+            // Test hook: frames go on (counted, presented, frame callbacks)
+            // without drawing anything, or draw again.
+            ["test-render", switch @ ("stub" | "draw")] if test_hooks() => {
+                self.test_render_stub = *switch == "stub";
+                Ok(json!({ "stub": self.test_render_stub }))
+            }
+            ["test-feed-motion", "status"] if test_hooks() => {
+                let f = self.input.feed.state;
+                Ok(json!({
+                    "running": f.running,
+                    "fed": f.fed,
+                    "dispatches": f.dispatches,
+                    "sum": f.sum,
+                }))
+            }
+            ["test-feed-motion", "stop"] if test_hooks() => {
+                self.feed_stop();
+                Ok(json!({}))
+            }
+            ["test-feed-motion", rate, seconds, radius, rest @ ..] if test_hooks() => {
+                let batch = match rest {
+                    [] => 1,
+                    [b] => b.parse().context("the batch is not a number")?,
+                    _ => anyhow::bail!("usage: test-feed-motion RATE SECONDS RADIUS [BATCH]"),
+                };
+                self.feed_motion(number(rate)?, number(seconds)?, number(radius)?, batch)?;
+                Ok(json!({}))
+            }
             ["motion", dx, dy] => {
                 let (dx, dy) = (number(dx)?, number(dy)?);
                 self.inject(InputEvent::PointerRelative {

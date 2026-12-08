@@ -1742,6 +1742,7 @@ impl Limen {
         if !changed {
             return;
         }
+        crate::wakes::count("wm-updates", 1);
         self.wm_send_changes();
         let session = self.wm.session.as_mut().unwrap();
         session.dirty = false;
@@ -2715,6 +2716,7 @@ impl Limen {
                 );
             }
             if pointer_changed {
+                crate::wakes::count("wm-pointer-position", 1);
                 seat.pointer_position(pointer[0], pointer[1]);
             }
             if let Some(now) = pointer_region
