@@ -24,9 +24,6 @@ use crate::{
 
 const BTN_LEFT: u32 = 0x110;
 
-/// The headless output's refresh rate.
-const HZ: f64 = 60.0;
-
 /// What the client got: `pointer-motion` events, and the relative motion
 /// summed (accelerated x, y).
 fn received(state: &ClientState) -> (usize, [f64; 2]) {
@@ -48,6 +45,15 @@ fn received(state: &ClientState) -> (usize, [f64; 2]) {
     (motions, sum)
 }
 
+/// The time limen's loop spent in these stages so far (`wakes`), ms.
+fn spent_ms(stages: &[&str]) -> f64 {
+    let v = limen::wakes::json();
+    stages
+        .iter()
+        .map(|s| v["spent_ms"][*s].as_f64().unwrap_or(0.0))
+        .sum()
+}
+
 /// Pumps the client and the compositor for `d`.
 fn pump_for(client: &mut TestClient, c: &mut Compositor, d: Duration) {
     let until = Instant::now() + d;
@@ -58,7 +64,21 @@ fn pump_for(client: &mut TestClient, c: &mut Compositor, d: Duration) {
 
 #[test]
 fn a_mouse_at_8000_reports_a_second_is_told_once_a_frame() {
-    let mut c = Compositor::start_fallback("pointer-rate");
+    told_once_a_frame("pointer-rate", 60.0);
+}
+
+/// The same on a 240 Hz output: a frame period is shorter, the client is
+/// told more often, and limen's own time per motion stays small.
+#[test]
+fn a_mouse_at_8000_reports_a_second_is_told_once_a_frame_at_240_hz() {
+    told_once_a_frame("pointer-rate-240", 240.0);
+}
+
+fn told_once_a_frame(name: &str, hz: f64) {
+    let mut c = Compositor::start_with(name, |o| {
+        o.fallback_placement = true;
+        o.outputs = vec![format!("1280x800:hz={hz}").parse().expect("an output spec")];
+    });
     c.state.clients.cursor.draw = true;
     let mut client = TestClient::connect(&mut c);
     let (_seat, pointer, _keyboard) = client.seat();
@@ -77,6 +97,7 @@ fn a_mouse_at_8000_reports_a_second_is_told_once_a_frame() {
     client.state.log.clear();
 
     let rendered0 = c.state.stats.rendered;
+    let spent0 = spent_ms(&["input", "after-dispatch"]);
     let hits0 = c.state.scene.hit_tests.load(Ordering::Relaxed);
     let fed0 = c.state.input.feed.state;
     // A second at 8000 a second along a circle of 40 pixels inside the
@@ -96,11 +117,18 @@ fn a_mouse_at_8000_reports_a_second_is_told_once_a_frame() {
     let (motions, sum) = received(&client.state);
     let frames = c.state.stats.rendered - rendered0;
     let hits = c.state.scene.hit_tests.load(Ordering::Relaxed) - hits0;
-    let per_frame = (HZ * elapsed).ceil() as usize;
+    let per_frame = (hz * elapsed).ceil() as usize;
+    let spent = spent_ms(&["input", "after-dispatch"]) - spent0;
     eprintln!(
-        "pointer rate: {fed} motions in {elapsed:.2} s, {} dispatches: {motions} motion events, \
-         {frames} frames, {hits} hit tests (at most {per_frame} frames' worth)",
+        "pointer rate at {hz} Hz: {fed} motions in {elapsed:.2} s, {} dispatches: {motions} motion events, \
+         {frames} frames, {hits} hit tests (at most {per_frame} frames' worth); {spent:.0} ms handling input",
         feed.dispatches - fed0.dispatches
+    );
+    // Handling a motion is small: well under a tenth of the time (wall
+    // time of the loop's thread, which on a loaded host waits too).
+    assert!(
+        spent <= 150.0 * elapsed,
+        "{spent:.0} ms of input handling in {elapsed:.2} s"
     );
     // At most one motion event per frame period (a few more for the first
     // and the last), never one per report.
