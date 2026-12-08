@@ -393,7 +393,45 @@ pub struct MaterialsState {
     /// How many device losses each source (by hash) was drawn in: the
     /// second switches it off.
     loss_strikes: std::collections::HashMap<u64, u32>,
+    /// The pointer as client shaders see it ([`POINTER_RATE`]), and when
+    /// it last moved for them.
+    pub pointer_seen: Option<[f64; 2]>,
+    pub pointer_seen_at: Option<std::time::Instant>,
+    /// The timer that shows them the latest position at the end of the
+    /// period.
+    pub pointer_timer: Option<calloop::RegistrationToken>,
 }
+
+/// The most frames a second an animated client shader (one that reads
+/// the time without a pace of its own) is drawn when nothing else moves:
+/// on a faster monitor, its rate divided by the smallest whole number that
+/// brings it to at most this ([`shader_step`]), so frames stay in step
+/// with it (240 Hz: 60; 144 Hz: 72; 60 and 75 Hz: every frame). A glass
+/// the size of a screen whose shine drifts is a whole frame of shading,
+/// capture and blur each time.
+pub const SHADER_RATE: f64 = 75.0;
+
+/// The time between two frames of an animated client shader on a monitor
+/// of `refresh_mhz` ([`SHADER_RATE`]), less half a refresh so that the
+/// frame it asks for lands on the refresh it is due at; `None` when every
+/// refresh may draw one.
+pub fn shader_step(refresh_mhz: i32) -> Option<std::time::Duration> {
+    if refresh_mhz <= 0 {
+        return None;
+    }
+    let hz = f64::from(refresh_mhz) / 1000.0;
+    let n = (hz / SHADER_RATE - 0.01).ceil();
+    (n > 1.0).then(|| std::time::Duration::from_secs_f64((n - 0.5) / hz))
+}
+
+/// How often a second at most client shaders see the pointer move: a
+/// shader that reads the pointer (a rim lit from where it is) is drawn
+/// again, with the glass's capture behind it, each time it does, and on a
+/// 240 Hz monitor with the cursor drawn into frames that was every frame
+/// (a look's full-screen glass: 33 Mpx shaded a frame). Between two of
+/// its steps the shaders keep the last position; the last one is always
+/// shown.
+pub const POINTER_RATE: f64 = 60.0;
 
 impl MaterialsState {
     pub fn new(dh: &DisplayHandle, high_contrast: bool) -> Self {
@@ -421,6 +459,9 @@ impl MaterialsState {
             shown: Default::default(),
             last_drawn: Vec::new(),
             loss_strikes: Default::default(),
+            pointer_seen: None,
+            pointer_seen_at: None,
+            pointer_timer: None,
         }
     }
 
@@ -1626,6 +1667,19 @@ pub fn decompose_region(region: &RegionAttributes) -> Vec<Rectangle<i32, Logical
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_animated_shader_is_drawn_in_step_with_a_fast_monitor() {
+        let ms = |mhz| shader_step(mhz).map(|d| (d.as_secs_f64() * 1000.0 * 10.0).round() / 10.0);
+        // 240 Hz: every fourth refresh (60 a second), asked half a refresh early.
+        assert_eq!(ms(240_000), Some(14.6));
+        // 144 Hz: every other one (72).
+        assert_eq!(ms(144_000), Some(10.4));
+        assert_eq!(ms(100_000), Some(15.0));
+        for mhz in [0, 59_950, 60_000, 75_000] {
+            assert_eq!(shader_step(mhz), None, "{mhz}");
+        }
+    }
 
     fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Logical> {
         Rectangle::new((x, y).into(), (w, h).into())

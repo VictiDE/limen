@@ -152,6 +152,16 @@ Measured on the headless backend with the test feed (`test-feed-motion RATE SECO
 
 At rest, before and after: no frame, about one turn of the loop a second. `tests/clients/pointer_rate.rs` holds it: 8000 motions a second for a second reach the client as at most one motion a frame period, with at most three hit tests each, no more frames than the refresh rate, relative motion summed within 1/256 of what was fed, and nothing sent, drawn or armed once the mouse is still; a button comes after the motions before it, at their last position.
 
+### A client shader that reads the pointer
+
+A material shader with the pointer flag (a glass whose rim is lit from where the pointer is) is drawn again whenever the pointer it sees moves, with its capture of what is behind and the blur ladder under it; a look's glass the size of the screen made that a whole frame of shading, capture and blur on every frame the pointer moved (about 33 Mpx a frame on two 1080p outputs), on every refresh of a 240 Hz monitor. Client shaders see the pointer move at most `materials::POINTER_RATE` (60) times a second: between two of its steps they keep the last position they were given, a move within the step arms one timer for its end (`material-pointer` in `wakes`), and the last position is always shown. The cursor itself and the clients' pointer events keep the output's pace. What a still pointer costs is unchanged: nothing.
+
+An animated client shader (one that reads the time without a pace of its own) kept frames coming at the output's rate while nothing else moved: 240 whole-glass repaints a second on a 240 Hz monitor. It is now drawn at the output's rate divided by the smallest whole number that brings it to at most `materials::SHADER_RATE` (75), in step with the refresh (240 Hz: every fourth, 60 a second; 144 Hz: every other one; 60 and 75 Hz: every one, as before). Windows moving, the cursor and anything else that asks for a frame keep the output's pace.
+
+### Rates
+
+`limen debug NAME rates [SECONDS]` reads `wakes` twice, SECONDS (1) apart, and prints each output's refresh rate and the frames it showed a second, then each client's commits, frame callbacks asked and pointer events a second (a scene's process named by its `.plm`). It changes nothing: it is safe on a session in use.
+
 ## Memory
 
 Per output: the working image, `Rgba16Float` (8 bytes a pixel: 29.5 MB at 2560x1440, 66 MB at 3840x2160), the output's images (three on DRM), and with glass the ladder: base, scratch and two mip chains, padded to multiples of 64 pixels. Without its full-resolution levels (any blur from 2.83 px: the usual case) the chains start at half resolution and the scratch image is half as wide, about 2.2 times the working image (36 MB at 1920x1080); with them (a blur under 2.83 px read in the last 600 frames and 10 s) about 4.7 times (78 MB). An output that has drawn no glass for 120 frames, or is powered off, keeps no ladder; a dark one no working image either. The damage check's reference images exist only in that mode. Window captures have their own working image (and ladder if the window has glass). The debug socket's `gpu-memory table` lists all of it, item by item ([memory.md](memory.md), "GPU memory").

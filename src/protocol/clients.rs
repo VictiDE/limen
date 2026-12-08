@@ -319,15 +319,66 @@ impl Limen {
     /// to be picked again.
     pub(crate) fn cursor_moved(&mut self) {
         let picked = self.input.repicked_generation == self.generation;
-        // A client shader that reads the pointer is drawn again.
+        // A client shader that reads the pointer is drawn again, at most
+        // `materials::POINTER_RATE` times a second.
         if self.materials.pointer_shown() {
+            self.material_pointer_moved();
+        } else if self.materials.pointer_timer.is_none() {
+            // None shown: one shown next sees the pointer where it is.
+            self.materials.pointer_seen = None;
+            self.materials.pointer_seen_at = None;
+        }
+        if (self.clients.selection.dnd_icon.is_some() || !self.cursor_plane_moved())
+            && (self.clients.cursor.draw || self.clients.selection.dnd_icon.is_some())
+        {
             self.mark_changed();
         }
-        if self.clients.selection.dnd_icon.is_some() || !self.cursor_plane_moved() {
-            if self.clients.cursor.draw || self.clients.selection.dnd_icon.is_some() {
-                self.mark_changed();
-            }
+        if picked {
+            self.input.repicked_generation = self.generation;
         }
+    }
+
+    /// The pointer moved under client shaders that read it: they see it now
+    /// if a step of `materials::POINTER_RATE` has passed since they last
+    /// did, else at its end (one timer).
+    pub(crate) fn material_pointer_moved(&mut self) {
+        if self.materials.pointer_timer.is_some() {
+            return;
+        }
+        let step = 1.0 / crate::protocol::materials::POINTER_RATE;
+        let left = self
+            .materials
+            .pointer_seen_at
+            .map_or(0.0, |t| step - t.elapsed().as_secs_f64());
+        if left <= 0.0 {
+            self.material_pointer_show();
+            return;
+        }
+        let timer = self.loop_handle.insert_source(
+            calloop::timer::Timer::from_duration(std::time::Duration::from_secs_f64(left)),
+            |_, _, state| {
+                crate::wakes::woke("material-pointer");
+                state.materials.pointer_timer = None;
+                state.material_pointer_show();
+                calloop::timer::TimeoutAction::Drop
+            },
+        );
+        match timer {
+            Ok(token) => self.materials.pointer_timer = Some(token),
+            Err(_) => self.material_pointer_show(),
+        }
+    }
+
+    /// Client shaders see where the pointer is now (a frame is asked for
+    /// them if it moved).
+    fn material_pointer_show(&mut self) {
+        if self.materials.pointer_seen == Some(self.input.pointer) {
+            return;
+        }
+        let picked = self.input.repicked_generation == self.generation;
+        self.materials.pointer_seen = Some(self.input.pointer);
+        self.materials.pointer_seen_at = Some(std::time::Instant::now());
+        self.mark_changed();
         if picked {
             self.input.repicked_generation = self.generation;
         }
