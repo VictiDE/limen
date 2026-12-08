@@ -9,8 +9,12 @@
 //! - [`asked`]: a frame asked for ([`crate::state::Limen::mark_changed`],
 //!   `schedule_frame`), by the place in limen's code that asked
 //!   (`#[track_caller]`).
-//! - Per client (`ClientState::activity`): commits, and commits that asked
-//!   for a frame callback.
+//! - Per client (`ClientState::activity`): commits, commits that asked
+//!   for a frame callback, and the pointer events limen sent it.
+//! - [`count`]: how often something was done (`input-events`, `hit-tests`,
+//!   `wm-updates`, ...), and [`timed`]: the time the event loop's thread
+//!   spent in a stage (`input`, `after-dispatch`, `frame`), so that what
+//!   handling input costs reads apart from what drawing costs.
 //!
 //! The counters only grow; a reader takes two readings and compares them.
 //! They cost a mutex each, uncontended (only the event loop's thread counts).
@@ -21,6 +25,35 @@ use serde_json::{Value, json};
 
 static WOKE: Mutex<BTreeMap<&'static str, u64>> = Mutex::new(BTreeMap::new());
 static ASKED: Mutex<BTreeMap<(&'static str, u32), u64>> = Mutex::new(BTreeMap::new());
+static COUNTS: Mutex<BTreeMap<&'static str, u64>> = Mutex::new(BTreeMap::new());
+/// Nanoseconds by stage.
+static SPENT: Mutex<BTreeMap<&'static str, u64>> = Mutex::new(BTreeMap::new());
+
+/// `n` more of `what`.
+pub fn count(what: &'static str, n: u64) {
+    if let Ok(mut m) = COUNTS.lock() {
+        *m.entry(what).or_default() += n;
+    }
+}
+
+/// The time from now until the guard is dropped, added to `stage`. Wall
+/// time of the event loop's thread: on a loaded machine it includes what
+/// the thread waited for the CPU.
+pub fn timed(stage: &'static str) -> Timed {
+    Timed(stage, std::time::Instant::now())
+}
+
+/// See [`timed`].
+pub struct Timed(&'static str, std::time::Instant);
+
+impl Drop for Timed {
+    fn drop(&mut self) {
+        let ns = self.1.elapsed().as_nanos() as u64;
+        if let Ok(mut m) = SPENT.lock() {
+            *m.entry(self.0).or_default() += ns;
+        }
+    }
+}
 
 /// One dispatch of `source`.
 pub fn woke(source: &'static str) {
@@ -45,6 +78,9 @@ pub struct ClientActivity {
     pub commits: std::sync::atomic::AtomicU64,
     /// Commits with frame callbacks in them.
     pub frame_asks: std::sync::atomic::AtomicU64,
+    /// Pointer events sent to it (`wl_pointer` motion, button, axis and
+    /// frame; relative motion), and positions told to its pointer watches.
+    pub pointer_events: std::sync::atomic::AtomicU64,
     /// Commits by the surface's role (`xdg_toplevel`, `subsurface`, ...;
     /// `subsurface (sync)` for one whose state waits for its parent).
     by_role: Mutex<BTreeMap<&'static str, u64>>,
@@ -72,8 +108,29 @@ impl ClientActivity {
         json!({
             "commits": self.commits.load(Relaxed),
             "frame_asks": self.frame_asks.load(Relaxed),
+            "pointer_events": self.pointer_events.load(Relaxed),
             "by_role": by_role,
         })
+    }
+}
+
+/// `n` pointer events sent to the client of `surface` (`ClientActivity`).
+pub fn pointer_sent(
+    surface: Option<&smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>,
+    n: u64,
+) {
+    use smithay::reexports::wayland_server::Resource;
+    if let Some(client) = surface.and_then(|s| s.client()) {
+        pointer_sent_to(&client, n);
+    }
+}
+
+/// `n` pointer events sent to `client` (`ClientActivity`).
+pub fn pointer_sent_to(client: &smithay::reexports::wayland_server::Client, n: u64) {
+    if let Some(data) = client.get_data::<crate::state::ClientState>() {
+        data.activity
+            .pointer_events
+            .fetch_add(n, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -91,7 +148,19 @@ pub fn json() -> Value {
                 .collect()
         })
         .unwrap_or_default();
-    json!({ "woke": woke, "frames_asked_by": asked })
+    let counts: serde_json::Map<String, Value> = COUNTS
+        .lock()
+        .map(|m| m.iter().map(|(k, v)| ((*k).to_owned(), json!(v))).collect())
+        .unwrap_or_default();
+    let spent: serde_json::Map<String, Value> = SPENT
+        .lock()
+        .map(|m| {
+            m.iter()
+                .map(|(k, v)| ((*k).to_owned(), json!(*v as f64 / 1e6)))
+                .collect()
+        })
+        .unwrap_or_default();
+    json!({ "woke": woke, "frames_asked_by": asked, "counts": counts, "spent_ms": spent })
 }
 
 #[cfg(test)]

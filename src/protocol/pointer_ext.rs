@@ -237,6 +237,7 @@ impl Limen {
                 .surface_under(point)
                 .map(|(surface, local)| (surface.surface, point - local));
             let utime = u64::from(self.input.time_ms()) * 1000;
+            crate::wakes::pointer_sent(focus.as_ref().map(|(s, _)| s), 1);
             pointer.relative_motion(
                 self,
                 focus,

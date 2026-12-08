@@ -183,6 +183,9 @@ impl Limen {
                     .object
                     .position(at[0], at[1], name.clone(), local[0], local[1]);
                 watch.sent = Some(at);
+                if let Some(client) = watch.object.client() {
+                    crate::wakes::pointer_sent_to(&client, 1);
+                }
             }
         }
         state.last_sent = Some(Instant::now());

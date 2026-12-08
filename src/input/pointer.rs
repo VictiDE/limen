@@ -117,6 +117,7 @@ impl Limen {
             time: self.input.time_ms(),
         };
         let grabbed = pointer.is_grabbed();
+        crate::wakes::pointer_sent(pointer.current_focus().as_ref(), 2);
         pointer.motion(self, focus.clone(), &event);
         if grabbed && !pointer.is_grabbed() {
             // A grab that had ended (a dismissed popup) took this motion to
@@ -335,6 +336,7 @@ impl Limen {
                 ButtonState::Released
             },
         };
+        crate::wakes::pointer_sent(pointer.current_focus().as_ref(), 2);
         pointer.button(self, &event);
         pointer.frame(self);
     }
@@ -365,6 +367,7 @@ impl Limen {
                 frame = frame.stop(axis);
             }
         }
+        crate::wakes::pointer_sent(pointer.current_focus().as_ref(), 2);
         pointer.axis(self, frame);
         pointer.frame(self);
     }

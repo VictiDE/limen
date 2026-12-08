@@ -412,6 +412,10 @@ pub struct Limen {
     pub backend: Backend,
     pub background: Srgb8,
     pub stats: FrameStats,
+    /// Test hook (`test-render stub`): frames are counted, presented and
+    /// answer frame callbacks, but nothing is drawn; what the rest of the
+    /// compositor costs reads apart from what a software renderer costs.
+    pub test_render_stub: bool,
     /// The window manager ended the session (`exit_session`); the loop
     /// stops.
     pub exit_requested: bool,
@@ -738,6 +742,7 @@ impl Limen {
             backend,
             background: options.background,
             stats: FrameStats::default(),
+            test_render_stub: false,
             exit_requested: false,
             frame_log: options.record_frames.then(Vec::new),
             gpu_recovery: Default::default(),
@@ -811,6 +816,8 @@ impl Limen {
     /// Call after every dispatch of the event loop.
     pub fn after_dispatch(&mut self) {
         crate::wakes::woke("loop");
+        let _timed = crate::wakes::timed("after-dispatch");
+        self.feed_after_dispatch();
         self.gpu_loss_check();
         self.arrange_fallback();
         self.popups.cleanup();
@@ -1001,6 +1008,19 @@ impl Limen {
             })
             .collect();
         let mut v = crate::wakes::json();
+        let work = self.renderer.stats();
+        v["render"] = json!({
+            "frames": work.frames,
+            "passes": work.passes,
+            "draws": work.draws,
+            "pixels": work.pixels,
+            "upload_bytes": work.upload_bytes,
+            "rendered": self.stats.rendered,
+            "unchanged": self.stats.unchanged,
+            "material_pointer": self.materials.pointer_shown(),
+            "material_animated": self.materials.animated_shown(),
+            "material_paced": self.materials.paced_shown(),
+        });
         v["clients"] = json!(clients);
         v["outputs"] = json!(outputs);
         v["armed"] = json!({
@@ -1168,6 +1188,7 @@ impl Limen {
             return;
         }
         let started = std::time::Instant::now();
+        let _timed = crate::wakes::timed("frame");
         // `vrr = "fullscreen"`: on while a full-screen window is here.
         self.vrr_follow_fullscreen(output);
         let frame_time = self.clock.now();
@@ -1288,6 +1309,8 @@ impl Limen {
         let mut shown = crate::render::passes::material::CustomShown::default();
         let outcome = if lost || held {
             FrameOutcome::Failed
+        } else if self.test_render_stub {
+            FrameOutcome::Rendered
         } else {
             let Some((target, render_state)) = self.backend.frame_parts(output) else {
                 return;
