@@ -1047,6 +1047,14 @@ fn box_json(position: [f64; 2], size: [f64; 2], scale: f64) -> Value {
 /// Returns whether the reply said ok.
 pub fn call(name: &str, request: &str) -> anyhow::Result<bool> {
     let path = socket_path(name)?;
+    if let Some(seconds) = request.strip_prefix("rates") {
+        let seconds: f64 = match seconds.trim() {
+            "" => 1.0,
+            s => s.parse().context("rates [SECONDS]")?,
+        };
+        print!("{}", rates(&path, seconds.clamp(0.1, 60.0))?);
+        return Ok(true);
+    }
     let mut stream = crate::sockpath::connect(&path)
         .with_context(|| format!("connecting to {}", path.display()))?;
     writeln!(stream, "{request}")?;
@@ -1065,6 +1073,101 @@ pub fn call(name: &str, request: &str) -> anyhow::Result<bool> {
         _ => print!("{reply}"),
     }
     Ok(value["ok"] == Value::Bool(true))
+}
+
+/// One request's reply, parsed.
+fn ask(path: &std::path::Path, request: &str) -> anyhow::Result<Value> {
+    let mut stream = crate::sockpath::connect(path)
+        .with_context(|| format!("connecting to {}", path.display()))?;
+    writeln!(stream, "{request}")?;
+    let mut reply = String::new();
+    BufReader::new(&stream).read_line(&mut reply)?;
+    serde_json::from_str(&reply).context("the reply is not JSON")
+}
+
+/// `limen debug NAME rates [SECONDS]`: each output's refresh rate and the
+/// frames it showed a second, and each client's commits and frame
+/// callbacks asked a second (a scene's frames), over SECONDS (1). Two
+/// readings of `wakes`; it changes nothing.
+fn rates(path: &std::path::Path, seconds: f64) -> anyhow::Result<String> {
+    use std::fmt::Write as _;
+    let state = ask(path, "state")?;
+    let before = ask(path, "wakes")?;
+    let started = std::time::Instant::now();
+    std::thread::sleep(std::time::Duration::from_secs_f64(seconds));
+    let after = ask(path, "wakes")?;
+    let t = started.elapsed().as_secs_f64();
+    let per_s = |a: &Value, b: &Value| {
+        (a.as_u64()
+            .unwrap_or(0)
+            .saturating_sub(b.as_u64().unwrap_or(0))) as f64
+            / t
+    };
+    let mut out = String::new();
+    let _ = writeln!(out, "output        refresh    frames/s");
+    let empty = Vec::new();
+    for o in after["outputs"].as_array().unwrap_or(&empty) {
+        let name = o["name"].as_str().unwrap_or("?");
+        let was = before["outputs"]
+            .as_array()
+            .and_then(|v| v.iter().find(|p| p["name"] == o["name"]))
+            .map_or(Value::Null, |p| p["frames"].clone());
+        let refresh = state["outputs"]
+            .as_array()
+            .and_then(|v| v.iter().find(|p| p["name"] == o["name"]))
+            .and_then(|p| p["mode"][2].as_f64())
+            .map_or("?".to_owned(), |mhz| format!("{:.1} Hz", mhz / 1000.0));
+        let _ = writeln!(
+            out,
+            "{name:<13} {refresh:<10} {:>8.1}",
+            per_s(&o["frames"], &was)
+        );
+    }
+    let _ = writeln!(
+        out,
+        "\nclient                              commits/s  frames asked/s  pointer events/s"
+    );
+    let mut rows: Vec<(f64, String)> = Vec::new();
+    for c in after["clients"].as_array().unwrap_or(&empty) {
+        let was = before["clients"]
+            .as_array()
+            .and_then(|v| v.iter().find(|p| p["id"] == c["id"]))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let commits = per_s(&c["commits"], &was["commits"]);
+        let asks = per_s(&c["frame_asks"], &was["frame_asks"]);
+        let pointer = per_s(&c["pointer_events"], &was["pointer_events"]);
+        let who = c["pid"].as_u64().map_or("?".to_owned(), |pid| {
+            format!("{pid} {}", process_label(pid))
+        });
+        rows.push((
+            commits,
+            format!("{who:<35} {commits:>9.1}  {asks:>14.1}  {pointer:>16.1}"),
+        ));
+    }
+    rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (_, row) in rows {
+        let _ = writeln!(out, "{row}");
+    }
+    Ok(out)
+}
+
+/// A process as a person knows it: the scene it runs (a `.plm` among its
+/// arguments), else its name.
+fn process_label(pid: u64) -> String {
+    let args = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    let args: Vec<String> = args
+        .split(|b| *b == 0)
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .collect();
+    let base = |a: &str| a.rsplit('/').next().unwrap_or(a).to_owned();
+    let scene = args.iter().find(|a| a.ends_with(".plm")).map(|a| base(a));
+    let name = args.first().map(|a| base(a)).unwrap_or_default();
+    let label = match scene {
+        Some(scene) => format!("{name} {scene}"),
+        None => name,
+    };
+    label.chars().take(28).collect()
 }
 
 /// A window's effects (`scene::fx`), `null` when it has none.
