@@ -438,6 +438,48 @@ fn the_pointer_is_seen_with_its_flag() {
     );
 }
 
+/// A pointer that moves on every dispatch repaints a shader that reads it
+/// at most `materials::POINTER_RATE` times a second, and its last position
+/// is the one shown once it stops.
+#[test]
+fn a_shader_sees_the_pointer_move_at_most_sixty_times_a_second() {
+    let source = "fn material(m: MaterialIn) -> vec4<f32> {
+    let near = m.has_pointer > 0.5 && length(m.pointer - m.position) < 12.0;
+    return select(vec4<f32>(0.0, 0.0, 0.0, 1.0), vec4<f32>(1.0), near);
+}
+";
+    let with = shader_file("pointer-rate", "with.wgsl", source);
+    // A 240 Hz output: frames could follow the pointer four times as often.
+    let mut c = scene(
+        "shader-pointer-rate",
+        |o| o.outputs = vec!["1000x700:hz=240".parse().unwrap()],
+        &[&format!("rect=20,380,600,200;shader={with};flags=pointer")],
+    );
+    let rendered = c.state.stats.rendered;
+    let started = std::time::Instant::now();
+    let mut x = 60.0;
+    while started.elapsed() < Duration::from_millis(500) {
+        x = if x > 560.0 { 60.0 } else { x + 1.0 };
+        c.state
+            .inject(limen::input::InputEvent::PointerMotion { x, y: 450.0 });
+        c.dispatch(Duration::from_millis(1));
+    }
+    c.settle();
+    let seconds = started.elapsed().as_secs_f64();
+    let frames = c.state.stats.rendered - rendered;
+    let most = (limen::protocol::materials::POINTER_RATE * seconds).ceil() as u64 + 3;
+    assert!(
+        frames <= most,
+        "{frames} frames in {seconds:.2} s for a pointer under a shader (at most {most})"
+    );
+    assert!(frames >= 5, "the shader was hardly drawn: {frames} frames");
+    let frame = c.frame();
+    assert!(
+        close(px(&frame, x as u32 - 6, 444), [1.0; 3], 0.01),
+        "the last position is not the one shown"
+    );
+}
+
 /// High contrast fills a shader's region as every region: the shader is
 /// not run.
 #[test]

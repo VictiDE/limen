@@ -1082,6 +1082,7 @@ impl Limen {
             .all(|o| self.outputs.evaluated(o) == self.generation)
             && !self.backend.frame_pending()
             && !self.clients.cursor.plane.motion_due()
+            && self.materials.pointer_timer.is_none()
     }
 
     /// Whether a change waits for a frame of `output`.
@@ -1228,7 +1229,8 @@ impl Limen {
         // What client material shaders read in this frame.
         self.renderer.material.frame = crate::render::passes::material::MaterialFrame {
             now: sample.max(now),
-            pointer: Some(self.input.pointer),
+            // As client shaders see it (`materials::POINTER_RATE`).
+            pointer: Some(self.materials.pointer_seen.unwrap_or(self.input.pointer)),
             reduced_motion: self.clients.appearance.reduced_motion,
         };
         let mut cursors = self.frame_overlays(&mut surfaces, output, scale);
@@ -1605,10 +1607,18 @@ impl Limen {
             None
         };
         // Keep frames coming while anything moves, or an animated client
-        // shader was drawn. With the manual clock, time stands still
-        // between steps, so the next step asks instead.
-        if (moving || animated_shader) && !self.backend.clock_is_manual() {
+        // shader was drawn (that one at most `materials::SHADER_RATE`
+        // frames a second: `shader_step`). With the manual clock, time
+        // stands still between steps, so the next step asks instead.
+        let shader_step =
+            crate::protocol::materials::shader_step(output.current_mode().map_or(0, |m| m.refresh));
+        if moving && !self.backend.clock_is_manual() {
             self.mark_changed();
+        } else if animated_shader && !self.backend.clock_is_manual() {
+            match shader_step {
+                Some(step) => self.pace_frames_in(step.saturating_sub(started.elapsed())),
+                None => self.mark_changed(),
+            }
         } else if let Some(next) = paced_next
             && outcome != FrameOutcome::Failed
             && !self.backend.clock_is_manual()
