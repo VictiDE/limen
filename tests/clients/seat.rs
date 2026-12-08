@@ -452,6 +452,7 @@ fn pointer_lock_and_confinement_with_relative_motion() {
         dx_unaccel: 20.0,
         dy_unaccel: -8.0,
     });
+    c.state.pointer_motion_now();
     client.roundtrip(&mut c).unwrap();
     assert_eq!(
         c.state.input.pointer,

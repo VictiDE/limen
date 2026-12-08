@@ -124,12 +124,15 @@ fn told_once_a_frame(name: &str, hz: f64) {
          {frames} frames, {hits} hit tests (at most {per_frame} frames' worth); {spent:.0} ms handling input",
         feed.dispatches - fed0.dispatches
     );
-    // Handling a motion is small: well under a tenth of the time (wall
-    // time of the loop's thread, which on a loaded host waits too).
-    assert!(
-        spent <= 150.0 * elapsed,
-        "{spent:.0} ms of input handling in {elapsed:.2} s"
-    );
+    // Handling a motion is small: well under a sixth of the time in a
+    // release build (wall time of the loop's thread, which on a loaded
+    // host waits too; a debug build is several times slower).
+    if !cfg!(debug_assertions) {
+        assert!(
+            spent <= 150.0 * elapsed,
+            "{spent:.0} ms of input handling in {elapsed:.2} s"
+        );
+    }
     // At most one motion event per frame period (a few more for the first
     // and the last), never one per report.
     assert!(
