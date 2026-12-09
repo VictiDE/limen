@@ -33,7 +33,7 @@
 //! | `gpu-memory [table]` | limen's GPU memory item by item (`render::accounting`): every texture and buffer of wgpu's allocator by kind, owner, purpose, format, size and mips, the allocator's blocks (reserved, used, the largest free range), memory outside the allocator (scan-out images, clients' dmabufs), totals by kind; `table` as text |
 //! | `memory [trim]` | malloc's counts (`state`'s `memory`: bytes in use, free in the arenas, mapped on their own, the arenas' total, how many arenas; `rust_live`: the bytes Rust holds, apart from the C libraries; `upload_scratch`: the shm upload buffer among them; `heap`); with `trim`, after letting go of what only makes frames cheaper (every output's glass ladder and animation layers, `OutputRenderState::trim`) and giving malloc's free pages back |
 //! | `record-frames` | from now on every rendered frame is read back and kept (slow; tests) |
-//! | `recorded-frames DIR` | writes the kept frames as `DIR/frame-N.png` and forgets them; the reply lists each with `number`, `locked` and `confirmed` |
+//! | `recorded-frames DIR` | writes the kept frames as `DIR/frame-N.png` and forgets them; the reply lists each with `output`, `number`, `locked` and `confirmed` |
 //!
 //! Input goes through the same path as a real device's: bindings, the
 //! input hold, focus. `limen debug NAME REQUEST...` sends one request from
@@ -649,6 +649,7 @@ impl Limen {
                     frame.image.save_png(&path)?;
                     list.push(json!({
                         "path": path,
+                        "output": frame.output,
                         "number": frame.number,
                         "locked": frame.locked,
                         "confirmed": frame.confirmed,
@@ -883,6 +884,9 @@ impl Limen {
                 "resizing": self.scene.effects.resize.len(),
                 "closing": self.scene.effects.closing.len(),
                 "snapshots": self.scene.effects.snapshots(),
+                // The lock's picture fading out after an unlock.
+                "unlock_fade": self.scene.effects.veil.is_some(),
+                "unlock_fades": self.scene.effects.veils,
                 "layers": self.renderer.effects.live_layers(),
                 "drawn": self.renderer.effects.drawn,
                 "shaders": self.effect_shaders.status_text(),

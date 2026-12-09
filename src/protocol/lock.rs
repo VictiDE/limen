@@ -557,6 +557,8 @@ impl Limen {
     fn lock_begin(&mut self) {
         tracing::info!("locking the session");
         self.scene.lock.lock();
+        // The last unlock's fading picture, if one still runs, goes.
+        self.scene.effects.veil = None;
         self.lock_state_changed(true);
         self.session_lock.first_lock_frames = self
             .scene
@@ -599,6 +601,24 @@ impl Limen {
     /// The current lock unlocked: back to the normal scene.
     fn lock_end(&mut self) {
         tracing::info!("session unlocked");
+        // The person is authenticated (the lock client unlocks only then):
+        // the lock's last picture fades out over the session, unless motion
+        // is off or reduced. Taken while the scene still shows only the lock.
+        if self
+            .clients
+            .motion
+            .resolve(&self.clients.appearance)
+            .enabled
+        {
+            let now = self.backend.now();
+            // A window's closing timing (`[motion.shaders] close_*`, which
+            // a look may set), held to 300 ms: the person is waiting.
+            let mut timing = self.effect_shaders.close;
+            timing.duration = timing.duration.min(std::time::Duration::from_millis(300));
+            if self.scene.start_veil(now, timing, self.renderer.gpu.id) {
+                tracing::debug!("the lock's picture fades out");
+            }
+        }
         self.scene.lock.unlock();
         self.lock_state_changed(false);
         let lock = &mut self.session_lock;

@@ -1227,6 +1227,13 @@ impl Limen {
         let nodes = self.frame_log.is_some().then(|| self.scene.node_boxes());
         // Window animations drawn through shaders, at the frame's time.
         let effects = self.scene.frame_effects(&surfaces, sample.max(now));
+        // The lock's picture fading out after an unlock, over everything.
+        let veil: Vec<_> = self
+            .scene
+            .frame_veil(sample.max(now))
+            .into_iter()
+            .filter(|d| crate::output::overlap(d.dst, reach) > 0.0)
+            .collect();
         self.scene.sample_time = None;
         let scale = view.scale;
         // What client material shaders read in this frame.
@@ -1294,6 +1301,7 @@ impl Limen {
             && !self.capture_counts().outputs.contains_key(&output.name())
             // An animation is composed: no scan-out while one runs.
             && effects.is_empty()
+            && veil.is_empty()
             && let Some((formats, size)) = b.primary_plane_formats(output)
         {
             let quads =
@@ -1344,6 +1352,7 @@ impl Limen {
                     &surfaces,
                     &cursors,
                     &effects,
+                    &veil,
                 )
             };
             if outcome == FrameOutcome::Rendered && self.renderer.gpu.is_lost() {
