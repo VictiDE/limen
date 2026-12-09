@@ -395,3 +395,121 @@ three examples, the cost of the full repaints and the two layers at the
 monitor's resolution and refresh rate, a dmabuf client's snapshot (a
 closing game or browser), and direct scan-out coming back after an
 animation of a full-screen window.
+
+## A look's effects: shaders at fixed hooks (0.3.0)
+
+The three shaders above are the person's (`[motion.shaders]`). A look (or
+a plugin granted `window_effects`) gives limen effects of its own, as data:
+WGSL for fixed hooks, checked like the person's, never code that runs per
+frame. limen-protocols' `effects` module holds the contract (the hooks,
+the interface, the limits, the shipped effects) and its `check` feature
+the checker, so `victi-look check`, the shell before it applies a look,
+and limen when it loads one check a shader with the same code.
+
+### The hooks
+
+| Hook (`[effects]` key) | Drawn | Function | Deformation |
+|---|---|---|---|
+| `open` | a window from its first frame | `open_color` | `open_deform` |
+| `close` | a window's last picture | `close_color` | `close_deform` |
+| `resize` | the old and new picture | `resize_color` | |
+| `minimize` | a window hidden as minimised, towards its taskbar entry (else the bottom middle) | `minimize_color` | `minimize_deform` |
+| `restore` | a minimised window shown again, from there | `restore_color` | `restore_deform` |
+| `to_workspace` | a window sent to a workspace not shown | `to_workspace_color` | `to_workspace_deform` |
+| `focus` | the window taking the keyboard, a short highlight | `focus_color` | |
+| `workspace` | an output's windows, outgoing and incoming | `workspace_color` | |
+| `lock` | the lock's entrance over black | `lock_color` | |
+| `unlock` | the lock's last picture over the session | `unlock_color` | |
+| `move` | a window dragged, and settling after | `move_color` | `move_deform` |
+| `post` | every window, all the time | `post_color` | |
+
+`fn HOOK_color(coords: vec2<f32>, anim: WindowAnim) -> vec4<f32>` reads
+`window_picture(coords)` and `window_prev_picture(coords)` (premultiplied,
+linear light, transparent outside); `anim` has `progress` (the curve's),
+`progress_raw`, `time`, `seed`, `size`, `size_from`, `size_to`, `scale`,
+`focused`, `window` and `output` (logical rectangles), `origin` (the
+minimise target, the pointer of a drag), `direction` (a switch's or a move
+to a workspace's), `params` (16 numbers of the look's, options of the look
+among them) and `palette` (the look's roles: accent, fg, bg, surface,
+edge, danger, warning, success, linear and premultiplied, for the scheme
+in use). A deformation `fn HOOK_deform(grid: vec2<f32>, lag: vec2<f32>,
+anim: WindowAnim) -> vec2<f32>` moves the points of a grid over the window
+(`grid` 0 to 1, `lag` the spring's offset of that point for `move`; at most
+32 by 32, the look's `grid`) to where they are drawn, in logical pixels of
+the window; limen clamps them to the output's reach and draws a point that
+is not a number where it would be at rest.
+
+### Limits
+
+The person's shaders' subset (no resources, no entry points, no names
+starting `limen_`), and: at most 64 KiB, 16 picture reads per pixel
+(counted statically, a read in a loop once per step), 64 steps a loop, 256
+for nested loops together (calls included), 8192 expressions and
+statements, an effect at most 1.5 s whatever its timing says. A shader
+over these is refused when it is loaded, with its file and line, and its
+hook draws limen's own.
+
+### The plan
+
+The shell writes what a look's effects resolve to, its paths absolute,
+its numbers from the look's options, its palette, to
+`$XDG_STATE_HOME/victi/effects/HASH.toml` (victi-config's `fx::Plan`) and
+names it in limen.toml: `[motion] look_effects`. limen reads it with the
+rest of limen.toml; metator reads it for the windows each hook applies to
+(`windows` patterns, as window rules match). `[motion.effects] HOOK =
+"builtin"` keeps limen's own for one hook whatever the look says
+(Settings, Appearance, Look effects); `[motion] workspace = "look"` has
+the look's `workspace` effect draw switches (a look with one sets it where
+the person chose nothing). The person's `[motion.shaders]` come before the
+look's for open, close and resize.
+
+### How it runs
+
+- **Off the main thread.** A shader is checked at once when the
+  configuration is read; its pipeline (two with a deformation) is made on
+  a thread of its own, and the event loop is woken when it is there. Until
+  then the hook draws limen's own: nothing waits for a driver's first
+  compile (tested with `LIMEN_EFFECT_COMPILE_DELAY_MS`, or
+  `EffectShaders::compile_delay` in-process).
+- **A GPU-time budget.** Every effect draw is timed with the material
+  shaders' watchdog (6 ms by default, three frames in ten over it). An
+  effect over it is switched off for the rest of the session, said once in
+  the log and in the status file (`<socket>.shaders`, one line per hook),
+  and its hook draws limen's own; a frame without it is drawn at once.
+- **Reduced motion** (or `[motion] enabled = false`) draws no effect but
+  the post-process, whose time then stands still.
+- **The window manager** hears which hooks have an effect ready
+  (`limen_window_manager_v1.effect_hooks`, after `enable_features` with
+  `effect_hooks`), says which windows each hook applies to
+  (`limen_window_v1.set_effect_hooks`), why a window is hidden or shown
+  (`effect_transition`: minimised, restored, sent to a workspace) and asks
+  for a switch drawn by limen (`switch_effect`, before it hides and shows
+  the windows of the update). limen draws; metator only tells.
+- **One effect per window per frame**, in this order: a switch, closing
+  and leaving pictures, a drag, open and restore, resize, the post-process,
+  a window shader of the window manager's. While the screen is locked only
+  the lock's entrance is drawn, over the lock alone.
+- **At rest nothing is drawn**, but by an animated post-process (`animated
+  = true`, only for `post`), which keeps frames coming while a window it
+  draws is shown.
+
+### Shipped effects
+
+`builtin:NAME` in a look's `[effects]`: `scale-fade-open` and
+`scale-fade-close` (`params[0].x` the scale it starts or ends at),
+`dissolve-close` (grains, an accent edge), `genie-minimize` and
+`genie-restore` (the window drawn into its target along a curve),
+`glide` and `push` (workspace: the outgoing picture slides or is pushed
+back as the incoming one slides in) and `wobbly` (`move`: the grid follows
+the pointer on springs, `stiffness` and `damping`). Without a look's
+effects, every hook draws exactly what limen drew before.
+
+### Not provable on lavapipe
+
+`tools/effects-on-gpu.sh` runs what needs a real card and says what to look
+at: the GPU-time budget against real frame times at the monitor's refresh
+rate, the first compile on a driver with a cold shader cache, the
+deformations' smoothness and tearing at 120 Hz and more, a dmabuf client's
+closing picture through an effect, direct scan-out coming back after an
+effect over a full-screen window, and a device lost while a pipeline is
+being made.

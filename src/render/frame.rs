@@ -870,6 +870,11 @@ fn render_attempt(
             for p in &prepared[first..=last] {
                 canvas = canvas.union(&p.drawn.bounds());
             }
+            // A hook may draw anywhere it may reach (the output, for those
+            // that move a window).
+            if let Some(h) = &e.hook {
+                canvas = canvas.union(&Rect::around(to_pixels(h.reach)));
+            }
             canvas.intersect(&Rect::of_size(size))
         })
         .collect();
@@ -900,6 +905,7 @@ fn render_attempt(
     }
     let mut effect_draws: Vec<EffectDraw> = Vec::new();
     let mut effect_uniforms: Vec<EffectUniform> = Vec::new();
+    let mut effect_lags: Vec<Option<std::sync::Arc<[[f32; 2]]>>> = Vec::new();
     let mut effect_ends: Vec<Option<usize>> = vec![None; prepared.len()];
     for ((quads, e), canvas) in quads_of(&layer_of).iter().zip(effects).zip(&canvases) {
         let (Some((_, last)), Some(canvas)) = (quads, canvas) else {
@@ -907,13 +913,44 @@ fn render_attempt(
         };
         let v = e.values;
         effect_ends[*last] = Some(effect_draws.len());
+        let h = e.hook.as_deref().cloned().unwrap_or_default();
+        let geometry = to_pixels(e.geometry);
+        // Where a deformed point may go, in window coordinates.
+        let reach = to_pixels(h.reach);
+        let wc = |x: f32, origin: f32, extent: f32| (x - origin) / extent.max(1e-3);
+        let reach = [
+            wc(reach[0], geometry[0], geometry[2]),
+            wc(reach[1], geometry[1], geometry[3]),
+            wc(reach[0] + reach[2], geometry[0], geometry[2]),
+            wc(reach[1] + reach[3], geometry[1], geometry[3]),
+        ];
         effect_draws.push(EffectDraw {
             kind: e.kind,
             program: e.program,
             slot: effect_uniforms.len() as u32,
             canvas: *canvas,
+            grid: h.grid.as_ref().map(|(n, _)| *n),
         });
+        effect_lags.push(h.grid.as_ref().map(|(_, l)| l.clone()));
+        let p = h.params;
         effect_uniforms.push(EffectUniform {
+            window: h.window,
+            output: h.output,
+            points: [h.origin[0], h.origin[1], h.direction[0], h.direction[1]],
+            grid: [
+                h.grid.as_ref().map_or(0.0, |(n, _)| *n as f32),
+                0.0,
+                0.0,
+                0.0,
+            ],
+            reach,
+            params: [
+                [p[0], p[1], p[2], p[3]],
+                [p[4], p[5], p[6], p[7]],
+                [p[8], p[9], p[10], p[11]],
+                [p[12], p[13], p[14], p[15]],
+            ],
+            palette: h.palette,
             canvas: [
                 canvas.x0 as f32,
                 canvas.y0 as f32,
@@ -929,7 +966,7 @@ fn render_attempt(
             ],
             timing: [v.progress, v.progress_raw, v.time, v.seed],
             sizes: [v.size[0], v.size[1], v.size_from[0], v.size_from[1]],
-            sizes_to: [v.size_to[0], v.size_to[1], view.scale as f32, 0.0],
+            sizes_to: [v.size_to[0], v.size_to[1], view.scale as f32, h.focused],
         });
     }
     // What this frame shows of client shaders: one that reads the pointer
@@ -1091,7 +1128,9 @@ fn render_attempt(
             state.glass.persisted().filter(|_| !uncovered),
         );
         if animated {
-            renderer.effects.upload(&renderer.gpu, &effect_uniforms);
+            renderer
+                .effects
+                .upload(&renderer.gpu, &effect_uniforms, &effect_lags);
         }
         let encode = state
             .effect_layers

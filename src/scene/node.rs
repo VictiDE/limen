@@ -252,6 +252,13 @@ pub struct ToplevelNode {
     /// It has been drawn since it mapped: it opened, and closes when it goes
     /// (window animations, `scene::effects`).
     pub opened: bool,
+    /// The hooks whose effects apply to it (`limen_window_v1.set_effect_hooks`,
+    /// the look's window rules as the window manager matches them): a mask
+    /// of `effects::Hook::bit`, every hook until told otherwise.
+    pub effect_hooks: u32,
+    /// Shown because it is restored (`effect_transition`): the restore
+    /// effect plays when it is shown, if before this time.
+    pub restoring: Option<std::time::Duration>,
     /// The content size of the latest commit, applied or held back.
     pub latest_size: Option<Size<i32, Logical>>,
     /// The window manager's serial of the proposal the latest commit with a

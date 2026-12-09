@@ -4,11 +4,13 @@
 
 mod cli;
 mod effects;
+mod fx_strips;
 mod gestures;
 mod harness;
 mod kiosk;
 mod launcher;
 mod layer_popups;
+mod look_effects;
 mod outputs;
 mod power;
 mod reference;

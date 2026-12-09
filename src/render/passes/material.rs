@@ -1131,6 +1131,9 @@ pub const WATCH_STRIKES: usize = 3;
 /// Window shaders (`scene::fx`) are watched under their id with this bit
 /// set, apart from the clients' material shaders.
 pub const WINDOW_SHADER_IDS: u64 = 1 << 63;
+/// Hooks' effect shaders (`window_effects`) under their kind's index with
+/// this bit set.
+pub const HOOK_SHADER_IDS: u64 = 1 << 62;
 /// The GPU time a shader's draws may take in one frame.
 pub const DEFAULT_BUDGET: std::time::Duration = std::time::Duration::from_millis(6);
 
@@ -2744,9 +2747,11 @@ pub fn encode_layers(
                     if let Some(k) = e.ends[b - 1] {
                         // A window shader is timed by the material shaders'
                         // watchdog, under an id of its own range.
-                        let timestamps = e.draws[k]
-                            .program
-                            .and_then(|id| renderer.material.watch.pair(WINDOW_SHADER_IDS | id));
+                        let id = match e.draws[k].program {
+                            Some(id) => WINDOW_SHADER_IDS | id,
+                            None => HOOK_SHADER_IDS | e.draws[k].kind.index() as u64,
+                        };
+                        let timestamps = renderer.material.watch.pair(id);
                         renderer.effects.draw(
                             encoder,
                             working.view,

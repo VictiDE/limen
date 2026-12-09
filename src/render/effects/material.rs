@@ -21,18 +21,16 @@
 //!   [`MAX_BACKDROP_READS`] times per invocation, counted statically
 //!   (a call in a loop as many times as the loop runs, through helpers).
 
-use std::collections::HashMap;
-
-use limen_protocols::materials::shader as interface;
+use limen_protocols::{check, check::literal, materials::shader as interface};
 
 use super::shader::{parse_user, place, refuse_foreign, validate};
 
 pub use interface::MAX_SOURCE;
 
 /// The most steps one loop may take.
-pub const MAX_LOOP_STEPS: u64 = 64;
+pub const MAX_LOOP_STEPS: u64 = check::MAX_LOOP_STEPS;
 /// The most steps loops inside each other may take together.
-pub const MAX_NESTED_STEPS: u64 = 256;
+pub const MAX_NESTED_STEPS: u64 = check::MAX_NESTED_STEPS;
 /// The most `backdrop`/`backdrop_blur` calls one invocation may make.
 pub const MAX_BACKDROP_READS: u64 = 16;
 
@@ -226,11 +224,11 @@ pub fn wrap(source: &str) -> Result<(String, Cost), String> {
         "it reads what is behind it through `backdrop` and `backdrop_blur`",
     )?;
     let material = signature(&module, &checked, source.len())?;
-    let mut analysis = Analysis::new(&module, &checked, source.len());
-    let mut cost = analysis.function(material)?;
+    const READS: [&str; 2] = ["backdrop", "backdrop_blur"];
+    let mut cost = limits(&module, &checked, source.len(), material, &READS)?;
     // Its own outline, if it has one: no backdrop reads, the same loops.
     if let Some(o) = outline(&module, &checked, source.len())? {
-        let c = analysis.function(o)?;
+        let c = limits(&module, &checked, source.len(), o, &READS)?;
         if c.reads > 0 {
             return Err(format!(
                 "{}`material_outline` reads the backdrop; an outline is a shape only",
@@ -352,441 +350,21 @@ fn outline(
 
 /// The material shaders' static limits on another kind of shader (a window
 /// shader, `effects::shader::wrap_window`): what one call of `function`
-/// costs, `reads` being limen's functions that each count as one read.
+/// costs, `reads` being limen's functions that each count as one read
+/// (limen-protocols' `check`, which `victi-look` runs too).
 pub(crate) fn limits(
     module: &naga::Module,
     text: &str,
     user_len: usize,
     function: naga::Handle<naga::Function>,
-    reads: &'static [&'static str],
+    reads: &[&str],
 ) -> Result<Cost, String> {
-    let mut analysis = Analysis::new(module, text, user_len);
-    analysis.reads = reads;
-    analysis.function(function)
-}
-
-/// The static limits, function by function (each once; WGSL has no
-/// recursion, so the calls form no cycle).
-struct Analysis<'m> {
-    module: &'m naga::Module,
-    text: &'m str,
-    user_len: usize,
-    done: HashMap<naga::Handle<naga::Function>, Cost>,
-    /// limen's functions that count as one read each.
-    reads: &'static [&'static str],
-}
-
-/// A number a constant expression of the shader evaluates to.
-fn literal(l: &naga::Literal) -> Option<f64> {
-    Some(match *l {
-        naga::Literal::F32(v) => f64::from(v),
-        naga::Literal::F64(v) => v,
-        naga::Literal::U32(v) => f64::from(v),
-        naga::Literal::I32(v) => f64::from(v),
-        naga::Literal::U64(v) => v as f64,
-        naga::Literal::I64(v) => v as f64,
-        naga::Literal::AbstractInt(v) => v as f64,
-        naga::Literal::AbstractFloat(v) => v,
-        _ => return None,
-    })
-}
-
-/// How a loop's counter is compared with its bound: it goes on while
-/// `counter OP bound`.
-#[derive(Debug, Clone, Copy)]
-enum Compare {
-    Less,
-    LessEqual,
-    Greater,
-    GreaterEqual,
-    NotEqual,
-}
-
-impl Compare {
-    fn of(op: naga::BinaryOperator) -> Option<Self> {
-        Some(match op {
-            naga::BinaryOperator::Less => Compare::Less,
-            naga::BinaryOperator::LessEqual => Compare::LessEqual,
-            naga::BinaryOperator::Greater => Compare::Greater,
-            naga::BinaryOperator::GreaterEqual => Compare::GreaterEqual,
-            naga::BinaryOperator::NotEqual => Compare::NotEqual,
-            _ => return None,
-        })
-    }
-
-    /// The same with its sides swapped (`bound OP counter`).
-    fn swapped(self) -> Self {
-        match self {
-            Compare::Less => Compare::Greater,
-            Compare::LessEqual => Compare::GreaterEqual,
-            Compare::Greater => Compare::Less,
-            Compare::GreaterEqual => Compare::LessEqual,
-            Compare::NotEqual => Compare::NotEqual,
-        }
-    }
-
-    /// The opposite (`!(a OP b)`).
-    fn negated(self) -> Option<Self> {
-        Some(match self {
-            Compare::Less => Compare::GreaterEqual,
-            Compare::LessEqual => Compare::Greater,
-            Compare::Greater => Compare::LessEqual,
-            Compare::GreaterEqual => Compare::Less,
-            Compare::NotEqual => return None,
-        })
-    }
-
-    fn holds(self, a: f64, b: f64) -> bool {
-        match self {
-            Compare::Less => a < b,
-            Compare::LessEqual => a <= b,
-            Compare::Greater => a > b,
-            Compare::GreaterEqual => a >= b,
-            Compare::NotEqual => a != b,
-        }
-    }
-}
-
-/// The scalar kind a counter steps in, for its overflow.
-#[derive(Debug, Clone, Copy)]
-enum Counter {
-    U32,
-    I32,
-    F32,
-}
-
-impl Counter {
-    fn of(module: &naga::Module, ty: naga::Handle<naga::Type>) -> Option<Self> {
-        match module.types[ty].inner {
-            naga::TypeInner::Scalar(naga::Scalar::U32) => Some(Counter::U32),
-            naga::TypeInner::Scalar(naga::Scalar::I32) => Some(Counter::I32),
-            naga::TypeInner::Scalar(naga::Scalar::F32) => Some(Counter::F32),
-            _ => None,
-        }
-    }
-
-    /// `v + by`, as the GPU computes it (integers wrap).
-    fn add(self, v: f64, by: f64) -> f64 {
-        match self {
-            Counter::U32 => f64::from((v as i64 + by as i64).rem_euclid(1 << 32) as u32),
-            Counter::I32 => f64::from((v as i64 + by as i64) as i32),
-            Counter::F32 => f64::from((v as f32) + (by as f32)),
-        }
-    }
-}
-
-impl<'m> Analysis<'m> {
-    fn new(module: &'m naga::Module, text: &'m str, user_len: usize) -> Self {
-        Self {
-            module,
-            text,
-            user_len,
-            done: HashMap::new(),
-            reads: &["backdrop", "backdrop_blur"],
-        }
-    }
-
-    fn at(&self, span: naga::Span) -> String {
-        place(self.text, self.user_len, span)
-    }
-
-    /// What one call of `f` costs.
-    fn function(&mut self, f: naga::Handle<naga::Function>) -> Result<Cost, String> {
-        if let Some(cost) = self.done.get(&f) {
-            return Ok(*cost);
-        }
-        let function = &self.module.functions[f];
-        let name = function.name.as_deref().unwrap_or("");
-        // limen's stand-ins: each is one read.
-        if self.reads.contains(&name) && self.at(self.module.functions.get_span(f)).is_empty() {
-            return Ok(Cost {
-                reads: 1,
-                steps: 1,
-                outline: false,
-                fps: None,
-            });
-        }
-        let cost = self.block(function, &function.body, 1)?;
-        self.done.insert(f, cost);
-        Ok(cost)
-    }
-
-    /// The cost of `block`, inside loops whose steps multiply to `outer`.
-    fn block(
-        &mut self,
-        function: &naga::Function,
-        block: &naga::Block,
-        outer: u64,
-    ) -> Result<Cost, String> {
-        let mut cost = Cost {
-            reads: 0,
-            steps: 1,
-            outline: false,
-            fps: None,
-        };
-        let statements: Vec<(&naga::Statement, &naga::Span)> = block.span_iter().collect();
-        for (k, &(statement, span)) in statements.iter().enumerate() {
-            let inner = match statement {
-                naga::Statement::Block(b) => self.block(function, b, outer)?,
-                naga::Statement::If { accept, reject, .. } => {
-                    let a = self.block(function, accept, outer)?;
-                    let r = self.block(function, reject, outer)?;
-                    Cost {
-                        reads: a.reads + r.reads,
-                        steps: a.steps.max(r.steps),
-                        outline: false,
-                        fps: None,
-                    }
-                }
-                naga::Statement::Switch { cases, .. } => {
-                    let mut all = Cost {
-                        reads: 0,
-                        steps: 1,
-                        outline: false,
-                        fps: None,
-                    };
-                    for case in cases {
-                        let c = self.block(function, &case.body, outer)?;
-                        all.reads += c.reads;
-                        all.steps = all.steps.max(c.steps);
-                    }
-                    all
-                }
-                naga::Statement::Loop {
-                    body, continuing, ..
-                } => {
-                    let n = self.loop_steps(function, &statements[..k], body, continuing, *span)?;
-                    let nested = outer.saturating_mul(n);
-                    if nested > MAX_NESTED_STEPS {
-                        return Err(format!(
-                            "{}loops inside each other take {nested} steps together; at most {MAX_NESTED_STEPS}",
-                            self.at(*span)
-                        ));
-                    }
-                    let b = self.block(function, body, nested)?;
-                    let c = self.block(function, continuing, nested)?;
-                    Cost {
-                        reads: (b.reads + c.reads).saturating_mul(n),
-                        steps: n.saturating_mul(b.steps.max(c.steps)),
-                        outline: false,
-                        fps: None,
-                    }
-                }
-                naga::Statement::Call { function: f, .. } => {
-                    let callee = self.function(*f)?;
-                    let nested = outer.saturating_mul(callee.steps);
-                    if nested > MAX_NESTED_STEPS {
-                        return Err(format!(
-                            "{}this call runs loops of {} steps inside loops of {outer}; at most {MAX_NESTED_STEPS} together",
-                            self.at(*span),
-                            callee.steps
-                        ));
-                    }
-                    callee
-                }
-                _ => continue,
-            };
-            cost.reads = cost.reads.saturating_add(inner.reads);
-            cost.steps = cost.steps.max(inner.steps);
-        }
-        Ok(cost)
-    }
-
-    /// How many steps a loop takes, if limen can count them: a `for` loop
-    /// whose counter starts at a constant (set by the statements `before`
-    /// it in its block, or where it is declared), goes on while it compares
-    /// with a constant, is stepped by a constant in the loop's update and
-    /// is not written anywhere else.
-    fn loop_steps(
-        &self,
-        function: &naga::Function,
-        before: &[(&naga::Statement, &naga::Span)],
-        body: &naga::Block,
-        continuing: &naga::Block,
-        span: naga::Span,
-    ) -> Result<u64, String> {
-        let refuse = |why: &str| {
-            Err(format!(
-                "{}a loop limen cannot count ({why}): a material shader's loops are `for (var i = A; i < B; i += C)` with constants A, B and C, at most {MAX_LOOP_STEPS} steps",
-                self.at(span)
-            ))
-        };
-        let exprs = &function.expressions;
-        // The value of a constant expression.
-        let constant = |h: naga::Handle<naga::Expression>| -> Option<f64> {
-            match &exprs[h] {
-                naga::Expression::Literal(l) => literal(l),
-                naga::Expression::Constant(c) => {
-                    match &self.module.global_expressions[self.module.constants[*c].init] {
-                        naga::Expression::Literal(l) => literal(l),
-                        naga::Expression::ZeroValue(_) => Some(0.0),
-                        _ => None,
-                    }
-                }
-                naga::Expression::ZeroValue(_) => Some(0.0),
-                _ => None,
-            }
-        };
-        let variable = |h: naga::Handle<naga::Expression>| match exprs[h] {
-            naga::Expression::LocalVariable(v) => Some(v),
-            _ => None,
-        };
-        let loaded = |h: naga::Handle<naga::Expression>| match exprs[h] {
-            naga::Expression::Load { pointer } => variable(pointer),
-            _ => None,
-        };
-
-        // The condition: the first statement that is not an `Emit`, an
-        // `if` that breaks.
-        let first = body.iter().find(|s| !matches!(s, naga::Statement::Emit(_)));
-        let Some(naga::Statement::If {
-            condition,
-            accept,
-            reject,
-        }) = first
-        else {
-            return refuse("it has no condition");
-        };
-        let breaks = |b: &naga::Block| {
-            let mut left = b.iter().filter(|s| !matches!(s, naga::Statement::Emit(_)));
-            matches!(left.next(), Some(naga::Statement::Break)) && left.next().is_none()
-        };
-        let goes_on_while_true = if accept.is_empty() && breaks(reject) {
-            true
-        } else if reject.is_empty() && breaks(accept) {
-            false
-        } else {
-            return refuse("its condition is not a plain comparison");
-        };
-        let naga::Expression::Binary { op, left, right } = exprs[*condition] else {
-            return refuse("its condition is not a comparison");
-        };
-        let Some(compare) = Compare::of(op) else {
-            return refuse("its condition is not a comparison");
-        };
-        let (counter, compare, bound) = match (loaded(left), loaded(right)) {
-            (Some(v), None) => (v, compare, constant(right)),
-            (None, Some(v)) => (v, compare.swapped(), constant(left)),
-            _ => return refuse("its condition does not compare a counter with a constant"),
-        };
-        let Some(bound) = bound else {
-            return refuse("its bound is not a constant");
-        };
-        let compare = if goes_on_while_true {
-            compare
-        } else {
-            match compare.negated() {
-                Some(c) => c,
-                None => return refuse("its condition is not a plain comparison"),
-            }
-        };
-        let local = &function.local_variables[counter];
-        let Some(kind) = Counter::of(self.module, local.ty) else {
-            return refuse("its counter is not a u32, an i32 or an f32");
-        };
-
-        // The step: the update stores counter ± constant, and nothing else.
-        let stores: Vec<&naga::Statement> = continuing
-            .iter()
-            .filter(|s| !matches!(s, naga::Statement::Emit(_)))
-            .collect();
-        let step = match stores.as_slice() {
-            [naga::Statement::Store { pointer, value }] if variable(*pointer) == Some(counter) => {
-                match exprs[*value] {
-                    naga::Expression::Binary {
-                        op: naga::BinaryOperator::Add,
-                        left,
-                        right,
-                    } => match (loaded(left), loaded(right)) {
-                        (Some(v), None) if v == counter => constant(right),
-                        (None, Some(v)) if v == counter => constant(left),
-                        _ => None,
-                    },
-                    naga::Expression::Binary {
-                        op: naga::BinaryOperator::Subtract,
-                        left,
-                        right,
-                    } if loaded(left) == Some(counter) => constant(right).map(|c| -c),
-                    _ => None,
-                }
-            }
-            _ => None,
-        };
-        let Some(step) = step else {
-            return refuse("its update does not step its counter by a constant");
-        };
-        if writes(function, body, counter) {
-            return refuse("its counter is written inside the loop");
-        }
-
-        // The start: the counter's last store before the loop, or its
-        // initial value.
-        let mut start = None;
-        let mut stored = false;
-        for (s, _) in before.iter().rev() {
-            if let naga::Statement::Store { pointer, value } = s
-                && variable(*pointer) == Some(counter)
-            {
-                start = constant(*value);
-                stored = true;
-                break;
-            }
-        }
-        if !stored {
-            start = match local.init {
-                Some(init) => constant(init),
-                None => Some(0.0),
-            };
-        }
-        let Some(mut value) = start else {
-            return refuse("its counter does not start at a constant");
-        };
-
-        let mut steps = 0;
-        while compare.holds(value, bound) {
-            steps += 1;
-            if steps > MAX_LOOP_STEPS {
-                return refuse(&format!("more than {MAX_LOOP_STEPS} steps"));
-            }
-            value = kind.add(value, step);
-        }
-        Ok(steps)
-    }
-}
-
-/// Whether anything in `block` writes `counter`: a store to it (or a part
-/// of it), or a pointer to it passed to a function.
-fn writes(
-    function: &naga::Function,
-    block: &naga::Block,
-    counter: naga::Handle<naga::LocalVariable>,
-) -> bool {
-    let exprs = &function.expressions;
-    // Whether the pointer `h` points into the counter.
-    let into = |mut h: naga::Handle<naga::Expression>| loop {
-        match exprs[h] {
-            naga::Expression::LocalVariable(v) => return v == counter,
-            naga::Expression::Access { base, .. } | naga::Expression::AccessIndex { base, .. } => {
-                h = base
-            }
-            _ => return false,
-        }
-    };
-    block.iter().any(|s| match s {
-        naga::Statement::Store { pointer, .. } => into(*pointer),
-        naga::Statement::Call { arguments, .. } => arguments.iter().any(|a| into(*a)),
-        naga::Statement::Atomic { pointer, .. } => into(*pointer),
-        naga::Statement::Block(b) => writes(function, b, counter),
-        naga::Statement::If { accept, reject, .. } => {
-            writes(function, accept, counter) || writes(function, reject, counter)
-        }
-        naga::Statement::Switch { cases, .. } => {
-            cases.iter().any(|c| writes(function, &c.body, counter))
-        }
-        naga::Statement::Loop {
-            body, continuing, ..
-        } => writes(function, body, counter) || writes(function, continuing, counter),
-        _ => false,
+    let c = check::limits(module, text, user_len, function, reads)?;
+    Ok(Cost {
+        reads: c.reads,
+        steps: c.steps,
+        outline: false,
+        fps: None,
     })
 }
 

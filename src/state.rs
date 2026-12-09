@@ -774,6 +774,17 @@ impl Limen {
             path.push(".shaders");
             state.effect_shaders.status_path = Some(path.into());
         }
+        // Effect pipelines made on other threads wake the loop.
+        if let Ok((ping, source)) = calloop::ping::make_ping() {
+            let inserted = state
+                .loop_handle
+                .insert_source(source, |_, _, state: &mut Limen| {
+                    state.effects_poll_compiled()
+                });
+            if inserted.is_ok() {
+                state.effect_shaders.wake = Some(ping);
+            }
+        }
         if let Some(fd) = options.launcher_fd {
             // SAFETY: the caller hands limen this descriptor (`--launcher-fd`,
             // or a test's socket pair end) and does not use it again.
@@ -1226,14 +1237,34 @@ impl Limen {
             .collect();
         let nodes = self.frame_log.is_some().then(|| self.scene.node_boxes());
         // Window animations drawn through shaders, at the frame's time.
-        let effects = self.scene.frame_effects(&surfaces, sample.max(now));
-        // The lock's picture fading out after an unlock, over everything.
-        let veil: Vec<_> = self
+        let area = crate::output::logical_area(output);
+        let output_rect = [
+            f64::from(area.loc.x),
+            f64::from(area.loc.y),
+            f64::from(area.size.w),
+            f64::from(area.size.h),
+        ];
+        let mut effects = self
             .scene
-            .frame_veil(sample.max(now))
+            .frame_effects(&surfaces, sample.max(now), output_rect);
+        // The lock's picture fading out after an unlock, over everything:
+        // through the unlock's effect when it has one.
+        let through = self.scene.effects.ready[crate::render::effects::EffectKind::Unlock.index()];
+        let (veil, unlock) = self.scene.frame_veil_with(sample.max(now), through);
+        let mut veil: Vec<_> = veil
             .into_iter()
             .filter(|d| crate::output::overlap(d.dst, reach) > 0.0)
             .collect();
+        if let Some(values) = unlock
+            && !veil.is_empty()
+        {
+            effects.push(self.scene.unlock_effect(
+                std::mem::take(&mut veil),
+                values,
+                output_rect,
+                surfaces.len(),
+            ));
+        }
         self.scene.sample_time = None;
         let scale = view.scale;
         // What client material shaders read in this frame.

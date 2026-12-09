@@ -363,6 +363,8 @@ impl Limen {
         if activated == self.input.activated {
             return Vec::new();
         }
+        // The focus hook's highlight, and `anim.focused`.
+        self.effect_focus(activated);
         let old = std::mem::replace(&mut self.input.activated, activated);
         use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State;
         let mut changed = Vec::new();
