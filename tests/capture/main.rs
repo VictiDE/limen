@@ -437,7 +437,15 @@ fn a_capture_does_not_drive_a_paced_shader_s_frames() {
         "const MATERIAL_FPS: f32 = 5.0;\nfn material(m: MaterialIn) -> vec4<f32> {\n    return vec4<f32>(vec3<f32>(fract(material_time())), 1.0);\n}\n",
     )
     .unwrap();
-    let mut c = start("capture-paced");
+    // The shader's GPU time is not what this is about: on lavapipe on a
+    // busy machine the watchdog's usual budget switches it off (its frames
+    // then stop, and so would the captures), as the other material tests
+    // know.
+    let mut c = Compositor::start_with("capture-paced", |o| {
+        o.fallback_placement = true;
+        o.size = SIZE;
+        o.material_budget = Duration::from_secs(2);
+    });
     let client = c.spawn_client(&[
         "--window",
         "glass=00000000",
