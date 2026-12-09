@@ -258,6 +258,60 @@ fn only_lock_surfaces_are_shown_in_every_frame() {
     assert!(!frames.last().unwrap().locked);
 }
 
+/// `record-frames` keeps at most its budget of pictures not yet taken: a
+/// frame past it is counted, not kept (a test that never took its frames
+/// had limen keep every frame of the rest of its run, 17 GiB); taking them
+/// makes room again and recording goes on; `record-frames off` ends it.
+#[test]
+fn recorded_frames_stay_within_their_budget() {
+    let (mut c, _) = session("lock-record-budget");
+    let one = (SIZE.0 * SIZE.1 * 4) as usize;
+    let (before, dropped) = c.state.take_recorded_lock_frames();
+    assert!(
+        !before.is_empty() && dropped == 0,
+        "the session's frames, all kept"
+    );
+    c.state.session_lock.frames_budget = one;
+    let mut lock = LockClient::connect(&mut c);
+    lock.lock();
+    lock.roundtrip(&mut c).unwrap();
+    lock.run_until(&mut c, "locked", |s, _| s.locked);
+    lock.make_surfaces();
+    lock.roundtrip(&mut c).unwrap();
+    lock.draw(LOCK_BLUE);
+    wait_lock_drawn(&mut c, &mut lock);
+    c.settle();
+    let lock_state = &c.state.session_lock;
+    assert_eq!(
+        lock_state.frames.as_ref().unwrap().len(),
+        1,
+        "one frame's room"
+    );
+    assert!(
+        lock_state.frames_dropped > 0,
+        "the frames past it were counted"
+    );
+    let (kept, dropped) = c.state.take_recorded_lock_frames();
+    assert_eq!(kept.len(), 1);
+    assert!(dropped > 0);
+    assert_eq!(c.state.session_lock.frames_dropped, 0, "counted afresh");
+    lock.draw(0x80_00_00_80);
+    wait_lock_drawn(&mut c, &mut lock);
+    assert_eq!(
+        c.state.session_lock.frames.as_ref().map(Vec::len),
+        Some(1),
+        "recording goes on after the frames were taken"
+    );
+    c.state.stop_recording_lock_frames();
+    assert!(c.state.session_lock.frames.is_none());
+    lock.draw(LOCK_BLUE);
+    wait_lock_drawn(&mut c, &mut lock);
+    assert!(
+        c.state.session_lock.frames.is_none(),
+        "nothing kept once off"
+    );
+}
+
 /// While locked, keys and the pointer reach only the lock surface: not the
 /// focused window, not the window manager's bindings, not the pointer
 /// position the window manager hears. The window manager is told

@@ -32,8 +32,8 @@
 //! | `test-alloc-fail import\|blur\|frame\|capture N` | with `LIMEN_TEST_HOOKS=1` only: the next N allocations of that class report that the card is out of memory (`render::memory`; 0 ends it); `state`'s `gpu.memory` counts what was refused |
 //! | `gpu-memory [table]` | limen's GPU memory item by item (`render::accounting`): every texture and buffer of wgpu's allocator by kind, owner, purpose, format, size and mips, the allocator's blocks (reserved, used, the largest free range), memory outside the allocator (scan-out images, clients' dmabufs), totals by kind; `table` as text |
 //! | `memory [trim]` | malloc's counts (`state`'s `memory`: bytes in use, free in the arenas, mapped on their own, the arenas' total, how many arenas; `rust_live`: the bytes Rust holds, apart from the C libraries; `upload_scratch`: the shm upload buffer among them; `heap`); with `trim`, after letting go of what only makes frames cheaper (every output's glass ladder and animation layers, `OutputRenderState::trim`) and giving malloc's free pages back |
-//! | `record-frames` | from now on every rendered frame is read back and kept (slow; tests) |
-//! | `recorded-frames DIR` | writes the kept frames as `DIR/frame-N.png` and forgets them; the reply lists each with `output`, `number`, `locked` and `confirmed` |
+//! | `record-frames [off]` | from now on every rendered frame is read back and kept (slow; tests), up to 2 GiB of pictures not yet taken (`protocol::lock::RECORD_BUDGET`); `off` ends it and drops what was not taken |
+//! | `recorded-frames DIR` | writes the kept frames as `DIR/frame-N.png` and forgets them (recording goes on until `record-frames off`); the reply lists each with `output`, `number`, `locked` and `confirmed`, and `dropped`: the frames not kept since the last time, the budget being full |
 //!
 //! Input goes through the same path as a real device's: bindings, the
 //! input hold, focus. `limen debug NAME REQUEST...` sends one request from
@@ -635,14 +635,14 @@ impl Limen {
                 self.record_lock_frames();
                 Ok(json!({}))
             }
+            ["record-frames", "off"] => {
+                self.stop_recording_lock_frames();
+                Ok(json!({}))
+            }
             ["recorded-frames", dir] => {
                 let dir = Path::new(dir);
                 crate::render::capture::private_dir(dir)?;
-                let frames = self
-                    .session_lock
-                    .frames
-                    .replace(Vec::new())
-                    .unwrap_or_default();
+                let (frames, dropped) = self.take_recorded_lock_frames();
                 let mut list = Vec::new();
                 for (i, frame) in frames.iter().enumerate() {
                     let path = dir.join(format!("frame-{i:04}.png"));
@@ -655,7 +655,7 @@ impl Limen {
                         "confirmed": frame.confirmed,
                     }));
                 }
-                Ok(json!({ "frames": list }))
+                Ok(json!({ "frames": list, "dropped": dropped }))
             }
             ["memory"] => Ok(json!({ "memory": self.memory_json() })),
             // limen's GPU memory item by item (`render::accounting`): the
@@ -694,7 +694,7 @@ impl Limen {
                  key CODE press|release, pointer X Y, button CODE press|release, \
                  under X Y, motion DX DY, scroll DX DY, scroll stop, axis ..., gesture KIND PHASE ..., layout N, \
                  output-add SPEC, output-remove NAME, output-set NAME SPEC, \
-                 power off|on [OUTPUT], record-frames, recorded-frames DIR, memory [trim], \
+                 power off|on [OUTPUT], record-frames [off], recorded-frames DIR, memory [trim], \
                  gpu-memory [table], wakes)"
             ),
         }
