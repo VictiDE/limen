@@ -99,7 +99,7 @@ mod tests {
             "DEL",
             0x4321,
             1234,
-            &[(0xff, "TEST123"), (0xfc, "DELL U2723QE")],
+            &[(0xff, "SN1234567"), (0xfc, "DELL U2723QE")],
         ))
         .unwrap();
         assert_eq!(
@@ -107,7 +107,7 @@ mod tests {
             Identity {
                 make: Some("DEL".into()),
                 model: Some("DELL U2723QE".into()),
-                serial: Some("TEST123".into()),
+                serial: Some("SN1234567".into()),
             }
         );
     }
