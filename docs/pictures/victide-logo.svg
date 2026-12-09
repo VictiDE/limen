@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <title>Victi</title>
+  <defs>
+    <linearGradient id="victi-front" gradientUnits="userSpaceOnUse" x1="0" y1="18" x2="0" y2="110">
+      <stop offset="0" stop-color="#c9f0e0"/>
+      <stop offset="1" stop-color="#6fc3aa"/>
+    </linearGradient>
+    <linearGradient id="victi-back" gradientUnits="userSpaceOnUse" x1="0" y1="18" x2="0" y2="110">
+      <stop offset="0" stop-color="#2f8f96"/>
+      <stop offset="1" stop-color="#17505c"/>
+    </linearGradient>
+  </defs>
+  <path d="M82 22H114L80 106H48Z" fill="url(#victi-back)" stroke="url(#victi-back)" stroke-width="6" stroke-linejoin="round"/>
+  <g opacity="0.86">
+    <path d="M14 22H46L80 106H48Z" fill="url(#victi-front)" stroke="url(#victi-front)" stroke-width="6" stroke-linejoin="round"/>
+  </g>
+</svg>
