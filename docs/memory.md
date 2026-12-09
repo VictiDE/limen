@@ -35,7 +35,10 @@ with a subsurface and a popup), waits until they are drawn, ends their
 clients and unplugs the output. After 20 warm-up cycles, 200 more
 (`LIMEN_MEMORY_CYCLES`) must leave:
 
-- the bytes Rust holds within 16 KB plus 128 bytes a cycle of the baseline
+- the bytes Rust holds within 16 KB plus 128 bytes a cycle, plus one
+  doubling of the registry's table (below, "A step of the registry's
+  table"), of the baseline, and in one half of the cycles at least within
+  8 KB plus 128 bytes a cycle
   (the 128 bytes: the name of each unplugged output's global is kept by a
   tombstone global so that it is never given to another output, by
   design, `protocol::output`; the upload scratch is not counted, it follows
@@ -73,6 +76,31 @@ sixteen at a load of 25 (+43 to +316 KB, 80 s a run): never near the bound,
 and no reading moved by more than 3 KB afterwards, so none of them caught
 work in flight and none showed memory kept under load. The +4.8 MB was not
 reproduced; the bound stays 4 MB.
+
+**A step of the registry's table** (2026-12-09). In the verification of
+0.3.0-rc.4 the test failed once on the bytes Rust holds (+43158 over 200
+cycles, bound 41984), and passed alone. 2000 cycles in one run (161 s)
+show no slope beyond the tombstones': between steps the bytes held grow by
+50 to 60 bytes a cycle, and they step up by +20 KB, +40 KB and +83 KB at
+about the 490th, the 970th and the 1980th cycle, each the size of the
+Wayland registry's table of globals (`wayland_backend`'s
+`Vec<Option<Global>>`, 40 bytes an entry) as it doubles from 512, 1024 and
+2048 entries. The table gains an entry for good each cycle (the unplugged
+output's name, under its tombstone) and holds the outputs whose removal is
+waiting out `REMOVE_AFTER` besides, so where it passes 256 entries, a
+10 KB step, depends on how fast the host runs the cycles: near the end of
+the 200 cycles, before the last reading or after it. A traced run of 200
+cycles had it (its largest block kept: 20480 bytes, from
+`Registry::create_global`); a run without it reads +22 to +26 KB, one with
+it and the event loop's tables grown with it (calloop's sources and timer
+wheel, which follow the most removals waiting at once) about 43 KB.
+
+The test now counts that step once at its size (`REGISTRY_SLOT`,
+`registry_step`), and takes a third reading at rest half way: what is kept
+per cycle grows both halves, a step of capacity only one, so the bytes held
+must grow by no more than 8 KB plus 128 bytes a cycle in at least one of
+the halves (a run: +12342 then +12262 bytes). The bound on the whole is
+16 KB, 128 bytes a cycle and one doubling of the table.
 
 ## What was found
 
