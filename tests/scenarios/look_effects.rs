@@ -109,7 +109,12 @@ fn whole(frame: &RgbaImage) -> (u32, u32, u32, u32) {
 
 fn rect_of(c: &Compositor, app_id: &str) -> (u32, u32, u32, u32) {
     let r = c.window_geometry(app_id);
-    (r.loc.x as u32, r.loc.y as u32, r.size.w as u32, r.size.h as u32)
+    (
+        r.loc.x as u32,
+        r.loc.y as u32,
+        r.size.w as u32,
+        r.size.h as u32,
+    )
 }
 
 /// Every shipped effect is checked and has its pipeline made (the
@@ -144,22 +149,36 @@ fn every_shipped_effect_compiles() {
                 c.state.effect_shaders.status(*kind),
                 &ShaderStatus::Ok,
                 "{name}: {}",
-                std::fs::read_to_string(format!("{}.shaders", c.socket_path().display())).unwrap_or_default()
+                std::fs::read_to_string(format!("{}.shaders", c.socket_path().display()))
+                    .unwrap_or_default()
             );
             assert!(c.state.renderer.effects.has(*kind), "{name}");
         }
     };
     check(&c, &first);
-    assert!(c.state.renderer.effects.has_grid(EffectKind::Minimize), "genie deforms");
-    assert!(c.state.renderer.effects.has_grid(EffectKind::Restore), "genie deforms");
-    assert!(c.state.renderer.effects.has_grid(EffectKind::Move), "wobbly deforms");
+    assert!(
+        c.state.renderer.effects.has_grid(EffectKind::Minimize),
+        "genie deforms"
+    );
+    assert!(
+        c.state.renderer.effects.has_grid(EffectKind::Restore),
+        "genie deforms"
+    );
+    assert!(
+        c.state.renderer.effects.has_grid(EffectKind::Move),
+        "wobbly deforms"
+    );
     assert!(!c.state.renderer.effects.has_grid(EffectKind::Switch));
     dir.write("plan.toml", &plan(&second));
     let config = limen::config::load(dir.path());
     c.state.apply_config(&config);
     compiled(&mut c);
     check(&c, &second);
-    assert_eq!(c.state.effect_shaders.status(EffectKind::Open), &ShaderStatus::None, "no longer planned");
+    assert_eq!(
+        c.state.effect_shaders.status(EffectKind::Open),
+        &ShaderStatus::None,
+        "no longer planned"
+    );
 }
 
 /// Close through the plan's dissolve: the window's picture goes in grains,
@@ -172,14 +191,19 @@ fn a_planned_close_dissolves_the_window() {
         "",
     );
     let mut c = start("look-fx-dissolve", &dir, |_| {});
-    assert_eq!(c.state.effect_shaders.status(EffectKind::Close), &ShaderStatus::Ok);
+    assert_eq!(
+        c.state.effect_shaders.status(EffectKind::Close),
+        &ShaderStatus::Ok
+    );
     let client = c.spawn_client(&["--window", "red=ff0000"]);
     c.wait_for_windows_shown(&["red"]);
     let rect = rect_of(&c, "red");
     c.settle();
     let before = count(&c.frame(), rect, [255, 0, 0]);
     c.client(client).terminate();
-    c.run_until("the window to go", |c| c.state.scene.toplevels().next().is_none());
+    c.run_until("the window to go", |c| {
+        c.state.scene.toplevels().next().is_none()
+    });
     assert_eq!(c.state.scene.effects.closing.len(), 1, "its snapshot");
     let mut seen = Vec::new();
     for step in 0..4 {
@@ -188,8 +212,14 @@ fn a_planned_close_dissolves_the_window() {
         c.save(&frame, &format!("{step}"));
         seen.push(count(&frame, rect, [255, 0, 0]));
     }
-    assert!(seen[0] < before && seen[0] > 0, "grains gone a quarter in: {seen:?} of {before}");
-    assert!(seen[1] < seen[0] && seen[2] < seen[1], "fewer as it goes: {seen:?}");
+    assert!(
+        seen[0] < before && seen[0] > 0,
+        "grains gone a quarter in: {seen:?} of {before}"
+    );
+    assert!(
+        seen[1] < seen[0] && seen[2] < seen[1],
+        "fewer as it goes: {seen:?}"
+    );
     c.step(FRAME);
     c.step(FRAME);
     assert!(c.state.scene.effects.closing.is_empty());
@@ -209,8 +239,14 @@ fn the_person_s_choice_puts_limen_s_own_back() {
         "[motion.effects]\nclose = \"builtin\"\n",
     );
     let c = start("look-fx-choice", &dir, |_| {});
-    assert_eq!(c.state.effect_shaders.status(EffectKind::Close), &ShaderStatus::None);
-    assert_eq!(c.state.effect_shaders.status(EffectKind::Open), &ShaderStatus::Ok);
+    assert_eq!(
+        c.state.effect_shaders.status(EffectKind::Close),
+        &ShaderStatus::None
+    );
+    assert_eq!(
+        c.state.effect_shaders.status(EffectKind::Open),
+        &ShaderStatus::Ok
+    );
 }
 
 /// A shader of the look's that limen cannot run within its limits is
@@ -230,9 +266,13 @@ fn a_hostile_effect_is_refused_with_its_reason() {
         "close.wgsl",
         "@group(0) @binding(0) var<uniform> stolen: vec4<f32>;\nfn close_color(coords: vec2<f32>, anim: WindowAnim) -> vec4<f32> {\n    return stolen;\n}\n",
     );
-    let mut reads = String::from("fn focus_color(coords: vec2<f32>, anim: WindowAnim) -> vec4<f32> {\n    var c = vec4<f32>(0.0);\n");
+    let mut reads = String::from(
+        "fn focus_color(coords: vec2<f32>, anim: WindowAnim) -> vec4<f32> {\n    var c = vec4<f32>(0.0);\n",
+    );
     for i in 0..40 {
-        reads.push_str(&format!("    c += window_picture(coords + vec2<f32>({i}.0, 0.0));\n"));
+        reads.push_str(&format!(
+            "    c += window_picture(coords + vec2<f32>({i}.0, 0.0));\n"
+        ));
     }
     reads.push_str("    return c;\n}\n");
     dir.write("focus.wgsl", &reads);
@@ -268,19 +308,32 @@ fn a_slow_pipeline_does_not_hold_windows_back() {
     let config = limen::config::load(dir.path());
     c.state.apply_config(&config);
     // Checked at once; its pipeline on its way.
-    assert_eq!(c.state.effect_shaders.status(EffectKind::Open), &ShaderStatus::Compiling);
+    assert_eq!(
+        c.state.effect_shaders.status(EffectKind::Open),
+        &ShaderStatus::Compiling
+    );
     c.spawn_client(&["--window", "one=ff0000"]);
     c.wait_for_windows_shown(&["one"]);
     if c.state.effect_shaders.status(EffectKind::Open) == &ShaderStatus::Compiling {
-        assert!(c.state.scene.effects.open.is_empty(), "limen's own while compiling");
+        assert!(
+            c.state.scene.effects.open.is_empty(),
+            "limen's own while compiling"
+        );
     } else {
         eprintln!("the window took longer than the pipeline: nothing to see");
     }
     compiled(&mut c);
-    assert_eq!(c.state.effect_shaders.status(EffectKind::Open), &ShaderStatus::Ok);
+    assert_eq!(
+        c.state.effect_shaders.status(EffectKind::Open),
+        &ShaderStatus::Ok
+    );
     c.spawn_client(&["--window", "two=00ff00"]);
     c.wait_for_windows_shown(&["two"]);
-    assert_eq!(c.state.scene.effects.open.len(), 1, "the look's from then on");
+    assert_eq!(
+        c.state.scene.effects.open.len(),
+        1,
+        "the look's from then on"
+    );
 }
 
 /// Inverts, after work the GPU takes long over (a quarter of the steps of
@@ -311,29 +364,39 @@ fn a_slow_post_process_is_switched_off_for_the_session() {
         "source = \"look:test\"\n[hooks.post]\nshader = \"@DIR@/post.wgsl\"\nanimated = true\n",
         "",
     );
-    dir.write(
-        "post.wgsl",
-        POST_HEAVY,
+    dir.write("post.wgsl", POST_HEAVY);
+    let mut c = start("look-fx-post", &dir, |o| {
+        o.material_budget = Duration::from_millis(4)
+    });
+    assert_eq!(
+        c.state.effect_shaders.status(EffectKind::Post),
+        &ShaderStatus::Ok
     );
-    let mut c = start("look-fx-post", &dir, |o| o.material_budget = Duration::from_millis(4));
-    assert_eq!(c.state.effect_shaders.status(EffectKind::Post), &ShaderStatus::Ok);
     c.spawn_client(&["--window", "red=ff0000"]);
     c.wait_for_windows_shown(&["red"]);
     let rect = rect_of(&c, "red");
     let centre = (rect.0 + rect.2 / 2, rect.1 + rect.3 / 2);
     c.step(FRAME);
     let p = c.frame().pixel(centre.0, centre.1);
-    assert!(p[0] < 40 && p[1] > 200 && p[2] > 200, "inverted by the post-process: {p:?}");
+    assert!(
+        p[0] < 40 && p[1] > 200 && p[2] > 200,
+        "inverted by the post-process: {p:?}"
+    );
     if !c.state.renderer.material_watch().available() {
         eprintln!("no GPU timestamps on this device: nothing to watch");
         return;
     }
     let mut steps = 0;
-    while !matches!(c.state.effect_shaders.status(EffectKind::Post), ShaderStatus::Error(_)) {
+    while !matches!(
+        c.state.effect_shaders.status(EffectKind::Post),
+        ShaderStatus::Error(_)
+    ) {
         steps += 1;
         let w = c.state.renderer.material_watch();
         if steps >= 40 && w.over == 0 {
-            eprintln!("this device draws the heavy post-process within 4 ms: nothing to switch off");
+            eprintln!(
+                "this device draws the heavy post-process within 4 ms: nothing to switch off"
+            );
             return;
         }
         assert!(
@@ -346,10 +409,14 @@ fn a_slow_post_process_is_switched_off_for_the_session() {
         );
         c.step(FRAME);
     }
-    let ShaderStatus::Error(message) = c.state.effect_shaders.status(EffectKind::Post).clone() else {
+    let ShaderStatus::Error(message) = c.state.effect_shaders.status(EffectKind::Post).clone()
+    else {
         unreachable!()
     };
-    assert!(message.contains("limen's own is used for the rest of the session"), "{message}");
+    assert!(
+        message.contains("limen's own is used for the rest of the session"),
+        "{message}"
+    );
     c.step(FRAME);
     c.settle();
     let p = c.frame().pixel(centre.0, centre.1);
@@ -357,7 +424,10 @@ fn a_slow_post_process_is_switched_off_for_the_session() {
     // The file changing does not bring it back in this session.
     dir.write("post.wgsl", "fn post_color(coords: vec2<f32>, anim: WindowAnim) -> vec4<f32> {\n    return window_picture(coords);\n}\n");
     c.step(FRAME);
-    assert!(matches!(c.state.effect_shaders.status(EffectKind::Post), ShaderStatus::Error(_)));
+    assert!(matches!(
+        c.state.effect_shaders.status(EffectKind::Post),
+        ShaderStatus::Error(_)
+    ));
 }
 
 /// The hooks a window manager starts: told which hooks have an effect
@@ -386,7 +456,9 @@ fn a_window_manager_starts_minimise_and_switch() {
     let ph = phase.clone();
     c.wm(wm).state.policy = Some(Box::new(move |wm, qh| {
         for (app, x) in [("red", 100), ("blue", 700)] {
-            let Some(index) = wm.window_index(app) else { continue };
+            let Some(index) = wm.window_index(app) else {
+                continue;
+            };
             let node = wm.node(index, qh);
             node.set_position(x, 100);
             wm.propose(index, 400, 300);
@@ -402,18 +474,34 @@ fn a_window_manager_starts_minimise_and_switch() {
             }
         }
     }));
-    c.run_until("the capabilities", |c| c.wm(wm).state.capabilities.is_some());
+    c.run_until("the capabilities", |c| {
+        c.wm(wm).state.capabilities.is_some()
+    });
     {
         let state = &mut c.wm(wm).state;
         let caps = state.capabilities.unwrap_or(0);
-        assert!(caps & Capabilities::EffectHooks.bits() != 0, "the capability");
-        state.manager.as_ref().unwrap().enable_features(Capabilities::EffectHooks);
+        assert!(
+            caps & Capabilities::EffectHooks.bits() != 0,
+            "the capability"
+        );
+        state
+            .manager
+            .as_ref()
+            .unwrap()
+            .enable_features(Capabilities::EffectHooks);
     }
     c.spawn_client(&["--window", "red=ff0000"]);
     c.spawn_client(&["--window", "blue=0000ff"]);
     c.wait_for_windows_shown(&["red", "blue"]);
     c.settle();
-    let told = c.wm(wm).state.log.iter().rev().find(|l| l.contains("EffectHooks")).cloned();
+    let told = c
+        .wm(wm)
+        .state
+        .log
+        .iter()
+        .rev()
+        .find(|l| l.contains("EffectHooks"))
+        .cloned();
     let minimize = 1u32 << 3;
     let switch = 1u32 << 7;
     let mask = told
@@ -421,30 +509,55 @@ fn a_window_manager_starts_minimise_and_switch() {
         .and_then(|l| l.split("hooks: ").nth(1))
         .and_then(|v| v.trim_end_matches([' ', '}']).parse::<u32>().ok())
         .unwrap_or(0);
-    assert!(mask & minimize != 0 && mask & switch != 0, "told the hooks: {told:?}");
+    assert!(
+        mask & minimize != 0 && mask & switch != 0,
+        "told the hooks: {told:?}"
+    );
 
     // Minimise red: said, then hidden in the same update.
     let red = c.wm(wm).state.window_index("red").unwrap();
-    c.wm(wm).state.windows[red].object.effect_transition(3, 0, 0);
+    c.wm(wm).state.windows[red]
+        .object
+        .effect_transition(3, 0, 0);
     phase.set(1);
     c.wm(wm).request_update();
-    c.run_until("red hidden", |c| c.state.scene.toplevels().filter(|n| n.is_visible()).count() == 1);
-    assert_eq!(c.state.scene.effects.closing.len(), 1, "red's picture leaving");
+    c.run_until("red hidden", |c| {
+        c.state.scene.toplevels().filter(|n| n.is_visible()).count() == 1
+    });
+    assert_eq!(
+        c.state.scene.effects.closing.len(),
+        1,
+        "red's picture leaving"
+    );
     c.step(Duration::from_millis(200));
     let frame = c.frame();
     c.save(&frame, "minimise-half");
-    assert!(count(&frame, whole(&frame), [255, 0, 0]) > 0, "red on its way half way through");
+    assert!(
+        count(&frame, whole(&frame), [255, 0, 0]) > 0,
+        "red on its way half way through"
+    );
     c.step(Duration::from_millis(220));
     c.step(FRAME);
     let frame = c.frame();
-    assert_eq!(count(&frame, whole(&frame), [255, 0, 0]), 0, "gone at the end");
+    assert_eq!(
+        count(&frame, whole(&frame), [255, 0, 0]),
+        0,
+        "gone at the end"
+    );
 
     // A switch: blue goes as the (empty) next workspace comes.
     let output = c.wm(wm).state.outputs[0].object.clone();
-    c.wm(wm).state.manager.as_ref().unwrap().switch_effect(&output, 0, 1);
+    c.wm(wm)
+        .state
+        .manager
+        .as_ref()
+        .unwrap()
+        .switch_effect(&output, 0, 1);
     phase.set(2);
     c.wm(wm).request_update();
-    c.run_until("blue hidden", |c| c.state.scene.toplevels().all(|n| !n.is_visible()));
+    c.run_until("blue hidden", |c| {
+        c.state.scene.toplevels().all(|n| !n.is_visible())
+    });
     c.step(Duration::from_millis(200));
     let frame = c.frame();
     c.save(&frame, "switch-half");
@@ -453,6 +566,10 @@ fn a_window_manager_starts_minimise_and_switch() {
     c.step(Duration::from_millis(220));
     c.step(FRAME);
     let frame = c.frame();
-    assert_eq!(count(&frame, whole(&frame), [0, 0, 255]), 0, "gone at the end");
+    assert_eq!(
+        count(&frame, whole(&frame), [0, 0, 255]),
+        0,
+        "gone at the end"
+    );
     assert!(count(&frame, whole(&frame), bg()) > 0);
 }

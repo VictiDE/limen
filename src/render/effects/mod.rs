@@ -832,7 +832,12 @@ impl EffectPass {
     }
 
     /// Writes the frame's uniforms, slot by slot, and the grids' lags.
-    pub fn upload(&self, gpu: &GpuDevice, uniforms: &[EffectUniform], lags: &[Option<Arc<[[f32; 2]]>>]) {
+    pub fn upload(
+        &self,
+        gpu: &GpuDevice,
+        uniforms: &[EffectUniform],
+        lags: &[Option<Arc<[[f32; 2]]>>],
+    ) {
         for (i, u) in uniforms.iter().enumerate().take(MAX_EFFECTS_PER_FRAME) {
             gpu.queue.write_buffer(
                 &self.uniforms,

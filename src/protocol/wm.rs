@@ -948,7 +948,10 @@ impl Dispatch<LimenWindowManagerV1, ManagerData> for Limen {
                 let Some(d) = output.data::<objects::ObjectData>() else {
                     return;
                 };
-                let found = state.wm.current(session).and_then(|s| s.output_by_id(d.id.0));
+                let found = state
+                    .wm
+                    .current(session)
+                    .and_then(|s| s.output_by_id(d.id.0));
                 if let Some(output) = found {
                     state.effect_switch(&output, [dx.signum() as f32, dy.signum() as f32]);
                 }

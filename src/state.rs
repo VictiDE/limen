@@ -778,7 +778,9 @@ impl Limen {
         if let Ok((ping, source)) = calloop::ping::make_ping() {
             let inserted = state
                 .loop_handle
-                .insert_source(source, |_, _, state: &mut Limen| state.effects_poll_compiled());
+                .insert_source(source, |_, _, state: &mut Limen| {
+                    state.effects_poll_compiled()
+                });
             if inserted.is_ok() {
                 state.effect_shaders.wake = Some(ping);
             }
@@ -1242,7 +1244,9 @@ impl Limen {
             f64::from(area.size.w),
             f64::from(area.size.h),
         ];
-        let mut effects = self.scene.frame_effects(&surfaces, sample.max(now), output_rect);
+        let mut effects = self
+            .scene
+            .frame_effects(&surfaces, sample.max(now), output_rect);
         // The lock's picture fading out after an unlock, over everything:
         // through the unlock's effect when it has one.
         let through = self.scene.effects.ready[crate::render::effects::EffectKind::Unlock.index()];
@@ -1254,7 +1258,12 @@ impl Limen {
         if let Some(values) = unlock
             && !veil.is_empty()
         {
-            effects.push(self.scene.unlock_effect(std::mem::take(&mut veil), values, output_rect, surfaces.len()));
+            effects.push(self.scene.unlock_effect(
+                std::mem::take(&mut veil),
+                values,
+                output_rect,
+                surfaces.len(),
+            ));
         }
         self.scene.sample_time = None;
         let scale = view.scale;
