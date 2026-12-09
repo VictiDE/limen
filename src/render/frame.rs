@@ -937,7 +937,12 @@ fn render_attempt(
             window: h.window,
             output: h.output,
             points: [h.origin[0], h.origin[1], h.direction[0], h.direction[1]],
-            grid: [h.grid.as_ref().map_or(0.0, |(n, _)| *n as f32), 0.0, 0.0, 0.0],
+            grid: [
+                h.grid.as_ref().map_or(0.0, |(n, _)| *n as f32),
+                0.0,
+                0.0,
+                0.0,
+            ],
             reach,
             params: [
                 [p[0], p[1], p[2], p[3]],
@@ -1123,7 +1128,9 @@ fn render_attempt(
             state.glass.persisted().filter(|_| !uncovered),
         );
         if animated {
-            renderer.effects.upload(&renderer.gpu, &effect_uniforms, &effect_lags);
+            renderer
+                .effects
+                .upload(&renderer.gpu, &effect_uniforms, &effect_lags);
         }
         let encode = state
             .effect_layers

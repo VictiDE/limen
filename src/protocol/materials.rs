@@ -1415,7 +1415,10 @@ impl Limen {
         let windows: Vec<u64> = windows.into_iter().map(|id| id & !window_bit).collect();
         for id in hooks {
             let index = (id & !hook_bit) as usize;
-            if let Some(kind) = crate::render::effects::EffectKind::HOOKS.get(index).copied() {
+            if let Some(kind) = crate::render::effects::EffectKind::HOOKS
+                .get(index)
+                .copied()
+            {
                 let message = format!(
                     "frames drawing it took more than {:.1} ms of the GPU, {} times in its last {} frames; limen's own is used for the rest of the session",
                     budget.as_secs_f64() * 1000.0,

@@ -31,7 +31,9 @@ fn shots_dir() -> PathBuf {
 }
 
 fn save(frame: &RgbaImage, name: &str) {
-    frame.save_png(&shots_dir().join(format!("{name}.png"))).unwrap();
+    frame
+        .save_png(&shots_dir().join(format!("{name}.png")))
+        .unwrap();
 }
 
 /// A settings folder with a plan of `hooks` (hook, built-in name), each
@@ -40,7 +42,8 @@ struct Dir(PathBuf);
 
 impl Dir {
     fn new(name: &str, hooks: &[(&str, &str)], motion: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("limen-fx-strips-{name}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("limen-fx-strips-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut plan = String::from("source = \"look:strips\"\n");
@@ -106,7 +109,10 @@ fn strip(c: &mut Compositor, name: &str) -> Vec<RgbaImage> {
         frames.push(frame);
     }
     for pair in frames.windows(2) {
-        assert!(pair[0].pixels != pair[1].pixels, "{name}: two frames the same");
+        assert!(
+            pair[0].pixels != pair[1].pixels,
+            "{name}: two frames the same"
+        );
     }
     frames
 }
@@ -117,10 +123,17 @@ fn strip(c: &mut Compositor, name: &str) -> Vec<RgbaImage> {
 fn strips_of_open_and_close() {
     for (label, hooks) in [
         ("default", vec![]),
-        ("scale-fade", vec![("open", "scale-fade-open"), ("close", "scale-fade-close")]),
+        (
+            "scale-fade",
+            vec![("open", "scale-fade-open"), ("close", "scale-fade-close")],
+        ),
         ("dissolve", vec![("close", "dissolve-close")]),
     ] {
-        let dir = Dir::new(label, &hooks, "[motion.shaders]\nopen_duration = 500\nclose_duration = 500\n");
+        let dir = Dir::new(
+            label,
+            &hooks,
+            "[motion.shaders]\nopen_duration = 500\nclose_duration = 500\n",
+        );
         let mut c = start(&format!("strips-{label}"), &dir, true);
         let client = c.spawn_client(&["--window", "red=d04040"]);
         c.wait_for_windows_shown(&["red"]);
@@ -137,7 +150,9 @@ fn strips_of_open_and_close() {
         c.step(Duration::from_millis(600));
         c.settle();
         c.client(client).terminate();
-        c.run_until("the window to go", |c| c.state.scene.toplevels().next().is_none());
+        c.run_until("the window to go", |c| {
+            c.state.scene.toplevels().next().is_none()
+        });
         if !c.state.scene.effects.closing.is_empty() {
             strip(&mut c, &format!("{label}-close"));
         } else {
@@ -157,7 +172,10 @@ fn strips_of_open_and_close() {
 #[test]
 fn strips_of_the_window_manager_s_hooks() {
     for (label, hooks) in [
-        ("genie", vec![("minimize", "genie-minimize"), ("restore", "genie-restore")]),
+        (
+            "genie",
+            vec![("minimize", "genie-minimize"), ("restore", "genie-restore")],
+        ),
         ("glide", vec![("workspace", "glide")]),
         ("push", vec![("workspace", "push")]),
         ("wobbly", vec![("move", "wobbly")]),
@@ -174,7 +192,9 @@ fn strips_of_the_window_manager_s_hooks() {
         let di = direct.clone();
         c.wm(wm).state.policy = Some(Box::new(move |wm, qh| {
             for (app, x) in [("red", 120), ("blue", 680)] {
-                let Some(index) = wm.window_index(app) else { continue };
+                let Some(index) = wm.window_index(app) else {
+                    continue;
+                };
                 let node = wm.node(index, qh);
                 if app == "red"
                     && let Some((x, y)) = dr.get()
@@ -200,7 +220,9 @@ fn strips_of_the_window_manager_s_hooks() {
                 }
             }
         }));
-        c.run_until("the capabilities", |c| c.wm(wm).state.capabilities.is_some());
+        c.run_until("the capabilities", |c| {
+            c.wm(wm).state.capabilities.is_some()
+        });
         c.wm(wm)
             .state
             .manager
@@ -215,13 +237,17 @@ fn strips_of_the_window_manager_s_hooks() {
         let red = c.wm(wm).state.window_index("red").unwrap();
         match label {
             "genie" => {
-                c.wm(wm).state.windows[red].object.effect_transition(3, 0, 0);
+                c.wm(wm).state.windows[red]
+                    .object
+                    .effect_transition(3, 0, 0);
                 phase.set(1);
                 c.wm(wm).request_update();
                 c.run_until("red hidden", |c| c.state.scene.effects.closing.len() == 1);
                 strip(&mut c, "genie-minimize");
                 c.step(Duration::from_millis(200));
-                c.wm(wm).state.windows[red].object.effect_transition(4, 0, 0);
+                c.wm(wm).state.windows[red]
+                    .object
+                    .effect_transition(4, 0, 0);
                 phase.set(2);
                 c.wm(wm).request_update();
                 c.run_until("red shown", |c| !c.state.scene.effects.live.is_empty());
@@ -229,10 +255,17 @@ fn strips_of_the_window_manager_s_hooks() {
             }
             "glide" | "push" => {
                 let output = c.wm(wm).state.outputs[0].object.clone();
-                c.wm(wm).state.manager.as_ref().unwrap().switch_effect(&output, 0, 1);
+                c.wm(wm)
+                    .state
+                    .manager
+                    .as_ref()
+                    .unwrap()
+                    .switch_effect(&output, 0, 1);
                 phase.set(3);
                 c.wm(wm).request_update();
-                c.run_until("the switch", |c| !c.state.scene.effects.switching.is_empty());
+                c.run_until("the switch", |c| {
+                    !c.state.scene.effects.switching.is_empty()
+                });
                 strip(&mut c, label);
             }
             _ => {
@@ -247,7 +280,10 @@ fn strips_of_the_window_manager_s_hooks() {
                     frames += 1;
                 }
                 assert_eq!(frames, 5);
-                assert!(c.state.scene.effects.started[EffectKind::Move.index()] >= 1, "a wobble");
+                assert!(
+                    c.state.scene.effects.started[EffectKind::Move.index()] >= 1,
+                    "a wobble"
+                );
             }
         }
         c.step(Duration::from_millis(1600));

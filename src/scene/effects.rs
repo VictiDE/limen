@@ -76,7 +76,8 @@ impl Timing {
 }
 
 /// The longest an effect runs, whatever its timing says.
-pub const HARD_MAX: Duration = Duration::from_millis(limen_protocols::effects::MAX_DURATION_MS as u64);
+pub const HARD_MAX: Duration =
+    Duration::from_millis(limen_protocols::effects::MAX_DURATION_MS as u64);
 
 /// An open or close under way.
 #[derive(Debug, Clone)]
@@ -180,16 +181,31 @@ pub struct Wobble {
 impl Wobble {
     /// At rest: no point lags (by a tenth of a pixel) or moves.
     fn at_rest(&self) -> bool {
-        self.lag.iter().all(|l| l[0].abs() < 0.1 && l[1].abs() < 0.1)
-            && self.velocity.iter().all(|v| v[0].abs() < 1.0 && v[1].abs() < 1.0)
+        self.lag
+            .iter()
+            .all(|l| l[0].abs() < 0.1 && l[1].abs() < 0.1)
+            && self
+                .velocity
+                .iter()
+                .all(|v| v[0].abs() < 1.0 && v[1].abs() < 1.0)
     }
 
     /// The window went by `delta` while dragged, then the springs run to
     /// `now` (fixed steps of 4 ms).
-    fn step(&mut self, delta: [f64; 2], now: Duration, stiffness: f64, damping: f64, size: [f64; 2]) {
+    fn step(
+        &mut self,
+        delta: [f64; 2],
+        now: Duration,
+        stiffness: f64,
+        damping: f64,
+        size: [f64; 2],
+    ) {
         let n = self.grid as usize + 1;
         for (i, lag) in self.lag.iter_mut().enumerate() {
-            let g = [(i % n) as f64 / (n - 1) as f64, (i / n) as f64 / (n - 1) as f64];
+            let g = [
+                (i % n) as f64 / (n - 1) as f64,
+                (i / n) as f64 / (n - 1) as f64,
+            ];
             let d = ((g[0] - self.grab[0]).powi(2) + (g[1] - self.grab[1]).powi(2)).sqrt();
             let w = (d / 1.2).clamp(0.0, 1.0);
             lag[0] -= delta[0] * w;
@@ -397,7 +413,8 @@ impl Scene {
                 .iter()
                 .any(|w| w.id == *id && w.is_visible() && w.props.size.is_moving())
         });
-        !self.effects.is_empty() || (self.effects.post_running() && self.windows.iter().any(|w| w.is_visible()))
+        !self.effects.is_empty()
+            || (self.effects.post_running() && self.windows.iter().any(|w| w.is_visible()))
     }
 
     /// Window `id` opens now.
@@ -526,7 +543,8 @@ impl Scene {
         let mut started = 0;
         if ready && !self.lock.is_locked() {
             for node in self.toplevels() {
-                let dragged = node.props.direct && node.is_visible() && node.effect_hooks & bit != 0;
+                let dragged =
+                    node.props.direct && node.is_visible() && node.effect_hooks & bit != 0;
                 if !dragged || wobbles.iter().any(|(n, _)| *n == node.id) {
                     continue;
                 }
@@ -573,7 +591,13 @@ impl Scene {
             } else if w.released.is_none() {
                 w.released = Some(now);
             }
-            w.step(delta, now, stiffness, damping, [f64::from(size.w), f64::from(size.h)]);
+            w.step(
+                delta,
+                now,
+                stiffness,
+                damping,
+                [f64::from(size.w), f64::from(size.h)],
+            );
             match w.released {
                 Some(at) => !(w.at_rest() || now.saturating_sub(at) >= HARD_MAX),
                 None => true,
@@ -715,7 +739,11 @@ impl Scene {
 
     /// [`Self::frame_veil`]; with `shader`, the unlock's effect draws it:
     /// the lock's picture as it was, and the effect's values.
-    pub fn frame_veil_with(&mut self, now: Duration, shader: bool) -> (Vec<FrozenDraw>, Option<EffectValues>) {
+    pub fn frame_veil_with(
+        &mut self,
+        now: Duration,
+        shader: bool,
+    ) -> (Vec<FrozenDraw>, Option<EffectValues>) {
         let locked = self.lock.is_locked();
         let Some(veil) = self.effects.veil.as_mut().filter(|_| !locked) else {
             return (Vec::new(), None);
@@ -730,7 +758,15 @@ impl Scene {
         }
         if shader {
             let elapsed = now.saturating_sub(veil.timed.start);
-            let v = values(progress, raw, elapsed, veil.timed.seed, [0.0; 2], [0.0; 2], [0.0; 2]);
+            let v = values(
+                progress,
+                raw,
+                elapsed,
+                veil.timed.seed,
+                [0.0; 2],
+                [0.0; 2],
+                [0.0; 2],
+            );
             return (veil.surfaces.clone(), Some(v));
         }
         let left = (1.0 - progress) as f32;
@@ -806,7 +842,12 @@ impl Scene {
     /// effect at a time: a move's, then an opening's (restore, focus), a
     /// resize's, a post-process, its window shader. While the output
     /// switches workspace, its windows are drawn through the switch alone.
-    pub fn frame_effects(&self, surfaces: &[SceneSurface], now: Duration, output: [f64; 4]) -> Vec<FrameEffect> {
+    pub fn frame_effects(
+        &self,
+        surfaces: &[SceneSurface],
+        now: Duration,
+        output: [f64; 4],
+    ) -> Vec<FrameEffect> {
         let mut out = Vec::new();
         let fx = &self.effects;
         if self.lock.is_locked() {
@@ -817,7 +858,10 @@ impl Scene {
             {
                 let first = surfaces.iter().position(|s| s.owner == Owner::Lock);
                 if let Some(first) = first {
-                    let count = surfaces[first..].iter().take_while(|s| s.owner == Owner::Lock).count();
+                    let count = surfaces[first..]
+                        .iter()
+                        .take_while(|s| s.owner == Owner::Lock)
+                        .count();
                     let (progress, raw, _) = t.at(now);
                     let size = [output[2], output[3]];
                     out.push(FrameEffect {
@@ -827,7 +871,15 @@ impl Scene {
                         frozen: Vec::new(),
                         prev: Vec::new(),
                         geometry: output,
-                        values: values(progress, raw, now.saturating_sub(t.start), t.seed, size, size, size),
+                        values: values(
+                            progress,
+                            raw,
+                            now.saturating_sub(t.start),
+                            t.seed,
+                            size,
+                            size,
+                            size,
+                        ),
                         program: None,
                         hook: Some(self.hook_values(EffectKind::Lock, output, output, t, false)),
                     });
@@ -886,7 +938,15 @@ impl Scene {
                 frozen: Vec::new(),
                 prev: s.frozen.clone(),
                 geometry: output,
-                values: values(progress, raw, now.saturating_sub(s.timed.start), s.timed.seed, size, size, size),
+                values: values(
+                    progress,
+                    raw,
+                    now.saturating_sub(s.timed.start),
+                    s.timed.seed,
+                    size,
+                    size,
+                    size,
+                ),
                 program: None,
                 hook: Some(self.hook_values(EffectKind::Switch, output, output, &s.timed, false)),
             });
@@ -896,7 +956,10 @@ impl Scene {
                 continue;
             }
             // Still shown (the window manager did not hide it yet).
-            if c.node.and_then(|id| self.node(id)).is_some_and(|n| n.is_visible()) {
+            if c.node
+                .and_then(|id| self.node(id))
+                .is_some_and(|n| n.is_visible())
+            {
                 continue;
             }
             let at = c
@@ -989,15 +1052,24 @@ impl Scene {
                 },
                 seed: w.seed,
                 kind: EffectKind::Move,
-                origin: Some([geometry[0] + w.grab[0] * size[0], geometry[1] + w.grab[1] * size[1]]),
+                origin: Some([
+                    geometry[0] + w.grab[0] * size[0],
+                    geometry[1] + w.grab[1] * size[1],
+                ]),
                 direction: [0.0; 2],
             };
             let lags: std::sync::Arc<[[f32; 2]]> = w
                 .lag
                 .iter()
-                .map(|l| [(l[0] / size[0].max(1.0)) as f32, (l[1] / size[1].max(1.0)) as f32])
+                .map(|l| {
+                    [
+                        (l[0] / size[0].max(1.0)) as f32,
+                        (l[1] / size[1].max(1.0)) as f32,
+                    ]
+                })
                 .collect();
-            let mut hook = self.hook_values(EffectKind::Move, geometry, output, &timed, focused(*id));
+            let mut hook =
+                self.hook_values(EffectKind::Move, geometry, output, &timed, focused(*id));
             hook.grid = Some((w.grid, lags));
             let progress = if w.released.is_some() { 1.0 } else { 0.0 };
             out.push(FrameEffect {
@@ -1007,7 +1079,15 @@ impl Scene {
                 frozen: Vec::new(),
                 prev: Vec::new(),
                 geometry,
-                values: values(progress, progress, now.saturating_sub(w.start), w.seed, size, size, size),
+                values: values(
+                    progress,
+                    progress,
+                    now.saturating_sub(w.start),
+                    w.seed,
+                    size,
+                    size,
+                    size,
+                ),
                 program: None,
                 hook: Some(hook),
             });
@@ -1092,10 +1172,20 @@ impl Scene {
             let geometry = [origin[0], origin[1], size[0], size[1]];
             let timed = Timed {
                 seed: r.seed,
-                ..Timed::new(EffectKind::Resize, *id, r.start, Timing {
-                    duration: HARD_MAX,
-                    curve: Curve::Bezier(CubicBezier { x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0 }),
-                })
+                ..Timed::new(
+                    EffectKind::Resize,
+                    *id,
+                    r.start,
+                    Timing {
+                        duration: HARD_MAX,
+                        curve: Curve::Bezier(CubicBezier {
+                            x1: 0.0,
+                            y1: 0.0,
+                            x2: 1.0,
+                            y2: 1.0,
+                        }),
+                    },
+                )
             };
             out.push(FrameEffect {
                 kind: EffectKind::Resize,
@@ -1114,7 +1204,13 @@ impl Scene {
                     [r.to[0] * scale, r.to[1] * scale],
                 ),
                 program: None,
-                hook: Some(self.hook_values(EffectKind::Resize, geometry, output, &timed, focused(*id))),
+                hook: Some(self.hook_values(
+                    EffectKind::Resize,
+                    geometry,
+                    output,
+                    &timed,
+                    focused(*id),
+                )),
             });
         }
         self.post_effects(surfaces, now, output, &mut taken, &mut out);
@@ -1124,17 +1220,35 @@ impl Scene {
 
     /// The unlock's effect: the lock's picture as it was (`frozen`), over
     /// every surface of the frame (`at`), through the unlock's shader.
-    pub fn unlock_effect(&self, frozen: Vec<FrozenDraw>, v: EffectValues, output: [f64; 4], at: usize) -> FrameEffect {
+    pub fn unlock_effect(
+        &self,
+        frozen: Vec<FrozenDraw>,
+        v: EffectValues,
+        output: [f64; 4],
+        at: usize,
+    ) -> FrameEffect {
         let size = [output[2] as f32, output[3] as f32];
         let timed = self
             .effects
             .veil
             .as_ref()
             .map(|v| v.timed.clone())
-            .unwrap_or_else(|| Timed::new(EffectKind::Unlock, NodeId(0), Duration::ZERO, Timing {
-                duration: HARD_MAX,
-                curve: Curve::Bezier(CubicBezier { x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0 }),
-            }));
+            .unwrap_or_else(|| {
+                Timed::new(
+                    EffectKind::Unlock,
+                    NodeId(0),
+                    Duration::ZERO,
+                    Timing {
+                        duration: HARD_MAX,
+                        curve: Curve::Bezier(CubicBezier {
+                            x1: 0.0,
+                            y1: 0.0,
+                            x2: 1.0,
+                            y2: 1.0,
+                        }),
+                    },
+                )
+            });
         FrameEffect {
             kind: EffectKind::Unlock,
             live: at..at,
@@ -1165,11 +1279,16 @@ impl Scene {
     ) -> Box<HookValues> {
         let s = &self.effects.setup;
         let f = |r: [f64; 4]| r.map(|v| v as f32);
-        let centre = [geometry[0] + geometry[2] / 2.0, geometry[1] + geometry[3] / 2.0];
+        let centre = [
+            geometry[0] + geometry[2] / 2.0,
+            geometry[1] + geometry[3] / 2.0,
+        ];
         let origin = t.origin.unwrap_or(match kind {
             // A minimise goes to (a restore comes from) the bottom middle
             // of the output when no taskbar said where its entry is.
-            EffectKind::Minimize | EffectKind::Restore => [output[0] + output[2] / 2.0, output[1] + output[3]],
+            EffectKind::Minimize | EffectKind::Restore => {
+                [output[0] + output[2] / 2.0, output[1] + output[3]]
+            }
             _ => centre,
         });
         let reach = match kind {
@@ -1217,7 +1336,11 @@ impl Scene {
         };
         for node in self.toplevels() {
             let id = node.id;
-            if !node.is_visible() || node.effect_hooks & bit == 0 || occluded.contains(&id) || taken.contains(&id) {
+            if !node.is_visible()
+                || node.effect_hooks & bit == 0
+                || occluded.contains(&id)
+                || taken.contains(&id)
+            {
                 continue;
             }
             let Some(first) = surfaces.iter().position(
@@ -1227,19 +1350,34 @@ impl Scene {
             };
             let count = surfaces[first..]
                 .iter()
-                .take_while(|s| matches!(s.owner, Owner::Window(n) | Owner::Decoration(n) if n == id))
+                .take_while(
+                    |s| matches!(s.owner, Owner::Window(n) | Owner::Decoration(n) if n == id),
+                )
                 .count();
             taken.push(id);
             let props = self.sampled(&node.props);
             let content = node.committed_size();
             let transform = self.transform(&props, content);
             let (origin, factor, _) = transform.parts();
-            let size = [f64::from(content.w) * factor[0], f64::from(content.h) * factor[1]];
+            let size = [
+                f64::from(content.w) * factor[0],
+                f64::from(content.h) * factor[1],
+            ];
             let geometry = [origin[0], origin[1], size[0], size[1]];
-            let timed = Timed::new(EffectKind::Post, id, fx.post_start, Timing {
-                duration: HARD_MAX,
-                curve: Curve::Bezier(CubicBezier { x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0 }),
-            });
+            let timed = Timed::new(
+                EffectKind::Post,
+                id,
+                fx.post_start,
+                Timing {
+                    duration: HARD_MAX,
+                    curve: Curve::Bezier(CubicBezier {
+                        x1: 0.0,
+                        y1: 0.0,
+                        x2: 1.0,
+                        y2: 1.0,
+                    }),
+                },
+            );
             out.push(FrameEffect {
                 kind: EffectKind::Post,
                 at: first,

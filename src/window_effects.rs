@@ -240,7 +240,11 @@ fn default_timing(kind: EffectKind, motion: &MotionConfig) -> Timing {
         EffectKind::Unlock => 300,
         _ => 250,
     };
-    let curve = if kind == EffectKind::Switch { C::Spring } else { C::EaseOut };
+    let curve = if kind == EffectKind::Switch {
+        C::Spring
+    } else {
+        C::EaseOut
+    };
     timing(ms, curve, motion)
 }
 
@@ -274,7 +278,11 @@ fn named(shown: &str, e: String) -> String {
 
 /// Reads and checks the shader `value` names for `kind`: the module to
 /// compile, or what is wrong.
-fn load(kind: EffectKind, value: &str, dir: &Path) -> (Option<PathBuf>, Result<shader::Wrapped, String>) {
+fn load(
+    kind: EffectKind,
+    value: &str,
+    dir: &Path,
+) -> (Option<PathBuf>, Result<shader::Wrapped, String>) {
     match ShadersConfig::source(value, dir) {
         ShaderSource::Inline(source) => (
             None,
@@ -282,19 +290,25 @@ fn load(kind: EffectKind, value: &str, dir: &Path) -> (Option<PathBuf>, Result<s
         ),
         ShaderSource::File(path) => {
             let shown = path.display().to_string();
-            let result = read_shader(&path)
-                .and_then(|source| shader::wrap_effect(kind, &source).map_err(|e| named(&shown, e)));
+            let result = read_shader(&path).and_then(|source| {
+                shader::wrap_effect(kind, &source).map_err(|e| named(&shown, e))
+            });
             (Some(path), result)
         }
     }
 }
 
 /// Reads and checks the look's effect for `kind`.
-fn load_planned(kind: EffectKind, planned: &fx::Planned) -> (Option<PathBuf>, Result<shader::Wrapped, String>) {
+fn load_planned(
+    kind: EffectKind,
+    planned: &fx::Planned,
+) -> (Option<PathBuf>, Result<shader::Wrapped, String>) {
     if let Some(name) = planned.builtin() {
         let hook = kind.hook().expect("a hook");
         let result = match limen_protocols::effects::library(name, hook) {
-            Some(source) => shader::wrap_effect(kind, source).map_err(|e| format!("builtin:{name}: {e}")),
+            Some(source) => {
+                shader::wrap_effect(kind, source).map_err(|e| format!("builtin:{name}: {e}"))
+            }
             None => Err(format!("no built-in effect {name} for {}", kind.name())),
         };
         return (None, result);
@@ -339,7 +353,9 @@ impl Limen {
                 Ok(plan) => (Some(plan), None),
                 Err(e) => {
                     let message = format!("{}: {e}", path.display());
-                    tracing::error!("[motion] look_effects: {message}; the look's effects are not used");
+                    tracing::error!(
+                        "[motion] look_effects: {message}; the look's effects are not used"
+                    );
                     (None, Some(message))
                 }
             },
@@ -377,9 +393,7 @@ impl Limen {
                         duration: p
                             .duration
                             .map_or(base.duration, |ms| Duration::from_millis(u64::from(ms))),
-                        curve: p.curve.map_or(base.curve, |c| {
-                            timing(0, c, motion).curve
-                        }),
+                        curve: p.curve.map_or(base.curve, |c| timing(0, c, motion).curve),
                     }
                 }
                 _ => default_timing(kind, motion),
@@ -408,11 +422,16 @@ impl Limen {
                 Origin::Plan(p) => Some(p),
                 _ => None,
             };
-            setup.grids[kind.index()] = if self.renderer.effects.has_grid(kind) || kind == EffectKind::Move {
-                Some(planned.and_then(|p| p.grid).unwrap_or(if kind == EffectKind::Move { 12 } else { 16 }))
-            } else {
-                None
-            };
+            setup.grids[kind.index()] =
+                if self.renderer.effects.has_grid(kind) || kind == EffectKind::Move {
+                    Some(
+                        planned
+                            .and_then(|p| p.grid)
+                            .unwrap_or(if kind == EffectKind::Move { 12 } else { 16 }),
+                    )
+                } else {
+                    None
+                };
             if kind == EffectKind::Move {
                 setup.stiffness = planned.and_then(|p| p.stiffness).unwrap_or(300.0);
                 setup.damping = planned.and_then(|p| p.damping).unwrap_or(0.5);
@@ -423,7 +442,10 @@ impl Limen {
             }
         }
         let light = self.clients.appearance.scheme == victi_config::Scheme::Light;
-        let palette = fxs.plan.as_ref().map(|p| if light { &p.light } else { &p.dark });
+        let palette = fxs
+            .plan
+            .as_ref()
+            .map(|p| if light { &p.light } else { &p.dark });
         for (i, role) in fx::PALETTE_ROLES.iter().enumerate() {
             setup.palette[i] = palette
                 .and_then(|p| p.get(*role))
@@ -516,7 +538,9 @@ impl Limen {
     /// shader that changed meanwhile are dropped).
     pub fn effects_poll_compiled(&mut self) {
         let mut any = false;
-        while let Ok((kind, generation, _module, result)) = self.effect_shaders.compiled_rx.try_recv() {
+        while let Ok((kind, generation, _module, result)) =
+            self.effect_shaders.compiled_rx.try_recv()
+        {
             if self.effect_shaders.kinds[kind.index()].compiling != Some(generation) {
                 continue;
             }
@@ -569,7 +593,11 @@ impl Limen {
     /// changed, its pipeline made, not over its budget.
     pub(crate) fn effect_ready(&mut self, kind: EffectKind) -> bool {
         self.effects_poll_compiled();
-        let motion = self.clients.motion.resolve(&self.clients.appearance).enabled;
+        let motion = self
+            .clients
+            .motion
+            .resolve(&self.clients.appearance)
+            .enabled;
         if (!motion && kind != EffectKind::Post)
             || self.effect_shaders.kinds[kind.index()].origin == Origin::None
             || self.effect_shaders.kinds[kind.index()].over_budget
@@ -594,7 +622,11 @@ impl Limen {
     /// The scene's record of which hooks draw now, and the window
     /// manager's (`effect_hooks`) when it changed.
     pub(crate) fn effects_mark_ready(&mut self) {
-        let motion = self.clients.motion.resolve(&self.clients.appearance).enabled;
+        let motion = self
+            .clients
+            .motion
+            .resolve(&self.clients.appearance)
+            .enabled;
         let mut mask = 0u32;
         for kind in EffectKind::HOOKS {
             let state = &self.effect_shaders.kinds[kind.index()];
@@ -662,7 +694,8 @@ impl Limen {
             {
                 let timing = self.effect_shaders.timings[EffectKind::Restore.index()];
                 let origin = self.minimize_target(id);
-                self.scene.start_live(id, EffectKind::Restore, now, timing, origin);
+                self.scene
+                    .start_live(id, EffectKind::Restore, now, timing, origin);
             }
         }
         let new: Vec<NodeId> = self
@@ -685,7 +718,11 @@ impl Limen {
         let timing = self.effect_shaders.timings[EffectKind::Open.index()];
         let bit = limen_protocols::effects::Hook::Open.bit();
         for id in new {
-            if self.scene.node(id).is_some_and(|n| n.effect_hooks & bit != 0) {
+            if self
+                .scene
+                .node(id)
+                .is_some_and(|n| n.effect_hooks & bit != 0)
+            {
                 self.scene.start_open(id, now, timing);
             }
         }
@@ -713,7 +750,10 @@ impl Limen {
             return;
         }
         let bit = limen_protocols::effects::Hook::Close.bit();
-        if !node.is_visible() || node.effect_hooks & bit == 0 || !self.effect_ready(EffectKind::Close) {
+        if !node.is_visible()
+            || node.effect_hooks & bit == 0
+            || !self.effect_ready(EffectKind::Close)
+        {
             self.scene.effects.forget(id);
             return;
         }
@@ -753,8 +793,15 @@ impl Limen {
                 }
                 let timing = self.effect_shaders.timings[kind.index()];
                 let device = self.renderer.gpu.id;
-                let origin = if kind == EffectKind::Minimize { self.minimize_target(id) } else { None };
-                if self.scene.start_leave(id, kind, now, timing, device, origin, direction) {
+                let origin = if kind == EffectKind::Minimize {
+                    self.minimize_target(id)
+                } else {
+                    None
+                };
+                if self
+                    .scene
+                    .start_leave(id, kind, now, timing, device, origin, direction)
+                {
                     self.mark_changed();
                 }
             }
@@ -778,7 +825,8 @@ impl Limen {
         let now = self.backend.now();
         let timing = self.effect_shaders.timings[EffectKind::Switch.index()];
         let device = self.renderer.gpu.id;
-        self.scene.start_switch(rect, direction, now, timing, device);
+        self.scene
+            .start_switch(rect, direction, now, timing, device);
         self.mark_changed();
     }
 
@@ -793,7 +841,10 @@ impl Limen {
             return;
         };
         let bit = limen_protocols::effects::Hook::Focus.bit();
-        if self.scene.node(id).is_none_or(|n| n.effect_hooks & bit == 0 || !n.is_visible())
+        if self
+            .scene
+            .node(id)
+            .is_none_or(|n| n.effect_hooks & bit == 0 || !n.is_visible())
             || self.scene.lock.is_locked()
             || !self.effect_ready(EffectKind::Focus)
         {
@@ -801,7 +852,8 @@ impl Limen {
         }
         let now = self.backend.now();
         let timing = self.effect_shaders.timings[EffectKind::Focus.index()];
-        self.scene.start_live(id, EffectKind::Focus, now, timing, None);
+        self.scene
+            .start_live(id, EffectKind::Focus, now, timing, None);
         self.mark_changed();
     }
 
@@ -849,11 +901,18 @@ impl Limen {
 
     /// After a device loss: the pipelines on the new device, from the
     /// sources the old one had; snapshots of the old device go.
-    pub(crate) fn effects_device_replaced(&mut self, sources: [Option<Arc<str>>; EffectKind::COUNT]) {
+    pub(crate) fn effects_device_replaced(
+        &mut self,
+        sources: [Option<Arc<str>>; EffectKind::COUNT],
+    ) {
         self.scene.effects.finish();
         for kind in EffectKind::HOOKS {
             // One being made on the lost device is made again on the new one.
-            if self.effect_shaders.kinds[kind.index()].compiling.take().is_some() {
+            if self.effect_shaders.kinds[kind.index()]
+                .compiling
+                .take()
+                .is_some()
+            {
                 self.effect_reload(kind, true);
                 continue;
             }
@@ -905,7 +964,12 @@ mod tests {
             ..Default::default()
         };
         assert!(load_planned(EffectKind::Switch, &planned).1.is_ok());
-        assert!(load_planned(EffectKind::Open, &planned).1.unwrap_err().contains("no built-in"));
+        assert!(
+            load_planned(EffectKind::Open, &planned)
+                .1
+                .unwrap_err()
+                .contains("no built-in")
+        );
         assert_eq!(file, None);
         assert!(result.is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
@@ -917,9 +981,9 @@ mod tests {
         shaders.kinds[0].status = ShaderStatus::Ok;
         shaders.kinds[1].status = ShaderStatus::Error("a.wgsl:3:1: no\nway".into());
         assert!(
-            shaders
-                .status_text()
-                .starts_with("open ok\nclose error a.wgsl:3:1: no way\nresize none\nminimize none\n"),
+            shaders.status_text().starts_with(
+                "open ok\nclose error a.wgsl:3:1: no way\nresize none\nminimize none\n"
+            ),
             "{}",
             shaders.status_text()
         );
