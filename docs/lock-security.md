@@ -1,6 +1,6 @@
 # The session lock, as an attacker sees it
 
-This is the lock re-read after the fixes for the security review of 2026-11-29 (the finding ids below are that review's). It states what limen guarantees while the session is locked, where each guarantee is enforced, which tests prove it, and what the Linux desktop model leaves open. How the lock works is in [architecture.md](architecture.md#the-session-lock).
+This is the lock re-read after the fixes that followed a security review. It states what limen guarantees while the session is locked, where each guarantee is enforced, which tests prove it, and what the Linux desktop model leaves open. How the lock works is in [architecture.md](architecture.md#the-session-lock).
 
 ## Who attacks
 

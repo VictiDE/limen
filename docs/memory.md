@@ -1,8 +1,7 @@
 # limen's memory in long use
 
 What limen's process holds over a long session, how to see it, what was
-found and fixed (after a soak run and
-T8 in the notes), and what is left.
+found and fixed (after a soak run saw it grow), and what is left.
 
 ## How to look
 
@@ -178,7 +177,7 @@ something of mixed use over time: more state combinations, captures, many output
 scales. It is the driver's memory, held for the process and never given
 back; on the RTX 4060 the driver is NVIDIA's and none of this applies as
 such — limen's behaviour there was **not measured** (the card is a
-owner's).
+desktop's in daily use).
 
 **malloc's bounds were not applied to limen.** Unlike the scene host
 (`scaena/victi/memory.md`, "A host that starts and stops scenes"), what
