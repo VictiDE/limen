@@ -68,6 +68,9 @@ fn start(name: &str, dir: &Dir, options: impl FnOnce(&mut limen::Options) + 'sta
         o.manual_clock = true;
         o.refresh_mhz = 1_000_000;
         o.clients.config.dir = Some(path);
+        // lavapipe on a busy machine takes longer over a frame than a
+        // GPU's budget (the budget's own test sets one of its own).
+        o.material_budget = Duration::from_secs(1);
         options(o);
     });
     compiled(&mut c);
