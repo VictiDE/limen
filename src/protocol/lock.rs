@@ -105,7 +105,22 @@ pub struct SessionLock {
     /// Tests: every rendered frame, read back, and whether it was made while
     /// locked ([`Limen::record_lock_frames`]).
     pub frames: Option<Vec<RecordedFrame>>,
+    /// The bytes of the pictures in `frames`.
+    pub frames_bytes: usize,
+    /// Frames not kept since the last `recorded-frames`, `frames` being
+    /// at `frames_budget`.
+    pub frames_dropped: u64,
+    /// The most picture bytes `frames` keeps: [`RECORD_BUDGET`] (tests of
+    /// the bound set less).
+    pub frames_budget: usize,
 }
+
+/// The most picture bytes `record-frames` keeps until they are taken
+/// (`recorded-frames`): a frame past it is not kept but counted
+/// (`dropped`). Without a bound a test that never took them (it failed
+/// half-way, or recorded once and went on) had limen keep every frame of
+/// the rest of its run: 17 GiB resident, and the kernel killed it.
+pub const RECORD_BUDGET: usize = 2 << 30;
 
 /// One rendered frame, kept for tests.
 #[derive(Debug, Clone)]
@@ -159,6 +174,9 @@ impl SessionLock {
             taken_over: false,
             key_delivered: false,
             frames: None,
+            frames_bytes: 0,
+            frames_dropped: 0,
+            frames_budget: RECORD_BUDGET,
         }
     }
 
@@ -469,9 +487,36 @@ impl Limen {
         self.session_lock.frames.get_or_insert_with(Vec::new);
     }
 
+    /// Tests: recording ends; the frames not taken yet go.
+    pub fn stop_recording_lock_frames(&mut self) {
+        let lock = &mut self.session_lock;
+        lock.frames = None;
+        lock.frames_bytes = 0;
+        lock.frames_dropped = 0;
+    }
+
+    /// Tests: the kept frames, taken (recording goes on), and how many
+    /// were not kept since the last time for want of room.
+    pub fn take_recorded_lock_frames(&mut self) -> (Vec<RecordedFrame>, u64) {
+        let lock = &mut self.session_lock;
+        let frames = lock.frames.as_mut().map(std::mem::take).unwrap_or_default();
+        lock.frames_bytes = 0;
+        (frames, std::mem::take(&mut lock.frames_dropped))
+    }
+
     /// After a frame of `output` was rendered (`output_due`).
     pub(crate) fn lock_record_frame(&mut self, output: &Output, locked: bool) {
         if self.session_lock.frames.is_none() {
+            return;
+        }
+        if self.session_lock.frames_bytes >= self.session_lock.frames_budget {
+            if self.session_lock.frames_dropped == 0 {
+                tracing::warn!(
+                    "record-frames: {} MiB of frames not taken; further frames are not kept",
+                    self.session_lock.frames_budget >> 20
+                );
+            }
+            self.session_lock.frames_dropped += 1;
             return;
         }
         let image = match self.read_output_frame(output) {
@@ -489,6 +534,7 @@ impl Limen {
             image,
         };
         if let Some(frames) = &mut self.session_lock.frames {
+            self.session_lock.frames_bytes += frame.image.pixels.len();
             frames.push(frame);
         }
     }
