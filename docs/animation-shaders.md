@@ -332,7 +332,13 @@ close_curve = [0.3, 0.0, 0.8, 0.15]   # a cubic Bézier, or "spring" ([motion]'s
 ### Not in this pass
 
 - Animations of layer surfaces, popups alone, shell surfaces, workspace
-  switches.
+  switches through a shader. (A workspace switch is drawn by the window
+  manager moving its groups, metator's `docs/architecture.md`, "Switching
+  workspace, drawn"; a shader for it needs a protocol request that tells
+  limen a group's transition and its progress.)
+- The unlock's fade (`lock-security.md`, invariant 3, *Transitions*) uses
+  the close animation's timing, `close_duration` and `close_curve`, but no
+  shader: the lock's picture is drawn as it is, with an opacity.
 - A window manager choosing per window (no protocol change, above).
 - Damage tracking inside an animation (frames with one repaint in full).
 - An open that is interrupted by a close starts the close from the whole
