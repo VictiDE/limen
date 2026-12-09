@@ -63,6 +63,10 @@ fn start(name: &str, dir: &ConfigDir) -> Compositor {
         o.manual_clock = true;
         o.refresh_mhz = 1_000_000;
         o.clients.config.dir = Some(dir);
+        // Since effects are timed too: lavapipe on a busy machine takes
+        // longer over a frame than a GPU's budget, and would have the
+        // shader switched off for the session.
+        o.material_budget = Duration::from_secs(1);
     });
     compiled(&mut c);
     c
@@ -265,6 +269,10 @@ fn resizing_blends_the_old_picture_into_the_new_one() {
         o.manual_clock = true;
         o.refresh_mhz = 1_000_000;
         o.clients.config.dir = Some(path);
+        // Since effects are timed too: lavapipe on a busy machine takes
+        // longer over a frame than a GPU's budget, and would have the
+        // shader switched off for the session.
+        o.material_budget = Duration::from_secs(1);
     });
     compiled(&mut c);
     let wm = c.connect_wm();
