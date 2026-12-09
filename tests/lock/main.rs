@@ -1462,3 +1462,174 @@ fn seat_state_is_reported_while_locked() {
     });
     assert!(c.state.scene.lock.is_locked());
 }
+
+/// A colour nothing else draws, for the transition tests.
+const UNIQUE: [u8; 3] = [0x13, 0xf7, 0xa9];
+/// The lock's colour in the transition tests: opaque blue.
+const LOCK_OPAQUE: u32 = 0xff_00_00_ff;
+
+fn unique_pixels(image: &RgbaImage) -> usize {
+    image
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[..3].iter().zip(UNIQUE).all(|(a, e)| a.abs_diff(e) <= 6))
+        .count()
+}
+
+/// Two outputs, each with something of the unique colour on it: a window
+/// on the first, a layer on the second. Returns the background's colour.
+fn unique_session(name: &str) -> (Compositor, [u8; 3]) {
+    let mut c = Compositor::start_launched(name, |o| {
+        o.fallback_placement = true;
+        o.outputs = limen::output::spec::parse_list("400x300,400x300").unwrap();
+    });
+    c.settle();
+    let bg = c.output_frame("HEADLESS-1").pixel(200, 150);
+    c.state.record_lock_frames();
+    c.spawn_client(&[
+        "--window",
+        "unique=13f7a9",
+        "--layer",
+        "panel=ff13f7a9",
+        "--layer-output",
+        "HEADLESS-2",
+        "--layer-anchor",
+        "top,left,right",
+        "--layer-size",
+        "0x150",
+    ]);
+    c.wait_for_windows(&["unique"]);
+    c.run_until("the panel", |c| c.state.scene.layers().any(|l| l.mapped));
+    c.settle();
+    for output in ["HEADLESS-1", "HEADLESS-2"] {
+        assert!(
+            unique_pixels(&c.output_frame(output)) > 1000,
+            "{output}: the session is not on screen"
+        );
+    }
+    (c, [bg[0], bg[1], bg[2]])
+}
+
+fn recorded(c: &Compositor) -> &[limen::protocol::lock::RecordedFrame] {
+    c.state.session_lock.frames.as_ref().unwrap()
+}
+
+/// From the lock request until the lock is fully shown, every frame of
+/// both outputs is a locked one with nothing of the session in it (the
+/// lock client's own entrance is drawn by it on its surface, over black).
+/// After the unlock, the lock's last picture fades out over the session:
+/// the first frame of each output still shows the whole lock, later ones
+/// the session coming through, the last the session; none shows the bare
+/// background.
+#[test]
+fn the_lock_comes_in_over_black_and_fades_out_over_the_session() {
+    let (mut c, bg) = unique_session("lock-transitions");
+    let from = recorded(&c).len();
+    let mut lock = LockClient::connect(&mut c);
+    lock.lock();
+    lock.roundtrip(&mut c).unwrap();
+    lock.make_surfaces();
+    lock.roundtrip(&mut c).unwrap();
+    lock.draw(LOCK_OPAQUE);
+    lock.run_until(&mut c, "locked", |s, _| s.locked);
+    wait_lock_drawn(&mut c, &mut lock);
+    let frames = &recorded(&c)[from..];
+    assert!(!frames.is_empty());
+    for (i, f) in frames.iter().enumerate() {
+        c.save(&f.image, &format!("in-{i:02}-{}", f.output));
+        assert!(
+            f.locked,
+            "frame {i} of {} after the request is not locked",
+            f.output
+        );
+        assert_eq!(unique_pixels(&f.image), 0, "frame {i} of {}", f.output);
+    }
+    for output in ["HEADLESS-1", "HEADLESS-2"] {
+        assert!(
+            frames.iter().any(|f| f.output == output),
+            "no frame of {output}"
+        );
+    }
+
+    let from = recorded(&c).len();
+    lock.unlock();
+    lock.roundtrip(&mut c).unwrap();
+    assert!(c.state.scene.effects.veil.is_some(), "the lock fades out");
+    c.settle();
+    assert!(c.state.scene.effects.veil.is_none(), "and is gone at rest");
+    assert_eq!(c.state.scene.effects.veils, 1);
+    let frames = &recorded(&c)[from..];
+    for (i, f) in frames.iter().enumerate() {
+        c.save(&f.image, &format!("out-{i:02}-{}", f.output));
+        assert!(!f.locked);
+    }
+    for output in ["HEADLESS-1", "HEADLESS-2"] {
+        let mine: Vec<&RgbaImage> = frames
+            .iter()
+            .filter(|f| f.output == output)
+            .map(|f| &f.image)
+            .collect();
+        assert!(
+            mine.len() >= 3,
+            "{output}: {} frames for the fade",
+            mine.len()
+        );
+        // The first one after the unlock: the lock, nearly whole (its fade
+        // has begun by the frame's time), nothing of the session plain.
+        let first = mine[0].pixel(200, 60);
+        assert!(
+            first[2] > 200 && first[1] < 160,
+            "{output}: the first frame after the unlock is {first:?}"
+        );
+        assert_eq!(unique_pixels(mine[0]), 0, "{output}: the session at once");
+        // Then the session comes through: the lock's blue and the session's
+        // green together.
+        assert!(
+            mine.iter().any(|f| {
+                let p = f.pixel(200, 60);
+                p[2] > 175 && (40..230).contains(&p[1])
+            }),
+            "{output}: no frame between the lock and the session"
+        );
+        // The last: the session.
+        assert!(unique_pixels(mine.last().unwrap()) > 1000, "{output}");
+        // Never the bare background where the session is.
+        for (i, f) in mine.iter().enumerate() {
+            let p = f.pixel(200, 60);
+            assert!(
+                p[..3].iter().zip(bg).any(|(a, b)| a.abs_diff(b) > 24),
+                "{output}: frame {i} after the unlock shows the bare background"
+            );
+        }
+    }
+    check_frames(&c, "transitions");
+}
+
+/// With reduced motion, the session shows at once after the unlock: no
+/// frame of the lock fading out.
+#[test]
+fn with_reduced_motion_the_unlock_shows_the_session_at_once() {
+    let (mut c, _) = unique_session("lock-transitions-still");
+    c.state.clients.appearance.reduced_motion = true;
+    let mut lock = lock_and_draw(&mut c, LOCK_OPAQUE);
+    let from = recorded(&c).len();
+    lock.unlock();
+    lock.roundtrip(&mut c).unwrap();
+    assert!(c.state.scene.effects.veil.is_none());
+    c.settle();
+    assert_eq!(c.state.scene.effects.veils, 0);
+    let frames = &recorded(&c)[from..];
+    for output in ["HEADLESS-1", "HEADLESS-2"] {
+        let first = frames
+            .iter()
+            .find(|f| f.output == output)
+            .unwrap_or_else(|| panic!("no frame of {output} after the unlock"));
+        c.save(&first.image, &format!("first-{output}"));
+        assert!(
+            unique_pixels(&first.image) > 1000,
+            "{output}: the first frame is not the session"
+        );
+    }
+}
