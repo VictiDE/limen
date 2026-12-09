@@ -58,12 +58,23 @@ impl Drop for ConfigDir {
 /// `dir` as its settings folder.
 fn start(name: &str, dir: &ConfigDir) -> Compositor {
     let dir = dir.path().to_path_buf();
-    Compositor::start_with(name, move |o| {
+    let mut c = Compositor::start_with(name, move |o| {
         o.fallback_placement = true;
         o.manual_clock = true;
         o.refresh_mhz = 1_000_000;
         o.clients.config.dir = Some(dir);
-    })
+    });
+    compiled(&mut c);
+    c
+}
+
+/// Until no shader's pipeline is being made (on its own thread).
+fn compiled(c: &mut Compositor) {
+    c.run_until("the shaders' pipelines", |c| {
+        EffectKind::HOOKS
+            .iter()
+            .all(|k| c.state.effect_shaders.status(*k) != &ShaderStatus::Compiling)
+    });
 }
 
 /// `inline` in a TOML literal string.
@@ -255,6 +266,7 @@ fn resizing_blends_the_old_picture_into_the_new_one() {
         o.refresh_mhz = 1_000_000;
         o.clients.config.dir = Some(path);
     });
+    compiled(&mut c);
     let wm = c.connect_wm();
     let width = Rc::new(Cell::new(300));
     let w = width.clone();
@@ -379,11 +391,17 @@ fn a_shader_file_is_read_again_when_it_changes() {
     .unwrap();
     c.spawn_client(&["--window", "three=0000ff"]);
     c.wait_for_windows_shown(&["three"]);
-    assert_eq!(c.state.scene.effects.open.len(), 1, "mended");
+    // Read again and checked at once; its pipeline is made on another
+    // thread, and until it is there a window opens as limen's own.
+    compiled(&mut c);
     assert_eq!(
         c.state.effect_shaders.status(EffectKind::Open),
         &ShaderStatus::Ok
     );
+    c.step(Duration::from_millis(500));
+    c.spawn_client(&["--window", "four=ffff00"]);
+    c.wait_for_windows_shown(&["four"]);
+    assert_eq!(c.state.scene.effects.open.len(), 1, "mended");
 }
 
 /// Reduced motion: no animation, no snapshot, no layer, whatever the

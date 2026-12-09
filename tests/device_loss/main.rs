@@ -237,7 +237,10 @@ fn animation_shaders_are_made_again_on_a_new_device() {
             .into(),
     );
     scene.c.state.apply_config(&config);
-    assert!(scene.c.state.renderer.effects.has(EffectKind::Open));
+    // Its pipeline is made on another thread.
+    scene.c.run_until("the open shader's pipeline", |c| {
+        c.state.renderer.effects.has(EffectKind::Open)
+    });
     assert!(!scene.c.state.renderer.effects.has(EffectKind::Close));
     let old = scene.c.state.renderer.gpu.id;
     scene.c.state.renderer.gpu.lose_for_test();
