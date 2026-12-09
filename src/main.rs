@@ -56,8 +56,8 @@ usage: limen [--backend headless|drm|nested] [--socket NAME] [--wm-socket NAME]
   --fallback-placement  show windows no window manager has placed, in equal columns
   --screenshot-on-exit  save the last frame as PNG when stopped by SIGINT/SIGTERM
   --high-contrast       draw materials (glass) as opaque fills
-  --material-budget MS  the GPU time a client's material shader may take in a frame before the
-                        watchdog counts it (default: 6; docs/material-shaders.md)
+  --material-budget MS  the GPU time a client's material shader or a look's effect may take in a
+                        frame before the watchdog counts it (default: 6; docs/material-shaders.md)
   --no-dmabuf           do not offer zwp_linux_dmabuf_v1 (clients fall back to wl_shm)
   --no-explicit-sync    do not offer wp_linux_drm_syncobj_manager_v1
   --debug-socket        serve the debug socket (state as JSON, screenshots, injected input)
