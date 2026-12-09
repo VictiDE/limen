@@ -50,6 +50,31 @@ const KEPT_PER_CYCLE: usize = 128;
 /// 25 KB over 200 cycles in all with the fixes, 116 KB before them).
 const RUST_SLACK: usize = 16 << 10;
 
+/// One entry of the Wayland registry's table of globals
+/// (`wayland_backend`'s `Vec<Option<Global>>`: 40 bytes). The table holds
+/// limen's globals, a tombstone for every output unplugged so far (one
+/// entry kept for good per cycle, by design) and the outputs whose removal
+/// is still waiting out [`limen::protocol::output::REMOVE_AFTER`] (about
+/// forty at this test's pace, fewer on a slower host). It grows by
+/// doubling, and a doubling adds the whole old table at once: from 256 to
+/// 512 entries, 10 KB, which falls near the end of the 200 measured cycles
+/// (the traced run's largest new block: 20480 bytes, from
+/// `Registry::create_global`), before or after the last reading depending
+/// on how many removals are waiting, that is on how fast the host runs the
+/// cycles. Such a step lands in one half of the cycles; what is kept per
+/// cycle grows both (the check by halves below).
+const REGISTRY_SLOT: usize = 40;
+/// At least as many entries as the table can have before the measured
+/// cycles begin, the removals waiting at the fastest pace included: where
+/// the doubling counted is found from.
+const GLOBALS_AT_START: usize = 96;
+
+/// The registry's table doubling once, past the entries it has after
+/// `total` cycles.
+fn registry_step(total: usize) -> usize {
+    REGISTRY_SLOT * (GLOBALS_AT_START + WARMUP + total).next_power_of_two() / 2
+}
+
 /// How far malloc's blocks in use (Rust's and the C libraries': the
 /// Vulkan driver, libwayland) may be above the baseline.
 const MALLOC_BOUND: usize = 4 << 20;
@@ -197,9 +222,18 @@ fn windows_and_outputs_coming_and_going_leave_nothing_behind() {
     let base = Held::take(&c);
     crate::trace::arm();
     let total = cycles();
+    let half = total / 2;
+    let mut mid = None;
     let started = Instant::now();
     for n in WARMUP..WARMUP + total {
         cycle(&mut c, n);
+        if n - WARMUP + 1 == half && !crate::trace::wanted() {
+            // A reading at rest half way: what grows in both halves is
+            // kept per cycle, a step of a table's capacity is in one.
+            quiet(&mut c, settle_for);
+            at_rest(&mut c);
+            mid = Some(Held::take(&c));
+        }
         if (n - WARMUP + 1).is_multiple_of(20) {
             let at = Held::take(&c);
             eprintln!(
@@ -241,10 +275,24 @@ fn windows_and_outputs_coming_and_going_leave_nothing_behind() {
         return;
     }
 
-    let rust_bound = RUST_SLACK + KEPT_PER_CYCLE * total;
+    // Per cycle: the growth of each half. A leak grows both halves; the
+    // registry's table doubling (by design, `REGISTRY_SLOT`), one only.
+    let mid = mid.expect("a reading half way");
+    let grew = |a: &Held, b: &Held| b.rust as i64 - a.rust as i64;
+    let (first, second) = (grew(&base, &mid), grew(&mid, &now));
+    let steady = (RUST_SLACK / 2 + KEPT_PER_CYCLE * half) as i64;
+    eprintln!(
+        "Rust per half: {first:+} then {second:+} bytes (each half within {steady}, but for one step)"
+    );
+    assert!(
+        first.min(second) <= steady,
+        "the bytes Rust holds grew in both halves of the cycles, by {first} then {second} (bound {steady} each): kept per cycle"
+    );
+    let rust_bound = RUST_SLACK + KEPT_PER_CYCLE * total + registry_step(total);
     assert!(
         now.rust <= base.rust + rust_bound,
-        "the bytes Rust holds grew by {} over {total} cycles (bound {rust_bound}): {} -> {}",
+        "the bytes Rust holds grew by {} over {total} cycles (bound {rust_bound}: one doubling of the \
+         registry's table counted): {} -> {}",
         now.rust as i64 - base.rust as i64,
         base.rust,
         now.rust
