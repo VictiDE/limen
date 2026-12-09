@@ -166,7 +166,9 @@ fn the_finest_levels_go_by_time_too() {
 
 /// The bytes of every image an output keeps between frames: its working
 /// image, glass ladder and animation layers (`Kind::Output` and
-/// `Kind::Effects`; the headless backend's own target apart).
+/// `Kind::Effects`; the headless backend's own target apart, and the
+/// renderer's own buffers, one set for every output whatever its power:
+/// the effects' uniforms and their grids' lags).
 fn output_bytes(scene: &Scene) -> u64 {
     use limen::render::accounting::Kind;
     scene.c.state.renderer.gpu.poll();
@@ -174,7 +176,7 @@ fn output_bytes(scene: &Scene) -> u64 {
         .items
         .iter()
         .filter(|i| matches!(i.kind, Some(Kind::Output | Kind::Effects)))
-        .filter(|i| i.what != "headless output")
+        .filter(|i| i.what != "headless output" && i.owner != "renderer")
         .map(|i| i.bytes)
         .sum()
 }
