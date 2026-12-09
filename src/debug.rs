@@ -890,6 +890,11 @@ impl Limen {
                 "layers": self.renderer.effects.live_layers(),
                 "drawn": self.renderer.effects.drawn,
                 "shaders": self.effect_shaders.status_text(),
+                // Effects started at each hook (a look's or the person's).
+                "started": crate::render::effects::EffectKind::HOOKS
+                    .iter()
+                    .map(|k| (k.name().to_owned(), json!(self.scene.effects.started[k.index()])))
+                    .collect::<serde_json::Map<_, _>>(),
             },
             "backend": self.backend.describe(),
             "gpu": json!({

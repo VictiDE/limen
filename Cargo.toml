@@ -43,7 +43,7 @@ anyhow = "1"
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-limen-protocols = { path = "../limen-protocols", features = ["server"] }
+limen-protocols = { path = "../limen-protocols", features = ["server", "check"] }
 
 # Used by tools/stub-client only.
 wayland-client = "0.31.15"

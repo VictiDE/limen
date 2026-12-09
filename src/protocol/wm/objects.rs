@@ -356,6 +356,20 @@ impl Dispatch<LimenWindowV1, ObjectData> for Limen {
                     });
                 }
             }
+            Request::SetEffectHooks { hooks } => {
+                if state.wm_check_update(session) {
+                    state.wm_push(session, Op::EffectHooks(id, hooks));
+                }
+            }
+            Request::EffectTransition { hook, dx, dy } => {
+                let kind = match hook {
+                    3 => crate::render::effects::EffectKind::Minimize,
+                    4 => crate::render::effects::EffectKind::Restore,
+                    5 => crate::render::effects::EffectKind::ToWorkspace,
+                    _ => return,
+                };
+                state.effect_transition(id, kind, [dx.signum() as f32, dy.signum() as f32]);
+            }
             Request::GetEffects { id: new } => {
                 if !state.wm_get_effects(session, id) {
                     window.post_error(
