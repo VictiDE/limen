@@ -8,9 +8,8 @@ and a WGSL window shader of their own. VictiDE's own scenes have done most
 of this for themselves through `limen_materials_v1`; this is the same for
 programs that know nothing of VictiDE.
 
-In (limen, limen-protocols, metator, victi-config,
-victi-settings, victi-session). Approved as the last feature before
-0.3.0.
+In limen, limen-protocols, metator, victi-config, victi-settings and
+victi-session, from 0.3.0.
 
 ## Who decides, who draws
 
