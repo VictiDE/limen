@@ -238,6 +238,11 @@ pub struct Scene {
     /// clock: its time is the seconds since. Shaders that are not animated
     /// are not here (their time is 0).
     pub window_shader_time: std::collections::HashMap<u64, Duration>,
+    /// The pointer, global logical coordinates, as the last frame saw it
+    /// (where a dragged window was grabbed: `effects::Wobble`).
+    pub pointer_hint: Option<[f64; 2]>,
+    /// The window that has the keyboard (`anim.focused` of effects).
+    pub keyboard_window: Option<NodeId>,
     /// Hit tests so far ([`Self::surface_under`]; tests bound them).
     pub hit_tests: std::sync::atomic::AtomicU64,
 }
@@ -266,6 +271,8 @@ impl Scene {
             lock: super::lock::SceneLock::default(),
             effects: Default::default(),
             window_shader_time: Default::default(),
+            pointer_hint: None,
+            keyboard_window: None,
             hit_tests: Default::default(),
         }
     }
@@ -288,6 +295,8 @@ impl Scene {
             initial_commit: false,
             mapped: false,
             opened: false,
+            effect_hooks: u32::MAX,
+            restoring: None,
             latest_size: None,
             dimensions_serial: 0,
             proposed_size: None,
@@ -815,6 +824,7 @@ impl Scene {
     /// Whether any visible node is moving.
     pub fn is_moving(&self) -> bool {
         !self.effects.is_empty()
+            || (self.effects.post_running() && self.windows.iter().any(|w| w.is_visible()))
             || self.windows.iter().any(|w| w.props.is_moving())
             || self.shells.iter().any(|s| s.props.is_moving())
             || self.views.iter().any(|v| v.props.is_moving())

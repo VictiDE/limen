@@ -1,47 +1,28 @@
-//! A user's animation shader: checked and wrapped into a whole WGSL
-//! module (see `docs/animation-shaders.md`, "The interface").
+//! Effect shaders (a look's, a plugin's or the person's): checked and
+//! wrapped into a whole WGSL module (see `docs/animation-shaders.md`, "The
+//! interface", and limen-protocols' `effects`).
 //!
-//! The user writes one function, `open_color`, `close_color` or
-//! `resize_color`. limen puts its own declarations after the user's code
-//! (WGSL lets module-scope declarations come in any order), so a message's
-//! line and column are those of the user's file.
+//! The shader declares one function for its hook (`open_color`,
+//! `close_color`, `workspace_color`…) and, for the hooks that move a
+//! window, may declare a deformation (`open_deform`…). limen puts its own
+//! declarations after the shader's code (WGSL lets module-scope
+//! declarations come in any order), so a message's line and column are
+//! those of the shader's file. The check is limen-protocols'
+//! `check::check_effect`, the one `victi-look` runs at install.
+
+use limen_protocols::{check, effects};
 
 use super::EffectKind;
 
 /// The largest source accepted, in bytes (as victi-config's
 /// `ShadersConfig::MAX_SOURCE`).
-pub const MAX_SOURCE: usize = 64 * 1024;
-
-/// What the user's code sees: the animation's values and the pictures.
-/// Shared by the check and the real module.
-const INTERFACE: &str = r#"
-struct WindowAnim {
-    progress: f32,
-    progress_raw: f32,
-    time: f32,
-    seed: f32,
-    size: vec2<f32>,
-    size_from: vec2<f32>,
-    size_to: vec2<f32>,
-    scale: f32,
-}
-"#;
-
-/// Stand-ins for the picture functions while the user's code is checked
-/// alone: no resources, so whatever resource the module then has is the
-/// user's.
-const STUBS: &str = r#"
-fn window_picture(coords: vec2<f32>) -> vec4<f32> {
-    return vec4<f32>(coords, 0.0, 0.0);
-}
-fn window_prev_picture(coords: vec2<f32>) -> vec4<f32> {
-    return vec4<f32>(coords, 0.0, 0.0);
-}
-"#;
+pub const MAX_SOURCE: usize = effects::MAX_SOURCE;
 
 /// The rest of the real module: the effect's values, the two layers, the
-/// picture functions, and the entry points that draw the canvas (the
-/// fragment one calls the user's function, named by `{KIND}`).
+/// picture functions, and the entry points: a quad over the canvas, or a
+/// grid of the window (a deformation, the compositor's springs). The
+/// fragment ones call the shader's function, named by `{FUNCTION}`;
+/// `{DEFORM}` is the deformation called by the grid's vertex entry.
 const PRELUDE: &str = r#"
 struct LimenEffect {
     // The rectangle drawn, in pixels of the working image: x, y, w, h.
@@ -54,14 +35,28 @@ struct LimenEffect {
     timing: vec4<f32>,
     // size.xy, size_from.xy.
     sizes: vec4<f32>,
-    // size_to.xy, scale.
+    // size_to.xy, scale, focused.
     sizes_to: vec4<f32>,
+    // The window and the output, logical pixels.
+    window: vec4<f32>,
+    output: vec4<f32>,
+    // origin.xy, direction.xy.
+    points: vec4<f32>,
+    // The grid: cells per side, its margin around the window.
+    grid: vec4<f32>,
+    // Where a deformed point may go, in window coordinates: the output.
+    reach: vec4<f32>,
+    params: array<vec4<f32>, 4>,
+    palette: array<vec4<f32>, 8>,
 }
 
 @group(0) @binding(0) var<uniform> limen_effect: LimenEffect;
 @group(0) @binding(1) var limen_sampler: sampler;
 @group(0) @binding(2) var limen_next: texture_2d<f32>;
 @group(0) @binding(3) var limen_prev: texture_2d<f32>;
+// The grid's points' lag behind the pointer (the compositor's springs),
+// window coordinates, two points a vec4.
+@group(0) @binding(4) var<uniform> limen_lags: array<vec4<f32>, 545>;
 
 fn limen_sample(layer: texture_2d<f32>, coords: vec2<f32>) -> vec4<f32> {
     let p = limen_effect.geometry.xy + coords * limen_effect.geometry.zw;
@@ -85,84 +80,156 @@ fn window_prev_picture(coords: vec2<f32>) -> vec4<f32> {
 }
 
 fn limen_anim() -> WindowAnim {
+    let e = limen_effect;
+    let p = e.palette;
     return WindowAnim(
-        limen_effect.timing.x,
-        limen_effect.timing.y,
-        limen_effect.timing.z,
-        limen_effect.timing.w,
-        limen_effect.sizes.xy,
-        limen_effect.sizes.zw,
-        limen_effect.sizes_to.xy,
-        limen_effect.sizes_to.z,
+        e.timing.x,
+        e.timing.y,
+        e.timing.z,
+        e.timing.w,
+        e.sizes.xy,
+        e.sizes.zw,
+        e.sizes_to.xy,
+        e.sizes_to.z,
+        e.sizes_to.w,
+        e.window,
+        e.output,
+        e.points.xy,
+        e.points.zw,
+        e.params,
+        EffectPalette(p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]),
     );
+}
+
+// Not a number anywhere: transparent. Otherwise alpha within 0..1 and
+// colour not below 0 (nor beyond what a half float holds).
+fn limen_out(c: vec4<f32>) -> vec4<f32> {
+    if !(all(c == c)) {
+        return vec4<f32>(0.0);
+    }
+    return vec4<f32>(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(60000.0)), clamp(c.a, 0.0, 1.0));
+}
+
+fn limen_ndc(pixel: vec2<f32>) -> vec4<f32> {
+    let size = limen_effect.image.xy;
+    return vec4<f32>(pixel.x / size.x * 2.0 - 1.0, 1.0 - pixel.y / size.y * 2.0, 0.0, 1.0);
 }
 
 @vertex
 fn limen_vs(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
     // Triangle strip: (0,0) (1,0) (0,1) (1,1).
     let corner = vec2<f32>(f32(index & 1u), f32((index >> 1u) & 1u));
-    let pixel = limen_effect.canvas.xy + corner * limen_effect.canvas.zw;
-    let size = limen_effect.image.xy;
-    return vec4<f32>(pixel.x / size.x * 2.0 - 1.0, 1.0 - pixel.y / size.y * 2.0, 0.0, 1.0);
+    return limen_ndc(limen_effect.canvas.xy + corner * limen_effect.canvas.zw);
 }
 
 @fragment
 fn limen_fs(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let geometry = limen_effect.geometry;
     let coords = (position.xy - geometry.xy) / max(geometry.zw, vec2<f32>(1e-3));
-    let c = {KIND}_color(coords, limen_anim());
-    // Not a number anywhere: transparent. Otherwise alpha within 0..1 and
-    // colour not below 0 (nor beyond what a half float holds).
-    if !(all(c == c)) {
-        return vec4<f32>(0.0);
-    }
-    return vec4<f32>(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(60000.0)), clamp(c.a, 0.0, 1.0));
+    return limen_out({FUNCTION}(coords, limen_anim()));
+}
+
+struct limen_Varying {
+    @builtin(position) position: vec4<f32>,
+    @location(0) coords: vec2<f32>,
+}
+
+fn limen_deform(grid: vec2<f32>, lag: vec2<f32>, anim: WindowAnim) -> vec2<f32> {
+    return {DEFORM};
+}
+
+@vertex
+fn limen_vs_grid(@builtin(vertex_index) index: u32) -> limen_Varying {
+    // Two triangles a cell: (0,0) (1,0) (0,1), (1,0) (1,1) (0,1).
+    let n = max(u32(limen_effect.grid.x), 1u);
+    let cell = index / 6u;
+    let k = index % 6u;
+    let x = select(0u, 1u, k == 1u || k == 3u || k == 4u);
+    let y = select(0u, 1u, k == 2u || k == 4u || k == 5u);
+    let gx = min(cell % n + x, n);
+    let gy = min(cell / n + y, n);
+    let m = limen_effect.grid.y;
+    let at = vec2<f32>(f32(gx), f32(gy)) / f32(n);
+    let grid = mix(vec2<f32>(-m), vec2<f32>(1.0 + m), at);
+    let point = gy * (n + 1u) + gx;
+    let pair = limen_lags[min(point / 2u, 544u)];
+    let lag = select(pair.xy, pair.zw, (point & 1u) == 1u);
+    var p = limen_deform(grid, lag, limen_anim());
+    // Not a number: where it would be undeformed; never off its output.
+    p = select(grid, p, p == p);
+    p = clamp(p, limen_effect.reach.xy, limen_effect.reach.zw);
+    let geometry = limen_effect.geometry;
+    var out: limen_Varying;
+    out.position = limen_ndc(geometry.xy + p * geometry.zw);
+    out.coords = grid;
+    return out;
+}
+
+@fragment
+fn limen_fs_grid(in: limen_Varying) -> @location(0) vec4<f32> {
+    return limen_out({FUNCTION}(in.coords, limen_anim()));
 }
 "#;
-
-/// The user's function for `kind`.
-pub fn function_name(kind: EffectKind) -> &'static str {
-    match kind {
-        EffectKind::Open => "open_color",
-        EffectKind::Close => "close_color",
-        EffectKind::Resize => "resize_color",
-        EffectKind::Window => "window_effect",
-    }
-}
 
 /// The entry points of every wrapped module.
 pub const VERTEX_ENTRY: &str = "limen_vs";
 pub const FRAGMENT_ENTRY: &str = "limen_fs";
+/// The grid's (a deformation).
+pub const GRID_VERTEX_ENTRY: &str = "limen_vs_grid";
+pub const GRID_FRAGMENT_ENTRY: &str = "limen_fs_grid";
 
-/// Checks the user's `source` for `kind` and returns the whole module to
-/// compile, or one message saying what is wrong (with the line and column
-/// in `source` where there is one).
+/// A checked effect shader, wrapped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wrapped {
+    /// The whole module to compile.
+    pub module: String,
+    /// Drawn as a grid (it deforms the window, or its hook lags behind
+    /// the pointer).
+    pub grid: bool,
+    /// What its colour function costs, as counted.
+    pub reads: u64,
+}
+
+/// Checks the shader `source` for `kind` (a hook) and returns the whole
+/// module to compile, or one message saying what is wrong (with the line
+/// and column in `source` where there is one).
 pub fn wrap(kind: EffectKind, source: &str) -> Result<String, String> {
-    if source.len() > MAX_SOURCE {
-        return Err(format!(
-            "the shader is {} bytes; at most {MAX_SOURCE}",
-            source.len()
-        ));
-    }
-    let name = function_name(kind);
+    wrap_effect(kind, source).map(|w| w.module)
+}
 
-    // 1. The user's code with the interface and stand-ins.
-    let (module, checked) = parse_user(source, &format!("{INTERFACE}{STUBS}"))?;
-    refuse_foreign(
-        &module,
-        &checked,
-        source.len(),
-        "it reads the window through `window_picture`",
-    )?;
-    check_signature(&module, &checked, source.len(), name)?;
-
-    // 2. The whole module, validated as wgpu will.
+/// [`wrap`], with what the module needs to be drawn.
+pub fn wrap_effect(kind: EffectKind, source: &str) -> Result<Wrapped, String> {
+    let Some(hook) = kind.hook() else {
+        return Err("not an effect's kind".into());
+    };
+    let cost = check::check_effect(hook, source)?;
+    let deform = match hook.deform() {
+        Some(name) if cost.deform => format!("{name}(grid, lag, anim)"),
+        // The springs alone: each point lags as far as its spring.
+        _ => "grid + lag".to_owned(),
+    };
+    let grid = cost.deform || hook == effects::Hook::Move;
     let whole = format!(
-        "{source}\n{INTERFACE}{}",
-        PRELUDE.replace("{KIND}", name.trim_end_matches("_color"))
+        "{source}\n{}{}",
+        effects::INTERFACE,
+        PRELUDE
+            .replace("{FUNCTION}", hook.function())
+            .replace("{DEFORM}", &deform)
     );
-    validate(&whole, source.len())?;
-    Ok(whole)
+    check::validate(&whole, source.len())?;
+    Ok(Wrapped {
+        module: whole,
+        grid,
+        reads: cost.color.reads,
+    })
+}
+
+/// The user's function for `kind`.
+pub fn function_name(kind: EffectKind) -> &'static str {
+    match kind.hook() {
+        Some(hook) => hook.function(),
+        None => "window_effect",
+    }
 }
 
 /// A window shader's interface (`docs/window-effects.md`).
@@ -284,158 +351,7 @@ pub fn wrap_window(source: &str) -> Result<String, String> {
     Ok(whole)
 }
 
-/// `line:column: ` of `span` in `text` when it lies in the user's part
-/// (its first `user_len` bytes), else nothing.
-pub(crate) fn place(text: &str, user_len: usize, span: naga::Span) -> String {
-    let l = span.location(text);
-    if (l.offset as usize) < user_len && l.line_number > 0 {
-        format!("{}:{}: ", l.line_number, l.line_position)
-    } else {
-        String::new()
-    }
-}
-
-/// Parses the user's `source` followed by limen's `declarations` (the
-/// interface and stand-ins of what limen supplies): the module and the
-/// text it was read from, or the parse error with its line and column.
-pub(crate) fn parse_user(
-    source: &str,
-    declarations: &str,
-) -> Result<(naga::Module, String), String> {
-    let checked = format!("{source}\n{declarations}");
-    let module = naga::front::wgsl::parse_str(&checked).map_err(|e| {
-        let at = e
-            .location(&checked)
-            .filter(|l| (l.offset as usize) < source.len())
-            .map(|l| format!("{}:{}: ", l.line_number, l.line_position))
-            .unwrap_or_default();
-        format!("{at}{}", e.message())
-    })?;
-    Ok((module, checked))
-}
-
-/// What the user's code may not have: entry points, resources, overrides
-/// and names starting with `limen_`. (A name of the interface it is given
-/// does not parse twice.) `reads` says how it reads what it needs instead.
-pub(crate) fn refuse_foreign(
-    module: &naga::Module,
-    text: &str,
-    user_len: usize,
-    reads: &str,
-) -> Result<(), String> {
-    let at = |span: naga::Span| place(text, user_len, span);
-    if let Some(entry) = module.entry_points.first() {
-        return Err(format!(
-            "the shader declares an entry point ({:?} `{}`); limen makes its own",
-            entry.stage, entry.name
-        ));
-    }
-    for (handle, global) in module.global_variables.iter() {
-        let allowed = matches!(global.space, naga::AddressSpace::Private);
-        if !allowed || global.binding.is_some() {
-            return Err(format!(
-                "{}the shader declares `{}` ({:?}); a shader has no resources of its own: {reads}",
-                at(module.global_variables.get_span(handle)),
-                global.name.as_deref().unwrap_or("a variable"),
-                global.space
-            ));
-        }
-    }
-    if let Some((handle, o)) = module.overrides.iter().next() {
-        return Err(format!(
-            "{}the shader declares the override `{}`; use a `const`",
-            at(module.overrides.get_span(handle)),
-            o.name.as_deref().unwrap_or("?")
-        ));
-    }
-    let limens = |n: &str| n.starts_with("limen_");
-    let refused = |n: Option<&str>, span: naga::Span| match n {
-        Some(n) if limens(n) => Err(format!(
-            "{}names starting with `limen_` are limen's",
-            at(span)
-        )),
-        _ => Ok(()),
-    };
-    for (handle, f) in module.functions.iter() {
-        refused(f.name.as_deref(), module.functions.get_span(handle))?;
-    }
-    for (handle, ty) in module.types.iter() {
-        refused(ty.name.as_deref(), module.types.get_span(handle))?;
-    }
-    for (handle, c) in module.constants.iter() {
-        refused(c.name.as_deref(), module.constants.get_span(handle))?;
-    }
-    for (handle, g) in module.global_variables.iter() {
-        refused(g.name.as_deref(), module.global_variables.get_span(handle))?;
-    }
-    Ok(())
-}
-
-/// Validates the whole module (`whole`, whose first `user_len` bytes are
-/// the user's) with every check naga has, as wgpu will.
-pub(crate) fn validate(whole: &str, user_len: usize) -> Result<naga::Module, String> {
-    let module = naga::front::wgsl::parse_str(whole).map_err(|e| {
-        format!(
-            "{} (in limen's declarations: a name of the shader clashes with them?)",
-            e.message()
-        )
-    })?;
-    let mut validator = naga::valid::Validator::new(
-        naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::default(),
-    );
-    validator.validate(&module).map_err(|e| {
-        let at = e
-            .location(whole)
-            .filter(|l| (l.offset as usize) < user_len)
-            .map(|l| format!("{}:{}: ", l.line_number, l.line_position))
-            .unwrap_or_default();
-        let mut message = e.as_inner().to_string();
-        let mut inner: Option<&dyn std::error::Error> = std::error::Error::source(e.as_inner());
-        while let Some(cause) = inner {
-            message.push_str(": ");
-            message.push_str(&cause.to_string());
-            inner = cause.source();
-        }
-        format!("{at}{message}")
-    })?;
-    Ok(module)
-}
-
-/// The function an animation shader must have, for `kind`.
-fn check_signature(
-    module: &naga::Module,
-    text: &str,
-    user_len: usize,
-    name: &str,
-) -> Result<(), String> {
-    let wanted = format!("fn {name}(coords: vec2<f32>, anim: WindowAnim) -> vec4<f32>");
-    let Some((handle, function)) = module
-        .functions
-        .iter()
-        .find(|(_, f)| f.name.as_deref() == Some(name))
-    else {
-        return Err(format!("the shader has no `{wanted}`"));
-    };
-    let is =
-        |ty: naga::Handle<naga::Type>, what: &dyn Fn(&naga::Type) -> bool| what(&module.types[ty]);
-    let vector = |n: naga::VectorSize| move |t: &naga::Type| matches!(t.inner, naga::TypeInner::Vector { size, scalar } if size == n && scalar == naga::Scalar::F32);
-    let anim = |t: &naga::Type| t.name.as_deref() == Some("WindowAnim");
-    let fits = function.arguments.len() == 2
-        && is(function.arguments[0].ty, &vector(naga::VectorSize::Bi))
-        && is(function.arguments[1].ty, &anim)
-        && function
-            .result
-            .as_ref()
-            .is_some_and(|r| is(r.ty, &vector(naga::VectorSize::Quad)));
-    if !fits {
-        return Err(format!(
-            "{}`{name}` must be `{wanted}`",
-            place(text, user_len, module.functions.get_span(handle))
-        ));
-    }
-    Ok(())
-}
+pub(crate) use limen_protocols::check::{parse_user, place, refuse_foreign, validate};
 
 #[cfg(test)]
 mod tests {
@@ -466,7 +382,7 @@ mod tests {
     fn a_good_shader_is_wrapped() {
         let whole = wrap(EffectKind::Open, FADE).unwrap();
         assert!(whole.starts_with(FADE), "the user's code comes first");
-        assert!(whole.contains("let c = open_color(coords, limen_anim());"));
+        assert!(whole.contains("limen_out(open_color(coords, limen_anim()))"));
         // The same function under another kind's name is missing there.
         let err = wrap(EffectKind::Close, FADE).unwrap_err();
         assert!(err.contains("no `fn close_color("), "{err}");

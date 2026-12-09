@@ -240,12 +240,14 @@ pub(crate) const CAPABILITIES: limen_window_manager_v1::Capabilities =
         .union(limen_window_manager_v1::Capabilities::Workspaces)
         .union(limen_window_manager_v1::Capabilities::ToplevelManagement)
         .union(limen_window_manager_v1::Capabilities::OutputDetails)
-        .union(limen_window_manager_v1::Capabilities::WindowEffects);
+        .union(limen_window_manager_v1::Capabilities::WindowEffects)
+        .union(limen_window_manager_v1::Capabilities::EffectHooks);
 
 /// The features whose events a window manager must ask for
 /// (`enable_features`).
 const ENABLEABLE: u32 = limen_window_manager_v1::Capabilities::OutputDetails
     .union(limen_window_manager_v1::Capabilities::ToplevelManagement)
+    .union(limen_window_manager_v1::Capabilities::EffectHooks)
     .bits();
 
 /// The most regions `limen_seat_v1.set_pointer_regions` takes.
@@ -589,6 +591,19 @@ pub struct WmSession {
     features: u32,
 }
 
+impl Limen {
+    /// The hooks that have an effect changed: told to a window manager that
+    /// enabled `effect_hooks`.
+    pub(crate) fn wm_effect_hooks_changed(&mut self, mask: u32) {
+        let hooks = limen_window_manager_v1::Capabilities::EffectHooks.bits();
+        if let Some(s) = self.wm.session.as_ref()
+            && s.features & hooks != 0
+        {
+            s.manager.effect_hooks(mask);
+        }
+    }
+}
+
 impl WmSession {
     /// The live object of `output`, if the window manager has one.
     pub(crate) fn output_object(&self, output: &smithay::output::Output) -> Option<&LimenOutputV1> {
@@ -918,8 +933,24 @@ impl Dispatch<LimenWindowManagerV1, ManagerData> for Limen {
                     WEnum::Value(v) => v.bits(),
                     WEnum::Unknown(v) => v,
                 };
+                let hooks = limen_window_manager_v1::Capabilities::EffectHooks.bits();
                 if let Some(s) = state.wm.current_mut(session) {
+                    let new = bits & ENABLEABLE & !s.features;
                     s.features |= bits & ENABLEABLE;
+                    if new & hooks != 0 {
+                        // At once: the hooks that have an effect now.
+                        let mask = state.effect_shaders.hooks_told.unwrap_or(0);
+                        s.manager.effect_hooks(mask);
+                    }
+                }
+            }
+            Request::SwitchEffect { output, dx, dy } => {
+                let Some(d) = output.data::<objects::ObjectData>() else {
+                    return;
+                };
+                let found = state.wm.current(session).and_then(|s| s.output_by_id(d.id.0));
+                if let Some(output) = found {
+                    state.effect_switch(&output, [dx.signum() as f32, dy.signum() as f32]);
                 }
             }
             Request::GetWorkspace { id, workspace_id } => {

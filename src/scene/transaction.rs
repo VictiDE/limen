@@ -32,6 +32,8 @@ pub enum Op {
     Clip(NodeId, Option<ClipValue>),
     /// `limen_window_effects_v1`: everything set for the window so far.
     WindowFx(NodeId, Box<super::fx::WindowFx>),
+    /// `limen_window_v1.set_effect_hooks`: the hooks whose effects apply.
+    EffectHooks(NodeId, u32),
     Show(NodeId),
     Hide(NodeId),
     PlaceTop(NodeId),
@@ -221,6 +223,11 @@ impl Limen {
                 Op::WindowFx(id, fx) => {
                     if let Some(node) = self.scene.node_mut(id) {
                         node.fx = *fx;
+                    }
+                }
+                Op::EffectHooks(id, hooks) => {
+                    if let Some(node) = self.scene.node_mut(id) {
+                        node.effect_hooks = hooks;
                     }
                 }
                 Op::Show(id) => {

@@ -1409,7 +1409,22 @@ impl Limen {
             .collect()
             .into_iter()
             .partition(|id| id & window_bit != 0);
+        let hook_bit = crate::render::passes::material::HOOK_SHADER_IDS;
+        let (hooks, materials): (Vec<u64>, Vec<u64>) =
+            materials.into_iter().partition(|id| id & hook_bit != 0);
         let windows: Vec<u64> = windows.into_iter().map(|id| id & !window_bit).collect();
+        for id in hooks {
+            let index = (id & !hook_bit) as usize;
+            if let Some(kind) = crate::render::effects::EffectKind::HOOKS.get(index).copied() {
+                let message = format!(
+                    "frames drawing it took more than {:.1} ms of the GPU, {} times in its last {} frames; limen's own is used for the rest of the session",
+                    budget.as_secs_f64() * 1000.0,
+                    crate::render::passes::material::WATCH_STRIKES,
+                    crate::render::passes::material::WATCH_WINDOW,
+                );
+                self.effect_over_budget(kind, &message);
+            }
+        }
         let animated_window = self.window_shaders_frame_done(output, rendered, &windows);
         for id in materials {
             self.switch_off_material_shader_as(
