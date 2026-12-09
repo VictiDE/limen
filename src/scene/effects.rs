@@ -103,6 +103,18 @@ pub struct Closing {
     pub above: Option<NodeId>,
 }
 
+/// The lock's last picture after an unlock (`docs/lock-security.md`):
+/// drawn over the session, from opaque to gone, so that the session comes
+/// out from under the lock instead of replacing it in one frame. Taken at
+/// the unlock, which the lock client sends only once the person is
+/// authenticated; nothing of it exists while the session is locked.
+#[derive(Debug, Clone)]
+pub struct Veil {
+    pub timed: Timed,
+    /// The lock surfaces as they were drawn, global logical coordinates.
+    pub surfaces: Vec<FrozenDraw>,
+}
+
 /// The animations under way, and the snapshots waiting for a resize.
 #[derive(Debug, Default)]
 pub struct SceneEffects {
@@ -113,13 +125,20 @@ pub struct SceneEffects {
     pub pending_resize: Vec<(NodeId, Snapshot)>,
     /// Animations started, per kind (`EffectKind::index`).
     pub started: [u64; 3],
+    /// The lock's picture fading out after an unlock.
+    pub veil: Option<Veil>,
+    /// Unlocks that faded out so (for tests and the debug state).
+    pub veils: u64,
 }
 
 impl SceneEffects {
     /// Nothing under way (snapshots waiting for a resize do not count: they
     /// draw nothing).
     pub fn is_empty(&self) -> bool {
-        self.open.is_empty() && self.resize.is_empty() && self.closing.is_empty()
+        self.open.is_empty()
+            && self.resize.is_empty()
+            && self.closing.is_empty()
+            && self.veil.is_none()
     }
 
     /// Ends every animation, as motion ends on its targets.
@@ -128,6 +147,7 @@ impl SceneEffects {
         self.resize.clear();
         self.closing.clear();
         self.pending_resize.clear();
+        self.veil = None;
     }
 
     /// A window's animations and snapshots go (it went, or unmapped).
@@ -159,6 +179,9 @@ impl Scene {
         let done = |t: &Timed| t.timing.at(now.saturating_sub(t.start)).2;
         self.effects.open.retain(|(_, t)| !done(t));
         self.effects.closing.retain(|c| !done(&c.timed));
+        if self.effects.veil.as_ref().is_some_and(|v| done(&v.timed)) {
+            self.effects.veil = None;
+        }
         let windows = &self.windows;
         self.effects.resize.retain(|(id, _)| {
             windows
@@ -237,6 +260,79 @@ impl Scene {
         });
         self.effects.started[EffectKind::Close.index()] += 1;
         true
+    }
+
+    /// The session is being unlocked: what the lock surfaces show now is
+    /// kept, to be drawn over the session for `timing` from opaque to gone
+    /// ([`Self::frame_veil`]). Called while still locked, so that
+    /// [`Self::visible_surfaces`] lists the lock surfaces only. Returns
+    /// whether anything was kept (nothing on the GPU of `device`: the
+    /// session shows at once).
+    pub fn start_veil(&mut self, now: Duration, timing: Timing, device: u64) -> bool {
+        self.effects.veil = None;
+        if !self.lock.is_locked() {
+            return false;
+        }
+        let mut surfaces = Vec::new();
+        // Only the lock's own surfaces (what else is shown while locked,
+        // the cursor, is drawn on its own).
+        for s in self
+            .visible_surfaces()
+            .into_iter()
+            .filter(|s| s.owner == Owner::Lock)
+        {
+            let Some(snapshot) =
+                Snapshot::take(std::slice::from_ref(&s), [s.dst[2], s.dst[3]], device)
+            else {
+                continue;
+            };
+            surfaces.extend(snapshot.surfaces.into_iter().map(|f| FrozenDraw {
+                surface: f,
+                dst: s.dst,
+                opacity: s.opacity,
+                clip: s.clip,
+                bounds: s.bounds,
+            }));
+        }
+        if surfaces.is_empty() {
+            return false;
+        }
+        self.effects.veil = Some(Veil {
+            timed: Timed {
+                start: now,
+                timing,
+                seed: 0.0,
+            },
+            surfaces,
+        });
+        self.effects.veils += 1;
+        true
+    }
+
+    /// What a frame draws of the lock's picture over the session at `now`
+    /// (its presentation time): its surfaces, more transparent as the
+    /// fade goes on. Nothing while locked.
+    pub fn frame_veil(&self, now: Duration) -> Vec<FrozenDraw> {
+        let Some(veil) = self
+            .effects
+            .veil
+            .as_ref()
+            .filter(|_| !self.lock.is_locked())
+        else {
+            return Vec::new();
+        };
+        let (progress, _, done) = veil.timed.timing.at(now.saturating_sub(veil.timed.start));
+        if done {
+            return Vec::new();
+        }
+        let left = (1.0 - progress) as f32;
+        veil.surfaces
+            .iter()
+            .map(|d| FrozenDraw {
+                opacity: d.opacity * left,
+                ..d.clone()
+            })
+            .collect()
     }
 
     /// Window `id` is about to take a commit of another size: its picture

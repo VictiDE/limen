@@ -313,6 +313,7 @@ pub fn render_frame(
         surfaces,
         &[],
         &[],
+        &[],
     )
 }
 
@@ -320,7 +321,9 @@ pub fn render_frame(
 /// by the present pass, not composed into the working image, so that the
 /// working image is the frame without it (what captures that do not paint
 /// the cursor take). Only the first of `cursors` is drawn. `effects`: the
-/// window animations drawn through shaders (`render::effects`).
+/// window animations drawn through shaders (`render::effects`). `over`:
+/// snapshots drawn over every surface as they are (the lock's picture
+/// fading out after an unlock, `scene::effects::Veil`).
 #[allow(clippy::too_many_arguments)]
 pub fn render_frame_with_cursor(
     renderer: &mut Renderer,
@@ -331,6 +334,7 @@ pub fn render_frame_with_cursor(
     surfaces: &[SceneSurface],
     cursors: &[crate::cursor::CursorDraw],
     effects: &[FrameEffect],
+    over: &[FrozenDraw],
 ) -> FrameOutcome {
     render(
         renderer,
@@ -342,6 +346,7 @@ pub fn render_frame_with_cursor(
         surfaces,
         cursors,
         effects,
+        over,
     )
 }
 
@@ -370,6 +375,7 @@ pub fn render_working(
         surfaces,
         &[],
         &[],
+        &[],
     );
     renderer.material.frame = frame;
     outcome
@@ -394,6 +400,7 @@ fn render(
     surfaces: &[SceneSurface],
     cursors: &[crate::cursor::CursorDraw],
     effects: &[FrameEffect],
+    over: &[FrozenDraw],
 ) -> FrameOutcome {
     let device = renderer.gpu.device.clone();
     // Window animations are drawn by the first attempt only: a frame the
@@ -438,6 +445,7 @@ fn render(
             cursors,
             excluded,
             these_effects,
+            over,
         );
         let errors = scope.pop();
         let simulated = renderer.memory.take_simulated();
@@ -502,6 +510,7 @@ fn render(
                     surfaces,
                     cursors,
                     these_effects,
+                    over,
                 );
             }
             return outcome;
@@ -600,6 +609,7 @@ fn render_attempt(
     cursors: &[crate::cursor::CursorDraw],
     excluded: &[crate::render::Quarantined],
     effects: &[FrameEffect],
+    over: &[FrozenDraw],
 ) -> (FrameOutcome, Vec<std::sync::Arc<DmabufTexture>>) {
     let importer = importer(renderer);
     let high_contrast = renderer.material.high_contrast;
@@ -726,6 +736,16 @@ fn render_attempt(
         ) {
             prepared.push(p);
             layer_of.push(layer);
+        }
+    }
+    // Over everything, as they are (no shader): the lock's picture fading
+    // out after an unlock.
+    for d in over {
+        frozen_keys += 1;
+        let key = SurfaceKey::Surface(d.surface.id.clone(), u32::MAX - frozen_keys);
+        if let Some(p) = prepare_frozen(&importer, d, key, &view, offset, &glass_context) {
+            prepared.push(p);
+            layer_of.push(None);
         }
     }
     drop(last);
@@ -929,12 +949,14 @@ fn render_attempt(
         // Nothing of them at rest.
         state.effect_layers = None;
     }
-    // A frame with animations, and the first one after, repaint in full:
-    // the damage tracker knows nothing of them.
-    if animated || state.effect_frame {
+    // A frame with animations (or the lock's picture fading out), and the
+    // first one after, repaint in full: the damage tracker knows nothing of
+    // them.
+    let repaint = animated || !over.is_empty();
+    if repaint || state.effect_frame {
         state.damage.reset();
     }
-    state.effect_frame = animated;
+    state.effect_frame = repaint;
     let description = FrameDescription {
         size,
         transform: crate::output::transform_index(view.transform),
@@ -1257,6 +1279,7 @@ fn check_against_full_repaint(
     surfaces: &[SceneSurface],
     cursors: &[crate::cursor::CursorDraw],
     effects: &[FrameEffect],
+    over: &[FrozenDraw],
 ) {
     let mut shadow = state.shadow.take().unwrap_or_default();
     shadow.reset_damage();
@@ -1278,6 +1301,7 @@ fn check_against_full_repaint(
             cursors,
             &[],
             effects,
+            over,
         )
     });
     renderer
