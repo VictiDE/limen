@@ -110,7 +110,12 @@ pub struct Closing {
 /// authenticated; nothing of it exists while the session is locked.
 #[derive(Debug, Clone)]
 pub struct Veil {
+    /// Its timing; it starts at the first frame that draws it (a frame the
+    /// GPU takes long over still shows the whole lock, then all of the
+    /// fade).
     pub timed: Timed,
+    /// No frame has drawn it yet.
+    pub waiting: bool,
     /// The lock surfaces as they were drawn, global logical coordinates.
     pub surfaces: Vec<FrozenDraw>,
 }
@@ -179,7 +184,15 @@ impl Scene {
         let done = |t: &Timed| t.timing.at(now.saturating_sub(t.start)).2;
         self.effects.open.retain(|(_, t)| !done(t));
         self.effects.closing.retain(|c| !done(&c.timed));
-        if self.effects.veil.as_ref().is_some_and(|v| done(&v.timed)) {
+        // (One no frame drew within a second, no monitor being on, goes.)
+        let gone = |v: &Veil| {
+            if v.waiting {
+                now.saturating_sub(v.timed.start) > Duration::from_secs(1)
+            } else {
+                done(&v.timed)
+            }
+        };
+        if self.effects.veil.as_ref().is_some_and(gone) {
             self.effects.veil = None;
         }
         let windows = &self.windows;
@@ -303,6 +316,7 @@ impl Scene {
                 timing,
                 seed: 0.0,
             },
+            waiting: true,
             surfaces,
         });
         self.effects.veils += 1;
@@ -311,16 +325,17 @@ impl Scene {
 
     /// What a frame draws of the lock's picture over the session at `now`
     /// (its presentation time): its surfaces, more transparent as the
-    /// fade goes on. Nothing while locked.
-    pub fn frame_veil(&self, now: Duration) -> Vec<FrozenDraw> {
-        let Some(veil) = self
-            .effects
-            .veil
-            .as_ref()
-            .filter(|_| !self.lock.is_locked())
-        else {
+    /// fade goes on, the first such frame the whole lock. Nothing while
+    /// locked.
+    pub fn frame_veil(&mut self, now: Duration) -> Vec<FrozenDraw> {
+        let locked = self.lock.is_locked();
+        let Some(veil) = self.effects.veil.as_mut().filter(|_| !locked) else {
             return Vec::new();
         };
+        if veil.waiting {
+            veil.waiting = false;
+            veil.timed.start = now;
+        }
         let (progress, _, done) = veil.timed.timing.at(now.saturating_sub(veil.timed.start));
         if done {
             return Vec::new();
