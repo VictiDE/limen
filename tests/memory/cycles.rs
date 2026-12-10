@@ -76,8 +76,15 @@ fn registry_step(total: usize) -> usize {
 }
 
 /// How far malloc's blocks in use (Rust's and the C libraries': the
-/// Vulkan driver, libwayland) may be above the baseline.
+/// Vulkan driver, libwayland) may be above the baseline, but for one step
+/// ([`MALLOC_STEP`]).
 const MALLOC_BOUND: usize = 4 << 20;
+
+/// A step of malloc's blocks in use that comes once and stays, in one half
+/// of the cycles only (the Vulkan driver's, with Rust's bytes flat: +4.6 MB
+/// between cycles 60 and 80 of 200, then flat to the end, on a loaded
+/// machine). A leak grows both halves.
+const MALLOC_STEP: usize = 6 << 20;
 
 fn cycles() -> usize {
     std::env::var("LIMEN_MEMORY_CYCLES")
@@ -297,9 +304,19 @@ fn windows_and_outputs_coming_and_going_leave_nothing_behind() {
         base.rust,
         now.rust
     );
+    let malloc_grew = |a: &Held, b: &Held| b.malloc as i64 - a.malloc as i64;
+    let (first, second) = (malloc_grew(&base, &mid), malloc_grew(&mid, &now));
+    eprintln!("malloc in use per half: {first:+} then {second:+} bytes");
     assert!(
-        now.malloc <= base.malloc + MALLOC_BOUND,
-        "malloc's blocks in use grew by {} over {total} cycles (bound {MALLOC_BOUND}): {} -> {}",
+        first.min(second) <= (MALLOC_BOUND / 2) as i64,
+        "malloc's blocks in use grew in both halves of the cycles, by {first} then {second} \
+         (bound {} each): kept per cycle",
+        MALLOC_BOUND / 2
+    );
+    assert!(
+        now.malloc <= base.malloc + MALLOC_BOUND + MALLOC_STEP,
+        "malloc's blocks in use grew by {} over {total} cycles (bound {MALLOC_BOUND} and one step of \
+         {MALLOC_STEP}): {} -> {}",
         now.malloc as i64 - base.malloc as i64,
         base.malloc,
         now.malloc
