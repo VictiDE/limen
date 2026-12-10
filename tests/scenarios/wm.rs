@@ -737,7 +737,9 @@ fn a_window_manager_of_an_earlier_revision_is_refused() {
                 | limen_window_manager_v1::Capabilities::ToplevelManagement
                 | limen_window_manager_v1::Capabilities::OutputDetails
                 | limen_window_manager_v1::Capabilities::WindowEffects
-                | limen_window_manager_v1::Capabilities::EffectHooks)
+                | limen_window_manager_v1::Capabilities::EffectHooks
+                | limen_window_manager_v1::Capabilities::KeyRemaps
+                | limen_window_manager_v1::Capabilities::CaptureIdentifiers)
                 .bits()
         )
     );

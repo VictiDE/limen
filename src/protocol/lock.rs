@@ -469,8 +469,10 @@ impl Limen {
         if held_for.is_none() || held_for != self.session_lock.current {
             return;
         }
+        // Keys as the seat got them: the remap table was passed already
+        // (and does not apply while locked).
         for (code, pressed) in keys {
-            self.handle_key(code, pressed);
+            self.deliver_key(code, pressed);
         }
     }
 
