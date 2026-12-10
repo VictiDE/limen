@@ -302,8 +302,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
 /// kept at warn unless `RUST_LOG` names one of them. calloop warns of an
 /// event that came for a source removed in the same dispatch ("Received an
 /// event for non-existent source": a client gone, an output unplugged), which
-/// it then drops, as it should; kept at error the same way (a joint
-/// test).
+/// it then drops, as it should; kept at error the same way.
 fn log_filter() -> tracing_subscriber::EnvFilter {
     const QUIET: &str = "wgpu_hal=warn,wgpu_core=warn,naga=warn,calloop=error";
     let spec = std::env::var("RUST_LOG")

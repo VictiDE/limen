@@ -1,7 +1,6 @@
 //! The launcher channel (`--launcher-fd N`): how the session launcher hands
 //! limen the connections of the two programs it trusts, the window manager
-//! and the lock program, so that no other process can become either
-//!.
+//! and the lock program, so that no other process can become either.
 //!
 //! The launcher keeps one end of a Unix stream socket pair and passes the
 //! other to limen as an inherited descriptor (`--launcher-fd N`; limen
