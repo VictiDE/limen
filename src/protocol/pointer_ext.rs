@@ -369,8 +369,7 @@ impl Limen {
     }
 
     /// Ends every touch point (the lock begins: a finger held on a
-    /// session window must not go on drawing over the lock, security
-    /// review).
+    /// session window must not go on drawing over the lock).
     pub(crate) fn cancel_touches(&mut self) {
         if self.clients.pointer.touch_focus.is_empty() {
             return;
