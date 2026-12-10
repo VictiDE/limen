@@ -196,6 +196,29 @@ pub fn match_key_binding(bindings: &[KeyBindingSpec], handle: &KeysymHandle<'_>)
     match_key(bindings, keymap, state, handle.raw_code())
 }
 
+/// Whether a press of the key `code` (Linux code) with exactly the
+/// modifiers `mods` (victi-config's bits: `input::remap`) held, in the
+/// keyboard's current layout, matches one of `bindings`.
+pub(crate) fn binding_with_mods(
+    bindings: &[KeyBindingSpec],
+    keymap: &xkb::Keymap,
+    state: &xkb::State,
+    code: u32,
+    mods: u8,
+) -> bool {
+    use super::remap::{ALT, CTRL, SHIFT, SUPER};
+    let mut mask = 0;
+    for (bit, xkb_bit) in [(SHIFT, 1), (CTRL, 4), (ALT, 8), (SUPER, 64)] {
+        if mods & bit != 0 {
+            mask |= xkb_bit;
+        }
+    }
+    let layout = state.serialize_layout(xkb::STATE_LAYOUT_EFFECTIVE);
+    let mut other = xkb::State::new(keymap);
+    other.update_mask(mask, 0, 0, 0, 0, layout);
+    match_key(bindings, keymap, &other, xkb::Keycode::new(code + 8)).is_some()
+}
+
 /// [`match_key_binding`] on a keymap and a state: a press of `keycode`.
 fn match_key(
     bindings: &[KeyBindingSpec],
@@ -454,8 +477,9 @@ enum KeyAction {
 }
 
 impl Limen {
-    /// One key event (Linux evdev code).
-    pub(crate) fn handle_key(&mut self, code: u32, pressed: bool) {
+    /// One key event (Linux evdev code) for the seat, after the remap
+    /// table (`input::remap`): bindings, the lock, the focused client.
+    pub(crate) fn deliver_key(&mut self, code: u32, pressed: bool) {
         let locked = self.scene.lock.is_locked();
         // A key a binding took stays the binding's until its release,
         // whatever happened since (the lock began or ended, the binding's

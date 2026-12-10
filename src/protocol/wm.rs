@@ -241,13 +241,15 @@ pub(crate) const CAPABILITIES: limen_window_manager_v1::Capabilities =
         .union(limen_window_manager_v1::Capabilities::ToplevelManagement)
         .union(limen_window_manager_v1::Capabilities::OutputDetails)
         .union(limen_window_manager_v1::Capabilities::WindowEffects)
-        .union(limen_window_manager_v1::Capabilities::EffectHooks);
+        .union(limen_window_manager_v1::Capabilities::EffectHooks)
+        .union(limen_window_manager_v1::Capabilities::KeyRemaps);
 
 /// The features whose events a window manager must ask for
 /// (`enable_features`).
 const ENABLEABLE: u32 = limen_window_manager_v1::Capabilities::OutputDetails
     .union(limen_window_manager_v1::Capabilities::ToplevelManagement)
     .union(limen_window_manager_v1::Capabilities::EffectHooks)
+    .union(limen_window_manager_v1::Capabilities::KeyRemaps)
     .bits();
 
 /// The most regions `limen_seat_v1.set_pointer_regions` takes.
@@ -489,6 +491,8 @@ pub(crate) enum OneShot {
     GestureUpdate(u64, GestureTotals),
     /// Cancelled or not, and the velocity at the end.
     GestureEnd(u64, bool, [f64; 2]),
+    /// The panic combination (`input::remap`): `limen_seat_v1.key_panic`.
+    KeyPanic,
 }
 
 /// What a client asked about its window; passed on to the window manager.
@@ -1237,6 +1241,10 @@ impl Limen {
             }
         }
         self.input.pointer_op = None;
+        // Its key remaps went with it: no window manager, no table.
+        if self.input.remap.has_table() {
+            self.set_key_remaps(Vec::new());
+        }
         self.input
             .swallowed_keys
             .values_mut()
@@ -1688,6 +1696,14 @@ impl Limen {
 
     pub(crate) fn wm_key_binding_released(&mut self, id: u64) {
         self.wm_queue(OneShot::KeyReleased(id));
+    }
+
+    /// The panic combination was pressed (`input::remap`): told to a window
+    /// manager that enabled `key_remaps`.
+    pub(crate) fn wm_key_panic(&mut self) {
+        if self.wm_enabled(limen_window_manager_v1::Capabilities::KeyRemaps) {
+            self.wm_queue(OneShot::KeyPanic);
+        }
     }
 
     pub(crate) fn wm_pointer_binding_pressed(
@@ -2192,6 +2208,9 @@ impl Limen {
             session.pointer_tracking = on;
             // Switched on: the window under the pointer is reported anew.
             session.reported_pointer_window = None;
+        }
+        if let Some(rules) = applied.key_remaps {
+            self.set_key_remaps(rules);
         }
         if let Some(regions) = applied.pointer_regions
             && let Some(session) = &mut self.wm.session
@@ -2710,7 +2729,18 @@ impl Limen {
         session
             .one_shots
             .retain(|e| !matches!(e, OneShot::PointerOpStarted(_)));
+        let panics = session
+            .one_shots
+            .iter()
+            .filter(|e| matches!(e, OneShot::KeyPanic))
+            .count();
+        session
+            .one_shots
+            .retain(|e| !matches!(e, OneShot::KeyPanic));
         if let Some(seat) = session.seat.as_ref().filter(|_| !seat_destroyed) {
+            for _ in 0..panics {
+                seat.key_panic();
+            }
             if session.reported_layouts.as_ref() != Some(&layouts) {
                 let (names, active) = &layouts;
                 let names_changed = session
@@ -3016,6 +3046,8 @@ impl Limen {
         // One-shot events.
         for event in std::mem::take(&mut session.one_shots) {
             match event {
+                // Sent with the seat's events, above.
+                OneShot::KeyPanic => {}
                 OneShot::KeyPressed(id) => {
                     if let Some(b) = session.key_bindings.iter().find(|b| b.id == id) {
                         b.object.pressed();

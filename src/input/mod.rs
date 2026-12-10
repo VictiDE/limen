@@ -15,6 +15,7 @@ pub mod focus;
 pub mod gesture;
 pub mod keyboard;
 pub mod pointer;
+pub mod remap;
 pub mod seat;
 pub mod switches;
 
@@ -158,6 +159,8 @@ pub struct InputState {
     pub keyboard_locks: u32,
     /// Lid and tablet-mode switches (`input::switches`).
     pub switches: switches::Switches,
+    /// Key remaps (`input::remap`).
+    pub remap: remap::Remapper,
     /// A test's pointer at a mouse's report rate (`feed`).
     pub feed: feed::Feed,
     /// Pointer motion not yet told to clients (`pointer`).
