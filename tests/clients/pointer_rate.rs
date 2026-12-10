@@ -47,11 +47,9 @@ fn received(state: &ClientState) -> (usize, [f64; 2]) {
 
 /// The time limen's loop spent in these stages so far (`wakes`), ms.
 fn spent_ms(stages: &[&str]) -> f64 {
-    let v = limen::wakes::json();
-    stages
-        .iter()
-        .map(|s| v["spent_ms"][*s].as_f64().unwrap_or(0.0))
-        .sum()
+    // This test's compositor's alone: the tests beside it in this process
+    // handle input too.
+    stages.iter().map(|s| limen::wakes::spent_here_ms(s)).sum()
 }
 
 /// Pumps the client and the compositor for `d`.
