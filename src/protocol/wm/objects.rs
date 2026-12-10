@@ -1122,6 +1122,15 @@ impl Dispatch<LimenSeatV1, ObjectData> for Limen {
                             None => return,
                         }
                     }
+                    Request::SetKeyRemaps { rules } => {
+                        match crate::input::remap::parse_rules(&rules) {
+                            Some(rules) => Op::KeyRemaps(rules),
+                            None => {
+                                tracing::warn!("set_key_remaps: a table that is not one: ignored");
+                                return;
+                            }
+                        }
+                    }
                     Request::SetKeyboardLayout { index } => Op::KeyboardLayout(index),
                     Request::ToggleShortcutsInhibitor => Op::ToggleShortcutsInhibitor,
                     _ => return,

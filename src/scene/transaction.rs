@@ -74,6 +74,8 @@ pub enum Op {
     /// `limen_seat_v1.set_pointer_regions`: the regions whose entry and exit
     /// are reported (x, y, width, height).
     PointerRegions(Vec<[i32; 4]>),
+    /// `limen_seat_v1.set_key_remaps`: the table (`input::remap`).
+    KeyRemaps(Vec<crate::input::remap::Rule>),
 }
 
 /// The requests of one update, in order.
@@ -109,6 +111,7 @@ pub struct Applied {
     pub pointer_tracking: Option<bool>,
     /// The regions declared last in the update, if any were.
     pub pointer_regions: Option<Vec<[i32; 4]>>,
+    pub key_remaps: Option<Vec<crate::input::remap::Rule>>,
 }
 
 /// xdg_toplevel states from `limen_window_v1.states`.
@@ -345,6 +348,7 @@ impl Limen {
                 Op::EndPointerOp => applied.pointer_op = Some(false),
                 Op::PointerTracking(on) => applied.pointer_tracking = Some(on),
                 Op::PointerRegions(regions) => applied.pointer_regions = Some(regions),
+                Op::KeyRemaps(rules) => applied.key_remaps = Some(rules),
             }
         }
 

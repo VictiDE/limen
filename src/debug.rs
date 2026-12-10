@@ -931,6 +931,13 @@ impl Limen {
                 "layouts": self.keyboard_layouts().0,
                 "active": self.keyboard_layouts().1,
                 "keymap_source": self.clients.keymap_source,
+                // Key remaps (`input::remap`): the table's rules, whether
+                // it applies now, keys held as what a rule made them.
+                "remaps": {
+                    "rules": self.input.remap.rules().iter().map(|r| [r.from, u32::from(r.from_mods), r.to, u32::from(r.to_mods)]).collect::<Vec<_>>(),
+                    "applies": self.remap_applies(),
+                    "held": self.input.remap.held_remapped(),
+                },
             },
             "gesture": self.input.gesture.as_ref().map(|g| json!({
                 "binding": g.binding,
