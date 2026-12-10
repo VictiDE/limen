@@ -112,8 +112,7 @@ pub(crate) fn test_hooks() -> bool {
 const MAX_LINE: usize = 64 * 1024;
 
 /// Whether `dir` is private to this user: owned by them, no access for
-/// group or others (the debug socket injects input and reads the screen,
-/// security review).
+/// group or others (the debug socket injects input and reads the screen).
 fn private_directory(dir: &Path) -> anyhow::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let meta = std::fs::metadata(dir).with_context(|| format!("reading {}", dir.display()))?;
