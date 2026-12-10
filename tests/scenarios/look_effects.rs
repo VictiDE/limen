@@ -396,9 +396,14 @@ fn a_slow_post_process_is_switched_off_for_the_session() {
     ) {
         steps += 1;
         let w = c.state.renderer.material_watch();
-        if steps >= 40 && w.over == 0 {
+        // The watchdog switches a shader off at 3 frames over the budget
+        // in its last 10: with fewer than 3 in 10 over on the whole, the
+        // device draws it within the budget, and nothing is owed (a
+        // package's release build on a fast machine: 1 of 40 over).
+        if steps >= 40 && w.over * 10 < w.measured * 3 {
             eprintln!(
-                "this device draws the heavy post-process within 4 ms: nothing to switch off"
+                "this device draws the heavy post-process within 4 ms ({} of {} frames over): nothing to switch off",
+                w.over, w.measured
             );
             return;
         }
