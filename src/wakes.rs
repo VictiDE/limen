@@ -52,10 +52,23 @@ impl Drop for Timed {
         if let Ok(mut m) = SPENT.lock() {
             *m.entry(self.0).or_default() += ns;
         }
+        SPENT_HERE.with_borrow_mut(|m| *m.entry(self.0).or_default() += ns);
     }
 }
 
+/// The milliseconds this thread spent in `stage` ([`timed`]) so far: in
+/// tests, where several compositors run at once in one process, each on its
+/// test's thread, the time of one of them (the `spent_ms` of [`json`] is
+/// the process's).
+pub fn spent_here_ms(stage: &str) -> f64 {
+    SPENT_HERE.with_borrow(|m| m.get(stage).copied().unwrap_or(0)) as f64 / 1e6
+}
+
 thread_local! {
+    /// [`SPENT`], of this thread alone.
+    static SPENT_HERE: std::cell::RefCell<BTreeMap<&'static str, u64>> =
+        const { std::cell::RefCell::new(BTreeMap::new()) };
+
     /// A source other than the input devices' woke the loop since the last
     /// [`take_other_woke`]. The event loop's thread's own: every source runs
     /// on it, and in tests each compositor's loop runs on its test's thread.
