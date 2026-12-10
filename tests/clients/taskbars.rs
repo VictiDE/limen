@@ -190,6 +190,66 @@ fn taskbars_see_windows_and_ask_through_the_window_manager() {
     c.run_for(Duration::from_millis(10));
 }
 
+/// A window manager that enabled `capture_identifiers` is told, for each
+/// window, the identifier `ext-foreign-toplevel-list-v1` gives it (what the
+/// shell captures a window by); one that did not is told nothing.
+#[test]
+fn capture_identifiers_name_the_windows_of_the_toplevel_list() {
+    let mut c = Compositor::start("capture-identifiers");
+    let wm = place_all(&mut c, &[]);
+    c.run_until("the capabilities", |c| {
+        c.wm(wm).state.capabilities.is_some()
+    });
+    let mut app = TestClient::connect(&mut c);
+    let first = app.window(&mut c, "first", 0x3060c0);
+    first.toplevel.set_title("Same".into());
+    app.roundtrip(&mut c).unwrap();
+    c.run_for(Duration::from_millis(100));
+    let said = |c: &mut Compositor| -> Vec<String> {
+        c.wm(wm)
+            .state
+            .log
+            .iter()
+            .filter(|l| l.contains("CaptureIdentifier"))
+            .cloned()
+            .collect()
+    };
+    assert!(said(&mut c).is_empty(), "told before it was asked for");
+    c.wm(wm)
+        .state
+        .manager()
+        .enable_features(Capabilities::CaptureIdentifiers);
+    c.run_until("the first window's", |c| !said(c).is_empty());
+    let second = app.window(&mut c, "second", 0x30c060);
+    second.toplevel.set_title("Same".into());
+    app.roundtrip(&mut c).unwrap();
+    c.run_until("the second window's", |c| said(c).len() == 2);
+    c.run_for(Duration::from_millis(100));
+    assert_eq!(said(&mut c).len(), 2, "once each: {:?}", said(&mut c));
+
+    let mut bar = TestClient::connect(&mut c);
+    let _list: ExtForeignToplevelListV1 = bar.bind(1);
+    bar.roundtrip(&mut c).unwrap();
+    bar.pump_until(&mut c, "both listed", |s, _| {
+        s.log
+            .iter()
+            .filter(|l| l.starts_with("ext-identifier "))
+            .count()
+            == 2
+    });
+    let listed: Vec<String> = bar.state.with_prefix("ext-identifier ");
+    for line in said(&mut c) {
+        assert!(
+            listed
+                .iter()
+                .any(|l| line.contains(&format!("\"{}\"", &l["ext-identifier ".len()..]))),
+            "{line} is not one of {listed:?}"
+        );
+    }
+    // Two windows of the same title: two identifiers.
+    assert_ne!(listed[0], listed[1]);
+}
+
 /// A window manager that enabled `toplevel_management` hears what a
 /// taskbar asks as `taskbar_request`, close included (the window is not
 /// asked by limen then).
@@ -595,8 +655,14 @@ impl Dispatch<ExtForeignToplevelHandleV1, ()> for ClientState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let ext_foreign_toplevel_handle_v1::Event::Title { title } = event {
-            state.log.push(format!("ext-title {title}"));
+        match event {
+            ext_foreign_toplevel_handle_v1::Event::Title { title } => {
+                state.log.push(format!("ext-title {title}"));
+            }
+            ext_foreign_toplevel_handle_v1::Event::Identifier { identifier } => {
+                state.log.push(format!("ext-identifier {identifier}"));
+            }
+            _ => {}
         }
     }
 }
