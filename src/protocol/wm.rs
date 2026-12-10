@@ -241,13 +241,17 @@ pub(crate) const CAPABILITIES: limen_window_manager_v1::Capabilities =
         .union(limen_window_manager_v1::Capabilities::ToplevelManagement)
         .union(limen_window_manager_v1::Capabilities::OutputDetails)
         .union(limen_window_manager_v1::Capabilities::WindowEffects)
-        .union(limen_window_manager_v1::Capabilities::EffectHooks);
+        .union(limen_window_manager_v1::Capabilities::EffectHooks)
+        .union(limen_window_manager_v1::Capabilities::KeyRemaps)
+        .union(limen_window_manager_v1::Capabilities::CaptureIdentifiers);
 
 /// The features whose events a window manager must ask for
 /// (`enable_features`).
 const ENABLEABLE: u32 = limen_window_manager_v1::Capabilities::OutputDetails
     .union(limen_window_manager_v1::Capabilities::ToplevelManagement)
     .union(limen_window_manager_v1::Capabilities::EffectHooks)
+    .union(limen_window_manager_v1::Capabilities::KeyRemaps)
+    .union(limen_window_manager_v1::Capabilities::CaptureIdentifiers)
     .bits();
 
 /// The most regions `limen_seat_v1.set_pointer_regions` takes.
@@ -366,6 +370,8 @@ pub(crate) struct WindowEntry {
     node: Option<LimenNodeV1>,
     /// It has an effects object (`limen_window_effects_v1`).
     effects: bool,
+    /// `capture_identifier` was sent.
+    capture_sent: bool,
 }
 
 /// What a previous window manager (or the fallback placement) left of a
@@ -489,6 +495,8 @@ pub(crate) enum OneShot {
     GestureUpdate(u64, GestureTotals),
     /// Cancelled or not, and the velocity at the end.
     GestureEnd(u64, bool, [f64; 2]),
+    /// The panic combination (`input::remap`): `limen_seat_v1.key_panic`.
+    KeyPanic,
 }
 
 /// What a client asked about its window; passed on to the window manager.
@@ -934,9 +942,14 @@ impl Dispatch<LimenWindowManagerV1, ManagerData> for Limen {
                     WEnum::Unknown(v) => v,
                 };
                 let hooks = limen_window_manager_v1::Capabilities::EffectHooks.bits();
+                let ids = limen_window_manager_v1::Capabilities::CaptureIdentifiers.bits();
                 if let Some(s) = state.wm.current_mut(session) {
                     let new = bits & ENABLEABLE & !s.features;
                     s.features |= bits & ENABLEABLE;
+                    if new & ids != 0 {
+                        // The windows there are get theirs with an update.
+                        s.dirty = true;
+                    }
                     if new & hooks != 0 {
                         // At once: the hooks that have an effect now.
                         let mask = state.effect_shaders.hooks_told.unwrap_or(0);
@@ -1237,6 +1250,10 @@ impl Limen {
             }
         }
         self.input.pointer_op = None;
+        // Its key remaps went with it: no window manager, no table.
+        if self.input.remap.has_table() {
+            self.set_key_remaps(Vec::new());
+        }
         self.input
             .swallowed_keys
             .values_mut()
@@ -1688,6 +1705,14 @@ impl Limen {
 
     pub(crate) fn wm_key_binding_released(&mut self, id: u64) {
         self.wm_queue(OneShot::KeyReleased(id));
+    }
+
+    /// The panic combination was pressed (`input::remap`): told to a window
+    /// manager that enabled `key_remaps`.
+    pub(crate) fn wm_key_panic(&mut self) {
+        if self.wm_enabled(limen_window_manager_v1::Capabilities::KeyRemaps) {
+            self.wm_queue(OneShot::KeyPanic);
+        }
     }
 
     pub(crate) fn wm_pointer_binding_pressed(
@@ -2193,6 +2218,9 @@ impl Limen {
             // Switched on: the window under the pointer is reported anew.
             session.reported_pointer_window = None;
         }
+        if let Some(rules) = applied.key_remaps {
+            self.set_key_remaps(rules);
+        }
         if let Some(regions) = applied.pointer_regions
             && let Some(session) = &mut self.wm.session
         {
@@ -2523,6 +2551,7 @@ impl Limen {
             Option<CurrentNode>,
             Option<String>,
             Option<(i32, u32, u32)>,
+            Option<String>,
         );
         let window_reports: Vec<Announced> = windows
             .iter()
@@ -2535,6 +2564,7 @@ impl Limen {
                     self.current_node(*id),
                     node.tag.clone(),
                     window_credentials(&dh, node.wl_surface()),
+                    self.capture.toplevel_identifier(*id),
                 )
             })
             .collect();
@@ -2710,7 +2740,18 @@ impl Limen {
         session
             .one_shots
             .retain(|e| !matches!(e, OneShot::PointerOpStarted(_)));
+        let panics = session
+            .one_shots
+            .iter()
+            .filter(|e| matches!(e, OneShot::KeyPanic))
+            .count();
+        session
+            .one_shots
+            .retain(|e| !matches!(e, OneShot::KeyPanic));
         if let Some(seat) = session.seat.as_ref().filter(|_| !seat_destroyed) {
+            for _ in 0..panics {
+                seat.key_panic();
+            }
             if session.reported_layouts.as_ref() != Some(&layouts) {
                 let (names, active) = &layouts;
                 let names_changed = session
@@ -2796,7 +2837,7 @@ impl Limen {
         session
             .windows
             .retain(|w| !w.closed || w.object.is_alive() || windows.contains(&w.id));
-        for (id, report, identifier, current, tag, credentials) in &window_reports {
+        for (id, report, identifier, current, tag, credentials, _) in &window_reports {
             if report.is_none() {
                 continue;
             }
@@ -2842,6 +2883,7 @@ impl Limen {
                     closed: false,
                     node: None,
                     effects: false,
+                    capture_sent: false,
                 });
             }
         }
@@ -2853,11 +2895,23 @@ impl Limen {
             .filter(|w| !w.closed)
             .map(|w| (w.id, w.object.clone()))
             .collect();
-        for (id, report, ..) in &window_reports {
+        let capture_ids = session.features
+            & limen_window_manager_v1::Capabilities::CaptureIdentifiers.bits()
+            != 0;
+        for (id, report, .., capture_id) in &window_reports {
             let Some(report) = report else { continue };
             let Some(entry) = session.window_mut(*id).filter(|w| !w.closed) else {
                 continue;
             };
+            // Once, as soon as the window is in the toplevel list
+            // (`capture_identifiers`).
+            if capture_ids
+                && !entry.capture_sent
+                && let Some(cid) = capture_id
+            {
+                entry.object.capture_identifier(cid.clone());
+                entry.capture_sent = true;
+            }
             let first = entry.reported.is_none();
             let old = entry.reported.clone().unwrap_or_default();
             let object = &entry.object;
@@ -3016,6 +3070,8 @@ impl Limen {
         // One-shot events.
         for event in std::mem::take(&mut session.one_shots) {
             match event {
+                // Sent with the seat's events, above.
+                OneShot::KeyPanic => {}
                 OneShot::KeyPressed(id) => {
                     if let Some(b) = session.key_bindings.iter().find(|b| b.id == id) {
                         b.object.pressed();

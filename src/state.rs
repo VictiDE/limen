@@ -855,6 +855,11 @@ impl Limen {
             output.cleanup();
         }
         self.lock_after_dispatch();
+        // The lock, a prompt or a focus change since: the seat's modifiers
+        // are put right before anything else reads them (`input::remap`).
+        if self.input.remap.has_table() || self.input.remap.is_applying() {
+            self.remap_settle();
+        }
         // The cursor's frame and the motion told to clients (coalesced).
         self.pointer_after_dispatch();
         self.motion_in_the_dark();
