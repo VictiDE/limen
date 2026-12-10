@@ -295,8 +295,13 @@ fn recorded_frames_stay_within_their_budget() {
     assert_eq!(kept.len(), 1);
     assert!(dropped > 0);
     assert_eq!(c.state.session_lock.frames_dropped, 0, "counted afresh");
+    // A buffer of the same size: the compositor has the commit (the round
+    // trip) before the frame that shows it is waited for, else the frame
+    // before it is current and nothing is waited for.
     lock.draw(0x80_00_00_80);
+    lock.roundtrip(&mut c).unwrap();
     wait_lock_drawn(&mut c, &mut lock);
+    c.settle();
     assert_eq!(
         c.state.session_lock.frames.as_ref().map(Vec::len),
         Some(1),
@@ -305,7 +310,9 @@ fn recorded_frames_stay_within_their_budget() {
     c.state.stop_recording_lock_frames();
     assert!(c.state.session_lock.frames.is_none());
     lock.draw(LOCK_BLUE);
+    lock.roundtrip(&mut c).unwrap();
     wait_lock_drawn(&mut c, &mut lock);
+    c.settle();
     assert!(
         c.state.session_lock.frames.is_none(),
         "nothing kept once off"
