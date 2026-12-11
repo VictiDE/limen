@@ -869,6 +869,17 @@ impl Limen {
         json!({
             "time_ms": self.backend.now().as_secs_f64() * 1000.0,
             "settled": self.is_settled(),
+            // What `settled` waits for, each on its own (a test that waited
+            // in vain says which).
+            "unsettled_by": {
+                "frame_not_done": !self.frame_done(),
+                "moving": self.scene.is_moving(),
+                "wm_update": self.wm.in_update(),
+                "wm_held": self.wm.held(),
+                "input_held": self.input.hold.is_some(),
+                "input_queued": self.input.queue.len(),
+                "motion_pending": self.input.motion.pending(),
+            },
             "frames": self.stats.rendered,
             "motion": {
                 "moving": self.scene.is_moving(),
