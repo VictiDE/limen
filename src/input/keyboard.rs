@@ -545,6 +545,13 @@ impl Limen {
                 }
                 return FilterResult::Forward;
             }
+            // A release that no binding took goes where its press went: a
+            // binding that matches it now (Super pressed since, or enabled
+            // since, as when a keyboard mode ends on this key's press) is
+            // not pressed by it.
+            if !pressed {
+                return FilterResult::Forward;
+            }
             match match_key_binding(&bindings, &handle) {
                 Some(id) => FilterResult::Intercept(KeyAction::Pressed(id)),
                 None => FilterResult::Forward,
