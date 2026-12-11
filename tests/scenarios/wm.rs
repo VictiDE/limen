@@ -430,6 +430,65 @@ fn key_binding_takes_its_key_and_others_reach_the_client() {
     );
 }
 
+/// A key's release is never a binding's press: a key that went to the
+/// client goes up at the client, also when a binding matches it by the
+/// time it is released (Super pressed after it, or a binding enabled
+/// meanwhile, as when a keyboard mode of the window manager ends on that
+/// key's press). The next press of the binding works.
+#[test]
+fn a_release_is_not_a_binding_press() {
+    let mut c = Compositor::start("wm-keys-release");
+    let wm = c.connect_wm();
+    c.wm(wm).state.policy = Some(Box::new(|wm, qh| {
+        wm.place("red", qh, (0, 0, 400, 300));
+        if let Some(index) = wm.window_index("red") {
+            let window = wm.windows[index].object.clone();
+            wm.seats[0].object.focus_window(&window);
+        }
+        if wm.key_bindings.is_empty() {
+            // mod4 + a
+            let object =
+                wm.seats[0]
+                    .object
+                    .get_key_binding(0x61, limen_seat_v1::Modifiers::Mod4, qh, Tag);
+            object.enable();
+            wm.key_bindings.push(WmKeyBinding {
+                object,
+                pressed: 0,
+                released: 0,
+            });
+        }
+    }));
+    let client = c.spawn_client(&["--window", "red=ff0000"]);
+    c.wait_for_windows(&["red"]);
+    wait_for_line(&mut c, client, "keyboard-enter red");
+
+    const KEY_LEFTMETA: u32 = 125;
+    const KEY_A: u32 = 30;
+    const KEY_B: u32 = 48;
+    // a down, then Super, then a up: the press was the client's, so is the
+    // release.
+    c.state.key(KEY_A, true);
+    c.state.key(KEY_LEFTMETA, true);
+    c.state.key(KEY_A, false);
+    c.state.key(KEY_LEFTMETA, false);
+    wait_for_line(&mut c, client, &format!("key red {KEY_A} released"));
+    c.state.tap(KEY_B);
+    wait_for_line(&mut c, client, &format!("key red {KEY_B} released"));
+    assert_eq!(
+        c.wm(wm).state.key_bindings[0].pressed,
+        0,
+        "a release fired the binding"
+    );
+    // Super+a now: the binding, once.
+    c.state.key(KEY_LEFTMETA, true);
+    c.state.tap(KEY_A);
+    c.state.key(KEY_LEFTMETA, false);
+    c.run_until("the binding pressed", |c| {
+        c.wm(wm).state.key_bindings[0].pressed == 1
+    });
+}
+
 /// The xkb layout index the seat's keyboard is in.
 fn active_layout(c: &mut Compositor) -> u32 {
     let keyboard = c.state.seat.get_keyboard().unwrap();
