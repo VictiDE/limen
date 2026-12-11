@@ -873,6 +873,23 @@ impl Limen {
             // in vain says which).
             "unsettled_by": {
                 "frame_not_done": !self.frame_done(),
+                // Which part of `frame_done` is not.
+                "frame": {
+                    "outputs_behind": self
+                        .scene
+                        .outputs()
+                        .iter()
+                        .filter(|o| self.backend.output_presents(o))
+                        .filter(|o| self.outputs.evaluated(o) != self.generation)
+                        .map(|o| o.name())
+                        .collect::<Vec<_>>(),
+                    "frame_pending": self.backend.frame_pending(),
+                    "cursor_motion_due": self.clients.cursor.plane.motion_due(),
+                    "pointer_timer": self.materials.pointer_timer.is_some(),
+                    "cursor_moved": self.input.motion.cursor_moved,
+                    "animated_materials": self.materials.animated_shown(),
+                    "paced_materials": self.materials.paced_shown(),
+                },
                 "moving": self.scene.is_moving(),
                 "wm_update": self.wm.in_update(),
                 "wm_held": self.wm.held(),
