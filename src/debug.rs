@@ -992,6 +992,7 @@ impl Limen {
                 "watches": self.pointer_position.watches(),
                 "sent": self.pointer_position.sent,
             }),
+            "screen_colour": self.screen_colour.json(),
             "clients": self.clients_json(),
         })
     }

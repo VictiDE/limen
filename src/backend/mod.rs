@@ -434,6 +434,17 @@ impl Backend {
         }
     }
 
+    /// What the renderer keeps for `output` between frames, read only:
+    /// nothing is acquired or released (screen colour samples the last
+    /// frame's working image from it, `protocol::screen_colour`).
+    pub fn render_state(&self, output: &Output) -> Option<&OutputRenderState> {
+        match self {
+            Self::Headless(b) => b.render_state(output),
+            Self::Drm(b) => b.render_state(output),
+            Self::Nested(b) => b.render_state(output),
+        }
+    }
+
     /// Makes the next frame of every output paint in full.
     pub fn reset_damage(&mut self) {
         for output in self.outputs() {

@@ -15,6 +15,7 @@ pub mod backdrop;
 pub mod compose;
 pub mod material;
 pub mod present;
+pub mod sample;
 
 /// `r` clipped to a texture of `size`; `None` if nothing of it is inside
 /// (negative origins, rectangles beyond the texture, empty ones).

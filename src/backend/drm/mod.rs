@@ -1730,6 +1730,14 @@ impl DrmBackend {
         Ok(())
     }
 
+    /// The output's render state, read only (`Backend::render_state`).
+    pub fn render_state(&self, output: &Output) -> Option<&OutputRenderState> {
+        self.outputs
+            .iter()
+            .find(|o| &o.output == output)
+            .map(|o| &o.render_state)
+    }
+
     pub fn frame_parts(
         &mut self,
         output: &Output,

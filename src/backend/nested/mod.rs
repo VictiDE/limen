@@ -868,6 +868,14 @@ impl NestedBackend {
         self.ping.ping();
     }
 
+    /// The output's render state, read only (`Backend::render_state`).
+    pub fn render_state(&self, output: &Output) -> Option<&OutputRenderState> {
+        self.outputs
+            .iter()
+            .find(|o| &o.output == output)
+            .map(|o| &o.render_state)
+    }
+
     /// What one frame of `output` renders into: its frame texture, made at
     /// its window's buffer size.
     pub fn frame_parts(

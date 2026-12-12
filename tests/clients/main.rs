@@ -4,7 +4,8 @@
 //! alpha, content type, tearing, subsurfaces), the cursor, layer-shell
 //! arrangement, popups, the seat
 //! (selections, drag and drop, pointer constraints, input methods), shell
-//! extras, security contexts, gamma control (night light) and Xwayland.
+//! extras, security contexts, gamma control (night light), the screen's
+//! colours and Xwayland.
 //!
 //! Pictures land in `target/scenarios/`.
 
@@ -35,6 +36,7 @@ mod outputs;
 mod pointer_rate;
 mod popup;
 mod proposals;
+mod screen_colour;
 mod seat;
 mod shell;
 mod surface;

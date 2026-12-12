@@ -287,6 +287,10 @@ pub struct ToplevelNode {
     /// The effects the window manager has drawn on it
     /// (`limen_window_effects_v1`, `scene::fx`).
     pub fx: super::fx::WindowFx,
+    /// The window manager marked it secret (`limen_window_v1.set_secret`):
+    /// its pixels never reach a screen colour sample
+    /// (`protocol::screen_colour`).
+    pub secret: bool,
 }
 
 impl ToplevelNode {

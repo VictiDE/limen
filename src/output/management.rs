@@ -501,6 +501,7 @@ impl Limen {
         // Its cursor plane's state goes too (one entry per output that
         // ever was, before).
         self.clients.cursor.plane.forget_output(&output.name());
+        self.screen_colour_output_removed(output);
         self.refresh_keyboard_focus();
     }
 

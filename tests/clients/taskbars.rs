@@ -566,6 +566,7 @@ fn sandboxed_clients_see_no_taskbar_globals() {
         "zwlr_foreign_toplevel_manager_v1",
         "ext_workspace_manager_v1",
         "limen_pointer_position_manager_v1",
+        "limen_screen_colour_manager_v1",
     ] {
         assert!(
             ordinary.has_global(global),

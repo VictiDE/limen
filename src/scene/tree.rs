@@ -307,6 +307,7 @@ impl Scene {
             tag: None,
             wm_states: 0,
             fx: Default::default(),
+            secret: false,
         });
         self.stacking.push(id);
         id

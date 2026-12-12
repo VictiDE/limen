@@ -167,6 +167,7 @@ impl Limen {
         self.material_shaders_device_replaced(programs, suspects);
         self.clients.cursor.forget_uploads();
         self.capture_device_replaced();
+        self.screen_colour_device_replaced();
         self.backend.forget_frames();
         Ok(())
     }

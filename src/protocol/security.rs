@@ -17,8 +17,9 @@
 //! output power (`zwlr_output_power_manager_v1`: the monitors off), and
 //! what says what every window and workspace is and acts on them or tells
 //! where the pointer is anywhere: `zwlr_foreign_toplevel_manager_v1`
-//! (taskbars), `ext_workspace_manager_v1` (bars' workspaces) and
-//! `limen_pointer_position_manager_v1`. The window manager's global is
+//! (taskbars), `ext_workspace_manager_v1` (bars' workspaces),
+//! `limen_pointer_position_manager_v1` and the screen's colours
+//! (`limen_screen_colour_manager_v1`). The window manager's global is
 //! restricted to its own socket anyway. And one
 //! request rather than a global: `limen_material_manager_v1.create_shader`
 //! (a client's shader run in the compositor's frames) answers `failed` to
@@ -72,7 +73,7 @@ pub fn new_global(dh: &DisplayHandle) -> SecurityContextState {
 /// it): the ones whose visibility limen decides per client, and
 /// `limen_material_shader_v1`, which is not a global: `create_shader` is
 /// refused as for a sandboxed client (`protocol::materials`).
-pub const WITHHOLDABLE: [&str; 19] = [
+pub const WITHHOLDABLE: [&str; 20] = [
     "zwlr_output_manager_v1",
     "zwlr_gamma_control_manager_v1",
     "zwlr_output_power_manager_v1",
@@ -91,6 +92,7 @@ pub const WITHHOLDABLE: [&str; 19] = [
     "zwlr_foreign_toplevel_manager_v1",
     "ext_workspace_manager_v1",
     "limen_pointer_position_manager_v1",
+    "limen_screen_colour_manager_v1",
     "limen_material_shader_v1",
 ];
 

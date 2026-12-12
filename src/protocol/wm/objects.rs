@@ -335,6 +335,13 @@ impl Dispatch<LimenWindowV1, ObjectData> for Limen {
                     },
                 );
             }
+            Request::SetSecret { secret } => {
+                // At once, not with the update: a window made secret in the
+                // update that first shows it is never sampled unmarked.
+                if let Some(node) = state.scene.node_mut(id) {
+                    node.secret = secret != 0;
+                }
+            }
             Request::SetTag { tag } => {
                 if tag.len() > 1024 {
                     window.post_error(

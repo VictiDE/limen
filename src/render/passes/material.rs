@@ -434,8 +434,9 @@ impl GlassRegion {
     }
 
     /// What the region's pixels depend on: the sample area grown by the
-    /// reach of the blur.
-    fn dependency_area(&self) -> [f32; 4] {
+    /// reach of the blur. x0, y0, x1, y1 in the working image's pixels
+    /// (screen colour blanks glass that read a secret window with it).
+    pub(crate) fn dependency_area(&self) -> [f32; 4] {
         grow(self.sample_area(), 3.5 * self.sigma_needed() + 2.0)
     }
 }

@@ -190,6 +190,25 @@ impl OutputRenderState {
         })
     }
 
+    /// What a screen colour sample reads (`protocol::screen_colour`): the
+    /// working image of the last rendered frame, where the output's
+    /// upright frame is in it, and the description of what that frame drew
+    /// (none after a reset, until the next frame).
+    pub fn sample_source(
+        &self,
+    ) -> Option<(super::passes::sample::Source<'_>, Option<&FrameDescription>)> {
+        let w = self.working.as_ref()?;
+        Some((
+            super::passes::sample::Source {
+                view: &w.view,
+                working: w.size,
+                offset: w.params.offset,
+                size: w.params.size,
+            },
+            self.damage.last(),
+        ))
+    }
+
     /// Whether the last frame drawn showed `surface` (tests).
     pub fn shows(&self, surface: &ObjectId) -> bool {
         self.damage.last().is_some_and(|d| {

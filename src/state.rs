@@ -386,6 +386,8 @@ pub struct Limen {
     pub workspaces: crate::protocol::workspaces::WorkspaceState,
     /// `limen_pointer_position_v1` (`protocol::pointer_position`).
     pub pointer_position: crate::protocol::pointer_position::PointerPositionState,
+    /// `limen_screen_colour_v1` (`protocol::screen_colour`).
+    pub screen_colour: crate::protocol::screen_colour::ScreenColourState,
     /// Outputs powered off, waking them, the lid (`output::power`).
     pub power: crate::output::power::PowerState,
     /// Screen capture: its globals, sessions and copies (`crate::capture`).
@@ -718,6 +720,9 @@ impl Limen {
             pointer_position: crate::protocol::pointer_position::PointerPositionState::new(
                 &display_handle_for_globals,
             ),
+            screen_colour: crate::protocol::screen_colour::ScreenColourState::new(
+                &display_handle_for_globals,
+            ),
             power: crate::output::power::PowerState::new(),
             retire_timer: None,
             memory_retry: None,
@@ -886,6 +891,7 @@ impl Limen {
         self.toplevel_management_sync();
         self.workspaces_sync();
         self.pointer_position_after_dispatch();
+        self.screen_colour_after_dispatch();
         self.output_management_refresh();
         self.gamma_after_dispatch();
         self.listeners_after_dispatch();
@@ -1281,6 +1287,9 @@ impl Limen {
         };
         let mut cursors = self.frame_overlays(&mut surfaces, output, scale);
         let locked = self.scene.lock.is_locked();
+        // Some animations keep a frame from being sampled for screen
+        // colour (`protocol::screen_colour`).
+        let colour_unsafe = self.screen_colour_unsafe(&surfaces, &effects, &veil);
         let background = if locked {
             crate::scene::lock::LOCKED_BACKGROUND.to_linear()
         } else {
@@ -1335,6 +1344,8 @@ impl Limen {
             && !locked
             && !self.renderer.verify_damage
             && !self.capture_counts().outputs.contains_key(&output.name())
+            // Screen colour samples the composed frame.
+            && !self.screen_colour.watching()
             // An animation is composed: no scan-out while one runs.
             && effects.is_empty()
             && veil.is_empty()
@@ -1449,6 +1460,7 @@ impl Limen {
                 self.backend
                     .frame_submitted(output, feedback, frame_time, refresh);
                 self.lock_record_frame(output, locked);
+                self.screen_colour_frame(output, colour_unsafe);
             }
             FrameOutcome::Failed => {
                 // Nothing was drawn: nothing is shown or committed, and the
@@ -1479,6 +1491,8 @@ impl Limen {
                 // Shown on the primary plane; its feedback went with it.
                 self.stats.rendered += 1;
                 feedback.discarded();
+                // The working image is not what is on screen.
+                self.screen_colour_frame(output, true);
             }
             FrameOutcome::Unchanged => {
                 self.stats.unchanged += 1;

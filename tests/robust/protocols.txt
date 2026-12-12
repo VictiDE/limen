@@ -1157,3 +1157,37 @@ R set_parameter_colour 5 0 index:u red:u green:u blue:u alpha:u
 N error 0 0:invalid_shape 1:invalid_value 2:invalid_group 3:invalid_parameter
 I limen_material_group_v1 5
 R destroy 1 1
+P wlr_foreign_toplevel_management_unstable_v1
+I zwlr_foreign_toplevel_manager_v1 3
+R stop 1 0
+E toplevel 1 0 toplevel:n:zwlr_foreign_toplevel_handle_v1
+E finished 1 1
+I zwlr_foreign_toplevel_handle_v1 3
+R set_maximized 1 0
+R unset_maximized 1 0
+R set_minimized 1 0
+R unset_minimized 1 0
+R activate 1 0 seat:o:wl_seat
+R close 1 0
+R set_rectangle 1 0 surface:o:wl_surface x:i y:i width:i height:i
+R destroy 1 1
+R set_fullscreen 2 0 output:o:wl_output:?
+R unset_fullscreen 2 0
+E title 1 0 title:s
+E app_id 1 0 app_id:s
+E output_enter 1 0 output:o:wl_output
+E output_leave 1 0 output:o:wl_output
+E state 1 0 state:a
+E done 1 0
+E closed 1 0
+E parent 3 0 parent:o:zwlr_foreign_toplevel_handle_v1:?
+N state 0 0:maximized 1:minimized 2:activated 3:fullscreen
+N error 0 0:invalid_rectangle
+P limen_screen_colour_v1
+I limen_screen_colour_manager_v1 1
+R destroy 1 1
+R get_watch 1 0 id:n:limen_screen_colour_watch_v1
+I limen_screen_colour_watch_v1 1
+R destroy 1 1
+E cells 1 0 output:s columns:u rows:u cells:a
+E output_removed 1 0 output:s

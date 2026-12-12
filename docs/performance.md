@@ -162,6 +162,30 @@ An animated client shader (one that reads the time without a pace of its own) ke
 
 `limen debug NAME rates [SECONDS]` reads `wakes` twice, SECONDS (1) apart, and prints each output's refresh rate and the frames it showed a second, then each client's commits, frame callbacks asked and pointer events a second (a scene's process named by its `.plm`). It changes nothing: it is safe on a session in use.
 
+## The screen's colours
+
+Averaging frames into 8 × 8 cells for a watching client (`limen_screen_colour_manager_v1`, [capture.md](capture.md)) costs nothing while nobody watches: no pass is made, no timer runs, nothing is read back, and a full-screen window is scanned out directly as before. While someone watches it adds, to at most one frame of each output in 100 ms, one render pass into a 64 × 64 target that reads the working image once, a 64 KiB copy mapped without waiting, and the sums of 4,096 blocks on the CPU; a screen at rest has no frames and so no samples (`an_idle_screen_is_not_sampled_again`).
+
+Measured on lavapipe (the software Vulkan driver the tests use, two rasterizer threads, three cores) at 1920 × 1080, a window redrawn as fast as it can be for three seconds (`tests/clients/screen_colour.rs`, `colour_cost_at_1920x1080`, run by hand with `--ignored --nocapture`):
+
+| | |
+|---|---|
+| recording and submitting the pass (limen's thread) | 2.6 ms |
+| reading the blocks back and summing them | 0.27 ms |
+| from the frame to the numbers | 12 ms |
+| a frame without a watch / with one | 83.8 ms / 88.4 ms (lavapipe draws a 1080p frame in about 84 ms; about every other frame was sampled) |
+
+On lavapipe the pass itself runs on the CPU, about 10 ms a sample, so a screen that changes all the time costs up to a tenth of a core more while watched. On a graphics card, measured by victi-shell's `tests/e2e/run.py --plugins` (`plugins_colour`, a 1280 × 720 output, a window redrawn every frame, the same run on lavapipe beside it):
+
+| | NVIDIA RTX 4060 | lavapipe |
+|---|---|---|
+| recording and submitting the pass (limen's thread) | 0.25 ms | 0.19 ms |
+| reading the blocks back and summing them | 0.02 ms | 0.02 ms |
+| from the frame to the numbers | 1.2 ms | 2.1 ms |
+| frames a second, nobody watching / watched | 59.4 / 59.1 | 59.4 / 59.9 |
+
+Both drew every frame of the 60 Hz output with or without a watch. The pass's own time on the card was not measured (limen takes no GPU timestamps); it reads the frame once (16 MiB at 1920 × 1080 in `Rgba16Float`), which a card that reads hundreds of gigabytes a second does in well under a tenth of a millisecond, ten times a second at most. The cost to the session is then that of the frames themselves, which sampling never adds to.
+
 ## Memory
 
 Per output: the working image, `Rgba16Float` (8 bytes a pixel: 29.5 MB at 2560x1440, 66 MB at 3840x2160), the output's images (three on DRM), and with glass the ladder: base, scratch and two mip chains, padded to multiples of 64 pixels. Without its full-resolution levels (any blur from 2.83 px: the usual case) the chains start at half resolution and the scratch image is half as wide, about 2.2 times the working image (36 MB at 1920x1080); with them (a blur under 2.83 px read in the last 600 frames and 10 s) about 4.7 times (78 MB). An output that has drawn no glass for 120 frames, or is powered off, keeps no ladder; a dark one no working image either. The damage check's reference images exist only in that mode. Window captures have their own working image (and ladder if the window has glass). The debug socket's `gpu-memory table` lists all of it, item by item ([memory.md](memory.md), "GPU memory").

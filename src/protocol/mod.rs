@@ -63,6 +63,7 @@ pub mod output_power;
 pub mod pointer_ext;
 pub mod pointer_position;
 pub(crate) mod popup;
+pub mod screen_colour;
 pub mod security;
 pub mod selection;
 pub mod shell_ext;

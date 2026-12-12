@@ -232,8 +232,9 @@ fn revision_message(bound: u32) -> String {
 /// popups of popups whatever the chain's root (`popup::popup_chain`), hot
 /// corners' regions, the window manager's workspaces served as
 /// `ext-workspace-v1` (`protocol::workspaces`), windows served to taskbars
-/// with the minimized state (`protocol::toplevel_management`), and each
-/// output's transform and modes.
+/// with the minimized state (`protocol::toplevel_management`), each
+/// output's transform and modes, and windows marked secret
+/// (`protocol::screen_colour`).
 pub(crate) const CAPABILITIES: limen_window_manager_v1::Capabilities =
     limen_window_manager_v1::Capabilities::NestedPopups
         .union(limen_window_manager_v1::Capabilities::PointerRegions)
@@ -243,7 +244,8 @@ pub(crate) const CAPABILITIES: limen_window_manager_v1::Capabilities =
         .union(limen_window_manager_v1::Capabilities::WindowEffects)
         .union(limen_window_manager_v1::Capabilities::EffectHooks)
         .union(limen_window_manager_v1::Capabilities::KeyRemaps)
-        .union(limen_window_manager_v1::Capabilities::CaptureIdentifiers);
+        .union(limen_window_manager_v1::Capabilities::CaptureIdentifiers)
+        .union(limen_window_manager_v1::Capabilities::SecretWindows);
 
 /// The features whose events a window manager must ask for
 /// (`enable_features`).
