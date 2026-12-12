@@ -226,6 +226,9 @@ struct Session {
     window_damage: Region,
     /// The scale a window source is captured at, as last worked out.
     scale: f64,
+    /// Frames it has begun to deliver (counted up to 2: a session past its
+    /// first frame is a cast, not a screenshot).
+    delivered: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -473,6 +476,22 @@ impl CaptureState {
                 && s.cursor.is_none()
                 && matches!(s.source, SourceKind::Toplevel(n) if n == id)
         })
+    }
+
+    /// How many live sessions share window `id` on its own: those past
+    /// their first frame (a screen cast or a recording; a single
+    /// screenshot never counts). Told to the window manager as
+    /// `limen_window_v1.cast` (capability `capture_marks`).
+    pub fn casts(&self, id: NodeId) -> u32 {
+        self.sessions
+            .values()
+            .filter(|s| {
+                !s.stopped
+                    && s.cursor.is_none()
+                    && s.delivered >= 2
+                    && matches!(s.source, SourceKind::Toplevel(n) if n == id)
+            })
+            .count() as u32
     }
 
     /// The node a foreign toplevel handle names.
@@ -842,6 +861,7 @@ fn started(capture: &mut CaptureState, frame_id: u64, delivered: Delivered) {
         frame.state = FrameState::InFlight;
         if let Some(session) = capture.sessions.get_mut(&frame.session) {
             session.last = Some(delivered);
+            session.delivered = session.delivered.saturating_add(1).min(2);
         }
     }
 }
