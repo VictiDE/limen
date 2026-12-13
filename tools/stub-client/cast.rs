@@ -27,7 +27,7 @@ use std::{
 };
 
 use wayland_client::{
-    Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop, event_created_child,
+    Connection, Dispatch, QueueHandle, WEnum, delegate_noop, event_created_child,
     globals::{GlobalListContents, registry_queue_init},
     protocol::{
         wl_buffer::WlBuffer,
@@ -293,7 +293,9 @@ fn write_png(file: &File, size: (u32, u32), path: &Path) -> Result<(), String> {
     let mut raw = vec![0u8; (size.0 * size.1 * 4) as usize];
     file.read_exact_at(&mut raw, 0).map_err(|e| e.to_string())?;
     let rgb: Vec<u8> = raw
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .flat_map(|p| [p[2], p[1], p[0]])
         .collect();
     let tmp = path.with_extension("png.part");
