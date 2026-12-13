@@ -99,7 +99,7 @@ impl Dispatch<ExtImageCopyCaptureManagerV1, ()> for Limen {
                     window: None,
                     window_damage: Default::default(),
                     scale: 1.0,
-                    delivered: 0,
+                    asked: 0,
                 };
                 // Each session may hold a working image on the GPU: a client
                 // has a limited number (`protocol::limits`); beyond, a new
@@ -326,6 +326,9 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, u64> for Limen {
                     return;
                 }
                 frame.state = FrameState::Waiting;
+                if let Some(session) = state.capture.sessions.get_mut(&frame.session) {
+                    session.asked = session.asked.saturating_add(1).min(2);
+                }
                 state.schedule_frame();
             }
             Request::Destroy => {}
@@ -378,7 +381,7 @@ impl Dispatch<ExtImageCopyCaptureCursorSessionV1, u64> for Limen {
                     window: None,
                     window_damage: Default::default(),
                     scale: 1.0,
-                    delivered: 0,
+                    asked: 0,
                 };
                 if matches!(session.source, SourceKind::Gone) {
                     session.stopped = true;

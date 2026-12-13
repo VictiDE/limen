@@ -1358,8 +1358,9 @@ fn a_capture_the_card_has_no_memory_for_fails_cleanly() {
 }
 
 /// A window manager that enabled `capture_marks` hears `cast` when a window
-/// is shared alone: not for its first frame (a screenshot), once its second
-/// frame is under way, and 0 again when the session goes. One that did not
+/// is shared alone: not for its first frame (a screenshot), once a second
+/// frame is asked for (before the window changes), and 0 again when the
+/// session goes. One that did not
 /// enable it hears nothing.
 #[test]
 fn a_window_being_cast_is_told_to_the_window_manager() {
@@ -1430,13 +1431,22 @@ fn a_window_being_cast_is_told_to_the_window_manager() {
         "a single frame counted: {:?}",
         said(&mut c)
     );
-    // A second frame: shared.
-    client.paint(&mut c, &mut window, [255, 0, 0, 255]);
-    let (_, events) = client.capture_shm(&mut c, &session, wl_shm::Format::Xrgb8888);
-    assert!(events.ready);
+    // A second frame asked for: shared, though the window has not changed
+    // and the frame waits for a change (a document shown in a call).
+    let size = client.session_events(&session).size.unwrap();
+    let buffer = client.shm_buffer(size, wl_shm::Format::Xrgb8888);
+    let frame = client.capture(&session, &buffer.buffer, size);
+    client.roundtrip(&mut c);
     c.run_until("the cast", |c| {
         said(c).iter().any(|l| l.contains("sessions: 1"))
     });
+    assert!(
+        !client.frame_events(&frame).ready,
+        "the frame came without a change"
+    );
+    client.paint(&mut c, &mut window, [255, 0, 0, 255]);
+    assert!(client.wait_frame(&mut c, &frame).ready);
+    frame.destroy();
     // The session goes: no longer shared.
     session.destroy();
     client.pump_for(&mut c, Duration::from_millis(50));
