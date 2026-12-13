@@ -235,8 +235,9 @@ fn revision_message(bound: u32) -> String {
 /// with the minimized state (`protocol::toplevel_management`), each
 /// output's transform and modes, windows marked secret
 /// (`protocol::screen_colour`), the pointer moved by the window manager
-/// (`limen_seat_v1.warp_pointer`) and its bindings of the wheel's and the
-/// touchpad's steps (`limen_seat_v1.get_wheel_binding`, `input::wheel`).
+/// (`limen_seat_v1.warp_pointer`), its bindings of the wheel's and the
+/// touchpad's steps (`limen_seat_v1.get_wheel_binding`, `input::wheel`) and
+/// the live captures counted for it (`screen_capture`, `capture`).
 pub(crate) const CAPABILITIES: limen_window_manager_v1::Capabilities =
     limen_window_manager_v1::Capabilities::NestedPopups
         .union(limen_window_manager_v1::Capabilities::PointerRegions)
@@ -250,7 +251,8 @@ pub(crate) const CAPABILITIES: limen_window_manager_v1::Capabilities =
         .union(limen_window_manager_v1::Capabilities::SecretWindows)
         .union(limen_window_manager_v1::Capabilities::CaptureMarks)
         .union(limen_window_manager_v1::Capabilities::PointerWarp)
-        .union(limen_window_manager_v1::Capabilities::WheelBindings);
+        .union(limen_window_manager_v1::Capabilities::WheelBindings)
+        .union(limen_window_manager_v1::Capabilities::CaptureState);
 
 /// The features whose events a window manager must ask for
 /// (`enable_features`).
@@ -260,6 +262,7 @@ const ENABLEABLE: u32 = limen_window_manager_v1::Capabilities::OutputDetails
     .union(limen_window_manager_v1::Capabilities::KeyRemaps)
     .union(limen_window_manager_v1::Capabilities::CaptureIdentifiers)
     .union(limen_window_manager_v1::Capabilities::CaptureMarks)
+    .union(limen_window_manager_v1::Capabilities::CaptureState)
     .bits();
 
 /// The most regions `limen_seat_v1.set_pointer_regions` takes.
@@ -610,6 +613,9 @@ pub struct WmSession {
     reported_pointer_region: (u32, u32),
     /// The features whose events it asked for (`enable_features`).
     features: u32,
+    /// The live captures of outputs and of windows last told
+    /// (`screen_capture`, capability `capture_state`).
+    reported_capture: Option<[u32; 2]>,
 }
 
 impl Limen {
@@ -898,6 +904,7 @@ impl GlobalDispatch<LimenWindowManagerV1, ()> for Limen {
             pointer_regions: Vec::new(),
             reported_pointer_region: (0, 0),
             features: 0,
+            reported_capture: None,
         });
     }
 
@@ -957,11 +964,13 @@ impl Dispatch<LimenWindowManagerV1, ManagerData> for Limen {
                 let hooks = limen_window_manager_v1::Capabilities::EffectHooks.bits();
                 let ids = limen_window_manager_v1::Capabilities::CaptureIdentifiers.bits();
                 let marks = limen_window_manager_v1::Capabilities::CaptureMarks.bits();
+                let shared = limen_window_manager_v1::Capabilities::CaptureState.bits();
                 if let Some(s) = state.wm.current_mut(session) {
                     let new = bits & ENABLEABLE & !s.features;
                     s.features |= bits & ENABLEABLE;
-                    if new & (ids | marks) != 0 {
-                        // The windows there are get theirs with an update.
+                    // The windows there are get theirs, and the live
+                    // captures are told, with an update.
+                    if new & (ids | marks | shared) != 0 {
                         s.dirty = true;
                     }
                     if new & hooks != 0 {
@@ -2514,6 +2523,12 @@ impl Limen {
         {
             return true;
         }
+        // The live captures, once asked for (`capture_state`).
+        if session.features & limen_window_manager_v1::Capabilities::CaptureState.bits() != 0
+            && session.reported_capture != Some(self.capture_shared())
+        {
+            return true;
+        }
         let windows = self.announceable_windows();
         for entry in session.windows.iter().filter(|w| !w.closed) {
             if !windows.contains(&entry.id) {
@@ -2622,6 +2637,16 @@ impl Limen {
         if let Some(session) = &self.wm.session {
             let (manager, id) = (session.manager.clone(), session.id);
             self.wm_report_lock(&manager, id);
+        }
+        // The live captures, once asked for (`capture_state`): with the
+        // first update after enabling, then with every change.
+        let shared = self.capture_shared();
+        if let Some(session) = self.wm.session.as_mut()
+            && session.features & limen_window_manager_v1::Capabilities::CaptureState.bits() != 0
+            && session.reported_capture != Some(shared)
+        {
+            session.manager.screen_capture(shared[0], shared[1]);
+            session.reported_capture = Some(shared);
         }
         // While locked the pointer is the lock's: its position is not told.
         let pointer = self.input.pointer;

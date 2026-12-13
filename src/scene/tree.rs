@@ -1017,10 +1017,18 @@ impl Scene {
     }
 
     fn push_layers(&self, out: &mut Vec<SceneSurface>, layer: Layer) {
-        for node in self
+        // In creation order, but the shell's capture indicator above every
+        // other surface of the overlay layer (`ABOVE_OVERLAY`).
+        let above =
+            |l: &&LayerNode| layer == Layer::Overlay && above_overlay(l.surface.namespace());
+        let shown = self
             .layers
             .iter()
-            .filter(|l| l.mapped && !l.hidden && l.surface.layer() == layer)
+            .filter(|l| l.mapped && !l.hidden && l.surface.layer() == layer);
+        for node in shown
+            .clone()
+            .filter(|l| !above(l))
+            .chain(shown.filter(|l| above(l)))
         {
             let geometry = self.layer_geometry(node);
             let transform = NodeTransform::identity(geometry.loc);
@@ -1370,6 +1378,25 @@ fn surface_location(
     Some((location, view.dst))
 }
 
+/// The layer-shell namespace of the shell's indicator that the screen or a
+/// window is being captured (victi-shell's `privacy` scene, which answers
+/// to that name; a look's parts answer to names the shell gives them, none
+/// of them this one).
+pub const ABOVE_OVERLAY: &str = "victi-privacy";
+
+/// Whether a layer surface of this namespace is the shell's capture
+/// indicator: drawn, and hit, above every other surface of the overlay
+/// layer, so nothing a look shows there covers it. It takes no input (an
+/// empty input region), so it covers nothing either. A look's parts cannot
+/// take the name: the shell names them. Any other program of the person's
+/// could, as it could stop the shell: the rule keeps looks out, not the
+/// person's own programs.
+pub fn above_overlay(namespace: &str) -> bool {
+    namespace
+        .strip_prefix(ABOVE_OVERLAY)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1385,5 +1412,19 @@ mod tests {
             clamp_radii(100.0, 100.0, [80.0, 80.0, 0.0, 0.0]),
             [50.0, 50.0, 0.0, 0.0]
         );
+    }
+
+    #[test]
+    fn only_the_shells_capture_indicator_goes_above_the_overlay_layer() {
+        assert!(above_overlay("victi-privacy"));
+        assert!(above_overlay("victi-privacy.dot"));
+        for other in [
+            "victi-privacyx",
+            "victi-bar-DP-1",
+            "victi-bar-DP-1.victi-privacy",
+            "",
+        ] {
+            assert!(!above_overlay(other), "{other}");
+        }
     }
 }
