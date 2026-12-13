@@ -857,8 +857,15 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         }
     }
     if out.cast.is_some() {
-        if !(out.windows.is_empty() && out.layers.is_empty() && out.gamma.is_none() && out.watch.is_empty()) {
-            return Err("--cast shares what is there: no --window, --layer, --gamma or --watch with it".into());
+        if !(out.windows.is_empty()
+            && out.layers.is_empty()
+            && out.gamma.is_none()
+            && out.watch.is_empty())
+        {
+            return Err(
+                "--cast shares what is there: no --window, --layer, --gamma or --watch with it"
+                    .into(),
+            );
         }
         return Ok(out);
     }

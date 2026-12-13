@@ -126,7 +126,10 @@ pub fn run(
             if let Some(guard) = queue.prepare_read() {
                 let readable = {
                     let fd = guard.connection_fd();
-                    let mut fds = [rustix::event::PollFd::new(&fd, rustix::event::PollFlags::IN)];
+                    let mut fds = [rustix::event::PollFd::new(
+                        &fd,
+                        rustix::event::PollFlags::IN,
+                    )];
                     let timeout = rustix::event::Timespec {
                         tv_sec: 0,
                         tv_nsec: 100_000_000,
@@ -154,9 +157,10 @@ pub fn run(
             let _list: ExtForeignToplevelListV1 = globals
                 .bind(&qh, 1..=1, ())
                 .map_err(bind_err("ext_foreign_toplevel_list_v1"))?;
-            let sources: ExtForeignToplevelImageCaptureSourceManagerV1 = globals
-                .bind(&qh, 1..=1, ())
-                .map_err(bind_err("ext_foreign_toplevel_image_capture_source_manager_v1"))?;
+            let sources: ExtForeignToplevelImageCaptureSourceManagerV1 =
+                globals.bind(&qh, 1..=1, ()).map_err(bind_err(
+                    "ext_foreign_toplevel_image_capture_source_manager_v1",
+                ))?;
             let found = |s: &State| {
                 s.toplevels
                     .iter()
@@ -224,8 +228,9 @@ pub fn run(
                 return Err("the session offers no XRGB8888".into());
             }
             let (stride, len) = (size.0 * 4, size.0 * 4 * size.1);
-            let fd: OwnedFd = rustix::fs::memfd_create("stub-cast", rustix::fs::MemfdFlags::CLOEXEC)
-                .map_err(|e| format!("memfd: {e}"))?;
+            let fd: OwnedFd =
+                rustix::fs::memfd_create("stub-cast", rustix::fs::MemfdFlags::CLOEXEC)
+                    .map_err(|e| format!("memfd: {e}"))?;
             let file = File::from(fd);
             file.set_len(u64::from(len)).map_err(|e| e.to_string())?;
             let pool = shm.create_pool(file.as_fd(), len as i32, &qh, ());
@@ -269,9 +274,12 @@ pub fn run(
                 crate::say(format_args!("cast-failed {reason}"));
                 // A changed size comes with the session's new constraints.
                 state.session_done = false;
-                if !pump(&mut queue, &mut state, "the session's constraints", &|s: &State| {
-                    s.session_done || s.stopped
-                })? {
+                if !pump(
+                    &mut queue,
+                    &mut state,
+                    "the session's constraints",
+                    &|s: &State| s.session_done || s.stopped,
+                )? {
                     return Ok(());
                 }
             }
@@ -439,8 +447,14 @@ mod tests {
 
     #[test]
     fn a_cast_names_a_window_or_an_output() {
-        assert_eq!(Target::parse("window:mine"), Ok(Target::Window("mine".into())));
-        assert_eq!(Target::parse("output:HEADLESS-1"), Ok(Target::Output("HEADLESS-1".into())));
+        assert_eq!(
+            Target::parse("window:mine"),
+            Ok(Target::Window("mine".into()))
+        );
+        assert_eq!(
+            Target::parse("output:HEADLESS-1"),
+            Ok(Target::Output("HEADLESS-1".into()))
+        );
         for bad in ["window:", "mine", "screen:x", ""] {
             assert!(Target::parse(bad).is_err(), "{bad}");
         }
