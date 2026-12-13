@@ -18,6 +18,7 @@ pub mod pointer;
 pub mod remap;
 pub mod seat;
 pub mod switches;
+pub mod wheel;
 
 use std::collections::{HashMap, VecDeque};
 
@@ -165,6 +166,9 @@ pub struct InputState {
     pub feed: feed::Feed,
     /// Pointer motion not yet told to clients (`pointer`).
     pub motion: pointer::PendingMotion,
+    /// Scrolling added up towards the window manager's wheel bindings
+    /// (`input::wheel`).
+    pub wheel: wheel::WheelSteps,
     /// An input event other than pointer motion came in this dispatch.
     pub other_input: bool,
     /// The window under the pointer when the surface under it was last
