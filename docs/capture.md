@@ -7,7 +7,7 @@ limen hands frames of an output or of one window to clients, through the standar
 | Protocol | Version | What for |
 |---|---|---|
 | `ext-image-capture-source-v1` | 1 | sources: an output (`ext_output_image_capture_source_manager_v1`, from a `wl_output`) or a window (`ext_foreign_toplevel_image_capture_source_manager_v1`, from a toplevel handle) |
-| `ext-foreign-toplevel-list-v1` | 1 | the list of windows (title, app id, identifier), for choosing one |
+| `ext-foreign-toplevel-list-v1` | 1 | the list of windows (title, app id, identifier), for choosing one; a secret window's title is never told (empty) |
 | `ext-image-copy-capture-v1` | 1 | sessions and frames into shm or dmabuf buffers, damage, presentation time, cursors painted in or as cursor sessions |
 | `wlr-screencopy-unstable-v1` | 3 | the older protocol that many tools still speak (wf-recorder 0.6 speaks only it; grim before 1.5): output and region frames on the same core |
 

@@ -4,8 +4,9 @@
 //! `ext_foreign_toplevel_handle_v1`). The toplevel list is smithay's
 //! `ForeignToplevelListState`, kept in step with the scene after every
 //! dispatch: a window is listed once it has mapped, its title and app id
-//! follow the client's, and it is closed when the window goes away, which
-//! also stops every capture of it.
+//! follow the client's (a secret window's title is never told:
+//! `protocol::toplevel_management`), and it is closed when the window goes
+//! away, which also stops every capture of it.
 
 use smithay::{
     delegate_foreign_toplevel_list,
@@ -156,6 +157,14 @@ delegate_foreign_toplevel_list!(Limen);
 /// Brings the toplevel list in step with the scene; windows that went away
 /// stop their captures.
 pub fn sync_toplevels(state: &mut Limen) {
+    // What every client is told of each window: a secret one's title never
+    // (`Limen::taskbar_title`).
+    let told: Vec<(crate::scene::NodeId, String, String)> = state
+        .scene
+        .toplevels()
+        .filter(|n| n.mapped)
+        .map(|n| (n.id, state.taskbar_title(n), n.app_id().unwrap_or_default()))
+        .collect();
     let capture = &mut state.capture;
     let mut gone: Vec<_> = capture
         .toplevels
@@ -170,10 +179,8 @@ pub fn sync_toplevels(state: &mut Limen) {
         }
         copy::source_gone(capture, id);
     }
-    for node in state.scene.toplevels().filter(|n| n.mapped) {
-        let title = node.title().unwrap_or_default();
-        let app_id = node.app_id().unwrap_or_default();
-        match capture.toplevels.get_mut(&node.id) {
+    for (id, title, app_id) in told {
+        match capture.toplevels.get_mut(&id) {
             Some(entry) => {
                 let mut changed = false;
                 if entry.title != title {
@@ -195,7 +202,7 @@ pub fn sync_toplevels(state: &mut Limen) {
                     .toplevel_list
                     .new_toplevel::<Limen>(title.clone(), app_id.clone());
                 capture.toplevels.insert(
-                    node.id,
+                    id,
                     ToplevelEntry {
                         handle,
                         title,

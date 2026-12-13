@@ -25,6 +25,7 @@ mod client;
 mod config;
 mod cursor;
 mod cursor_plane;
+mod exclusive_keyboard;
 mod gamma;
 mod layer;
 mod lock;
