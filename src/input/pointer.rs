@@ -93,6 +93,9 @@ pub struct PointerBindingSpec {
     pub id: u64,
     pub button: u32,
     pub modifiers: u32,
+    /// A wheel binding's step (`limen_seat_v1.get_wheel_binding`): it
+    /// matches no button.
+    pub wheel: Option<super::wheel::WheelStep>,
 }
 
 /// The window a surface of `owner` belongs to, if any.
@@ -574,7 +577,7 @@ impl Limen {
             let matched = bindings
                 .iter()
                 .rev()
-                .find(|b| b.button == button && b.modifiers == modifiers)
+                .find(|b| b.wheel.is_none() && b.button == button && b.modifiers == modifiers)
                 .map(|b| b.id);
             if let Some(id) = matched {
                 self.input.swallowed_buttons.insert(button, Some(id));
@@ -640,6 +643,9 @@ impl Limen {
         v120: (Option<i32>, Option<i32>),
         stop: bool,
     ) {
+        if self.wheel_bindings_take(source, amount, v120, stop) {
+            return;
+        }
         let Some(pointer) = self.seat.get_pointer() else {
             return;
         };
@@ -661,6 +667,70 @@ impl Limen {
         crate::wakes::pointer_sent(pointer.current_focus().as_ref(), 2);
         pointer.axis(self, frame);
         pointer.frame(self);
+    }
+
+    /// The window manager's wheel bindings (`input::wheel`): while an
+    /// enabled one of this source matches the modifiers held, the scroll is
+    /// theirs (true: no client gets it) and each step it completes is the
+    /// pressed and released of the binding of that direction, if there is
+    /// one. Not while locked, during a pointer operation, or while the
+    /// surface with keyboard focus has an active shortcuts inhibitor (a
+    /// virtual machine, a remote desktop, Settings recording a shortcut:
+    /// it gets the scroll, as it gets the keys); input is not held for it.
+    fn wheel_bindings_take(
+        &mut self,
+        source: AxisSource,
+        amount: [f64; 2],
+        v120: (Option<i32>, Option<i32>),
+        stop: bool,
+    ) -> bool {
+        use super::wheel::WheelSource;
+        let class = match source {
+            AxisSource::Wheel | AxisSource::WheelTilt => WheelSource::Wheel,
+            AxisSource::Finger => WheelSource::Touchpad,
+            AxisSource::Continuous => return false,
+        };
+        let bindings: Vec<PointerBindingSpec> = if self.scene.lock.is_locked()
+            || self.input.pointer_op.is_some()
+            || self.shortcuts_inhibited()
+        {
+            Vec::new()
+        } else {
+            let modifiers = self.active_modifiers();
+            self.wm_enabled_pointer_bindings()
+                .into_iter()
+                .filter(|b| b.modifiers == modifiers && b.wheel.is_some_and(|w| w.source == class))
+                .collect()
+        };
+        if bindings.is_empty() {
+            self.input.wheel.reset(class);
+            return false;
+        }
+        let delta = match class {
+            // A wheel without value120 (an old driver): 15 of its axis
+            // value make a notch, as libinput reports one.
+            WheelSource::Wheel => [
+                v120.0.map_or(amount[0] * 8.0, f64::from),
+                v120.1.map_or(amount[1] * 8.0, f64::from),
+            ],
+            WheelSource::Touchpad => amount,
+        };
+        let steps = self.input.wheel.add(class, self.active_modifiers(), delta);
+        if stop {
+            self.input.wheel.reset(class);
+        }
+        if !steps.is_empty() {
+            let window = self.window_under_pointer();
+            let at = self.input.pointer;
+            for step in steps {
+                // The binding made last wins, as for buttons.
+                if let Some(b) = bindings.iter().rev().find(|b| b.wheel == Some(step)) {
+                    self.wm_pointer_binding_pressed(b.id, window, at);
+                    self.wm_pointer_binding_released(b.id);
+                }
+            }
+        }
+        true
     }
 
     /// Ends the implicit grab of a press (smithay's click grab), which keeps

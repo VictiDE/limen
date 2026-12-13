@@ -801,7 +801,8 @@ fn a_window_manager_of_an_earlier_revision_is_refused() {
                 | limen_window_manager_v1::Capabilities::CaptureIdentifiers
                 | limen_window_manager_v1::Capabilities::SecretWindows
                 | limen_window_manager_v1::Capabilities::CaptureMarks
-                | limen_window_manager_v1::Capabilities::PointerWarp)
+                | limen_window_manager_v1::Capabilities::PointerWarp
+                | limen_window_manager_v1::Capabilities::WheelBindings)
                 .bits()
         )
     );
@@ -2080,6 +2081,123 @@ fn the_window_manager_moves_the_pointer_and_no_other_client_can() {
     });
     assert!(c.wm(second).state.seats.is_empty());
     assert_eq!(c.state.input.pointer, [100.0, 200.0]);
+}
+
+/// Wheel bindings: with Super held, a notch of the wheel down is one press
+/// and release of the Super+wheel-down binding, the window under the
+/// pointer hears nothing of it (nor of a notch up, which no binding has),
+/// a high-resolution wheel steps once its fractions make a notch, and the
+/// touchpad steps every 15 pixels of the fingers; without Super the wheel
+/// is the window's again.
+#[test]
+fn wheel_bindings_take_steps_of_the_wheel_and_the_touchpad() {
+    use limen::input::InputEvent;
+    use smithay::backend::input::AxisSource;
+    const KEY_LEFTMETA: u32 = 125;
+    let mut c = Compositor::start("wm-wheel");
+    let wm = c.connect_wm();
+    c.wm(wm).state.policy = Some(Box::new(move |wm, qh| {
+        wm.place("red", qh, (0, 0, 400, 300));
+        if wm.pointer_bindings.is_empty() {
+            for step in [
+                limen_seat_v1::WheelStep::WheelDown,
+                limen_seat_v1::WheelStep::TouchpadRight,
+            ] {
+                let object = wm.seats[0].object.get_wheel_binding(
+                    step,
+                    limen_seat_v1::Modifiers::Mod4,
+                    qh,
+                    Tag,
+                );
+                object.enable();
+                wm.pointer_bindings.push(WmPointerBinding {
+                    object,
+                    pressed: 0,
+                    released: 0,
+                    pressed_on: None,
+                });
+            }
+        }
+    }));
+    c.run_until("the capabilities", |c| {
+        c.wm(wm).state.capabilities.is_some()
+    });
+    let caps = c.wm(wm).state.capabilities.unwrap();
+    assert_ne!(
+        caps & limen_window_manager_v1::Capabilities::WheelBindings.bits(),
+        0
+    );
+    let client = c.spawn_client(&["--window", "red=ff0000"]);
+    c.wait_for_windows(&["red"]);
+    c.state.pointer_to(100.0, 100.0);
+    c.settle();
+    let wheel = |c: &mut Compositor, v120: i32| {
+        c.state.inject(InputEvent::PointerAxis {
+            source: AxisSource::Wheel,
+            horizontal: 0.0,
+            vertical: f64::from(v120) / 8.0,
+            v120: (None, Some(v120)),
+            stop: false,
+        });
+        c.settle();
+    };
+    let presses = |c: &mut Compositor, n: usize| {
+        let b = &c.wm(wm).state.pointer_bindings[n];
+        (b.pressed, b.released)
+    };
+
+    wheel(&mut c, 120);
+    c.run_until("the window scrolled", |c| {
+        c.client(client).has_line("axis red vertical 15 v120 120")
+    });
+    assert_eq!(presses(&mut c, 0), (0, 0));
+
+    c.state.key(KEY_LEFTMETA, true);
+    wheel(&mut c, 240);
+    c.run_until("two steps down", |c| presses(c, 0) == (2, 2));
+    let red = c.wm(wm).state.window("red").object.clone();
+    assert_eq!(
+        c.wm(wm).state.pointer_bindings[0].pressed_on,
+        Some((Some(red), 100.0, 100.0))
+    );
+    // Up has no binding: still not the window's.
+    wheel(&mut c, -120);
+    // A high-resolution wheel: three quarters, then the fourth.
+    for _ in 0..3 {
+        wheel(&mut c, 30);
+    }
+    assert_eq!(presses(&mut c, 0), (2, 2));
+    wheel(&mut c, 30);
+    c.run_until("a step of fractions", |c| presses(c, 0) == (3, 3));
+    // Two fingers to the right: 31 pixels are two steps.
+    c.state.inject(InputEvent::PointerAxis {
+        source: AxisSource::Finger,
+        horizontal: 31.0,
+        vertical: 0.0,
+        v120: (None, None),
+        stop: false,
+    });
+    c.run_until("two touchpad steps", |c| presses(c, 1) == (2, 2));
+    c.state.key(KEY_LEFTMETA, false);
+    c.settle();
+    for line in [
+        "axis red vertical 30 v120 240",
+        "axis red vertical -15 v120 -120",
+        "axis red vertical 3.75 v120 30",
+        "axis red horizontal 31",
+    ] {
+        assert!(
+            !c.client(client).has_line(line),
+            "{line} reached the window"
+        );
+    }
+
+    // Without Super the wheel is the window's again.
+    wheel(&mut c, 360);
+    c.run_until("the window scrolled again", |c| {
+        c.client(client).has_line("axis red vertical 45 v120 360")
+    });
+    assert_eq!(presses(&mut c, 0), (3, 3));
 }
 
 /// Pointer regions (hot corners): once declared, entering one, leaving it,

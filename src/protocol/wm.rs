@@ -235,7 +235,8 @@ fn revision_message(bound: u32) -> String {
 /// with the minimized state (`protocol::toplevel_management`), each
 /// output's transform and modes, windows marked secret
 /// (`protocol::screen_colour`), the pointer moved by the window manager
-/// (`limen_seat_v1.warp_pointer`).
+/// (`limen_seat_v1.warp_pointer`) and its bindings of the wheel's and the
+/// touchpad's steps (`limen_seat_v1.get_wheel_binding`, `input::wheel`).
 pub(crate) const CAPABILITIES: limen_window_manager_v1::Capabilities =
     limen_window_manager_v1::Capabilities::NestedPopups
         .union(limen_window_manager_v1::Capabilities::PointerRegions)
@@ -248,7 +249,8 @@ pub(crate) const CAPABILITIES: limen_window_manager_v1::Capabilities =
         .union(limen_window_manager_v1::Capabilities::CaptureIdentifiers)
         .union(limen_window_manager_v1::Capabilities::SecretWindows)
         .union(limen_window_manager_v1::Capabilities::CaptureMarks)
-        .union(limen_window_manager_v1::Capabilities::PointerWarp);
+        .union(limen_window_manager_v1::Capabilities::PointerWarp)
+        .union(limen_window_manager_v1::Capabilities::WheelBindings);
 
 /// The features whose events a window manager must ask for
 /// (`enable_features`).
@@ -459,6 +461,8 @@ pub(crate) struct PointerBinding {
     button: u32,
     modifiers: u32,
     enabled: bool,
+    /// A wheel binding's step (`get_wheel_binding`); `None` for a button.
+    wheel: Option<crate::input::wheel::WheelStep>,
 }
 
 pub(crate) struct GestureBinding {
@@ -1658,6 +1662,7 @@ impl Limen {
                         id: b.id,
                         button: b.button,
                         modifiers: b.modifiers,
+                        wheel: b.wheel,
                     })
                     .collect()
             })
