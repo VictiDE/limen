@@ -89,6 +89,7 @@ impl Dispatch<ExtImageCopyCaptureManagerV1, ()> for Limen {
                 let resource = data_init.init(session, id);
                 let mut session = Session {
                     resource,
+                    client: Some(client.id()),
                     source,
                     cursor: None,
                     paint_cursors,
@@ -349,7 +350,7 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, u64> for Limen {
 impl Dispatch<ExtImageCopyCaptureCursorSessionV1, u64> for Limen {
     fn request(
         state: &mut Self,
-        _: &Client,
+        client: &Client,
         resource: &ExtImageCopyCaptureCursorSessionV1,
         request: ext_image_copy_capture_cursor_session_v1::Request,
         id: &u64,
@@ -371,6 +372,7 @@ impl Dispatch<ExtImageCopyCaptureCursorSessionV1, u64> for Limen {
                 let resource = data_init.init(session, session_id);
                 let mut session = Session {
                     resource,
+                    client: Some(client.id()),
                     source,
                     cursor: Some(*id),
                     paint_cursors: false,

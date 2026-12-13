@@ -802,7 +802,8 @@ fn a_window_manager_of_an_earlier_revision_is_refused() {
                 | limen_window_manager_v1::Capabilities::SecretWindows
                 | limen_window_manager_v1::Capabilities::CaptureMarks
                 | limen_window_manager_v1::Capabilities::PointerWarp
-                | limen_window_manager_v1::Capabilities::WheelBindings)
+                | limen_window_manager_v1::Capabilities::WheelBindings
+                | limen_window_manager_v1::Capabilities::CaptureState)
                 .bits()
         )
     );

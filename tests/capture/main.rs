@@ -1456,6 +1456,125 @@ fn a_window_being_cast_is_told_to_the_window_manager() {
     assert_eq!(said(&mut c).len(), 2, "{:?}", said(&mut c));
 }
 
+/// What the person is shown of captures, told to a window manager that
+/// enabled `capture_state` (`screen_capture`): one capture per client and
+/// source, of either protocol; a cursor session does not count; a capture
+/// counts for `shown_after` past its end, so a single screenshot is told
+/// too; a client that dies ends its captures. One that did not enable it
+/// hears nothing.
+#[test]
+fn live_captures_are_told_to_the_window_manager() {
+    use limen_protocols::window_management::client::limen_window_manager_v1::Capabilities;
+    assert_eq!(limen::capture::SHOWN_AFTER, Duration::from_secs(3));
+    let mut c = start("capture-state");
+    c.state.capture.shown_after = Duration::from_millis(300);
+    let wm = c.connect_wm();
+    c.wm(wm).state.policy = Some(Box::new(|wm, qh| {
+        let ids: Vec<String> = wm
+            .windows
+            .iter()
+            .filter(|w| !w.closed)
+            .filter_map(|w| w.app_id.clone())
+            .collect();
+        for app_id in ids {
+            wm.place(&app_id, qh, (0, 0, 160, 120));
+        }
+    }));
+    c.run_until("the capabilities", |c| {
+        c.wm(wm).state.capabilities.is_some()
+    });
+    let caps = c.wm(wm).state.capabilities.unwrap();
+    assert!(caps & Capabilities::CaptureState.bits() != 0, "{caps:#x}");
+    let told = |c: &mut Compositor| -> Vec<String> {
+        c.wm(wm)
+            .state
+            .log
+            .iter()
+            .filter(|l| l.starts_with("ScreenCapture"))
+            .cloned()
+            .collect()
+    };
+    let now = |outputs: u32, windows: u32| {
+        move |c: &mut Compositor| {
+            told(c).last().map(String::as_str)
+                == Some(
+                    format!("ScreenCapture {{ outputs: {outputs}, windows: {windows} }}").as_str(),
+                )
+        }
+    };
+
+    let mut a = CaptureClient::connect(&mut c);
+    let mut window = a.window(&mut c, "mine", [0, 0, 255, 255]);
+    a.pump_for(&mut c, Duration::from_millis(50));
+    a.paint(&mut c, &mut window, [0, 0, 255, 255]);
+    c.wait_for_windows(&["mine"]);
+    let output = a.output_source(&mut c);
+
+    // Not enabled: counted, not told.
+    let first = a.session(&mut c, &output, false);
+    assert_eq!(c.state.capture_shared(), [1, 0]);
+    c.run_for(Duration::from_millis(100));
+    assert!(told(&mut c).is_empty(), "{:?}", told(&mut c));
+
+    // Enabled: told with the next update.
+    c.wm(wm)
+        .state
+        .manager()
+        .enable_features(Capabilities::CaptureState);
+    c.run_until("the first count", now(1, 0));
+    // A second session of the same client and output is the same capture;
+    // a cursor session is none.
+    let second = a.session(&mut c, &output, false);
+    let cursor = a.cursor_session(&mut c, &output);
+    assert_eq!(c.state.capture_shared(), [1, 0]);
+
+    {
+        // Another client: the window alone, and the output through
+        // wlr-screencopy.
+        let mut b = CaptureClient::connect(&mut c);
+        let mine = b.toplevel_source(&mut c, "mine");
+        let _session = b.session(&mut c, &mine, false);
+        c.run_until("the window", now(1, 1));
+        let frame = b.wlr_frame(&mut c, false, None);
+        let buffer = b.shm_buffer(SIZE, wl_shm::Format::Xrgb8888);
+        frame.copy(&buffer.buffer);
+        assert!(b.wait_wlr(&mut c, &frame).ready);
+        c.run_until("two outputs and a window", now(2, 1));
+        assert_eq!(c.state.debug_state()["capture"]["shared"]["outputs"], 2);
+
+        // The first client's sessions end: held a moment, then gone.
+        first.destroy();
+        second.destroy();
+        cursor.destroy();
+        a.roundtrip(&mut c);
+        assert_eq!(c.state.capture_shared(), [2, 1], "held past its end");
+        c.run_until("the first client's end", now(1, 1));
+        // The second client dies with its session and its frame.
+        drop(b);
+    }
+    c.run_until("the second client's end", now(0, 0));
+    assert_eq!(c.state.capture_shared(), [0, 0]);
+
+    // A single screenshot: told, held, then gone.
+    let before = told(&mut c).len();
+    let shot = a.session(&mut c, &output, false);
+    let (_, events) = a.capture_shm(&mut c, &shot, wl_shm::Format::Xrgb8888);
+    assert!(events.ready);
+    shot.destroy();
+    a.roundtrip(&mut c);
+    c.run_until("the screenshot's end", |c| told(c).len() >= before + 2);
+    assert_eq!(
+        told(&mut c)[before..],
+        [
+            "ScreenCapture { outputs: 1, windows: 0 }",
+            "ScreenCapture { outputs: 0, windows: 0 }"
+        ]
+    );
+    // Nothing more is told.
+    c.run_for(Duration::from_millis(400));
+    assert_eq!(told(&mut c).len(), before + 2);
+}
+
 /// A secret window's plate in a capture: sRGB 46 grey (`PLATE`).
 const PLATE: [u8; 3] = [46, 46, 46];
 

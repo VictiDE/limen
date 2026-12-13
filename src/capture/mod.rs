@@ -36,8 +36,17 @@
 //!
 //! Privacy: [`Limen::capture_policy`] is the one place that says what a
 //! capture may see; the session lock decides it. Every live session is
-//! counted per output and per window ([`Limen::capture_counts`]), for an
-//! indicator, and shown in the debug socket's `state`.
+//! counted per output and per window ([`Limen::capture_counts`]), and shown
+//! in the debug socket's `state`. What the person at the screen is shown
+//! is [`Limen::capture_shared`]: the captures of whole outputs and of
+//! single windows, one per client and source, of both protocols, each
+//! counted from the moment it is asked for until [`SHOWN_AFTER`] after it
+//! ended, so a single screenshot is seen too; told to the window manager as
+//! `limen_window_manager_v1.screen_capture` (capability `capture_state`).
+//! Not counted: limen's own debug socket (off unless asked for: tests) and
+//! `limen_screen_colour_v1` (8 × 8 averages, which the shell shows as its
+//! own indicator). X11 programs that read other X11 windows through the
+//! X server never reach limen at all.
 //!
 //! Secret windows (`limen.toml` `[capture] hide_secret`, on by default):
 //! a window the window manager marked secret (`limen_window_v1.set_secret`:
@@ -157,8 +166,8 @@ pub enum SourceKind {
     Gone,
 }
 
-/// Live captures per output (by name) and per window: what an indicator
-/// shows.
+/// Live captures per output (by name) and per window, every session of
+/// each (cursor sessions too): the debug socket's.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CaptureCounts {
     pub outputs: BTreeMap<String, usize>,
@@ -170,6 +179,22 @@ impl CaptureCounts {
         self.outputs.is_empty() && self.windows.is_empty()
     }
 }
+
+/// How long a capture goes on counting for the person after it ended
+/// ([`Limen::capture_shared`]): a screenshot, which ends within a frame or
+/// two, is shown that long, long enough to be seen.
+pub const SHOWN_AFTER: Duration = Duration::from_secs(3);
+
+/// What a capture is of, for [`Limen::capture_shared`]: a whole output (a
+/// region of one counts as the output), or one window.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Shared {
+    Output(String),
+    Window(NodeId),
+}
+
+/// One client capturing one source.
+type SharedKey = (Option<ClientId>, Shared);
 
 /// The constraints last sent to a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,6 +281,9 @@ fn painted(
 #[derive(Debug)]
 struct Session {
     resource: ExtImageCopyCaptureSessionV1,
+    /// Its client, for [`Limen::capture_shared`] (one capture per client
+    /// and source).
+    client: Option<ClientId>,
     source: SourceKind,
     /// A cursor session's image session (`get_capture_session`).
     cursor: Option<u64>,
@@ -427,6 +455,14 @@ pub struct CaptureState {
     /// Per output, the surfaces of secret windows its last frame drew
     /// (their closing and resizing pictures included): shown as plates.
     secret_surfaces: HashMap<String, HashSet<ObjectId>>,
+    /// Each capture as last seen live ([`Limen::capture_shared`]): it
+    /// counts until `shown_after` past that.
+    shared_seen: HashMap<SharedKey, Instant>,
+    /// How long a capture counts after it ended: [`SHOWN_AFTER`] (tests
+    /// shorten it).
+    pub shown_after: Duration,
+    /// Wakes the loop when the next ended capture stops counting, and when.
+    shared_timer: Option<(RegistrationToken, Instant)>,
 }
 
 impl std::fmt::Debug for CaptureState {
@@ -482,7 +518,33 @@ impl CaptureState {
             next_id: 1,
             hide_secret: true,
             secret_surfaces: HashMap::new(),
+            shared_seen: HashMap::new(),
+            shown_after: SHOWN_AFTER,
+            shared_timer: None,
         }
+    }
+
+    /// The captures live now: every session of an output or a window that
+    /// has not stopped (not a cursor session, which carries only the
+    /// pointer), and every wlr-screencopy frame not yet handed over.
+    fn shared_live(&self) -> HashSet<SharedKey> {
+        let sessions = self.sessions.values().filter_map(|s| {
+            if s.stopped || s.cursor.is_some() {
+                return None;
+            }
+            let of = match &s.source {
+                SourceKind::Output(output) => Shared::Output(output.name()),
+                SourceKind::Toplevel(node) => Shared::Window(*node),
+                SourceKind::Gone => return None,
+            };
+            Some((s.client.clone(), of))
+        });
+        let frames = self
+            .wlr_frames
+            .values()
+            .filter(|f| f.state != FrameState::Done)
+            .map(|f| (f.client.clone(), Shared::Output(f.output.name())));
+        sessions.chain(frames).collect()
     }
 
     /// Notes which surfaces of the frame about to be drawn on `output` are
@@ -1227,6 +1289,74 @@ impl Limen {
         self.schedule_frame();
     }
 
+    /// The captures of whole outputs and of single windows the person is
+    /// to be shown, `[outputs, windows]`: one per client and source,
+    /// whatever protocol and buffer (shared memory or dmabuf), each from
+    /// the moment it is asked for (a session made, a wlr-screencopy frame
+    /// asked for) until [`CaptureState::shown_after`] after it was last
+    /// seen live. A client that disconnects has ended its captures.
+    pub fn capture_shared(&self) -> [u32; 2] {
+        let mut all = self.capture.shared_live();
+        let now = Instant::now();
+        all.extend(
+            self.capture
+                .shared_seen
+                .iter()
+                .filter(|(_, at)| now.duration_since(**at) < self.capture.shown_after)
+                .map(|(k, _)| k.clone()),
+        );
+        let outputs = all
+            .iter()
+            .filter(|(_, of)| matches!(of, Shared::Output(_)))
+            .count();
+        [outputs as u32, (all.len() - outputs) as u32]
+    }
+
+    /// Notes the captures live now as seen, forgets those that stopped
+    /// counting, and wakes the loop when the next one stops (the window
+    /// manager is then told).
+    fn capture_note_shared(&mut self) {
+        let now = Instant::now();
+        let live = self.capture.shared_live();
+        for key in &live {
+            self.capture.shared_seen.insert(key.clone(), now);
+        }
+        let after = self.capture.shown_after;
+        self.capture
+            .shared_seen
+            .retain(|_, at| now.duration_since(*at) < after);
+        // When the first of those that ended stops counting.
+        let next = self
+            .capture
+            .shared_seen
+            .iter()
+            .filter(|(key, _)| !live.contains(*key))
+            .map(|(_, at)| *at + after)
+            .min();
+        if next == self.capture.shared_timer.as_ref().map(|(_, at)| *at) {
+            return;
+        }
+        if let Some((token, _)) = self.capture.shared_timer.take() {
+            self.loop_handle.remove(token);
+        }
+        let Some(next) = next else {
+            return;
+        };
+        let token = self
+            .loop_handle
+            .insert_source(Timer::from_deadline(next), |_, _, state| {
+                crate::wakes::woke("capture-shared");
+                state.capture.shared_timer = None;
+                // The loop's after-dispatch tells the window manager, and
+                // arms the next one.
+                TimeoutAction::Drop
+            });
+        match token {
+            Ok(token) => self.capture.shared_timer = Some((token, next)),
+            Err(err) => tracing::error!("cannot insert the capture count timer: {err}"),
+        }
+    }
+
     /// Live captures per output and per window: sessions that have not
     /// stopped (cursor sessions included), and wlr-screencopy clients that
     /// copied within the last second.
@@ -1257,7 +1387,9 @@ impl Limen {
     /// The capture part of the debug socket's `state`.
     pub fn capture_json(&self) -> serde_json::Value {
         let counts = self.capture_counts();
+        let [shared_outputs, shared_windows] = self.capture_shared();
         serde_json::json!({
+            "shared": { "outputs": shared_outputs, "windows": shared_windows },
             "outputs": counts.outputs,
             "windows": counts
                 .windows
@@ -1277,6 +1409,7 @@ impl Limen {
         self.capture_refresh_sessions();
         self.capture_track_pointer();
         self.capture_poll();
+        self.capture_note_shared();
         self.capture
             .wlr_active
             .retain(|_, (_, at)| at.elapsed() < WLR_ACTIVE * 10);

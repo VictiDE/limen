@@ -362,3 +362,117 @@ fn captures_into_dmabufs_while_locked_show_only_the_lock() {
     lock.unlock();
     lock.roundtrip(&mut c).unwrap();
 }
+
+/// Captures into dmabufs count like those into shm: an output session of
+/// one client, a window of a second, a wlr-screencopy frame of a third,
+/// each told to the window manager while its frames go into dmabufs; a
+/// client that dies ends its capture.
+#[test]
+fn captures_into_dmabufs_are_told_to_the_window_manager() {
+    use limen_protocols::window_management::client::limen_window_manager_v1::Capabilities;
+    let _turn = gpu_turn();
+    let mut c = start("capture-dmabuf-shared");
+    if skip(&c, "captures_into_dmabufs_are_told_to_the_window_manager") {
+        return;
+    }
+    c.state.capture.shown_after = std::time::Duration::from_millis(300);
+    let wm = c.connect_wm();
+    // The window manager places the windows where `two_windows` wants them.
+    c.wm(wm).state.policy = Some(Box::new(|wm, qh| {
+        let ids: Vec<String> = wm
+            .windows
+            .iter()
+            .filter(|w| !w.closed)
+            .filter_map(|w| w.app_id.clone())
+            .collect();
+        for app_id in ids {
+            let x = if app_id == "green" { 160 } else { 0 };
+            wm.place(&app_id, qh, (x, 0, 160, 240));
+        }
+    }));
+    c.run_until("the capabilities", |c| {
+        c.wm(wm).state.capabilities.is_some()
+    });
+    c.wm(wm)
+        .state
+        .manager()
+        .enable_features(Capabilities::CaptureState);
+    two_windows(&mut c);
+    let now = |outputs: u32, windows: u32| {
+        let want = format!("ScreenCapture {{ outputs: {outputs}, windows: {windows} }}");
+        move |c: &mut Compositor| {
+            c.wm(wm)
+                .state
+                .log
+                .iter()
+                .rev()
+                .find(|l| l.starts_with("ScreenCapture"))
+                .map(String::as_str)
+                == Some(want.as_str())
+        }
+    };
+    let allocator = GpuAllocator::with_gpu(second_gpu()).expect("a Vulkan allocator");
+    let reader = second_gpu();
+    let xrgb = |client: &CaptureClient, session| {
+        client
+            .session_events(session)
+            .dmabuf_formats
+            .into_iter()
+            .find(|(f, _)| *f == Fourcc::Xrgb8888 as u32)
+            .expect("XRGB8888 offered")
+            .1
+    };
+
+    // The output, into a dmabuf.
+    let mut a = CaptureClient::connect(&mut c);
+    let output = a.output_source(&mut c);
+    let session = a.session(&mut c, &output, false);
+    let output_modifiers = xrgb(&a, &session);
+    let buffer = allocator
+        .allocate(Fourcc::Xrgb8888, &output_modifiers, SIZE)
+        .unwrap();
+    let wl = wl_buffer(&mut a, &buffer);
+    let frame = a.capture(&session, &wl, SIZE);
+    assert!(a.wait_frame(&mut c, &frame).ready);
+    assert_eq!(
+        read_back(&reader, &buffer).pixels.len(),
+        (SIZE.0 * SIZE.1 * 4) as usize
+    );
+    c.run_until("the output cast into a dmabuf", now(1, 0));
+
+    // A window, into a dmabuf, from another client.
+    let mut b = CaptureClient::connect(&mut c);
+    let green = b.toplevel_source(&mut c, "green");
+    let window = b.session(&mut c, &green, false);
+    let size = b.session_events(&window).size.unwrap();
+    let modifiers = xrgb(&b, &window);
+    let buffer = allocator
+        .allocate(Fourcc::Xrgb8888, &modifiers, size)
+        .unwrap();
+    let wl = wl_buffer(&mut b, &buffer);
+    let frame = b.capture(&window, &wl, size);
+    assert!(b.wait_frame(&mut c, &frame).ready);
+    c.run_until("and a window", now(1, 1));
+
+    // wlr-screencopy into a dmabuf, from a third: another output capture.
+    {
+        let mut d = CaptureClient::connect(&mut c);
+        let frame = d.wlr_frame(&mut c, false, None);
+        let buffer = allocator
+            .allocate(Fourcc::Xrgb8888, &output_modifiers, SIZE)
+            .unwrap();
+        let wl = wl_buffer(&mut d, &buffer);
+        frame.copy(&wl);
+        assert!(d.wait_wlr(&mut c, &frame).ready);
+        c.run_until("and a wlr-screencopy frame", now(2, 1));
+        assert_eq!(c.state.capture_shared(), [2, 1]);
+        // Its client dies: gone after the time it is held.
+    }
+    c.run_until("the wlr client gone", now(1, 1));
+    drop(b);
+    c.run_until("the window's client gone", now(1, 0));
+    session.destroy();
+    a.roundtrip(&mut c);
+    c.run_until("nothing captured", now(0, 0));
+    assert_eq!(c.state.capture_shared(), [0, 0]);
+}
