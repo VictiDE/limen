@@ -13,6 +13,7 @@
 //!             [--dmabuf [--dmabuf-format FOURCC]]
 //!             [--gamma R,G,B [--gamma-output NAME]]
 //!             [--watch toplevels|workspaces|pointer[,...]]
+//! stub-client --cast window:APP_ID|output:NAME [--cast-png PATH] [--duration SECONDS]
 //! ```
 //!
 //! COLOR is `rrggbb` or `aarrggbb` (straight alpha; the client premultiplies).
@@ -131,6 +132,10 @@
 //! `pointer X Y OUTPUT OX OY`). With `--watch` the client needs no window
 //! and runs until stopped (or `--duration`).
 //!
+//! `--cast window:APP_ID` or `--cast output:NAME` shares that window or
+//! output as a screen cast does, frame after frame, with no window of its
+//! own (`cast.rs`; `--cast-png PATH` keeps the latest frame there).
+//!
 //! `--activate APP` asks (xdg-activation-v1) for the window APP of this
 //! client to be activated when the client first gets keyboard focus, with a
 //! token made with the serial of that keyboard enter (one the compositor
@@ -153,6 +158,7 @@
 //! SIGTERM or SIGINT, after `--duration`, when every window was closed, or
 //! when the compositor goes away.
 
+mod cast;
 // Shared with the dmabuf tests, which use more of it.
 #[allow(dead_code)]
 mod gpu;
@@ -567,6 +573,10 @@ struct Args {
     /// `--materials-version`: bind `limen_material_manager_v1` at most at
     /// this version (as an older client would).
     materials_version: Option<u32>,
+    /// `--cast`: what to share, as a screen cast.
+    cast: Option<cast::Target>,
+    /// `--cast-png`: where the latest frame of the cast goes.
+    cast_png: Option<std::path::PathBuf>,
 }
 
 fn parse_pair<T: std::str::FromStr>(v: &str, separator: char) -> Option<(T, T)> {
@@ -841,8 +851,19 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                     out.watch.push(what.to_string());
                 }
             }
+            "--cast" => out.cast = Some(cast::Target::parse(&value("--cast")?)?),
+            "--cast-png" => out.cast_png = Some(value("--cast-png")?.into()),
             other => return Err(format!("unknown argument {other:?}")),
         }
+    }
+    if out.cast.is_some() {
+        if !(out.windows.is_empty() && out.layers.is_empty() && out.gamma.is_none() && out.watch.is_empty()) {
+            return Err("--cast shares what is there: no --window, --layer, --gamma or --watch with it".into());
+        }
+        return Ok(out);
+    }
+    if out.cast_png.is_some() {
+        return Err("--cast-png goes with --cast".into());
     }
     if out.windows.is_empty()
         && out.layers.is_empty()
@@ -1038,6 +1059,9 @@ fn run(args: Args) -> Result<(), String> {
     let stop = Arc::new(AtomicBool::new(false));
     for signal in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
         signal_hook::flag::register(signal, Arc::clone(&stop)).map_err(|e| e.to_string())?;
+    }
+    if let Some(target) = args.cast {
+        return cast::run(target, args.cast_png, stop, args.duration);
     }
 
     let conn = Connection::connect_to_env().map_err(|e| format!("cannot connect: {e}"))?;
