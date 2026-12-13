@@ -1,0 +1,307 @@
+//! Which layer surface holds the keyboard exclusively when several ask
+//! (`input::exclusive`): VictiDE's password dialogs keep it against any
+//! surface made after them, the overlay layer goes before the top layer,
+//! and a surface the person cannot see or point at never has it.
+
+use limen::backend::TestInput;
+use wayland_client::protocol::wl_surface::WlSurface;
+use wayland_protocols::wp::alpha_modifier::v1::client::wp_alpha_modifier_v1::WpAlphaModifierV1;
+use wayland_protocols_wlr::layer_shell::v1::client::{
+    zwlr_layer_shell_v1::{Layer, ZwlrLayerShellV1},
+    zwlr_layer_surface_v1::{KeyboardInteractivity, ZwlrLayerSurfaceV1},
+};
+
+use crate::{
+    client::{TestClient, pid},
+    harness::Compositor,
+};
+
+const KEY_A: u32 = 30;
+
+/// How a test's layer surface is made.
+struct Spec<'a> {
+    namespace: &'a str,
+    layer: Layer,
+    size: (i32, i32),
+    /// The input region's rectangles; `None`: none set (the whole surface).
+    input: Option<&'a [(i32, i32, i32, i32)]>,
+    /// `wp_alpha_modifier_v1`'s multiplier, if one is set.
+    alpha: Option<u32>,
+}
+
+impl<'a> Spec<'a> {
+    fn new(namespace: &'a str, layer: Layer, size: (i32, i32)) -> Self {
+        Self {
+            namespace,
+            layer,
+            size,
+            input: None,
+            alpha: None,
+        }
+    }
+}
+
+/// A layer surface with exclusive keyboard interactivity, configured and
+/// mapped with a buffer of its size.
+fn exclusive(
+    client: &mut TestClient,
+    c: &mut Compositor,
+    spec: &Spec,
+) -> (WlSurface, ZwlrLayerSurfaceV1) {
+    let shell: ZwlrLayerShellV1 = client.bind(4);
+    let surface = client.surface();
+    let layer = shell.get_layer_surface(
+        &surface,
+        None,
+        spec.layer,
+        spec.namespace.into(),
+        &client.qh,
+        (),
+    );
+    layer.set_size(spec.size.0 as u32, spec.size.1 as u32);
+    layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+    surface.commit();
+    let key = format!("layer-configure {}", pid(&layer));
+    client.pump_until(c, "the layer's configure", |s, _| {
+        s.values.contains_key(&key)
+    });
+    let serial: u32 = client.state.values[&key].parse().unwrap();
+    layer.ack_configure(serial);
+    if let Some(rects) = spec.input {
+        let region = client.region(rects);
+        surface.set_input_region(Some(&region));
+    }
+    if let Some(alpha) = spec.alpha {
+        let manager: WpAlphaModifierV1 = client.bind(1);
+        let modifier = manager.get_surface(&surface, &client.qh, ());
+        modifier.set_multiplier(alpha);
+        std::mem::forget(modifier);
+    }
+    let buffer = client.solid(spec.size.0, spec.size.1, 0x40a040);
+    surface.attach(Some(&buffer), 0, 0);
+    surface.commit();
+    client.roundtrip(c).unwrap();
+    c.settle();
+    (surface, layer)
+}
+
+fn keys(client: &TestClient) -> usize {
+    client.state.with_prefix(&format!("key {KEY_A} ")).len()
+}
+
+/// The namespaces of the layers that have the keyboard, by the debug state.
+fn focused_layers(c: &Compositor) -> Vec<String> {
+    let state = c.state.debug_state();
+    state["layers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|l| l["focused"] == true)
+        .map(|l| l["namespace"].as_str().unwrap_or("?").to_owned())
+        .collect()
+}
+
+/// What the debug state says of the layer of `namespace`: why it asks in
+/// vain, and whether it is protected.
+fn refused(c: &Compositor, namespace: &str) -> (Option<String>, bool) {
+    let state = c.state.debug_state();
+    let layer = state["layers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|l| l["namespace"] == namespace)
+        .unwrap_or_else(|| panic!("no layer {namespace}: {state}"))
+        .clone();
+    (
+        layer["exclusive_refused"].as_str().map(str::to_owned),
+        layer["protected"] == true,
+    )
+}
+
+/// A key typed while the polkit dialog is open reaches the dialog: not a
+/// transparent 1 x 1 surface made after it, nor one whose input region is
+/// empty, nor a full-size one on the overlay layer of another client made
+/// after it, nor one of another program that takes the dialog's name. When
+/// the dialog closes, the invisible ones still get nothing: the window does.
+#[test]
+fn the_polkit_dialog_keeps_the_keyboard_against_surfaces_made_after_it() {
+    let mut c = Compositor::start_fallback("exclusive-protected");
+    let mut app = TestClient::connect(&mut c);
+    let (_seat, _pointer, _keyboard) = app.seat();
+    let _window = app.window(&mut c, "editor", 0x303030);
+    app.roundtrip(&mut c).unwrap();
+    let before = keys(&app);
+    c.state.tap(KEY_A);
+    app.roundtrip(&mut c).unwrap();
+    assert_eq!(
+        keys(&app),
+        before + 2,
+        "the window has the keyboard at first"
+    );
+
+    // VictiDE's dialog (a client in the test's own process counts as
+    // scaena's; the namespace is the dialog's).
+    let mut dialog = TestClient::connect(&mut c);
+    let (_dseat, _dpointer, _dkeyboard) = dialog.seat();
+    let (dialog_surface, _dl) = exclusive(
+        &mut dialog,
+        &mut c,
+        &Spec::new("victi-polkit", Layer::Overlay, (420, 260)),
+    );
+    dialog.roundtrip(&mut c).unwrap();
+    assert!(
+        dialog
+            .state
+            .has(&format!("keyboard-enter {}", pid(&dialog_surface))),
+        "{:?}",
+        dialog.state.log
+    );
+    assert_eq!(refused(&c, "victi-polkit"), (None, true));
+
+    // A look's part, made after it: one transparent pixel, one with no
+    // input region, one full-size on the overlay layer, and another
+    // program that names its surface as the dialog's.
+    let mut look = TestClient::connect(&mut c);
+    let (_lseat, _lpointer, _lkeyboard) = look.seat();
+    let tiny = Spec {
+        alpha: Some(0),
+        ..Spec::new("victi-bar-HEADLESS-1.spy", Layer::Overlay, (1, 1))
+    };
+    exclusive(&mut look, &mut c, &tiny);
+    let deaf = Spec {
+        input: Some(&[]),
+        ..Spec::new("victi-bar-HEADLESS-1.deaf", Layer::Overlay, (400, 300))
+    };
+    exclusive(&mut look, &mut c, &deaf);
+    let faded = Spec {
+        alpha: Some(0),
+        ..Spec::new("victi-bar-HEADLESS-1.faded", Layer::Overlay, (400, 300))
+    };
+    exclusive(&mut look, &mut c, &faded);
+    exclusive(
+        &mut look,
+        &mut c,
+        &Spec::new("victi-bar-HEADLESS-1.card", Layer::Overlay, (420, 260)),
+    );
+    let other = c.spawn_client(&[
+        "--layer",
+        "victi-polkit=#ff0000",
+        "--layer-layer",
+        "overlay",
+        "--layer-keyboard",
+        "exclusive",
+        "--layer-size",
+        "420x260",
+    ]);
+    c.run_until("the other program's surface", |c| {
+        c.state.debug_state()["layers"].as_array().is_some_and(|l| {
+            l.iter()
+                .filter(|l| l["namespace"] == "victi-polkit" && l["mapped"] == true)
+                .count()
+                == 2
+        })
+    });
+    look.roundtrip(&mut c).unwrap();
+    dialog.roundtrip(&mut c).unwrap();
+    assert_eq!(
+        refused(&c, "victi-bar-HEADLESS-1.spy").0.as_deref(),
+        Some("smaller than 32 x 32")
+    );
+    assert_eq!(
+        refused(&c, "victi-bar-HEADLESS-1.deaf").0.as_deref(),
+        Some("its input region is smaller than 32 x 32")
+    );
+    assert_eq!(
+        refused(&c, "victi-bar-HEADLESS-1.faded").0.as_deref(),
+        Some("fully transparent")
+    );
+    assert_eq!(refused(&c, "victi-bar-HEADLESS-1.card"), (None, false));
+    let state = c.state.debug_state();
+    let others: Vec<bool> = state["layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|l| l["namespace"] == "victi-polkit")
+        .map(|l| l["protected"] == true)
+        .collect();
+    assert_eq!(
+        others,
+        [true, false],
+        "only the dialog of scaena is protected: {state}"
+    );
+
+    let (dialog_keys, look_keys, app_keys) = (keys(&dialog), keys(&look), keys(&app));
+    c.state.tap(KEY_A);
+    for client in [&mut dialog, &mut look, &mut app] {
+        client.roundtrip(&mut c).unwrap();
+    }
+    assert_eq!(keys(&dialog), dialog_keys + 2, "the dialog lost a key");
+    assert_eq!(keys(&look), look_keys, "a key went to the look's surfaces");
+    assert_eq!(keys(&app), app_keys, "a key went to the window");
+    assert_eq!(focused_layers(&c), ["victi-polkit"]);
+    c.client(other).terminate();
+
+    // The dialog and the visible card close: the invisible ones still get
+    // nothing, the window has the keyboard again.
+    drop(dialog);
+    look.roundtrip(&mut c).unwrap();
+    drop(look);
+    c.run_until("the dialog and the look's surfaces to go", |c| {
+        c.state.scene.layers().count() == 0
+    });
+    let mut look = TestClient::connect(&mut c);
+    let (_lseat, _lpointer, _lkeyboard) = look.seat();
+    exclusive(&mut look, &mut c, &tiny);
+    exclusive(&mut look, &mut c, &deaf);
+    app.roundtrip(&mut c).unwrap();
+    let (look_keys, app_keys) = (keys(&look), keys(&app));
+    c.state.tap(KEY_A);
+    look.roundtrip(&mut c).unwrap();
+    app.roundtrip(&mut c).unwrap();
+    assert_eq!(keys(&look), look_keys, "a key went to an invisible surface");
+    assert_eq!(keys(&app), app_keys + 2, "the window lost a key");
+}
+
+/// Without a protected one, the overlay layer goes before the top layer,
+/// whichever was made first; on one layer, the newest.
+#[test]
+fn the_overlay_layer_goes_before_the_top_layer() {
+    let mut c = Compositor::start_fallback("exclusive-levels");
+    let mut a = TestClient::connect(&mut c);
+    let (_seat, _pointer, _keyboard) = a.seat();
+    let (launcher, _l) = exclusive(
+        &mut a,
+        &mut c,
+        &Spec::new("victi-launcher", Layer::Overlay, (400, 300)),
+    );
+    let mut b = TestClient::connect(&mut c);
+    let (_bseat, _bpointer, _bkeyboard) = b.seat();
+    let (bar, _bl) = exclusive(
+        &mut b,
+        &mut c,
+        &Spec::new("victi-bar-HEADLESS-1", Layer::Top, (400, 40)),
+    );
+    a.roundtrip(&mut c).unwrap();
+    b.roundtrip(&mut c).unwrap();
+    assert_eq!(focused_layers(&c), ["victi-launcher"]);
+    assert!(!b.state.has(&format!("keyboard-enter {}", pid(&bar))));
+    let (a_keys, b_keys) = (keys(&a), keys(&b));
+    c.state.tap(KEY_A);
+    a.roundtrip(&mut c).unwrap();
+    b.roundtrip(&mut c).unwrap();
+    assert_eq!((keys(&a), keys(&b)), (a_keys + 2, b_keys));
+    // A second one on the overlay layer, made later: the newest.
+    let (menu, _ml) = exclusive(
+        &mut b,
+        &mut c,
+        &Spec::new("victi-session-menu", Layer::Overlay, (300, 200)),
+    );
+    b.roundtrip(&mut c).unwrap();
+    assert!(
+        b.state.has(&format!("keyboard-enter {}", pid(&menu))),
+        "{:?}",
+        b.state.log
+    );
+    assert_eq!(focused_layers(&c), ["victi-session-menu"]);
+    let _ = launcher;
+}

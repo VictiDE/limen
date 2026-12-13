@@ -10,6 +10,7 @@
 //! timeout passes), so that the window manager can change focus or bindings
 //! without racing later input.
 
+pub mod exclusive;
 pub mod feed;
 pub mod focus;
 pub mod gesture;
@@ -385,24 +386,6 @@ impl Limen {
             changed.push(node.id);
         }
         changed
-    }
-
-    /// The topmost mapped layer surface on the top or overlay layer with
-    /// exclusive keyboard interactivity: while there is one, it has the
-    /// keyboard, whatever the window manager focuses and whatever grabs.
-    pub(crate) fn exclusive_keyboard_layer(&self) -> Option<WlSurface> {
-        use smithay::wayland::shell::wlr_layer::{KeyboardInteractivity, Layer};
-        self.scene
-            .layers()
-            .rev()
-            .find(|l| {
-                l.mapped
-                    && matches!(l.surface.layer(), Layer::Top | Layer::Overlay)
-                    && l.surface.cached_state().keyboard_interactivity
-                        == KeyboardInteractivity::Exclusive
-            })
-            .map(|l| l.surface.wl_surface().clone())
-            .filter(|s| s.is_alive())
     }
 
     /// While a layer surface has the keyboard exclusively, nothing else

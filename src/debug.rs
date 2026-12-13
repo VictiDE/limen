@@ -853,6 +853,10 @@ impl Limen {
                         KeyboardInteractivity::Exclusive => "exclusive",
                         KeyboardInteractivity::OnDemand => "on_demand",
                     },
+                    // Why it asks for the keyboard exclusively in vain
+                    // (`input::exclusive`), and whether it is protected.
+                    "exclusive_refused": self.exclusive_refused(layer),
+                    "protected": self.layer_protected(layer),
                     "focused": has_focus(layer.surface.wl_surface()),
                     "glass": glass_json(layer.surface.wl_surface()),
                 })
