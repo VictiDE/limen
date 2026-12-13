@@ -233,8 +233,9 @@ fn revision_message(bound: u32) -> String {
 /// corners' regions, the window manager's workspaces served as
 /// `ext-workspace-v1` (`protocol::workspaces`), windows served to taskbars
 /// with the minimized state (`protocol::toplevel_management`), each
-/// output's transform and modes, and windows marked secret
-/// (`protocol::screen_colour`).
+/// output's transform and modes, windows marked secret
+/// (`protocol::screen_colour`), the pointer moved by the window manager
+/// (`limen_seat_v1.warp_pointer`).
 pub(crate) const CAPABILITIES: limen_window_manager_v1::Capabilities =
     limen_window_manager_v1::Capabilities::NestedPopups
         .union(limen_window_manager_v1::Capabilities::PointerRegions)
@@ -246,7 +247,8 @@ pub(crate) const CAPABILITIES: limen_window_manager_v1::Capabilities =
         .union(limen_window_manager_v1::Capabilities::KeyRemaps)
         .union(limen_window_manager_v1::Capabilities::CaptureIdentifiers)
         .union(limen_window_manager_v1::Capabilities::SecretWindows)
-        .union(limen_window_manager_v1::Capabilities::CaptureMarks);
+        .union(limen_window_manager_v1::Capabilities::CaptureMarks)
+        .union(limen_window_manager_v1::Capabilities::PointerWarp);
 
 /// The features whose events a window manager must ask for
 /// (`enable_features`).
@@ -2212,6 +2214,10 @@ impl Limen {
         }
         if let Some(index) = applied.keyboard_layout {
             self.set_keyboard_layout(index);
+        }
+        // After the update's focus requests and targets.
+        if let Some([x, y]) = applied.warp_pointer {
+            self.warp_pointer(x, y);
         }
         // After the update's focus requests (`apply_transaction` moved the
         // focus already); ignored while locked.

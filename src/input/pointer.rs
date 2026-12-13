@@ -148,6 +148,34 @@ impl Limen {
         self.input.motion.moved = true;
     }
 
+    /// `limen_seat_v1.warp_pointer`: the pointer moves to `(x, y)` as a
+    /// motion would take it there (onto the nearest output), without
+    /// relative motion and without counting towards the pointer's
+    /// velocity. Not while the session is locked (the pointer is the
+    /// lock's), during a pointer operation or with a button held (a drag
+    /// is the person's), nor while the surface under the pointer holds it
+    /// with an active pointer constraint (a game).
+    pub(crate) fn warp_pointer(&mut self, x: f64, y: f64) {
+        let constrained = self
+            .input
+            .pointer_focus
+            .as_ref()
+            .is_some_and(|s| self.pointer_constrained(s));
+        if self.scene.lock.is_locked()
+            || self.input.pointer_op.is_some()
+            || !self.input.pressed_buttons.is_empty()
+            || constrained
+        {
+            tracing::debug!("warp_pointer to {x}, {y}: ignored now");
+            return;
+        }
+        self.flush_pointer_motion();
+        self.handle_pointer_motion(x, y);
+        // A jump is not a movement of the hand.
+        self.input.pointer_trail.clear();
+        self.flush_pointer_motion();
+    }
+
     /// The relative motion of one event, summed with what waits (sent with
     /// the next motion told to clients).
     pub(crate) fn add_relative_motion(&mut self, delta: [f64; 2], delta_unaccel: [f64; 2]) {

@@ -1140,6 +1140,9 @@ impl Dispatch<LimenSeatV1, ObjectData> for Limen {
                     }
                     Request::SetKeyboardLayout { index } => Op::KeyboardLayout(index),
                     Request::ToggleShortcutsInhibitor => Op::ToggleShortcutsInhibitor,
+                    Request::WarpPointer { x, y } if x.is_finite() && y.is_finite() => {
+                        Op::WarpPointer([x, y])
+                    }
                     _ => return,
                 };
                 state.wm_push(session, op);

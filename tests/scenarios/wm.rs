@@ -800,7 +800,8 @@ fn a_window_manager_of_an_earlier_revision_is_refused() {
                 | limen_window_manager_v1::Capabilities::KeyRemaps
                 | limen_window_manager_v1::Capabilities::CaptureIdentifiers
                 | limen_window_manager_v1::Capabilities::SecretWindows
-                | limen_window_manager_v1::Capabilities::CaptureMarks)
+                | limen_window_manager_v1::Capabilities::CaptureMarks
+                | limen_window_manager_v1::Capabilities::PointerWarp)
                 .bits()
         )
     );
@@ -1983,6 +1984,102 @@ fn pointer_tracking_reports_the_window_under_the_pointer() {
         Some(&blue)
     );
     assert!(c.wm(wm).conn.protocol_error().is_none());
+}
+
+/// `limen_seat_v1.warp_pointer` moves the pointer with the update: the
+/// window there is under it (as pointer tracking says), the position is the
+/// one asked for. With a button held it is ignored. Only the window manager
+/// has a seat: a client of the ordinary socket does not see the global a
+/// seat comes from, and a second window manager is refused before it has
+/// one, so neither can move the pointer.
+#[test]
+fn the_window_manager_moves_the_pointer_and_no_other_client_can() {
+    let mut c = Compositor::start("wm-warp");
+    let wm = c.connect_wm();
+    let warp: Rc<Cell<Option<(f64, f64)>>> = Rc::new(Cell::new(None));
+    let policy_warp = warp.clone();
+    c.wm(wm).state.policy = Some(Box::new(move |wm, qh| {
+        wm.place("red", qh, (0, 100, 400, 300));
+        wm.place("blue", qh, (600, 100, 400, 300));
+        wm.seats[0]
+            .object
+            .set_pointer_tracking(limen_seat_v1::PointerTracking::Windows);
+        if let Some((x, y)) = policy_warp.take() {
+            wm.seats[0].object.warp_pointer(x, y);
+        }
+    }));
+    c.run_until("the capabilities", |c| {
+        c.wm(wm).state.capabilities.is_some()
+    });
+    let caps = c.wm(wm).state.capabilities.unwrap();
+    assert_ne!(
+        caps & limen_window_manager_v1::Capabilities::PointerWarp.bits(),
+        0
+    );
+    c.spawn_client(&["--window", "red=ff0000", "--window", "blue=0000ff"]);
+    c.wait_for_windows(&["red", "blue"]);
+    c.state.pointer_to(100.0, 200.0);
+    let red = c.wm(wm).state.window("red").object.clone();
+    let blue = c.wm(wm).state.window("blue").object.clone();
+    c.run_until("red under the pointer", |c| {
+        c.wm(wm).state.seats[0]
+            .pointer_windows
+            .last()
+            .cloned()
+            .flatten()
+            .as_ref()
+            == Some(&red)
+    });
+
+    // Into the middle of blue.
+    warp.set(Some((800.0, 250.0)));
+    c.wm(wm).request_update();
+    c.run_until("blue under the pointer", |c| {
+        c.wm(wm).state.seats[0]
+            .pointer_windows
+            .last()
+            .unwrap()
+            .as_ref()
+            == Some(&blue)
+    });
+    assert_eq!(c.state.input.pointer, [800.0, 250.0]);
+    // Past every output: onto the nearest edge of the layout.
+    warp.set(Some((-500.0, 250.0)));
+    c.wm(wm).request_update();
+    c.run_until("the pointer at the left edge", |c| {
+        c.state.input.pointer[0] == 0.0
+    });
+    assert_eq!(c.state.input.pointer[1], 250.0);
+
+    // A button held (a drag of the person's): the pointer stays.
+    const BTN_LEFT: u32 = 0x110;
+    c.state.pointer_to(100.0, 200.0);
+    c.state.button(BTN_LEFT, true);
+    let updates = c.wm(wm).state.updates;
+    warp.set(Some((800.0, 250.0)));
+    c.wm(wm).request_update();
+    c.run_until("the update", |c| c.wm(wm).state.updates > updates);
+    c.settle();
+    assert_eq!(c.state.input.pointer, [100.0, 200.0]);
+    c.state.button(BTN_LEFT, false);
+    assert!(c.wm(wm).conn.protocol_error().is_none());
+
+    // No other client gets a seat: the ordinary socket has no global for
+    // it, and a second window manager is refused.
+    let mut plain = crate::support::wm::TestWm::connect_registry_only(&c.socket_path()).unwrap();
+    let deadline = std::time::Instant::now() + crate::harness::TIMEOUT;
+    while !plain.state.registry_done {
+        assert!(std::time::Instant::now() < deadline);
+        c.dispatch(Duration::from_millis(5));
+        plain.pump().unwrap();
+    }
+    assert!(!plain.has_global("limen_window_manager_v1"));
+    let second = c.connect_wm();
+    c.run_until("the second one refused", |c| {
+        c.wm(second).conn.protocol_error().is_some()
+    });
+    assert!(c.wm(second).state.seats.is_empty());
+    assert_eq!(c.state.input.pointer, [100.0, 200.0]);
 }
 
 /// Pointer regions (hot corners): once declared, entering one, leaving it,
