@@ -659,6 +659,7 @@ fn render_attempt(
         now: frame.now,
         pointer,
         reduced_motion: frame.reduced_motion,
+        masks: &renderer.material.mask_info,
     };
     // What this output drew of each surface last time: the commit its
     // contents came from, for the client's damage since then.

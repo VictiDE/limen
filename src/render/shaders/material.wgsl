@@ -507,11 +507,22 @@ const limen_RIM_GAIN: f32 = 0.55;
 fn limen_fs_glass(in: limen_VertexOutput) -> @location(0) vec4<f32> {
     let p = in.position.xy;
     let o = limen_outline(p, in.rect, in.radii, in.bevel_radii, in.group, in.optics.z > 0.0 && in.optics.w > 0.0);
+    let c = limen_glass(in, p, o);
+    if c.a <= 0.0 {
+        discard;
+    }
+    return c;
+}
+
+// The glass at `p` with the outline `o` (the region's rounded rectangle, a
+// group's members, or a mask's picture: material_mask.wgsl); nothing where
+// it does not cover the pixel.
+fn limen_glass(in: limen_VertexOutput, p: vec2<f32>, o: limen_Outline) -> vec4<f32> {
     let shape = o.shape;
     let coverage = clamp(0.5 - shape.x, 0.0, 1.0) * in.light.z
         * limen_clip_coverage(p, in.clip_rect, in.clip_radii);
     if coverage <= 0.0 {
-        discard;
+        return vec4<f32>(0.0);
     }
 
     let sigma = in.optics.x;
@@ -594,19 +605,29 @@ fn limen_fs_glass(in: limen_VertexOutput) -> @location(0) vec4<f32> {
 @fragment
 fn limen_fs_fill(in: limen_VertexOutput) -> @location(0) vec4<f32> {
     let shape = limen_outline(in.position.xy, in.rect, in.radii, in.bevel_radii, in.group, false).shape;
-    let cover = clamp(0.5 - shape.x, 0.0, 1.0) * in.light.z
+    let c = limen_fill(in, shape.x);
+    if c.a <= 0.0 {
+        discard;
+    }
+    return c;
+}
+
+// The fill where the outline's distance is `d`; nothing where it does not
+// cover the pixel.
+fn limen_fill(in: limen_VertexOutput, d: f32) -> vec4<f32> {
+    let cover = clamp(0.5 - d, 0.0, 1.0) * in.light.z
         * limen_clip_coverage(in.position.xy, in.clip_rect, in.clip_radii);
     if in.tone.w < 1.0 {
         let behind = limen_srgb_decode1(in.tone.w) * (1.0 - in.tint.a);
         let alpha = cover * (1.0 - behind);
         if alpha <= 0.0 {
-            discard;
+            return vec4<f32>(0.0);
         }
         return vec4<f32>(in.tint.rgb * cover * in.tint.a, alpha);
     }
     let coverage = cover * in.tint.a;
     if coverage <= 0.0 {
-        discard;
+        return vec4<f32>(0.0);
     }
     return vec4<f32>(in.tint.rgb * coverage, coverage);
 }

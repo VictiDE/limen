@@ -33,6 +33,18 @@
 //! switched off (the frame-time watchdog, a new device) answers `failed`
 //! once and its source stays refused for the session.
 //!
+//! Masks (version 7, limen-protocols `docs/materials.md`, "Masks"):
+//! `create_mask` reads a client's picture of coverage from a file
+//! descriptor, works out its signed distance field (`render::mask`) and
+//! makes its texture (`MaterialPass::set_mask`), all before it answers
+//! `ready` or `failed`. The limits ([`MAX_MASKS_PER_CLIENT`],
+//! [`MAX_MASK_TEXELS_PER_CLIENT`], [`MASK_BURST`] and [`MASK_RATE`],
+//! `render::mask::MAX_SIDE` and `MAX_TEXELS`) are answered `failed`, never
+//! with a protocol error. A mask only shapes a region's glass, which reads
+//! what any glass reads, so sandboxed clients may make them. A region's
+//! mask is its id ([`MaterialRegion::mask`]), double-buffered like the
+//! rest.
+//!
 //! High contrast is a compositor setting ([`Options::high_contrast`],
 //! `--high-contrast`), switched live with [`Limen::set_high_contrast`]. In
 //! it every region is filled with [`HIGH_CONTRAST_FILL`], which the
@@ -48,6 +60,7 @@ use std::sync::{
 use limen_protocols::materials::server::{
     limen_material_group_v1::{self, LimenMaterialGroupV1},
     limen_material_manager_v1::{self, LimenMaterialManagerV1},
+    limen_material_mask_v1::{self, LimenMaterialMaskV1},
     limen_material_region_v1::{self, LimenMaterialRegionV1},
     limen_material_shader_v1::{self, LimenMaterialShaderV1},
     limen_surface_materials_v1::{self, LimenSurfaceMaterialsV1},
@@ -95,6 +108,20 @@ pub const MAX_SATURATION: f64 = 2.0;
 /// The most live material shaders one client may have; the next is
 /// answered `failed`.
 pub const MAX_SHADERS_PER_CLIENT: usize = 16;
+
+/// The most live masks one client may have; the next is answered
+/// `failed`.
+pub const MAX_MASKS_PER_CLIENT: usize = 32;
+
+/// The most texels of all live masks of one client together.
+pub const MAX_MASK_TEXELS_PER_CLIENT: u64 = 4 << 20;
+
+/// Masks a client may make at once ...
+pub const MASK_BURST: f64 = 16.0;
+
+/// ... and then a second, on average: a clock's digits change once a
+/// minute, letters typed a few times a second.
+pub const MASK_RATE: f64 = 8.0;
 
 /// A shader's parameters: `vec4<f32>` slots of a region.
 pub const PARAMETERS: usize = limen_protocols::materials::shader::PARAMETERS_V6;
@@ -157,6 +184,8 @@ pub struct MaterialRegion {
     pub params: [[f32; 4]; PARAMETERS],
     /// The version of its `limen_material_region_v1` (0: not a client's).
     pub version: u32,
+    /// The mask it is drawn in the shape of (version 7), by its id.
+    pub mask: Option<u64>,
 }
 
 impl MaterialRegion {
@@ -205,6 +234,7 @@ impl MaterialRegion {
             shader: None,
             params: [[0.0; 4]; PARAMETERS],
             version: 0,
+            mask: None,
         }
     }
 }
@@ -328,6 +358,24 @@ pub struct ShaderObject {
     id: u64,
 }
 
+/// User data of a `limen_material_mask_v1`.
+#[derive(Debug)]
+pub struct MaskObject {
+    id: u64,
+}
+
+/// A client's mask as limen keeps it.
+#[derive(Debug)]
+pub struct MaskRecord {
+    pub client: ClientId,
+    resource: LimenMaterialMaskV1,
+    /// Its texels, counted against its client's limit.
+    pub texels: u64,
+    /// It was answered `ready` and is drawn.
+    pub ready: bool,
+}
+
+static NEXT_MASK_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_REGION_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_GROUP_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_SHADER_ID: AtomicU64 = AtomicU64::new(1);
@@ -400,6 +448,11 @@ pub struct MaterialsState {
     /// The timer that shows them the latest position at the end of the
     /// period.
     pub pointer_timer: Option<calloop::RegistrationToken>,
+    /// Live masks (version 7), by id.
+    pub masks: std::collections::HashMap<u64, MaskRecord>,
+    /// Each client's allowance of masks to make ([`MASK_BURST`],
+    /// [`MASK_RATE`]): how many, as of when.
+    mask_allowance: std::collections::HashMap<ClientId, (f64, std::time::Instant)>,
 }
 
 /// The most frames a second an animated client shader (one that reads
@@ -462,7 +515,27 @@ impl MaterialsState {
             pointer_seen: None,
             pointer_seen_at: None,
             pointer_timer: None,
+            masks: Default::default(),
+            mask_allowance: Default::default(),
         }
+    }
+
+    /// Takes one from `client`'s allowance of masks at `now`, if it has
+    /// one left.
+    fn take_mask_allowance(&mut self, client: ClientId, now: std::time::Instant) -> bool {
+        self.mask_allowance
+            .retain(|_, (left, at)| *left < MASK_BURST || now.duration_since(*at).as_secs() < 60);
+        let (left, at) = self
+            .mask_allowance
+            .entry(client)
+            .or_insert((MASK_BURST, now));
+        *left = (*left + now.duration_since(*at).as_secs_f64() * MASK_RATE).min(MASK_BURST);
+        *at = now;
+        if *left < 1.0 {
+            return false;
+        }
+        *left -= 1.0;
+        true
     }
 
     /// Whether a client shader that reads the pointer is on an output.
@@ -731,6 +804,24 @@ impl Dispatch<LimenMaterialManagerV1, ()> for Limen {
                 state
                     .create_material_shader(client, resource, shader_id, name, source, size, flags);
             }
+            limen_material_manager_v1::Request::CreateMask {
+                id,
+                source,
+                width,
+                height,
+                stride,
+                softness,
+            } => {
+                let mask_id = NEXT_MASK_ID.fetch_add(1, Ordering::Relaxed);
+                let resource = init.init(id, MaskObject { id: mask_id });
+                let picture = MaskPicture {
+                    width,
+                    height,
+                    stride,
+                    softness: softness as f32,
+                };
+                state.create_mask(client, resource, mask_id, source, picture);
+            }
             limen_material_manager_v1::Request::Destroy => {}
             _ => {}
         }
@@ -987,6 +1078,10 @@ impl Dispatch<LimenMaterialRegionV1, RegionObject> for Limen {
                 let shader = shader.and_then(|s| s.data::<ShaderObject>().map(|s| s.id));
                 with_pending_region(&surface, data.id, |r| r.shader = shader);
             }
+            Request::SetMask { mask } => {
+                let mask = mask.and_then(|m| m.data::<MaskObject>().map(|m| m.id));
+                with_pending_region(&surface, data.id, |r| r.mask = mask);
+            }
             Request::SetParameter { index, x, y, z, w } => {
                 let v = [x, y, z, w].map(f32::from_bits);
                 with_pending_region(&surface, data.id, |r| r.params[index as usize] = v);
@@ -1096,6 +1191,76 @@ impl Dispatch<LimenMaterialShaderV1, ShaderObject> for Limen {
             state.mark_changed();
         }
     }
+}
+
+impl Dispatch<LimenMaterialMaskV1, MaskObject> for Limen {
+    fn request(
+        _state: &mut Self,
+        _client: &Client,
+        _resource: &LimenMaterialMaskV1,
+        _request: limen_material_mask_v1::Request,
+        _data: &MaskObject,
+        _dh: &DisplayHandle,
+        _init: &mut DataInit<'_, Self>,
+    ) {
+        // `destroy` is a destructor: `destroyed` follows.
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        _client: ClientId,
+        _resource: &LimenMaterialMaskV1,
+        data: &MaskObject,
+    ) {
+        // Its regions draw nothing from the next frame.
+        state.materials.masks.remove(&data.id);
+        if state.renderer.material.remove_mask(data.id) {
+            state.mark_changed();
+        }
+    }
+}
+
+/// Reads a mask's picture from `fd`: `width` × `height` bytes whose rows
+/// are `stride` apart, from a regular file (a memfd is one) at its start,
+/// without blocking on anything the client controls.
+/// A mask's picture as `create_mask` describes it.
+#[derive(Debug, Clone, Copy)]
+struct MaskPicture {
+    width: u32,
+    height: u32,
+    stride: u32,
+    /// Its height's blur, in texels (0: none).
+    softness: f32,
+}
+
+fn read_mask(
+    fd: std::os::fd::OwnedFd,
+    width: u32,
+    height: u32,
+    stride: u32,
+) -> Result<Vec<u8>, String> {
+    use std::os::unix::fs::FileExt;
+    let need = u64::from(stride) * u64::from(height - 1) + u64::from(width);
+    let file = std::fs::File::from(fd);
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("its picture cannot be read: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err(
+            "its picture must come as a file or a memfd (a pipe or a socket could keep the compositor waiting)"
+                .to_owned(),
+        );
+    }
+    if meta.len() < need {
+        return Err(format!(
+            "its file holds {} bytes, fewer than the {need} of a {width} × {height} picture {stride} bytes a row",
+            meta.len()
+        ));
+    }
+    let mut bytes = vec![0; need as usize];
+    file.read_exact_at(&mut bytes, 0)
+        .map_err(|e| format!("its picture cannot be read: {e}"))?;
+    Ok(bytes)
 }
 
 /// Reads `size` bytes of a shader's source from `fd`: a regular file (a
@@ -1260,6 +1425,117 @@ impl Limen {
                         outline,
                     },
                 );
+            }
+        }
+    }
+
+    /// `create_mask`: checks the picture against the limits, reads it,
+    /// works out its field and makes its texture, and answers `ready` or
+    /// `failed` before returning.
+    fn create_mask(
+        &mut self,
+        client: &Client,
+        resource: LimenMaterialMaskV1,
+        id: u64,
+        source: std::os::fd::OwnedFd,
+        picture: MaskPicture,
+    ) {
+        use crate::render::mask::{MAX_SIDE, MAX_TEXELS};
+        let MaskPicture {
+            width,
+            height,
+            stride,
+            softness,
+        } = picture;
+        let texels = u64::from(width) * u64::from(height);
+        let made = (|| {
+            if width == 0 || height == 0 {
+                return Err(format!("a picture of {width} × {height} texels has none"));
+            }
+            if stride < width {
+                return Err(format!(
+                    "its rows are {stride} bytes apart, fewer than its {width} texels"
+                ));
+            }
+            if width > MAX_SIDE || height > MAX_SIDE || texels > MAX_TEXELS {
+                return Err(format!(
+                    "a picture of {width} × {height} texels is too large: at most {MAX_SIDE} a side and {MAX_TEXELS} in all"
+                ));
+            }
+            let (count, held) = self
+                .materials
+                .masks
+                .values()
+                .filter(|m| m.client == client.id() && m.ready)
+                .fold((0, 0), |(n, t), m| (n + 1, t + m.texels));
+            if count >= MAX_MASKS_PER_CLIENT {
+                return Err(format!(
+                    "a client may have {MAX_MASKS_PER_CLIENT} masks at most"
+                ));
+            }
+            if held + texels > MAX_MASK_TEXELS_PER_CLIENT {
+                return Err(format!(
+                    "a client's masks may hold {MAX_MASK_TEXELS_PER_CLIENT} texels at most, and its others hold {held}"
+                ));
+            }
+            if !self
+                .materials
+                .take_mask_allowance(client.id(), std::time::Instant::now())
+            {
+                return Err(format!(
+                    "masks are made {MASK_BURST} at once and then {MASK_RATE} a second at most"
+                ));
+            }
+            let bytes = read_mask(source, width, height, stride)?;
+            let field = crate::render::mask::field_of(&bytes, width, height, stride, softness)
+                .ok_or_else(|| "its picture does not fit its file".to_owned())?;
+            self.renderer
+                .material
+                .set_mask(&self.renderer.gpu, id, std::sync::Arc::new(field))
+                .map_err(|e| format!("the GPU refused it: {e}"))
+        })();
+        let ready = match made {
+            Ok(()) => {
+                resource.ready();
+                true
+            }
+            Err(message) => {
+                tracing::debug!("a mask is refused: {message}");
+                resource.failed(message);
+                false
+            }
+        };
+        self.materials.masks.insert(
+            id,
+            MaskRecord {
+                client: client.id(),
+                resource,
+                texels: if ready { texels } else { 0 },
+                ready,
+            },
+        );
+    }
+
+    /// A new device: the masks' textures are made again on it from their
+    /// fields; a mask the new device refuses is answered `failed` (its
+    /// regions draw nothing).
+    pub(crate) fn masks_device_replaced(
+        &mut self,
+        masks: Vec<(u64, std::sync::Arc<crate::render::mask::Field>)>,
+    ) {
+        for (id, field) in masks {
+            if let Err(e) = self
+                .renderer
+                .material
+                .set_mask(&self.renderer.gpu, id, field)
+                && let Some(record) = self.materials.masks.get_mut(&id)
+                && record.ready
+            {
+                record.ready = false;
+                record.texels = 0;
+                record
+                    .resource
+                    .failed(format!("the new GPU refused it: {e}"));
             }
         }
     }

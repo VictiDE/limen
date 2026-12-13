@@ -14,6 +14,7 @@ pub mod effects;
 pub mod errors;
 pub mod frame;
 pub mod import;
+pub mod mask;
 pub mod memory;
 pub mod passes;
 pub mod profile;

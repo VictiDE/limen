@@ -21,6 +21,7 @@ mod watchdog;
 mod bench;
 mod dmabuf;
 mod groups;
+mod masks;
 mod pictures;
 mod protocol;
 mod shaders;
