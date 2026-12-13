@@ -38,6 +38,19 @@
 //! capture may see; the session lock decides it. Every live session is
 //! counted per output and per window ([`Limen::capture_counts`]), for an
 //! indicator, and shown in the debug socket's `state`.
+//!
+//! Secret windows (`limen.toml` `[capture] hide_secret`, on by default):
+//! a window the window manager marked secret (`limen_window_v1.set_secret`:
+//! metator marks the well-known password managers and what its rules say)
+//! or a password, polkit or secret prompt by its app id is a plain plate
+//! (sRGB 46 grey) in every capture, never on the screen: in a capture of
+//! an output, where its surfaces were drawn ([`CaptureState::note_secret`],
+//! its closing and resizing pictures included, and glass that read them,
+//! as screen colour blanks them); a capture of the window itself is all
+//! plate. A frame that draws a secret window away from its place (an
+//! animation that is not its own shader) or the lock's fading picture
+//! while a secret window is about is a plate whole. The pointer is drawn
+//! over the plates; the frames' sizes and timing are unchanged.
 
 mod copy;
 pub mod cursor;
@@ -46,7 +59,7 @@ mod screencopy;
 mod source;
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     time::{Duration, Instant},
 };
 
@@ -54,6 +67,7 @@ use calloop::{
     RegistrationToken,
     timer::{TimeoutAction, Timer},
 };
+use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::{
     output::Output,
     reexports::{
@@ -81,6 +95,36 @@ use crate::{
 };
 
 use gpu::{CaptureGpu, Crop, CursorDraw, JobResult, Target, TargetError};
+
+/// What a secret window's capture shows: a plain plate, as the present
+/// pass draws one over a secret window's place in an output's capture
+/// (`PLATE` in present.wgsl, sRGB 46).
+const PLATE: LinearRgba = LinearRgba {
+    r: 0.0273,
+    g: 0.0273,
+    b: 0.0273,
+    a: 1.0,
+};
+
+/// Whether what `owner` draws is a secret window's: one the window manager
+/// marked secret (`limen_window_v1.set_secret`; metator marks the
+/// password managers and what `[[rules]]` say), or a password, polkit or
+/// secret prompt by its app id. Its decorations and views count with it.
+pub fn secret_owner(scene: &Scene, owner: crate::scene::Owner) -> bool {
+    use crate::scene::Owner;
+    let node = |id: NodeId| {
+        scene.node(id).is_some_and(|n| {
+            n.secret
+                || n.app_id()
+                    .is_some_and(|a| victi_config::plugin::keys::protected_app(&a))
+        })
+    };
+    match owner {
+        Owner::Window(id) | Owner::Decoration(id) => node(id),
+        Owner::View(view) => scene.view(view).is_none_or(|v| node(v.window)),
+        _ => false,
+    }
+}
 
 /// What a window's capture shows while locked: black, opaque.
 const LOCKED_BLACK: LinearRgba = LinearRgba {
@@ -378,6 +422,11 @@ pub struct CaptureState {
     /// Set by tests; otherwise [`Limen::capture_policy`] decides.
     forced_policy: Option<CapturePolicy>,
     next_id: u64,
+    /// `limen.toml`'s `[capture] hide_secret`: secret windows as plates.
+    pub hide_secret: bool,
+    /// Per output, the surfaces of secret windows its last frame drew
+    /// (their closing and resizing pictures included): shown as plates.
+    secret_surfaces: HashMap<String, HashSet<ObjectId>>,
 }
 
 impl std::fmt::Debug for CaptureState {
@@ -431,6 +480,80 @@ impl CaptureState {
             locked: false,
             forced_policy: None,
             next_id: 1,
+            hide_secret: true,
+            secret_surfaces: HashMap::new(),
+        }
+    }
+
+    /// Notes which surfaces of the frame about to be drawn on `output` are
+    /// a secret window's ([`secret_owner`]): those drawn live, and the
+    /// closing or resizing pictures of surfaces that were one's. Whether the
+    /// whole frame is to be a plate in captures: a secret window drawn
+    /// outside its place by an animation that is not its own shader (the
+    /// plates follow the surfaces' places), or the lock's fading picture
+    /// while a secret window is about.
+    pub fn note_secret(
+        &mut self,
+        output: &str,
+        scene: &Scene,
+        surfaces: &[crate::scene::SceneSurface],
+        effects: &[crate::render::effects::FrameEffect],
+        veil: &[crate::render::effects::FrozenDraw],
+    ) -> bool {
+        use crate::render::effects::EffectKind;
+        let known = |id: &ObjectId| self.secret_surfaces.values().any(|set| set.contains(id));
+        let mut now: HashSet<ObjectId> = surfaces
+            .iter()
+            .filter(|s| secret_owner(scene, s.owner))
+            .map(|s| smithay::reexports::wayland_server::Resource::id(&s.surface))
+            .collect();
+        for frozen in effects
+            .iter()
+            .flat_map(|e| e.frozen.iter().chain(e.prev.iter()))
+        {
+            if known(&frozen.surface.id) {
+                now.insert(frozen.surface.id.clone());
+            }
+        }
+        let moved = effects.iter().any(|e| {
+            !matches!(e.kind, EffectKind::Window | EffectKind::Post)
+                && surfaces
+                    .get(e.live.clone())
+                    .is_some_and(|live| live.iter().any(|s| secret_owner(scene, s.owner)))
+        });
+        let veiled = !veil.is_empty()
+            && (!now.is_empty() || self.secret_surfaces.values().any(|s| !s.is_empty()));
+        if now.is_empty() {
+            self.secret_surfaces.remove(output);
+        } else {
+            self.secret_surfaces.insert(output.to_owned(), now);
+        }
+        moved || veiled
+    }
+
+    /// The plates of a capture of `output`'s last frame, in its working
+    /// image's pixels: where the secret windows' surfaces were drawn, and
+    /// glass that read them; all of the frame when `whole` or when what it
+    /// drew is not known (a reset) while a secret window is about.
+    fn output_plates(&self, output: &str, state: &OutputRenderState, whole: bool) -> Vec<[f32; 4]> {
+        let secret = self.secret_surfaces.get(output);
+        if !self.hide_secret || (secret.is_none() && !whole) {
+            return Vec::new();
+        }
+        let Some((source, description)) = state.sample_source() else {
+            return Vec::new();
+        };
+        let frame = [
+            source.offset.0 as f32,
+            source.offset.1 as f32,
+            (source.offset.0 + source.size.0) as f32,
+            (source.offset.1 + source.size.1) as f32,
+        ];
+        match (description, secret) {
+            (Some(d), Some(set)) if !whole => {
+                crate::protocol::screen_colour::blank_rects(d, |id| set.contains(id))
+            }
+            _ => vec![frame],
         }
     }
 
@@ -558,6 +681,8 @@ pub struct FrameInfo<'a> {
     /// The cursor over each of `windows` it is over, in that window's own
     /// logical coordinates, at the window's capture scale.
     pub window_cursors: &'a [(NodeId, crate::cursor::CursorDraw)],
+    /// The whole frame is a plate in captures ([`CaptureState::note_secret`]).
+    pub secret_whole: bool,
 }
 
 /// Serves the frames that are due, after `output` rendered (or found
@@ -646,12 +771,14 @@ pub fn frame_rendered(
                     time: info.time,
                     damage,
                 };
+                let plates = capture.output_plates(&name, output_state, info.secret_whole);
                 start_ext_frame(
                     capture,
                     renderer,
                     frame_id,
                     last,
                     cursor.map(|c| c.draw),
+                    &plates,
                     delivered,
                     meta,
                 );
@@ -666,9 +793,16 @@ pub fn frame_rendered(
                     continue;
                 };
                 // While locked a window's capture is black: drawn from no
-                // surfaces at all over the locked background.
+                // surfaces at all over the locked background. A secret
+                // window's is a plate, the same way.
                 let locked = info.policy == CapturePolicy::LockSurfacesOnly;
-                let surfaces = if locked { Vec::new() } else { surfaces };
+                let plate =
+                    capture.hide_secret && secret_owner(scene, crate::scene::Owner::Window(node));
+                let surfaces = if locked || plate {
+                    Vec::new()
+                } else {
+                    surfaces
+                };
                 let size = buffer_size(logical, scale);
                 if capture.sessions[&session_id].sent.map(|c| c.size) != Some(size) {
                     // The window changed size: new constraints, and this
@@ -694,6 +828,8 @@ pub fn frame_rendered(
                     scale,
                     if locked {
                         LOCKED_BLACK
+                    } else if plate {
+                        PLATE
                     } else {
                         info.background
                     },
@@ -707,7 +843,7 @@ pub fn frame_rendered(
                     .window_cursors
                     .iter()
                     .find(|(n, _)| *n == node)
-                    .filter(|_| session.paint_cursors && !locked)
+                    .filter(|_| session.paint_cursors && !locked && !plate)
                     .map(|(_, c)| painted(c, &crate::render::frame::FrameView::plain(scale), size));
                 let delivered = Delivered {
                     serial: 0,
@@ -763,6 +899,7 @@ pub fn frame_rendered(
                     target,
                     None,
                     cursor.map(|c| c.draw),
+                    &[],
                     JobTag::Ext {
                         frame: frame_id,
                         meta,
@@ -839,6 +976,7 @@ fn start_ext_frame(
     frame_id: u64,
     input: crate::render::frame::LastFrame<'_>,
     cursor: Option<CursorDraw>,
+    plates: &[[f32; 4]],
     delivered: Delivered,
     meta: FrameMeta,
 ) {
@@ -851,6 +989,7 @@ fn start_ext_frame(
         target,
         None,
         cursor,
+        plates,
         JobTag::Ext {
             frame: frame_id,
             meta,

@@ -330,12 +330,14 @@ pub fn serve(
             }
         };
         let crop = matches!(target, Target::Shm(_)).then_some(crop);
+        let plates = capture.output_plates(&name, output_state, info.secret_whole);
         capture.gpu.submit(
             renderer,
             last,
             target,
             crop,
             cursor,
+            &plates,
             JobTag::Wlr { frame: id, meta },
         );
         capture.wlr_frames.get_mut(&id).unwrap().state = FrameState::InFlight;

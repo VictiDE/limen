@@ -1272,6 +1272,7 @@ fn render_attempt(
             (!full).then_some(present.rects()),
             target_size,
             cursor.as_ref(),
+            &[],
         );
         renderer.frame_stats.pass();
         let drawn = [whole];

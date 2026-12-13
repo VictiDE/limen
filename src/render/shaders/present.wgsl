@@ -29,6 +29,8 @@ struct Params {
 // (`PresentCursor`): its texture (a client buffer or a theme image,
 // sRGB-encoded, premultiplied), where it is in the working image and which
 // texture coordinates its corners show. Nothing where `enabled` is 0.
+// Under it, for a capture, the plates: rectangles of the working image
+// shown as a plain plate (a secret window's place, `crate::capture`).
 @group(1) @binding(0) var cursor_texture: texture_2d<f32>;
 @group(1) @binding(1) var cursor_sampler: sampler;
 struct Cursor {
@@ -38,8 +40,14 @@ struct Cursor {
     across: vec2<f32>,
     down: vec2<f32>,
     enabled: u32,
+    plate_count: u32,
+    // x0, y0, x1, y1 in working-image pixels; the first `plate_count`.
+    plates: array<vec4<f32>, 16>,
 }
 @group(2) @binding(0) var<uniform> cursor: Cursor;
+
+// A plate's colour, in linear light: a dark neutral grey (sRGB 46).
+const PLATE: vec3<f32> = vec3<f32>(0.0273);
 
 fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
     let low = c / 12.92;
@@ -87,6 +95,13 @@ fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let at = upright(position.xy, target_size);
     let pixel = vec2<i32>(floor(at)) + vec2<i32>(params.offset);
     var texel = textureLoad(working, pixel, 0);
+    let at_centre = vec2<f32>(pixel) + vec2<f32>(0.5);
+    for (var i = 0u; i < min(cursor.plate_count, 16u); i++) {
+        let r = cursor.plates[i];
+        if all(at_centre >= r.xy) && all(at_centre < r.zw) {
+            texel = vec4<f32>(PLATE, 1.0);
+        }
+    }
     // The cursor over everything, in linear light, as the compose pass
     // would blend one more quad (sampled the same way at the pixel's
     // centre, decoded the same way).

@@ -1377,6 +1377,10 @@ impl Limen {
         // A frame the card had no memory for waits out its back-off: no
         // frame is tried meanwhile (`render::memory`), the last one stays.
         let held = !lost && self.renderer.memory.frames_held();
+        // The secret windows' surfaces in this frame: plates in captures.
+        let secret_whole =
+            self.capture
+                .note_secret(&output.name(), &self.scene, &surfaces, &effects, &veil);
         let mut shown = crate::render::passes::material::CustomShown::default();
         let outcome = if lost || held {
             FrameOutcome::Failed
@@ -1430,6 +1434,7 @@ impl Limen {
                         view,
                         cursor: capture_cursor,
                         window_cursors: &window_cursors,
+                        secret_whole,
                     },
                 );
             }

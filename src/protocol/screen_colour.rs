@@ -338,36 +338,8 @@ impl Limen {
                 .get(surface)
                 .is_none_or(|owner| self.screen_colour_blank_owner(*owner))
         };
-        let mut rects: Vec<[f32; 4]> = description
-            .surfaces
-            .iter()
-            .filter(|d| matches!(&d.key, SurfaceKey::Surface(id, _) if blank(id)))
-            .map(|d| [d.dst[0], d.dst[1], d.dst[0] + d.dst[2], d.dst[1] + d.dst[3]])
-            .collect();
-        // Glass that read a blanked rectangle, or glass that read such
-        // glass, and so on.
-        let mut glass: Vec<([f32; 4], [f32; 4])> = description
-            .surfaces
-            .iter()
-            .flat_map(|d| d.glass.iter())
-            .map(|g| (g.dependency_area(), g.bounds))
-            .collect();
-        loop {
-            let before = glass.len();
-            glass.retain(|(reads, bounds)| {
-                if rects.iter().any(|r| intersects(*r, *reads)) {
-                    rects.push(*bounds);
-                    false
-                } else {
-                    true
-                }
-            });
-            if glass.len() == before {
-                break;
-            }
-        }
         let (x, y) = (offset.0 as f32, offset.1 as f32);
-        rects
+        blank_rects(description, blank)
             .into_iter()
             .map(|r| [r[0] - x, r[1] - y, r[2] - x, r[3] - y])
             .collect()
@@ -661,4 +633,41 @@ impl Dispatch<LimenScreenColourWatchV1, ()> for Limen {
             .watches
             .retain(|w| &w.object != resource);
     }
+}
+
+/// The rectangles of a frame (`description`, in the working image's
+/// pixels) where a surface `blank` says yes to is drawn, and glass that
+/// read one of them (or read such glass, and so on): what screen colour
+/// takes as neutral and captures show as a plate.
+pub(crate) fn blank_rects(
+    description: &crate::render::damage::FrameDescription,
+    blank: impl Fn(&ObjectId) -> bool,
+) -> Vec<[f32; 4]> {
+    let mut rects: Vec<[f32; 4]> = description
+        .surfaces
+        .iter()
+        .filter(|d| matches!(&d.key, SurfaceKey::Surface(id, _) if blank(id)))
+        .map(|d| [d.dst[0], d.dst[1], d.dst[0] + d.dst[2], d.dst[1] + d.dst[3]])
+        .collect();
+    let mut glass: Vec<([f32; 4], [f32; 4])> = description
+        .surfaces
+        .iter()
+        .flat_map(|d| d.glass.iter())
+        .map(|g| (g.dependency_area(), g.bounds))
+        .collect();
+    loop {
+        let before = glass.len();
+        glass.retain(|(reads, bounds)| {
+            if rects.iter().any(|r| intersects(*r, *reads)) {
+                rects.push(*bounds);
+                false
+            } else {
+                true
+            }
+        });
+        if glass.len() == before {
+            break;
+        }
+    }
+    rects
 }

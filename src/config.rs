@@ -30,6 +30,7 @@
 //! | `[render]` `max_blur_radius` (largest blur σ, logical pixels) | live |
 //! | `[render]` `material_shaders` (clients' material shaders, `limen_materials_v1` version 5; default `true`; read by limen itself until `victi-config` has the key, see [`Extras`]) | live: off, every shader in use and every new one is answered `failed` (its regions are the built-in glass) and clients that connect afterwards see the manager at version 4, without shaders; on again, clients that connect afterwards see version 5 |
 //! | `[xwayland]` enabled, command | at start (with `--xwayland`) |
+//! | `[capture]` `hide_secret` (secret windows as plain plates in screenshots, recordings and screen casts; default `true`, see `crate::capture`) | live, from the next frame |
 
 //!
 //! **The keymap's layouts**, in this order: `limen.toml`'s
@@ -440,6 +441,8 @@ impl Limen {
         self.apply_effect_config(&config.motion);
         // Glass.
         self.renderer.max_blur_sigma = config.render.max_blur_radius.map(|r| r as f32);
+        // Secret windows as plates in captures (from the next frame).
+        self.capture.hide_secret = config.capture.hide_secret;
         // Outputs: settings and layout. Changes a tool made through
         // wlr-output-management stand until the [[output]] entries change.
         if self.outputs.config != config.outputs {

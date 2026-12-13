@@ -182,7 +182,7 @@ impl PresentPass {
                 },
             ],
         });
-        let disabled = cursor_params(device, &cursor_layout, None);
+        let disabled = cursor_params(device, &cursor_layout, None, &[]);
         Self {
             shader,
             layout,
@@ -291,7 +291,8 @@ impl PresentPass {
     /// Records the pass from `input` (see [`Self::input`]) into `target`
     /// (of `size`): all of it, or only inside `only` (rectangles inside the
     /// target), keeping the rest of what the target holds; with `cursor`
-    /// laid over the frame.
+    /// laid over the frame, and `plates` (rectangles of the working image)
+    /// shown as a plain plate under it.
     #[allow(clippy::too_many_arguments)]
     pub fn encode(
         &mut self,
@@ -304,15 +305,15 @@ impl PresentPass {
         only: Option<&[Rect]>,
         size: (u32, u32),
         cursor: Option<&PresentCursor>,
+        plates: &[[f32; 4]],
     ) {
         if only.is_some_and(|r| r.is_empty()) {
             return;
         }
-        let params = cursor.map(|c| cursor_params(device, &self.cursor_layout, Some(c)));
-        let (cursor_texture, cursor_params) = match (cursor, &params) {
-            (Some(c), Some(p)) => (&c.texture, p),
-            _ => (&self.no_cursor.0, &self.no_cursor.1),
-        };
+        let params = (cursor.is_some() || !plates.is_empty())
+            .then(|| cursor_params(device, &self.cursor_layout, cursor, plates));
+        let cursor_texture = cursor.map_or(&self.no_cursor.0, |c| &c.texture);
+        let cursor_params = params.as_ref().unwrap_or(&self.no_cursor.1);
         let (cursor_texture, cursor_params) = (cursor_texture.clone(), cursor_params.clone());
         let pipeline = self.pipeline(device, format, encoding);
         let load = match only {
@@ -349,14 +350,44 @@ impl PresentPass {
     }
 }
 
+/// The most plates the present pass takes; more are merged into one.
+pub const MAX_PLATES: usize = 16;
+
+/// `plates` as at most [`MAX_PLATES`]: the last ones merged into the
+/// rectangle round them (a plate too large hides more, never less).
+pub fn fit_plates(plates: &[[f32; 4]]) -> Vec<[f32; 4]> {
+    let mut out: Vec<[f32; 4]> = plates.iter().take(MAX_PLATES).copied().collect();
+    if plates.len() > MAX_PLATES {
+        let last = &mut out[MAX_PLATES - 1];
+        for r in &plates[MAX_PLATES..] {
+            *last = [
+                last[0].min(r[0]),
+                last[1].min(r[1]),
+                last[2].max(r[2]),
+                last[3].max(r[3]),
+            ];
+        }
+    }
+    out
+}
+
 /// The cursor's uniform (`Cursor` in present.wgsl): the rectangle at 0,
-/// origin at 16, across at 24, down at 32, enabled at 40; 48 bytes.
+/// origin at 16, across at 24, down at 32, enabled at 40, the number of
+/// plates at 44, the plates from 48; 304 bytes.
 fn cursor_params(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     cursor: Option<&PresentCursor>,
+    plates: &[[f32; 4]],
 ) -> wgpu::BindGroup {
-    let mut words = [0u32; 12];
+    let mut words = [0u32; 12 + 4 * MAX_PLATES];
+    let plates = fit_plates(plates);
+    words[11] = plates.len() as u32;
+    for (i, r) in plates.iter().enumerate() {
+        for (k, v) in r.iter().enumerate() {
+            words[12 + 4 * i + k] = v.to_bits();
+        }
+    }
     if let Some(c) = cursor {
         let floats = [
             c.rect[0],
@@ -399,4 +430,22 @@ fn cursor_params(
             resource: uniform.as_entire_binding(),
         }],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plates_past_the_most_are_merged_never_dropped() {
+        let few = [[0.0, 0.0, 10.0, 10.0], [20.0, 20.0, 30.0, 30.0]];
+        assert_eq!(fit_plates(&few), few.to_vec());
+        let many: Vec<[f32; 4]> = (0..20)
+            .map(|i| [i as f32 * 10.0, 0.0, i as f32 * 10.0 + 5.0, 5.0])
+            .collect();
+        let fitted = fit_plates(&many);
+        assert_eq!(fitted.len(), MAX_PLATES);
+        assert_eq!(fitted[..MAX_PLATES - 1], many[..MAX_PLATES - 1]);
+        assert_eq!(fitted[MAX_PLATES - 1], [150.0, 0.0, 195.0, 5.0]);
+    }
 }

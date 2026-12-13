@@ -1455,3 +1455,159 @@ fn a_window_being_cast_is_told_to_the_window_manager() {
     });
     assert_eq!(said(&mut c).len(), 2, "{:?}", said(&mut c));
 }
+
+/// A secret window's plate in a capture: sRGB 46 grey (`PLATE`).
+const PLATE: [u8; 3] = [46, 46, 46];
+
+/// Whether every pixel of `image` inside x0..x1, y0..y1 is `rgb` (within 1).
+fn all_of(image: &RgbaImage, (x0, y0, x1, y1): (u32, u32, u32, u32), rgb: [u8; 3]) -> bool {
+    (y0..y1).all(|y| {
+        (x0..x1).all(|x| {
+            let p = image.pixel(x, y);
+            (0..3).all(|i| p[i].abs_diff(rgb[i]) <= 1)
+        })
+    })
+}
+
+/// Whether any pixel of `image` is `rgb` (exactly).
+fn any_of(image: &RgbaImage, rgb: [u8; 3]) -> bool {
+    image
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|p| p[..3] == rgb)
+}
+
+/// A window marked secret by the window manager, and a password prompt by
+/// its app id, are plain plates in every capture (an output's through both
+/// protocols, a cast's later frames, the window's own) while the screen
+/// shows them; unmarked, or with `[capture] hide_secret` off, they show.
+#[test]
+fn secret_windows_are_plates_in_captures() {
+    let mut c = start("capture-secret");
+    let wm = c.connect_wm();
+    c.wm(wm).state.policy = Some(Box::new(|wm, qh| {
+        for (app_id, rect) in [
+            ("red", (0, 0, 160, 240)),
+            ("keeper", (160, 0, 160, 120)),
+            ("pinentry-qt", (160, 120, 160, 120)),
+        ] {
+            if wm.window_index(app_id).is_some() {
+                wm.place(app_id, qh, rect);
+            }
+        }
+    }));
+    c.spawn_client(&[
+        "--window",
+        "red=ff0000",
+        "--window",
+        "keeper=00ff00",
+        "--window",
+        "pinentry-qt=0000ff",
+    ]);
+    c.wait_for_windows(&["red", "keeper", "pinentry-qt"]);
+    c.wm(wm).state.window("keeper").object.set_secret(1);
+    c.settle();
+    let screenshot = c.frame();
+    c.save(&screenshot, "screenshot");
+    // On the screen: as they are.
+    harness::assert_pixel(&screenshot, 240, 60, [0, 255, 0], 0);
+    harness::assert_pixel(&screenshot, 240, 180, [0, 0, 255], 0);
+
+    let keeper = (160, 0, 320, 120);
+    let prompt = (160, 120, 320, 240);
+    let mut client = CaptureClient::connect(&mut c);
+    let source = client.output_source(&mut c);
+    let check = |image: &RgbaImage, what: &str| {
+        assert!(
+            all_of(image, keeper, PLATE),
+            "{what}: the secret window is not a plate"
+        );
+        assert!(
+            all_of(image, prompt, PLATE),
+            "{what}: the prompt is not a plate"
+        );
+        assert!(
+            all_of(image, (0, 0, 160, 240), [255, 0, 0]),
+            "{what}: the other window is not as it is"
+        );
+        assert!(
+            !any_of(image, [0, 255, 0]) && !any_of(image, [0, 0, 255]),
+            "{what}: a secret pixel"
+        );
+    };
+    for format in [wl_shm::Format::Xrgb8888, wl_shm::Format::Argb8888] {
+        let session = client.session(&mut c, &source, false);
+        let (image, events) = client.capture_shm(&mut c, &session, format);
+        assert!(events.ready, "{format:?}: {events:?}");
+        c.save(&image, &format!("secret-{format:?}").to_lowercase());
+        check(&image, &format!("{format:?}"));
+    }
+    // wlr-screencopy, whole and a region across both.
+    let frame = client.wlr_frame(&mut c, false, None);
+    let buffer = client.shm_buffer(SIZE, wl_shm::Format::Xrgb8888);
+    frame.copy(&buffer.buffer);
+    assert!(client.wait_wlr(&mut c, &frame).ready);
+    check(&buffer.read_rgba(), "wlr whole output");
+    let frame = client.wlr_frame(&mut c, false, Some([100, 50, 120, 100]));
+    let buffer = client.shm_buffer((120, 100), wl_shm::Format::Xrgb8888);
+    frame.copy(&buffer.buffer);
+    assert!(client.wait_wlr(&mut c, &frame).ready);
+    let region = buffer.read_rgba();
+    assert!(
+        all_of(&region, (60, 0, 120, 100), PLATE),
+        "wlr region: the plate"
+    );
+    assert!(
+        all_of(&region, (0, 0, 60, 100), [255, 0, 0]),
+        "wlr region: the other window"
+    );
+
+    // A cast of the output: frame after frame, the plate stays.
+    let session = client.session(&mut c, &source, false);
+    let (first, _) = client.capture_shm(&mut c, &session, wl_shm::Format::Xrgb8888);
+    check(&first, "a cast's first frame");
+    move_window(&mut c, "red", rect(0, 0, 150, 240));
+    let (second, events) = client.capture_shm(&mut c, &session, wl_shm::Format::Xrgb8888);
+    assert!(events.ready);
+    assert!(
+        all_of(&second, keeper, PLATE) && all_of(&second, prompt, PLATE),
+        "a cast's later frame"
+    );
+    assert!(
+        !any_of(&second, [0, 255, 0]) && !any_of(&second, [0, 0, 255]),
+        "a cast's later frame: a secret pixel"
+    );
+
+    // The secret window captured alone: all plate.
+    let alone = client.toplevel_source(&mut c, "keeper");
+    let session = client.session(&mut c, &alone, false);
+    let (image, events) = client.capture_shm(&mut c, &session, wl_shm::Format::Xrgb8888);
+    assert!(events.ready);
+    assert!(
+        all_of(&image, (0, 0, image.width, image.height), PLATE),
+        "the secret window alone"
+    );
+
+    // Unmarked: it shows (the prompt stays a plate, whatever the window
+    // manager says).
+    c.wm(wm).state.window("keeper").object.set_secret(0);
+    c.wm(wm).state.window("pinentry-qt").object.set_secret(0);
+    c.settle();
+    let session = client.session(&mut c, &source, false);
+    let (image, _) = client.capture_shm(&mut c, &session, wl_shm::Format::Xrgb8888);
+    assert!(
+        all_of(&image, keeper, [0, 255, 0]),
+        "unmarked, the window shows"
+    );
+    assert!(all_of(&image, prompt, PLATE), "the prompt stays a plate");
+
+    // With hide_secret off: the capture is the screenshot.
+    c.wm(wm).state.window("keeper").object.set_secret(1);
+    c.state.capture.hide_secret = false;
+    c.settle();
+    let session = client.session(&mut c, &source, false);
+    let (image, _) = client.capture_shm(&mut c, &session, wl_shm::Format::Xrgb8888);
+    assert_same(&image, &c.frame(), "hide_secret off");
+}
