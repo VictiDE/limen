@@ -45,15 +45,18 @@
 //! as one instance, at the place of the first member, with its material.
 //! The members' rounded rectangles go to a storage buffer; the shader folds
 //! their signed distances with the protocol's smooth minimum
-//! (`smin(a, b, k) = min(a, b) − h²k/4`, `h = max(k − |a − b|, 0)/k`) and
+//! (`smin(a, b, k) = min(a, b) − h²k'/4`, `h = max(k' − |a − b|, 0)/k'`,
+//! with the fillet kept to corners: `k' = k · clamp(1 − ĝa · ĝb, 0, 1)` of
+//! the two unit gradients, so two flush sides do not bulge) and
 //! takes the gradient of the fold as the edge's direction, so the bevel,
 //! the refraction and the rim light follow the united outline. A side of a
 //! member that lies on another member's opposite side, within it, is joined
 //! on the CPU ([`group_members`]): the member is extended on into the other
 //! with square corners there, so the shared side is not an edge in the
 //! field and draws no seam. The instance covers the members'
-//! bounding box (a concave fillet lies inside it; a flush bulge reaches at
-//! most k/4 beyond it). Cost per pixel of the box: two rounded-rectangle
+//! bounding box (a concave fillet lies inside it; where two sides meet at a
+//! shallow angle, a fillet's bulge reaches at most k/4 beyond it). Cost per
+//! pixel of the box: two rounded-rectangle
 //! distances (the outline and the bevel's) and two smooth minima per member,
 //! next to one distance of each for a plain region; the backdrop reads are
 //! the same.
@@ -719,7 +722,8 @@ pub fn glass_of(
                     Some(b.map_or(e, |b| union(b, e)))
                 });
             let [x0, y0, x1, y1] = bbox.expect("a group has a member");
-            // A flush join bulges by up to a quarter of the fillet.
+            // Two sides meeting at a shallow angle bulge by less than a
+            // quarter of the fillet.
             let bulge = 0.25 * members.iter().map(|m| m.fillet).fold(0.0, f32::max);
             (
                 [x0, y0, x1 - x0, y1 - y0],
@@ -812,8 +816,8 @@ pub type MemberShape = (([f32; 4], [f32; 4]), f32);
 /// either distance field, so the glass has no seam there.
 ///
 /// How far: through the other but for a margin, so that the two fields do
-/// not run flush at the other's far side (the smooth union would bulge
-/// there) and the extended corners stay inside the other's rounded ones.
+/// not run flush at the other's far side and the extended corners stay
+/// inside the other's rounded ones.
 /// The margin is the pair's fillet or the radius of a far corner the member
 /// reaches, whichever is larger; at least half the other's depth is taken
 /// when that fits inside it. Between the extended side and the shared one
@@ -857,6 +861,16 @@ pub fn group_members(shapes: &[MemberShape], band: f32, scale: f32) -> Vec<Group
             let mut ends: [Option<f32>; 4] = [None; 4];
             let mut end =
                 |c: usize, by: f32| ends[c] = Some(ends[c].map_or(by, |e: f32| e.min(by)));
+            // How much an ended corner whose side runs on flush along the
+            // other's may be rounded: no more than the extension reaches
+            // beyond the other's corner at the joined side.
+            let mut cap: [Option<f32>; 4] = [None; 4];
+            let mut flush = |c: usize, is: bool, by: f32, near_corner: f32| {
+                if is {
+                    let most = (by - near_corner).max(0.0);
+                    cap[c] = Some(cap[c].map_or(most, |m: f32| m.min(most)));
+                }
+            };
             for (j, &((o, or), ofillet)) in shapes.iter().enumerate() {
                 if i == j {
                     continue;
@@ -873,24 +887,32 @@ pub fn group_members(shapes: &[MemberShape], band: f32, scale: f32) -> Vec<Group
                     x1 = x1.max(x + w + by);
                     end(1, by);
                     end(2, by);
+                    flush(1, near(y, oy), by, or[0]);
+                    flush(2, near(y + h, oy + oh), by, or[3]);
                 }
                 if across_x && near(x, ox + ow) {
                     let by = reach(ow, pair, far(or, 0, 3, y, y + h, oy, oy + oh));
                     x0 = x0.min(x - by);
                     end(0, by);
                     end(3, by);
+                    flush(0, near(y, oy), by, or[1]);
+                    flush(3, near(y + h, oy + oh), by, or[2]);
                 }
                 if across_y && near(y + h, oy) {
                     let by = reach(oh, pair, far(or, 3, 2, x, x + w, ox, ox + ow));
                     y1 = y1.max(y + h + by);
                     end(2, by);
                     end(3, by);
+                    flush(3, near(x, ox), by, or[0]);
+                    flush(2, near(x + w, ox + ow), by, or[1]);
                 }
                 if across_y && near(y, oy + oh) {
                     let by = reach(oh, pair, far(or, 0, 1, x, x + w, ox, ox + ow));
                     y0 = y0.min(y - by);
                     end(0, by);
                     end(1, by);
+                    flush(0, near(x, ox), by, or[3]);
+                    flush(1, near(x + w, ox + ow), by, or[2]);
                 }
             }
             let rect = [x0, y0, x1 - x0, y1 - y0];
@@ -900,16 +922,28 @@ pub fn group_members(shapes: &[MemberShape], band: f32, scale: f32) -> Vec<Group
             // itself, and it gives way to the other's own edge and corners
             // where the two meet the outline (a square corner there would
             // tie with the other's distance along a diagonal and draw it).
+            // But where the member's side is flush with the other's (a sheet
+            // as wide as the island it hangs from), the extension's side
+            // runs on along the other's straight side, and its corner is
+            // rounded no further than the extension reaches beyond the
+            // other's own corner at the joined side: else the two rounded
+            // corners would overlap along the common side, both falling
+            // short of it, and leave a notch there. (The bevel's field keeps
+            // its rounding.)
             // As for a region, the bevel follows a rounder outline
             // elsewhere.
             let across = 0.5 * rect[2].min(rect[3]);
-            let ended = |r: [f32; 4]| -> [f32; 4] {
-                std::array::from_fn(|c| ends[c].map_or(r[c], |by| by.min(across)))
+            let ended = |r: [f32; 4], capped: bool| -> [f32; 4] {
+                std::array::from_fn(|c| match (ends[c], cap[c]) {
+                    (Some(by), Some(most)) if capped => by.min(across).min(most),
+                    (Some(by), _) => by.min(across),
+                    (None, _) => r[c],
+                })
             };
             GroupMember {
                 rect,
-                radii: ended(radii),
-                bevel_radii: ended(clamp_radii(radii.map(|r| r.max(band)), w, h)),
+                radii: ended(radii, true),
+                bevel_radii: ended(clamp_radii(radii.map(|r| r.max(band)), w, h), false),
                 fillet,
             }
         })
@@ -3304,6 +3338,27 @@ mod tests {
         // rounded by half its height (it reached 136).
         assert_eq!(members[0].radii, [24.0, 70.0, 70.0, 24.0]);
         assert_eq!(members[0].bevel_radii, [24.0, 70.0, 70.0, 24.0]);
+    }
+
+    #[test]
+    fn a_flush_side_ends_its_reach_rounded_above_the_other_s_corner() {
+        // An island (radius 12) and a neck as wide as its right part,
+        // their right sides flush: the neck reaches up into the island
+        // (24: its depth but for its far corner), rounded on the flush side
+        // only as far as it reaches beyond the island's corner there (24 −
+        // 12; a rounder corner and the island's own would both fall short
+        // of the common side), on the other by half its width.
+        let members = group_members(
+            &[
+                member([300.0, 40.0, 400.0, 36.0], [12.0; 4], 0.0),
+                member([340.0, 76.0, 360.0, 14.0], [0.0; 4], 8.0),
+            ],
+            0.0,
+            1.0,
+        );
+        let [_, y, _, h] = members[1].rect;
+        assert_eq!((y, y + h), (52.0, 90.0));
+        assert_eq!(members[1].radii, [19.0, 12.0, 0.0, 0.0]);
     }
 
     #[test]

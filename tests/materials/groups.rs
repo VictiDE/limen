@@ -386,3 +386,94 @@ fn a_ceiling_dims_the_whole_group_alike() {
         );
     }
 }
+
+/// A sheet hanging from an island flush with it on one side (as a panel
+/// under an island at the screen's edge): that side is one straight line
+/// down the island, the neck and the sheet, no bulge where they join (the
+/// fillet keeps to corners: two sides facing the same way get none). On
+/// the other side the neck is narrower than both, and its concave corners
+/// keep the whole fillet, as the protocol's smooth union draws it.
+#[test]
+fn a_sheet_flush_with_its_island_has_a_straight_side() {
+    const BACK: (u32, u32) = (800, 500);
+    const FILLET: f32 = 8.0;
+    let compositor = glass_scene(
+        "group-flush",
+        BACK,
+        |_| {},
+        &[
+            SceneWindow {
+                app_id: "backdrop",
+                colour: "305070",
+                args: Vec::new(),
+                geometry: rect(0, 0, BACK.0 as i32, BACK.1 as i32),
+                regions: 0,
+            },
+            SceneWindow::glass(
+                "glass",
+                rect(0, 0, BACK.0 as i32, BACK.1 as i32),
+                &[
+                    // The island, its right side at x 700.
+                    "rect=300,40,400,36;radius=12;tint=ffffff,0.5;group=1,0",
+                    // The neck: 40 in from the island's left side, flush
+                    // with its right.
+                    "rect=340,76,360,14;group=1,8",
+                    // The sheet: wider than the island to the left, flush
+                    // on the right.
+                    "rect=260,90,440,300;radius=12,12,16,16;group=1,8",
+                ],
+            ),
+        ],
+    );
+    let frame = compositor.frame();
+    compositor.save(&frame, "frame");
+    // How much of a pixel the glass covers, from its colour: the glass is
+    // the backdrop half mixed with white in linear light, and its edge
+    // mixes the two by its coverage.
+    let back = crate::linear(&frame, 100, 450)[1];
+    let glass = crate::linear(&frame, 480, 240)[1];
+    assert!(glass - back > 0.2, "the glass is not drawn: {glass} {back}");
+    let cover =
+        |x: u32, y: u32| ((crate::linear(&frame, x, y)[1] - back) / (glass - back)).clamp(0.0, 1.0);
+
+    // The flush side: from below the island's top corner to above the
+    // sheet's bottom one, the edge (the sum of the coverage across it)
+    // stays within half a pixel. The smooth union with the same fillet in
+    // every direction put it 2 px (k/4) further out along the joins.
+    let edge = |y: u32| 690.0 + (690..710).map(|x| cover(x, y)).sum::<f32>();
+    let edges: Vec<f32> = (54..372).map(edge).collect();
+    let (lo, hi) = edges
+        .iter()
+        .fold((f32::MAX, f32::MIN), |(lo, hi), &e| (lo.min(e), hi.max(e)));
+    assert!(
+        hi - lo <= 0.5 && (lo - 700.0).abs() <= 0.5,
+        "the flush side runs from x {lo} to {hi} (rows 54 to 371: {edges:?})"
+    );
+
+    // The neck's concave corner with the island, at (340, 76): around it,
+    // the coverage the smooth union with the whole fillet gives (the two
+    // sides at right angles), a pixel's centre at distances a below the
+    // island and b left of the neck.
+    let smin = |a: f32, b: f32| {
+        let h = (FILLET - (a - b).abs()).max(0.0) / FILLET;
+        a.min(b) - h * h * FILLET * 0.25
+    };
+    let mut filled = 0;
+    for dy in 0..6u32 {
+        for dx in 0..6u32 {
+            let (x, y) = (339 - dx, 76 + dy);
+            let (a, b) = (dy as f32 + 0.5, dx as f32 + 0.5);
+            let want = (0.5 - smin(a, b)).clamp(0.0, 1.0);
+            let got = cover(x, y);
+            assert!(
+                (got - want).abs() <= 0.12,
+                "the neck's fillet at ({x}, {y}): coverage {got}, the smooth union {want}"
+            );
+            if got > 0.5 {
+                filled += 1;
+            }
+        }
+    }
+    // A fillet of 8 fills the corner's pixels within about 2 px of it.
+    assert!(filled >= 3, "the corner is not filled: {filled} pixels");
+}
