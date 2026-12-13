@@ -5,6 +5,17 @@
 //! - The windows are the mapped toplevels, the same set and the same title
 //!   and app id as `ext-foreign-toplevel-list-v1` (`capture::source`), both
 //!   brought in step with the scene after every dispatch.
+//! - A window the window manager marked secret (`limen_window_v1.set_secret`:
+//!   a password manager's, a private browsing window, a password prompt) is
+//!   told with an empty title, in both protocols, to every client: what it
+//!   shows is nobody's business but the window manager's, which has its
+//!   own protocol. Its app id is kept: it says which program it is, not
+//!   what it shows, and docks need it for the icon. A window is marked in
+//!   the update that first places it, so while a window manager is bound,
+//!   a window it has not placed yet is told with an empty title too (it is
+//!   not shown either). A window that becomes secret later, by a title it
+//!   takes then (a rule on the title), was told that title until the
+//!   window manager's next update.
 //! - States: `activated` is the window shown as activated (keyboard focus,
 //!   `InputState::activated`); `maximized`, `fullscreen` and `minimized`
 //!   are the window manager's (`limen_window_v1.set_states`, the minimized
@@ -118,6 +129,16 @@ struct Window {
 }
 
 impl Limen {
+    /// The title taskbars are told of a window (both toplevel protocols; see
+    /// the module documentation): empty for a secret one, and for one a
+    /// bound window manager has not placed yet.
+    pub(crate) fn taskbar_title(&self, n: &crate::scene::ToplevelNode) -> String {
+        if n.secret || (self.wm.is_bound() && n.placement == Placement::None) {
+            return String::new();
+        }
+        n.title().unwrap_or_default()
+    }
+
     /// The outputs a window is on, for taskbars (see the module documentation).
     pub(crate) fn window_outputs(&self, id: NodeId) -> Vec<Output> {
         let Some(node) = self.scene.node(id) else {
@@ -196,7 +217,7 @@ impl Limen {
                 }
                 Window {
                     id: n.id,
-                    title: n.title().unwrap_or_default(),
+                    title: self.taskbar_title(n),
                     app_id: n.app_id().unwrap_or_default(),
                     states,
                     outputs: Vec::new(),

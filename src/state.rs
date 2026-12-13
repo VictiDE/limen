@@ -248,6 +248,9 @@ pub struct ClientState {
     /// global it was told of stays one it may bind (`protocol::materials`'
     /// `ManagerGlobal`). `None`: allowed.
     pub material_shaders: Option<bool>,
+    /// Whether its program is the one VictiDE's password dialogs run in,
+    /// read once (`input::exclusive`).
+    pub program_protected: std::sync::OnceLock<bool>,
 }
 
 impl ClientData for ClientState {

@@ -190,6 +190,88 @@ fn taskbars_see_windows_and_ask_through_the_window_manager() {
     c.run_for(Duration::from_millis(10));
 }
 
+/// A window the window manager marks secret (a password manager's, a
+/// private browsing window) is told to taskbars, in both protocols, with no
+/// title: a look's bar listing windows learns that the program runs, never
+/// which file or site it shows. Its app id stays (the dock's icon). A
+/// window marked later loses its title for them at once.
+#[test]
+fn a_secret_windows_title_is_told_to_no_taskbar() {
+    let mut c = Compositor::start("taskbars-secret");
+    let wm = c.connect_wm();
+    c.wm(wm).state.policy = Some(Box::new(move |wm, qh| {
+        let ids: Vec<String> = wm
+            .windows
+            .iter()
+            .filter(|w| !w.closed)
+            .filter_map(|w| w.app_id.clone())
+            .collect();
+        for (i, app_id) in ids.iter().enumerate() {
+            wm.place(app_id, qh, (20 + 300 * i as i32, 20, 260, 200));
+            if app_id == "keeper" {
+                wm.window(app_id).object.set_secret(1);
+            }
+        }
+    }));
+    let mut app = TestClient::connect(&mut c);
+    let keeper = app.window(&mut c, "keeper", 0x30c030);
+    keeper
+        .toplevel
+        .set_title("Passwords.kdbx - KeePassXC".into());
+    let browser = app.window(&mut c, "browser", 0x3060c0);
+    browser
+        .toplevel
+        .set_title("Private Browsing - bank.example".into());
+    let editor = app.window(&mut c, "editor", 0xc06030);
+    editor.toplevel.set_title("notes.txt".into());
+    app.roundtrip(&mut c).unwrap();
+    c.settle();
+
+    let mut bar = TestClient::connect(&mut c);
+    let _manager: ZwlrForeignToplevelManagerV1 = bar.bind(3);
+    let _list: ExtForeignToplevelListV1 = bar.bind(1);
+    bar.pump_until(&mut c, "the windows listed", |s, _| {
+        s.log.iter().any(|l| l.ends_with(" title notes.txt"))
+            && s.log.iter().any(|l| l == "ext-title notes.txt")
+            && s.log
+                .iter()
+                .any(|l| l.ends_with(" title Private Browsing - bank.example"))
+    });
+    let told = |bar: &TestClient, what: &str| bar.state.log.iter().any(|l| l.contains(what));
+    assert!(!told(&bar, "Passwords.kdbx"), "{:?}", bar.state.log);
+    assert!(
+        told(&bar, " app_id keeper"),
+        "the app id stays: {:?}",
+        bar.state.log
+    );
+    assert!(
+        bar.state.log.iter().any(|l| l == "ext-title "),
+        "{:?}",
+        bar.state.log
+    );
+
+    // Marked later: the title is taken back at once, in both.
+    let mark = bar.state.log.len();
+    c.wm(wm).state.window("browser").object.set_secret(1);
+    bar.pump_until(&mut c, "the browser's title taken back", |s, _| {
+        s.log[mark..]
+            .iter()
+            .any(|l| l.starts_with("wlr ") && l.ends_with(" title "))
+            && s.log[mark..].iter().any(|l| l == "ext-title ")
+    });
+    // A change of title of a secret window is not told either.
+    keeper.toplevel.set_title("Other.kdbx - KeePassXC".into());
+    app.roundtrip(&mut c).unwrap();
+    c.settle();
+    bar.roundtrip(&mut c).unwrap();
+    assert!(!told(&bar, "Other.kdbx"), "{:?}", bar.state.log);
+    assert!(
+        !bar.state.log[mark..]
+            .iter()
+            .any(|l| l.contains("bank.example"))
+    );
+}
+
 /// A window manager that enabled `capture_identifiers` is told, for each
 /// window, the identifier `ext-foreign-toplevel-list-v1` gives it (what the
 /// shell captures a window by); one that did not is told nothing.
