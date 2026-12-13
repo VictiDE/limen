@@ -189,7 +189,7 @@ fn material_shaders_can_be_forbidden_in_the_settings() {
         manager_version(&client),
         [limen_protocols::materials::VERSION]
     );
-    assert!(limen_protocols::materials::VERSION >= 6);
+    const { assert!(limen_protocols::materials::VERSION >= 6) };
     let _shader = create(&client, INVERT, 1);
     client.roundtrip(&mut c).unwrap();
     assert!(client.state.has("shader 1 ready"), "{:?}", client.state.log);
