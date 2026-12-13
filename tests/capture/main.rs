@@ -1356,3 +1356,92 @@ fn a_capture_the_card_has_no_memory_for_fails_cleanly() {
     assert_same(&image, &screenshot, "the capture after the refused one");
     assert_eq!(c.state.renderer.gpu_errors.total, 0);
 }
+
+/// A window manager that enabled `capture_marks` hears `cast` when a window
+/// is shared alone: not for its first frame (a screenshot), once its second
+/// frame is under way, and 0 again when the session goes. One that did not
+/// enable it hears nothing.
+#[test]
+fn a_window_being_cast_is_told_to_the_window_manager() {
+    use limen_protocols::window_management::client::limen_window_manager_v1::Capabilities;
+    let mut c = start("capture-marks");
+    let wm = c.connect_wm();
+    c.wm(wm).state.policy = Some(Box::new(|wm, qh| {
+        let ids: Vec<String> = wm
+            .windows
+            .iter()
+            .filter(|w| !w.closed)
+            .filter_map(|w| w.app_id.clone())
+            .collect();
+        for app_id in ids {
+            wm.place(&app_id, qh, (0, 0, 160, 120));
+        }
+    }));
+    c.run_until("the capabilities", |c| {
+        c.wm(wm).state.capabilities.is_some()
+    });
+    let caps = c.wm(wm).state.capabilities.unwrap();
+    assert!(caps & Capabilities::CaptureMarks.bits() != 0, "{caps:#x}");
+    let said = |c: &mut Compositor| -> Vec<String> {
+        c.wm(wm)
+            .state
+            .log
+            .iter()
+            .filter(|l| l.contains("Cast"))
+            .cloned()
+            .collect()
+    };
+
+    let mut client = CaptureClient::connect(&mut c);
+    let mut window = client.window(&mut c, "mine", [0, 0, 255, 255]);
+    client.pump_for(&mut c, Duration::from_millis(50));
+    client.paint(&mut c, &mut window, [0, 0, 255, 255]);
+    c.wait_for_windows(&["mine"]);
+    let source = client.toplevel_source(&mut c, "mine");
+
+    // Not enabled: a cast is not told.
+    let session = client.session(&mut c, &source, false);
+    let (_, events) = client.capture_shm(&mut c, &session, wl_shm::Format::Xrgb8888);
+    assert!(events.ready);
+    client.paint(&mut c, &mut window, [0, 255, 0, 255]);
+    let (_, events) = client.capture_shm(&mut c, &session, wl_shm::Format::Xrgb8888);
+    assert!(events.ready);
+    c.run_for(Duration::from_millis(200));
+    assert!(
+        said(&mut c).is_empty(),
+        "told before it was asked for: {:?}",
+        said(&mut c)
+    );
+    session.destroy();
+    client.pump_for(&mut c, Duration::from_millis(50));
+
+    c.wm(wm)
+        .state
+        .manager()
+        .enable_features(Capabilities::CaptureMarks);
+    c.run_for(Duration::from_millis(100));
+    // One frame: a screenshot, not a cast.
+    let session = client.session(&mut c, &source, false);
+    let (_, events) = client.capture_shm(&mut c, &session, wl_shm::Format::Xrgb8888);
+    assert!(events.ready);
+    c.run_for(Duration::from_millis(200));
+    assert!(
+        said(&mut c).is_empty(),
+        "a single frame counted: {:?}",
+        said(&mut c)
+    );
+    // A second frame: shared.
+    client.paint(&mut c, &mut window, [255, 0, 0, 255]);
+    let (_, events) = client.capture_shm(&mut c, &session, wl_shm::Format::Xrgb8888);
+    assert!(events.ready);
+    c.run_until("the cast", |c| {
+        said(c).iter().any(|l| l.contains("sessions: 1"))
+    });
+    // The session goes: no longer shared.
+    session.destroy();
+    client.pump_for(&mut c, Duration::from_millis(50));
+    c.run_until("the cast's end", |c| {
+        said(c).iter().any(|l| l.contains("sessions: 0"))
+    });
+    assert_eq!(said(&mut c).len(), 2, "{:?}", said(&mut c));
+}

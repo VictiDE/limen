@@ -245,7 +245,8 @@ pub(crate) const CAPABILITIES: limen_window_manager_v1::Capabilities =
         .union(limen_window_manager_v1::Capabilities::EffectHooks)
         .union(limen_window_manager_v1::Capabilities::KeyRemaps)
         .union(limen_window_manager_v1::Capabilities::CaptureIdentifiers)
-        .union(limen_window_manager_v1::Capabilities::SecretWindows);
+        .union(limen_window_manager_v1::Capabilities::SecretWindows)
+        .union(limen_window_manager_v1::Capabilities::CaptureMarks);
 
 /// The features whose events a window manager must ask for
 /// (`enable_features`).
@@ -254,6 +255,7 @@ const ENABLEABLE: u32 = limen_window_manager_v1::Capabilities::OutputDetails
     .union(limen_window_manager_v1::Capabilities::EffectHooks)
     .union(limen_window_manager_v1::Capabilities::KeyRemaps)
     .union(limen_window_manager_v1::Capabilities::CaptureIdentifiers)
+    .union(limen_window_manager_v1::Capabilities::CaptureMarks)
     .bits();
 
 /// The most regions `limen_seat_v1.set_pointer_regions` takes.
@@ -328,6 +330,9 @@ pub(crate) struct WindowReport {
     urgent: bool,
     modal: bool,
     icon: Option<super::shell_ext::ToplevelIcon>,
+    /// The capture sessions sharing it alone (`cast`), once the window
+    /// manager enabled `capture_marks`; 0 before.
+    cast: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -945,10 +950,11 @@ impl Dispatch<LimenWindowManagerV1, ManagerData> for Limen {
                 };
                 let hooks = limen_window_manager_v1::Capabilities::EffectHooks.bits();
                 let ids = limen_window_manager_v1::Capabilities::CaptureIdentifiers.bits();
+                let marks = limen_window_manager_v1::Capabilities::CaptureMarks.bits();
                 if let Some(s) = state.wm.current_mut(session) {
                     let new = bits & ENABLEABLE & !s.features;
                     s.features |= bits & ENABLEABLE;
-                    if new & ids != 0 {
+                    if new & (ids | marks) != 0 {
                         // The windows there are get theirs with an update.
                         s.dirty = true;
                     }
@@ -2332,6 +2338,11 @@ impl Limen {
             urgent: node.urgent,
             modal: super::shell_ext::window_extras(toplevel.wl_surface()).modal,
             icon: super::shell_ext::window_icon(toplevel.wl_surface()),
+            cast: if self.wm_enabled(limen_window_manager_v1::Capabilities::CaptureMarks) {
+                self.capture.casts(id)
+            } else {
+                0
+            },
         })
     }
 
@@ -2953,6 +2964,10 @@ impl Limen {
             }
             if old.modal != report.modal {
                 object.modal(u32::from(report.modal));
+            }
+            // Only once enabled (`capture_marks`): before, it is 0.
+            if old.cast != report.cast {
+                object.cast(report.cast);
             }
             if old.icon != report.icon {
                 let icon = report.icon.clone().unwrap_or_default();
