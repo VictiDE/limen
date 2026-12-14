@@ -426,6 +426,109 @@ fn a_full_screen_overlay_made_later_neither_hides_nor_outranks_the_dialogs() {
     assert_eq!(focused_layers(&c), ["victi-bar-HEADLESS-1.cover"]);
 }
 
+/// The portal's consent dialog is protected on a connection of the portal's
+/// process, the one the session launcher started and handed in by its
+/// pidfd (`protocol::launcher`, role `p`), and on no other: a program named
+/// `victi-portal` that names its full-screen overlay as the dialog, made
+/// after it, neither outranks it nor is drawn over it, and no band shows
+/// while the portal has the keys.
+#[test]
+fn the_portal_the_launcher_started_keeps_its_dialog_and_a_namesake_does_not() {
+    use std::os::fd::FromRawFd;
+    let mut c = Compositor::start_launched("portal-by-pidfd", |o| o.fallback_placement = true);
+    let pidfd_of = |pid: u32| {
+        // SAFETY: pidfd_open of our own child, which has not been reaped.
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+        assert!(raw >= 0, "pidfd_open");
+        // SAFETY: a new descriptor of ours.
+        unsafe { std::os::fd::OwnedFd::from_raw_fd(raw as i32) }
+    };
+    // A process that has ended is no portal: refused.
+    let mut gone = std::process::Command::new("true")
+        .spawn()
+        .expect("starting true");
+    let gone_fd = pidfd_of(gone.id());
+    let mut poll = libc::pollfd {
+        fd: std::os::fd::AsRawFd::as_raw_fd(&gone_fd),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd.
+    assert_eq!(unsafe { libc::poll(&raw mut poll, 1, 10_000) }, 1);
+    limen::protocol::launcher::send_client(
+        c.launcher_channel(),
+        limen::protocol::launcher::ROLE_PORTAL,
+        &gone_fd,
+    )
+    .expect("handing in an ended process");
+    assert_eq!(c.launcher_replies(), b"?");
+    gone.wait().unwrap();
+    // The portal: it connects a moment after it starts, as the real one
+    // does once it is asked; the launcher hands its process in at once.
+    let portal = c.spawn_client_after(
+        "0.5",
+        &[
+            "--layer",
+            "victi-portal=#00ff00",
+            "--layer-layer",
+            "overlay",
+            "--layer-keyboard",
+            "exclusive",
+            "--layer-size",
+            "500x300",
+        ],
+    );
+    let pidfd = pidfd_of(c.client(portal).id());
+    limen::protocol::launcher::send_client(
+        c.launcher_channel(),
+        limen::protocol::launcher::ROLE_PORTAL,
+        &pidfd,
+    )
+    .expect("handing in the portal");
+    assert_eq!(
+        c.launcher_replies(),
+        [limen::protocol::launcher::ROLE_PORTAL]
+    );
+    c.run_until("the portal's dialog", |c| mapped(c, "victi-portal"));
+    // The namesake, made after it, full-screen.
+    c.spawn_client_named(
+        "victi-portal",
+        &[
+            "--layer",
+            "victi-portal=#ff0000",
+            "--layer-layer",
+            "overlay",
+            "--layer-keyboard",
+            "exclusive",
+            "--layer-anchor",
+            "top,bottom,left,right",
+        ],
+    );
+    c.run_until("the namesake", |c| {
+        c.state.debug_state()["layers"].as_array().is_some_and(|l| {
+            l.iter()
+                .filter(|l| l["namespace"] == "victi-portal" && l["mapped"] == true)
+                .count()
+                == 2
+        })
+    });
+    c.settle();
+    assert_eq!(
+        layers_named(&c, "victi-portal"),
+        [(true, true), (false, false)],
+        "the portal's dialog is protected and keeps the keyboard"
+    );
+    let m = middle(&c);
+    assert!(
+        m[1] > 0x80 && m[0] < 0x80,
+        "the namesake covers the dialog: {m:?}"
+    );
+    assert!(
+        !c.state.keyboard_sign(),
+        "the band while the portal has the keys"
+    );
+}
+
 /// The layers of `namespace`, by the debug state: whether each is
 /// protected and has the keyboard, oldest first.
 fn layers_named(c: &Compositor, namespace: &str) -> Vec<(bool, bool)> {

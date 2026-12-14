@@ -34,7 +34,10 @@
 //!    what it was started with and what its environment says count for
 //!    nothing here: a program that names itself `scaena` and its surface
 //!    `victi-polkit` is any other program. A client in limen's own process,
-//!    as a test's, counts as VictiDE's scenes. The shell names the scenes
+//!    as a test's, counts as VictiDE's scenes. The portal's consent dialog
+//!    ([`PORTAL_NAMESPACE`]) is protected on a connection of the portal's
+//!    process, which the session launcher started and handed in by its
+//!    pidfd (`protocol::launcher`), and on no other. The shell names the scenes
 //!    it starts and a scene's surfaces are named after it, so a look's
 //!    part, which the shell names after the part it replaces, never has
 //!    such a namespace, and the shell hands a look's scenes in as a look's;
@@ -91,6 +94,10 @@ pub const MIN_SIDE: i32 = 32;
 /// scene's surfaces `NAME` or `NAME.SURFACE` after the name the shell gives
 /// the scene).
 pub const PROTECTED_NAMESPACES: [&str; 2] = ["victi-polkit", "victi-netagent"];
+
+/// The namespace of the portal's consent dialog (its picker): protected on
+/// a connection of the portal's process (`protocol::launcher`) alone.
+pub const PORTAL_NAMESPACE: &str = "victi-portal";
 
 /// The most rectangles of an input region that are added up; a region of
 /// more counts as too small (no dialog's needs so many).
@@ -326,16 +333,20 @@ pub(crate) fn layer_protected(layer: &LayerNode) -> bool {
 /// them.
 pub(crate) fn dialog_layer(layer: &LayerNode) -> bool {
     let surface = layer.surface.wl_surface();
-    let scene = surface
+    let (scene, portal) = surface
         .client()
         .and_then(|c| {
             c.get_data::<ClientState>().map(|d| {
-                d.handed == crate::protocol::handing::Handed::Own
-                    || d.program == crate::input::program::Program::Limen
+                (
+                    d.handed == crate::protocol::handing::Handed::Own
+                        || d.program == crate::input::program::Program::Limen,
+                    d.portal,
+                )
             })
         })
-        .unwrap_or(false);
+        .unwrap_or((false, false));
     protected_layer_of(layer.surface.namespace(), scene)
+        || (portal && layer.surface.namespace() == PORTAL_NAMESPACE)
 }
 
 /// Whether a surface of `namespace` is one of VictiDE's dialogs, on a

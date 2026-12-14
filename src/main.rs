@@ -116,6 +116,8 @@ const FEATURES: &[&str] = &[
     "launcher-gone-exit",
     // --shell-fd: VictiDE's own scenes and looks' scenes handed in.
     "shell-fd",
+    // The launcher channel's `p`: the portal's process, as a pidfd.
+    "launcher-portal",
     // --allow-any-lock-client.
     "allow-any-lock-client",
     // Exit status 3 when stopped (or panicking) while locked.

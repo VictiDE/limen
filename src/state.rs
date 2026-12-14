@@ -261,6 +261,10 @@ pub struct ClientState {
     /// Whether the shell handed it in, and as what (`protocol::handing`):
     /// the only way a client is one of VictiDE's own scenes.
     pub handed: crate::protocol::handing::Handed,
+    /// Whether it is a connection of the portal's process, the one the
+    /// session launcher started and handed in (`protocol::launcher`):
+    /// VictiDE's own, its consent dialog protected.
+    pub portal: bool,
 }
 
 impl ClientState {
@@ -270,6 +274,7 @@ impl ClientState {
     /// client says of itself makes it so.
     pub fn own(&self) -> bool {
         self.trusted
+            || self.portal
             || self.handed == crate::protocol::handing::Handed::Own
             || self.program == crate::input::program::Program::Limen
     }
@@ -468,6 +473,9 @@ pub struct Limen {
     /// Who may have the keyboard now: the presses and summons that let a
     /// look's or a plugin's surface take it (`input::rights`).
     pub rights: crate::input::rights::Rights,
+    /// The portal's process, as the session launcher handed it in
+    /// (`protocol::launcher`, role `p`): a pidfd.
+    pub portal_process: Option<std::os::fd::OwnedFd>,
     /// Where the lock state is written for whoever started limen
     /// (`protocol::lock`, `--state-file`).
     pub state_file: Option<crate::protocol::lock::StateFile>,
@@ -792,6 +800,7 @@ impl Limen {
             launcher: None,
             shell_channel: None,
             rights: Default::default(),
+            portal_process: None,
             state_file: None,
             effect_shaders: Default::default(),
             generation: 1,

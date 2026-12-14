@@ -143,7 +143,7 @@ pub fn of_stream(stream: &std::os::unix::net::UnixStream) -> Program {
 }
 
 /// The socket's handle on the process at its other end.
-fn peer_pidfd(stream: &std::os::unix::net::UnixStream) -> Option<OwnedFd> {
+pub(crate) fn peer_pidfd(stream: &std::os::unix::net::UnixStream) -> Option<OwnedFd> {
     const SO_PEERPIDFD: libc::c_int = 77;
     let mut fd: libc::c_int = -1;
     let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
@@ -162,7 +162,7 @@ fn peer_pidfd(stream: &std::os::unix::net::UnixStream) -> Option<OwnedFd> {
 }
 
 /// Whether the process of a pidfd ended (a pidfd turns readable then).
-fn ended(fd: &OwnedFd) -> bool {
+pub(crate) fn ended(fd: &OwnedFd) -> bool {
     let mut poll = libc::pollfd {
         fd: fd.as_raw_fd(),
         events: libc::POLLIN,

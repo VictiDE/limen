@@ -199,6 +199,12 @@ impl ChildProcess {
         }
     }
 
+    /// Its process id.
+    #[allow(dead_code, reason = "used by the client tests only")]
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
+
     /// Everything the process wrote to stderr, if the command piped it.
     /// Waits until the pipe closes: call it after [`Self::wait`].
     pub fn stderr(&mut self) -> String {
@@ -537,6 +543,23 @@ impl Compositor {
         command
             .args(args)
             .envs(env.iter().copied())
+            .env("XDG_RUNTIME_DIR", self.runtime_dir.path())
+            .env("WAYLAND_DISPLAY", &self.state.socket_name)
+            .env_remove("WAYLAND_SOCKET");
+        self.clients.push(ChildProcess::spawn(command));
+        self.clients.len() - 1
+    }
+
+    /// [`Self::spawn_client`], connecting only `delay` seconds after it
+    /// starts (a shell sleeps, then becomes the stub client: one process).
+    #[allow(dead_code, reason = "used by the client tests only")]
+    pub fn spawn_client_after(&mut self, delay: &str, args: &[&str]) -> usize {
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(format!("sleep {delay}; exec \"$0\" \"$@\""))
+            .arg(env!("CARGO_BIN_EXE_stub-client"))
+            .args(args)
             .env("XDG_RUNTIME_DIR", self.runtime_dir.path())
             .env("WAYLAND_DISPLAY", &self.state.socket_name)
             .env_remove("WAYLAND_SOCKET");
