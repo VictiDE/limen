@@ -60,11 +60,54 @@ pub fn hardware_gpu() -> Arc<GpuDevice> {
     shared_device(&GPU, "the shared GPU device")
 }
 
+/// The device of the compositors of tests that measure limen's GPU memory
+/// ([`measuring_memory`]): on the GPU a device of its own, created on first
+/// use and never destroyed, like [`hardware_gpu`].
+fn measuring_gpu() -> Arc<GpuDevice> {
+    static GPU: OnceLock<Result<Arc<GpuDevice>, String>> = OnceLock::new();
+    shared_device(&GPU, "the GPU device of the memory measures")
+}
+
+thread_local! {
+    /// Whether compositors this thread starts take [`measuring_gpu`].
+    static MEASURING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Held by a test that measures limen's GPU memory (`render::accounting`'s
+/// report, which reads the allocator of a whole device): while it lives,
+/// compositors its thread starts on the GPU take a device that no other
+/// test draws on, and such tests run one at a time. On the shared device
+/// ([`hardware_gpu`]) the report counted what tests running beside it had
+/// on the card as this one's (six `vram` tests failed run together and
+/// passed alone). On lavapipe every compositor has a device of its own
+/// anyway: nothing changes there.
+#[allow(dead_code)] // tests/perf
+pub struct MeasuringMemory {
+    _turn: Option<std::sync::MutexGuard<'static, ()>>,
+}
+
+#[allow(dead_code)] // tests/perf
+pub fn measuring_memory() -> MeasuringMemory {
+    static TURN: Mutex<()> = Mutex::new(());
+    if software_gpu() {
+        return MeasuringMemory { _turn: None };
+    }
+    let turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    MEASURING.with(|m| m.set(true));
+    MeasuringMemory { _turn: Some(turn) }
+}
+
+impl Drop for MeasuringMemory {
+    fn drop(&mut self) {
+        MEASURING.with(|m| m.set(false));
+    }
+}
+
 /// A second device of this process, independent of the compositors' one:
 /// what a client's driver, or a reader of exported dmabufs, would be. On
 /// the GPU it is created on first use and never destroyed, like
-/// [`hardware_gpu`] (so a test process has at most two); on lavapipe each
-/// call opens a new one.
+/// [`hardware_gpu`] (so a test process has at most three, with
+/// [`measuring_gpu`]); on lavapipe each call opens a new one.
 pub fn second_gpu() -> Arc<GpuDevice> {
     static GPU: OnceLock<Result<Arc<GpuDevice>, String>> = OnceLock::new();
     if software_gpu() {
@@ -301,7 +344,13 @@ impl Compositor {
             socket: Some(format!("limen-{name}")),
             runtime_dir: Some(runtime_dir.path().to_path_buf()),
             software_gpu: software_gpu(),
-            gpu: (!software_gpu()).then(hardware_gpu),
+            gpu: (!software_gpu()).then(|| {
+                if MEASURING.with(std::cell::Cell::get) {
+                    measuring_gpu()
+                } else {
+                    hardware_gpu()
+                }
+            }),
             ..Options::default()
         };
         // Holds end with the window manager's update; generous timeouts keep

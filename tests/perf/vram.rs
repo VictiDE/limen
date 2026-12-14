@@ -46,6 +46,7 @@ fn full_frame(scene: &mut Scene) -> RgbaImage {
 /// byte, as one drawn with them.
 #[test]
 fn the_ladder_without_its_finest_levels_draws_the_same_picture() {
+    let _memory = crate::harness::measuring_memory();
     let mut scene = scenes::desktop("vram-same", "640x360", true, false);
     scene.c.state.renderer.verify_damage = true;
     let half = full_frame(&mut scene);
@@ -75,6 +76,7 @@ fn the_ladder_without_its_finest_levels_draws_the_same_picture() {
 /// `FINE_GRACE_FRAMES` frames after the last.
 #[test]
 fn a_fine_blur_gets_the_finest_levels_and_they_go_later() {
+    let _memory = crate::harness::measuring_memory();
     use limen::render::passes::material::FINE_GRACE_FRAMES;
     let mut scene = scenes::desktop("vram-fine", "320x200", true, true);
     scene.c.state.renderer.verify_damage = true;
@@ -123,6 +125,7 @@ fn a_fine_blur_gets_the_finest_levels_and_they_go_later() {
 /// that keeps them.
 #[test]
 fn the_finest_levels_go_by_time_too() {
+    let _memory = crate::harness::measuring_memory();
     use limen::render::passes::material::FINE_GRACE_TIME;
     use std::time::Duration;
     let mut scene = scenes::desktop("vram-fine-time", "320x200", true, true);
@@ -185,6 +188,7 @@ fn output_bytes(scene: &Scene) -> u64 {
 /// frames; the wake draws the same frame again, in full.
 #[test]
 fn dark_outputs_keep_no_images() {
+    let _memory = crate::harness::measuring_memory();
     let mut scene = scenes::desktop("vram-dark", "640x360", true, false);
     scene.c.state.renderer.verify_damage = true;
     let lit = full_frame(&mut scene);
@@ -220,6 +224,7 @@ fn dark_outputs_keep_no_images() {
 /// again.
 #[test]
 fn an_output_without_glass_lets_go_of_its_ladder() {
+    let _memory = crate::harness::measuring_memory();
     use limen::render::passes::material::IDLE_GLASS_FRAMES;
     let mut scene = scenes::desktop("vram-no-glass", "320x200", true, true);
     scene.c.state.renderer.verify_damage = true;
@@ -254,6 +259,7 @@ fn an_output_without_glass_lets_go_of_its_ladder() {
 /// no ladder for long.
 #[test]
 fn a_full_screen_video_leaves_no_ladder() {
+    let _memory = crate::harness::measuring_memory();
     use limen::render::passes::material::IDLE_GLASS_FRAMES;
     let mut scene = scenes::video_over("vram-video", "640x360", true);
     for _ in 0..IDLE_GLASS_FRAMES + 2 {
@@ -268,6 +274,7 @@ fn a_full_screen_video_leaves_no_ladder() {
 /// ladders; the next frames make them again and draw the same.
 #[test]
 fn trimming_lets_go_of_the_ladders() {
+    let _memory = crate::harness::measuring_memory();
     let mut scene = scenes::desktop("vram-trim", "640x360", true, false);
     scene.c.state.renderer.verify_damage = true;
     let before = full_frame(&mut scene);
@@ -292,6 +299,7 @@ fn trimming_lets_go_of_the_ladders() {
 /// what grows it should be looked at, and the bound moved on purpose.
 #[test]
 fn the_standard_scene_stays_within_its_gpu_memory() {
+    let _memory = crate::harness::measuring_memory();
     let mut scene = scenes::two_outputs("vram-standard", (1920, 1080), (1920, 1080));
     for _ in 0..6 {
         scene.frame();
