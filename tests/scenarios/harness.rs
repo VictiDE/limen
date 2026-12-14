@@ -530,6 +530,20 @@ impl Compositor {
         self.clients.len() - 1
     }
 
+    /// [`Self::spawn_client`], with `env` added to its environment.
+    #[allow(dead_code, reason = "used by the client tests only")]
+    pub fn spawn_client_env(&mut self, args: &[&str], env: &[(&str, &str)]) -> usize {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_stub-client"));
+        command
+            .args(args)
+            .envs(env.iter().copied())
+            .env("XDG_RUNTIME_DIR", self.runtime_dir.path())
+            .env("WAYLAND_DISPLAY", &self.state.socket_name)
+            .env_remove("WAYLAND_SOCKET");
+        self.clients.push(ChildProcess::spawn(command));
+        self.clients.len() - 1
+    }
+
     /// [`Self::spawn_client`], with the stub client's program file named
     /// `name` (a copy in the runtime directory): a client limen takes for
     /// that program (`input::program`).

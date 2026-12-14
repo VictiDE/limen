@@ -752,6 +752,8 @@ fn a_looks_or_plugins_program_that_clears_its_environment_and_leaves_its_parents
     let mut cases: Vec<(&str, bool, Command)> = Vec::new();
     for (case, held) in [
         ("token", true),
+        // A shell look's process: a program, offered what any program is.
+        ("shell-look", false),
         ("look-box", true),
         ("plugin-box", true),
         ("nobody", false),
@@ -764,6 +766,12 @@ fn a_looks_or_plugins_program_that_clears_its_environment_and_leaves_its_parents
                 .arg("-c")
                 .arg(format!("{}; exit 0", client(&out)))
                 .env("VICTI_LOOK_TOKEN", "e2e");
+        } else if case == "shell-look" {
+            command
+                .arg("-c")
+                .arg(format!("{}; exit 0", client(&out)))
+                .env("VICTI_LOOK_TOKEN", "e2e")
+                .env("VICTI_LOOK_DIR", &dir);
         } else {
             // Forked away twice, its own session, no environment.
             command

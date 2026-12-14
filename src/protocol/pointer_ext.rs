@@ -206,11 +206,11 @@ impl Limen {
         let Some(local) = local else {
             return;
         };
-        // A look's (or a plugin's) surfaces never lock or confine the
-        // pointer: a part could keep the person's pointer from every other
-        // control.
+        // A look's part's (or a plugin's) surfaces never lock or confine
+        // the pointer: a part could keep the person's pointer from every
+        // other control. (A shell look's, a program's, may.)
         if smithay::reexports::wayland_server::Resource::client(&surface)
-            .is_some_and(|c| crate::protocol::security::is_held(&c))
+            .is_some_and(|c| crate::protocol::security::is_withheld(&c))
         {
             return;
         }

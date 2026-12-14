@@ -22,10 +22,11 @@
 //! What follows the keyboard focus needs no rule of its own: text input
 //! (`zwp_text_input_v3` enters the focused surface only), the clipboard
 //! offered to the focused client, a shortcut inhibitor (active only while
-//! its surface has the keyboard, and never a held client's,
+//! its surface has the keyboard, and never a look's part's or a plugin's,
 //! `protocol::keyboard_ext`). An input method, a virtual keyboard and
-//! clipboard control are not offered to held clients at all
-//! (`protocol::security::LOOK_WITHHELD`). Dragging gives no keys.
+//! clipboard control are not offered to a look's part's or a plugin's
+//! clients at all (`protocol::security::LOOK_WITHHELD`). Dragging gives no
+//! keys.
 //!
 //! **Grants.** A held client's layer surface has the keyboard only with a
 //! grant, given when it starts to ask for it (exclusively, or by the
@@ -59,12 +60,20 @@
 //! of every output (`input::exclusive`). A window is a window: framed,
 //! titled and listed by the window manager, which chose it.
 //!
-//! A shell look's processes are known as a look's by their token and
-//! ancestry (and its scenes by the shell's hand, `protocol::handing`), like
-//! a look's parts: they get the keyboard by the same rule (a window the
-//! window manager focuses, a layer surface the person pressed or the shell
-//! summoned; an exclusive layer surface never without either), and the
-//! band while they hold it by anything but a window.
+//! **A shell look** (`input::program::Program::ShellLook`) is a program the
+//! person approved as one, and its processes are offered what any program
+//! is; for the keyboard they are one client together, held to the same
+//! rule with two differences. Its layer surface is given a grant also when
+//! the person just pressed one of the window manager's key bindings (a
+//! shell look's launcher and menus open from its bindings, through
+//! programs of its own), or pressed any surface of the look's; a press on
+//! another of the look's surfaces does not take a grant. A binding counts
+//! for [`BINDING_LASTS`], longer than a press: what it opens comes through
+//! the window manager and the look's own programs. Its popups grab as
+//! any program's (with the serial the protocol asks for), and Escape is its
+//! own to handle; while one of its grabs holds, the band shows. It never
+//! has VictiDE's standing, and an exclusive layer surface of its never takes
+//! the keyboard without a press or a binding just before.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -93,6 +102,12 @@ use crate::{Limen, input::FocusTarget, protocol::handing::Handed, state::ClientS
 /// surfaces may begin to hold the keyboard (scaena's summon lasts as long).
 pub const SUMMON_LASTS: Duration = Duration::from_secs(5);
 
+/// How long after one of the window manager's key bindings a shell look's
+/// surface may begin to hold the keyboard: its launcher comes through the
+/// window manager, a program of the look's and its scene, which on a busy
+/// machine takes many seconds. Any press since ends it.
+pub const BINDING_LASTS: Duration = Duration::from_secs(30);
+
 /// How old the press a held client's popup grabs with may be.
 pub const GRAB_PRESS_LASTS: Duration = Duration::from_secs(1);
 
@@ -105,10 +120,13 @@ pub const KEY_ESC: u32 = 1;
 /// What the person last turned to.
 #[derive(Debug, Clone, PartialEq)]
 enum Intent {
-    /// A press on a surface of this client (`None`: on nothing).
-    Press(Option<ClientId>),
+    /// A press on a surface of this client (`None`: on nothing), and
+    /// whether the client is a shell look's.
+    Press(Option<ClientId>, bool),
     /// The shell's summon of the connection it handed in with this number.
     Summon(u32),
+    /// A key that one of the window manager's key bindings took.
+    Binding,
 }
 
 /// A button or touch press delivered to a surface.
@@ -147,6 +165,15 @@ fn data<T>(surface: &WlSurface, f: impl FnOnce(&ClientState) -> T) -> Option<T> 
 /// connected, or given by the shell's hand).
 pub fn held(surface: &WlSurface) -> bool {
     data(surface, |d| d.program.is_held()).unwrap_or(false)
+}
+
+/// Whether `surface` is a shell look's process's
+/// (`input::program::Program::ShellLook`).
+pub fn shell_look(surface: &WlSurface) -> bool {
+    data(surface, |d| {
+        d.program == crate::input::program::Program::ShellLook
+    })
+    .unwrap_or(false)
 }
 
 /// Whether `surface`'s client is VictiDE's own
@@ -204,7 +231,8 @@ impl Rights {
     pub(crate) fn pressed(&mut self, serial: Serial, surface: Option<&WlSurface>) {
         let now = Instant::now();
         let client = surface.and_then(Resource::client).map(|c| c.id());
-        self.last = Some((Intent::Press(client), now));
+        let shell = surface.is_some_and(shell_look);
+        self.last = Some((Intent::Press(client, shell), now));
         if let Some(surface) = surface {
             if self.presses.len() >= PRESSES {
                 self.presses.pop_front();
@@ -222,6 +250,11 @@ impl Rights {
         self.last = Some((Intent::Summon(number), Instant::now()));
     }
 
+    /// The person pressed a key one of the window manager's bindings took.
+    pub(crate) fn bound(&mut self) {
+        self.last = Some((Intent::Binding, Instant::now()));
+    }
+
     /// Whether `serial` is a button or touch press at most `lasts` old,
     /// delivered to `parent` or to a subsurface of it.
     fn press_on(&self, serial: Serial, parent: &WlSurface, lasts: Duration) -> bool {
@@ -237,13 +270,22 @@ impl Rights {
         let Some((intent, at)) = &self.last else {
             return false;
         };
-        if at.elapsed() > SUMMON_LASTS {
+        let lasts = if *intent == Intent::Binding {
+            BINDING_LASTS
+        } else {
+            SUMMON_LASTS
+        };
+        if at.elapsed() > lasts {
             return false;
         }
+        let shell = shell_look(surface);
         match intent {
-            Intent::Press(Some(client)) => surface.client().is_some_and(|c| &c.id() == client),
-            Intent::Press(None) => false,
+            Intent::Press(Some(client), on_shell) => {
+                surface.client().is_some_and(|c| &c.id() == client) || (shell && *on_shell)
+            }
+            Intent::Press(None, _) => false,
             Intent::Summon(n) => handed_number(surface) == Some(*n),
+            Intent::Binding => shell,
         }
     }
 
@@ -251,8 +293,9 @@ impl Rights {
     /// client.
     fn pressed_elsewhere(&self, surface: &WlSurface, since: Instant) -> bool {
         match &self.last {
-            Some((Intent::Press(client), at)) if *at > since => {
+            Some((Intent::Press(client, on_shell), at)) if *at > since => {
                 client.as_ref() != surface.client().map(|c| c.id()).as_ref()
+                    && !(*on_shell && shell_look(surface))
             }
             _ => false,
         }
@@ -360,6 +403,10 @@ impl Limen {
         root: &WlSurface,
         serial: Serial,
     ) -> Result<(), &'static str> {
+        // A shell look's: as any program's (the band shows while it holds).
+        if shell_look(root) {
+            return Ok(());
+        }
         // A popup of a layer surface that takes no keyboard: never.
         if let Some(layer) = self
             .scene
@@ -395,7 +442,7 @@ impl Limen {
     /// grab and its popups are dismissed, and the key is the person's (no
     /// client hears it or its release). Returns whether it was taken.
     pub(crate) fn held_grab_escape(&mut self, code: u32) -> bool {
-        if code != KEY_ESC || self.rights.grab_root.is_none() {
+        if code != KEY_ESC || self.rights.grab_root.as_ref().is_none_or(shell_look) {
             return false;
         }
         let Some(grab) = self.input.popup_grab.clone() else {
@@ -504,7 +551,7 @@ mod tests {
         r.pressed(SERIAL_COUNTER.next_serial(), None);
         assert_eq!(
             r.last.as_ref().map(|l| l.0.clone()),
-            Some(Intent::Press(None))
+            Some(Intent::Press(None, false))
         );
         assert!(r.presses.is_empty(), "a press on nothing is no grab's");
     }

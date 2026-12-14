@@ -570,6 +570,11 @@ impl Limen {
         match action {
             Some(KeyAction::Pressed(id)) => {
                 self.input.swallowed_keys.insert(code, Some(id));
+                // The person turned to what the binding opens
+                // (`input::rights`: a shell look's).
+                if !locked {
+                    self.rights.bound();
+                }
                 self.wm_key_binding_pressed(id);
                 // What the window manager does with it cannot change where
                 // the lock's keys go: they are not held back for it.

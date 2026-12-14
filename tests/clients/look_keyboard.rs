@@ -379,3 +379,119 @@ fn a_looks_popup_grabs_only_with_a_fresh_press_on_its_parent() {
     let bands = band_on_every_output(&mut c);
     assert!(bands.iter().all(|(_, b)| !*b), "{bands:?}");
 }
+
+/// The debug state of the layer surface `namespace`, if there is one.
+fn layer_state(c: &Compositor, namespace: &str) -> Option<serde_json::Value> {
+    c.state.debug_state()["layers"]
+        .as_array()
+        .and_then(|l| l.iter().find(|l| l["namespace"] == namespace).cloned())
+}
+
+/// A shell look's process (its token and its run folder in its
+/// environment), a program the person approved as one: its exclusive
+/// launcher waits for the person, and takes the keyboard once they press
+/// one of the window manager's key bindings (a shell look opens its
+/// launcher from its bindings, through a program of its own), with the band
+/// on. The same binding gives a look's part's overlay nothing: a part has
+/// the keyboard only after a press on it or the shell's summon.
+#[test]
+fn a_shell_looks_launcher_takes_the_keyboard_after_a_binding_and_a_part_does_not() {
+    use limen_protocols::window_management::client::limen_seat_v1;
+
+    use crate::support::wm::{Tag, WmKeyBinding};
+    const KEY_LEFTMETA: u32 = 125;
+    let mut c = Compositor::start_shelled("shell-look-keyboard", |_| {});
+    let wm = c.connect_wm();
+    c.wm(wm).state.policy = Some(Box::new(|wm, qh| {
+        wm.place("editor", qh, (0, 0, 400, 300));
+        if let Some(index) = wm.window_index("editor") {
+            let window = wm.windows[index].object.clone();
+            wm.seats[0].object.focus_window(&window);
+        }
+        if wm.key_bindings.is_empty() {
+            let object =
+                wm.seats[0]
+                    .object
+                    .get_key_binding(0x61, limen_seat_v1::Modifiers::Mod4, qh, Tag);
+            object.enable();
+            wm.key_bindings.push(WmKeyBinding {
+                object,
+                pressed: 0,
+                released: 0,
+            });
+        }
+    }));
+    c.spawn_client(&["--window", "editor=303030"]);
+    c.wait_for_windows(&["editor"]);
+    let run = c.runtime_dir().to_str().unwrap().to_owned();
+    let overlay = |namespace: &'static str, colour: &'static str| -> Vec<String> {
+        [
+            "--layer",
+            &format!("{namespace}={colour}"),
+            "--layer-layer",
+            "overlay",
+            "--layer-keyboard",
+            "exclusive",
+            "--layer-size",
+            "400x300",
+            "--duration",
+            "30",
+        ]
+        .map(str::to_owned)
+        .to_vec()
+    };
+    let launcher = overlay("vlauncher", "#0000ff");
+    c.spawn_client_env(
+        &launcher.iter().map(String::as_str).collect::<Vec<_>>(),
+        &[("VICTI_LOOK_TOKEN", "t1"), ("VICTI_LOOK_DIR", &run)],
+    );
+    let part = overlay("vpart", "#00ff00");
+    c.spawn_client_handed(
+        ROLE_LOOK,
+        5,
+        &part.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+    c.run_until("both overlays", |c| {
+        ["vlauncher", "vpart"]
+            .iter()
+            .all(|n| layer_state(c, n).is_some_and(|l| l["mapped"] == true))
+    });
+    c.settle();
+    for n in ["vlauncher", "vpart"] {
+        let l = layer_state(&c, n).unwrap();
+        assert_eq!(l["client"], "held", "{n}: {l}");
+        assert!(
+            l["focused"] != true && !l["exclusive_refused"].is_null(),
+            "{n}: {l}"
+        );
+    }
+    assert!(!c.state.keyboard_sign());
+
+    // The person presses the binding: the shell look's launcher has the
+    // keys, the part's overlay not; the band shows.
+    c.state.key(KEY_LEFTMETA, true);
+    c.state.tap(KEY_A);
+    c.state.key(KEY_LEFTMETA, false);
+    c.run_until("the binding", |c| {
+        c.wm(wm)
+            .state
+            .key_bindings
+            .first()
+            .is_some_and(|b| b.pressed == 1)
+    });
+    c.settle();
+    let l = layer_state(&c, "vlauncher").unwrap();
+    assert!(
+        l["focused"] == true && l["exclusive_refused"].is_null(),
+        "{l}"
+    );
+    let l = layer_state(&c, "vpart").unwrap();
+    assert!(
+        l["focused"] != true && !l["exclusive_refused"].is_null(),
+        "{l}"
+    );
+    assert!(
+        c.state.keyboard_sign(),
+        "the band while a shell look has the keys"
+    );
+}

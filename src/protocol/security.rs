@@ -104,8 +104,9 @@ pub fn withheld(client: &Client, interface: &str) -> bool {
         .is_some_and(|data| data.withheld.iter().any(|w| w == interface))
 }
 
-/// The privileged globals a look's clients, and a plugin's, never see
-/// (`input::program::Program::is_held`): those that type for the person (an
+/// The privileged globals a look's part's clients, and a plugin's, never see
+/// (`input::program::Program::is_withheld`; a shell look's processes see
+/// them as any program does): those that type for the person (an
 /// input method, a virtual keyboard) or read and set the clipboard
 /// whenever they like. A look's scenes draw and take what the person types
 /// into their own surfaces; scaena binds none of these, so only a scene
@@ -118,12 +119,12 @@ pub const LOOK_WITHHELD: [&str; 4] = [
     "ext_data_control_manager_v1",
 ];
 
-/// Whether `client` is a look's or a plugin's
-/// (`input::program::Program::is_held`): read when it connected.
-pub fn is_held(client: &Client) -> bool {
+/// Whether `client` is a look's part's or a plugin's
+/// (`input::program::Program::is_withheld`): read when it connected.
+pub fn is_withheld(client: &Client) -> bool {
     client
         .get_data::<ClientState>()
-        .is_some_and(|data| data.program.is_held())
+        .is_some_and(|data| data.program.is_withheld())
 }
 
 /// Whether `client` may see the privileged global `interface`: not when
@@ -132,7 +133,7 @@ pub fn is_held(client: &Client) -> bool {
 pub fn may_see(client: &Client, interface: &str) -> bool {
     !is_restricted(client)
         && !withheld(client, interface)
-        && !(is_held(client) && LOOK_WITHHELD.contains(&interface))
+        && !(is_withheld(client) && LOOK_WITHHELD.contains(&interface))
 }
 
 impl SecurityContextHandler for Limen {

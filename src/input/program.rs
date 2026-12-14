@@ -19,6 +19,13 @@
 //! runs once it is read; if it ended first, the number may already name
 //! another process, and the client counts as any other program.
 //!
+//! A shell look (a look that runs its own programs: its bar, its launcher,
+//! its autostart) is a program the person approved as one, with their
+//! rights ([`Program::ShellLook`]): its processes are offered what any
+//! program the person runs is, and are held only to the keyboard rule
+//! (`input::rights`). A look's parts and a plugin's programs are held to
+//! what they may do as well ([`Program::is_withheld`]).
+//!
 //! A look's and a plugin's programs are known by their ancestry too, not
 //! only by their own environment: a program whose environment was cleared
 //! is a look's when a process it descends from is (the host of a look's
@@ -60,6 +67,15 @@ pub enum Program {
     /// the window manager's shortcuts or lock the pointer, and it has the
     /// keyboard only as `input::rights` says.
     Look,
+    /// A shell look's process: one the shell started for a look that runs
+    /// its own programs (`VICTI_LOOK_TOKEN` with `VICTI_LOOK_DIR` in its
+    /// environment), or a program below one. A program the person approved
+    /// as one: it is offered what any program is, but has the keyboard
+    /// only as `input::rights` says (an exclusive layer surface only just
+    /// after the person pressed the look or one of the window manager's
+    /// key bindings), never VictiDE's standing, and the band shows while it
+    /// holds the keys by anything but a window.
+    ShellLook,
 }
 
 /// The program file name of VictiDE's scenes.
@@ -71,6 +87,10 @@ const LOOK_HOST: &str = "victi-host-look";
 /// The variable the shell gives every program a look runs, and a look of
 /// its own.
 const LOOK_TOKEN: &str = "VICTI_LOOK_TOKEN";
+
+/// The variable the shell gives a shell look's processes besides the token
+/// (its run folder); a look's part's programs never have it.
+const LOOK_DIR: &str = "VICTI_LOOK_DIR";
 
 /// The variable the shell and the window manager give every program a
 /// plugin runs.
@@ -86,9 +106,17 @@ const LOOK_BOX: &str = "victi:look";
 const MOST_ANCESTORS: usize = 256;
 
 impl Program {
-    /// Whether it is held to what a look's part may do: a look's or a
-    /// plugin's (see [`Program::Look`]).
+    /// Whether it has the keyboard only as `input::rights` says: a look's,
+    /// a shell look's or a plugin's.
     pub fn is_held(self) -> bool {
+        matches!(self, Self::Look | Self::ShellLook | Self::Plugin)
+    }
+
+    /// Whether it is also held to what a look's part may see and do (no
+    /// global that types or reads for the person, no shortcut inhibitor,
+    /// no pointer constraint): a look's part's or a plugin's, not a shell
+    /// look's (see [`Program::Look`]).
+    pub fn is_withheld(self) -> bool {
         matches!(self, Self::Look | Self::Plugin)
     }
 }
@@ -232,15 +260,27 @@ pub fn classify(exe: &str, args: &[String], env: &[String]) -> Program {
         env.iter()
             .any(|e| e.split_once('=').is_some_and(|(k, _)| k == name))
     };
-    if has(LOOK_TOKEN) {
+    // A look's part (scaena's arguments) before anything its environment
+    // says.
+    if exe == SCENES_PROGRAM && part_of_look(args) {
         return Program::Look;
+    }
+    if has(LOOK_TOKEN) {
+        return if has(LOOK_DIR) {
+            Program::ShellLook
+        } else {
+            Program::Look
+        };
     }
     if has(PLUGIN_ID) {
         return Program::Plugin;
     }
-    if exe != SCENES_PROGRAM {
-        return Program::Other;
-    }
+    Program::Other
+}
+
+/// Whether scaena's arguments make it a look's part or the host of a
+/// look's parts.
+fn part_of_look(args: &[String]) -> bool {
     let rest = args.get(1..).unwrap_or_default();
     // A host's name: the last `--answer-as` (the shell gives it after the
     // rest).
@@ -256,8 +296,7 @@ pub fn classify(exe: &str, args: &[String], env: &[String]) -> Program {
         name.strip_prefix(base)
             .is_some_and(|tail| tail.is_empty() || tail.starts_with('.'))
     };
-    let look = rest.iter().any(|a| a == "--look-part") || host.is_some_and(|h| named(h, LOOK_HOST));
-    if look { Program::Look } else { Program::Other }
+    rest.iter().any(|a| a == "--look-part") || host.is_some_and(|h| named(h, LOOK_HOST))
 }
 
 #[cfg(test)]
@@ -323,6 +362,20 @@ mod tests {
         );
         assert!(Program::Plugin.is_held() && Program::Look.is_held());
         assert!(!Program::Other.is_held() && !Program::Limen.is_held());
+        // A shell look's process: held to the keyboard rule only.
+        let shell = vec![
+            "VICTI_LOOK_TOKEN=abc".to_owned(),
+            "VICTI_LOOK_DIR=/run/l".to_owned(),
+        ];
+        assert_eq!(classify("wl-paste", &[], &shell), Program::ShellLook);
+        assert_eq!(
+            classify("scaena", &words(claims[0]), &shell),
+            Program::ShellLook
+        );
+        // A look's part stays a part's whatever its environment says.
+        assert_eq!(classify("scaena", &words(looks[2]), &shell), Program::Look);
+        assert!(Program::ShellLook.is_held() && !Program::ShellLook.is_withheld());
+        assert!(Program::Plugin.is_withheld() && Program::Look.is_withheld());
         assert_eq!(classify("rofi", &[], &none), Program::Other);
     }
 }
