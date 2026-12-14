@@ -507,6 +507,9 @@ impl Limen {
         // Escape dismisses a look's or a plugin's popup grab, whatever the
         // popup does with it (`input::rights`): no client hears it, nor its
         // release.
+        if pressed && code == crate::input::rights::KEY_ESC {
+            self.rights.escaped();
+        }
         let escape = !locked && pressed && swallowed.is_none() && self.held_grab_escape(code);
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;

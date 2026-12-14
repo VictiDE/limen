@@ -69,7 +69,12 @@
 //! programs of its own), or pressed any surface of the look's; a press on
 //! another of the look's surfaces does not take a grant. A binding counts
 //! for [`BINDING_LASTS`], longer than a press: what it opens comes through
-//! the window manager and the look's own programs. Its popups grab as
+//! the window manager and the look's own programs. What has the keys may
+//! hand them on within the look: while a surface of the look's holds a
+//! grant, or for [`SUMMON_LASTS`] after one stopped asking (the person
+//! chose an entry of its launcher, which closed and opened a menu), another
+//! of its surfaces is given one too; a press outside the look, or Escape,
+//! ends that. Its popups grab as
 //! any program's (with the serial the protocol asks for), and Escape is its
 //! own to handle; while one of its grabs holds, the band shows. It never
 //! has VictiDE's standing, and an exclusive layer surface of its never takes
@@ -145,8 +150,15 @@ pub struct Rights {
     /// The latest button and touch presses (never keys).
     presses: VecDeque<Press>,
     /// Held clients' layer surfaces that may have the keyboard, with when
-    /// the grant was given.
-    grants: HashMap<ObjectId, Instant>,
+    /// the grant was given and whether the surface is a shell look's.
+    grants: HashMap<ObjectId, (Instant, bool)>,
+    /// When a shell look's grant last ended without a press outside the
+    /// look or Escape: the look may hand the keys on until
+    /// [`SUMMON_LASTS`] later.
+    handed_on: Option<Instant>,
+    /// When the person last pressed Escape or pressed outside a shell look:
+    /// a shell look's grant that ends after that hands nothing on.
+    turned_away: Option<Instant>,
     /// The root of the popup grab limen let a held client begin, while it
     /// may last.
     grab_root: Option<WlSurface>,
@@ -232,6 +244,10 @@ impl Rights {
         let now = Instant::now();
         let client = surface.and_then(Resource::client).map(|c| c.id());
         let shell = surface.is_some_and(shell_look);
+        if !shell {
+            self.handed_on = None;
+            self.turned_away = Some(now);
+        }
         self.last = Some((Intent::Press(client, shell), now));
         if let Some(surface) = surface {
             if self.presses.len() >= PRESSES {
@@ -248,6 +264,12 @@ impl Rights {
     /// The shell summoned the connection it handed in with `number`.
     pub fn summoned(&mut self, number: u32) {
         self.last = Some((Intent::Summon(number), Instant::now()));
+    }
+
+    /// The person pressed Escape: a shell look may not hand the keys on.
+    pub(crate) fn escaped(&mut self) {
+        self.handed_on = None;
+        self.turned_away = Some(Instant::now());
     }
 
     /// The person pressed a key one of the window manager's bindings took.
@@ -267,6 +289,17 @@ impl Rights {
     /// press went to it, or the latest summon was of its connection, at
     /// most [`SUMMON_LASTS`] ago.
     fn fresh(&self, surface: &WlSurface) -> bool {
+        if shell_look(surface)
+            && (self
+                .grants
+                .values()
+                .any(|(since, shell)| *shell && self.turned_away.is_none_or(|t| t < *since))
+                || self
+                    .handed_on
+                    .is_some_and(|at| at.elapsed() <= SUMMON_LASTS))
+        {
+            return true;
+        }
         let Some((intent, at)) = &self.last else {
             return false;
         };
@@ -364,25 +397,34 @@ impl Limen {
         }
         let rights = &mut self.rights;
         let before: Vec<ObjectId> = rights.grants.keys().cloned().collect();
-        rights
-            .grants
-            .retain(|id, _| asking.iter().any(|(s, a)| *a && &s.id() == id));
+        let mut ended_shell = false;
+        let turned_away = rights.turned_away;
+        rights.grants.retain(|id, (since, shell)| {
+            let keep = asking.iter().any(|(s, a)| *a && &s.id() == id);
+            // A shell look's surface that stopped asking while the person
+            // stayed with the look (chose an entry, say) may hand on.
+            ended_shell |= !keep && *shell && turned_away.is_none_or(|t| t < *since);
+            keep
+        });
+        if ended_shell {
+            rights.handed_on = Some(Instant::now());
+        }
+        // Grants a press elsewhere ended go first, so that none of them
+        // lets a shell look hand the keys on.
         for (surface, asks) in &asking {
-            if !asks {
-                continue;
+            if let (true, Some((since, _))) = (*asks, rights.grants.get(&surface.id()).copied())
+                && rights.pressed_elsewhere(surface, since)
+            {
+                tracing::debug!(surface = ?surface.id(), "a press elsewhere: a look's or plugin's surface lets go of the keyboard");
+                rights.grants.remove(&surface.id());
             }
-            match rights.grants.get(&surface.id()).copied() {
-                Some(since) => {
-                    if rights.pressed_elsewhere(surface, since) {
-                        tracing::debug!(surface = ?surface.id(), "a press elsewhere: a look's or plugin's surface lets go of the keyboard");
-                        rights.grants.remove(&surface.id());
-                    }
-                }
-                None if rights.fresh(surface) => {
-                    tracing::debug!(surface = ?surface.id(), "a look's or plugin's surface may have the keyboard: the person just turned to it");
-                    rights.grants.insert(surface.id(), Instant::now());
-                }
-                None => {}
+        }
+        for (surface, asks) in &asking {
+            if *asks && !rights.grants.contains_key(&surface.id()) && rights.fresh(surface) {
+                tracing::debug!(surface = ?surface.id(), "a look's or plugin's surface may have the keyboard: the person just turned to it");
+                rights
+                    .grants
+                    .insert(surface.id(), (Instant::now(), shell_look(surface)));
             }
         }
         if let Some(root) = &self.rights.grab_root

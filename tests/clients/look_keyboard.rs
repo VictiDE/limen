@@ -441,12 +441,13 @@ fn a_shell_looks_launcher_takes_the_keyboard_after_a_binding_and_a_part_does_not
         .to_vec()
     };
     let launcher = overlay("vlauncher", "#0000ff");
-    c.spawn_client_env(
+    let look_env = [("VICTI_LOOK_TOKEN", "t1"), ("VICTI_LOOK_DIR", run.as_str())];
+    let launcher_index = c.spawn_client_env(
         &launcher.iter().map(String::as_str).collect::<Vec<_>>(),
-        &[("VICTI_LOOK_TOKEN", "t1"), ("VICTI_LOOK_DIR", &run)],
+        &look_env,
     );
     let part = overlay("vpart", "#00ff00");
-    c.spawn_client_handed(
+    let part_index = c.spawn_client_handed(
         ROLE_LOOK,
         5,
         &part.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -493,5 +494,60 @@ fn a_shell_looks_launcher_takes_the_keyboard_after_a_binding_and_a_part_does_not
     assert!(
         c.state.keyboard_sign(),
         "the band while a shell look has the keys"
+    );
+
+    // What has the keys hands them on within the look: the person presses
+    // the launcher and waits past every window of the press and the
+    // binding; a menu the look opens meanwhile has the keys, the part's
+    // overlay gone.
+    c.client(part_index).terminate();
+    c.run_until("the part's overlay to go", |c| {
+        layer_state(c, "vpart").is_none()
+    });
+    let frame = c.frame();
+    c.state
+        .pointer_to(f64::from(frame.width / 2), f64::from(frame.height / 2));
+    c.state.button(BTN_LEFT, true);
+    c.state.button(BTN_LEFT, false);
+    let past =
+        std::time::Instant::now() + limen::input::rights::SUMMON_LASTS + Duration::from_millis(500);
+    while std::time::Instant::now() < past {
+        c.dispatch(Duration::from_millis(100));
+    }
+    let menu = overlay("vmenu", "#ff00ff");
+    let menu_index = c.spawn_client_env(
+        &menu.iter().map(String::as_str).collect::<Vec<_>>(),
+        &look_env,
+    );
+    c.run_until("the look's menu", |c| {
+        layer_state(c, "vmenu").is_some_and(|l| l["mapped"] == true)
+    });
+    c.settle();
+    let l = layer_state(&c, "vmenu").unwrap();
+    assert!(
+        l["focused"] == true && l["exclusive_refused"].is_null(),
+        "the look's menu, opened while its launcher had the keys: {l}"
+    );
+
+    // Escape: the person turned away; the look's next surface gets nothing.
+    c.state.tap(KEY_ESC);
+    c.client(launcher_index).terminate();
+    c.client(menu_index).terminate();
+    c.run_until("the launcher and the menu to go", |c| {
+        layer_state(c, "vlauncher").is_none() && layer_state(c, "vmenu").is_none()
+    });
+    let again = overlay("vagain", "#ffff00");
+    c.spawn_client_env(
+        &again.iter().map(String::as_str).collect::<Vec<_>>(),
+        &look_env,
+    );
+    c.run_until("the look's next surface", |c| {
+        layer_state(c, "vagain").is_some_and(|l| l["mapped"] == true)
+    });
+    c.settle();
+    let l = layer_state(&c, "vagain").unwrap();
+    assert!(
+        l["focused"] != true && !l["exclusive_refused"].is_null(),
+        "a shell look's surface after Escape: {l}"
     );
 }
