@@ -23,16 +23,19 @@
 //!
 //! 1. a **protected** surface first: one of a client the session launcher
 //!    handed in (the window manager, the lock program: `protocol::launcher`),
-//!    or one of VictiDE's own password dialogs: a namespace of
+//!    one of VictiDE's own password dialogs: a namespace of
 //!    [`PROTECTED_NAMESPACES`] (the polkit dialog, the network and
-//!    Bluetooth dialog) on a client whose program is scaena (read from
-//!    `/proc/PID/exe` when it connected; a client in limen's own process, as
-//!    a test's, counts as limen's). The shell names the scenes it starts and
-//!    a scene's surfaces are named after it, so a look's part, which the shell
-//!    names after the part it replaces, never has such a namespace; a look's
-//!    programs never include scaena. Another program of the person's own
-//!    could take the name, as it could take the keyboard by an input method:
-//!    the rule keeps looks out, not the person's own programs;
+//!    Bluetooth dialog) on a client that is scaena running VictiDE's own
+//!    scenes, or one of the portal's consent dialogs: the namespace
+//!    [`PORTAL_NAMESPACE`] on a client that is `victi-portal`. The program
+//!    is read once, when the client connected (`input::program`); a client
+//!    in limen's own process, as a test's, counts as either. The shell names
+//!    the scenes it starts and a scene's surfaces are named after it, so a
+//!    look's part, which the shell names after the part it replaces, never
+//!    has such a namespace, and a look's parts and their host never count as
+//!    VictiDE's own scenes. Another program of the person's own could take
+//!    the name, as it could take the keyboard by an input method: the rule
+//!    keeps looks out, not the person's own programs;
 //! 2. then the overlay layer before the top layer;
 //! 3. then the newest.
 //!
@@ -49,7 +52,7 @@ use smithay::{
     },
 };
 
-use crate::{Limen, scene::node::LayerNode, state::ClientState};
+use crate::{Limen, input::program::Program, scene::node::LayerNode, state::ClientState};
 
 /// The least a surface that takes the keyboard exclusively measures on each
 /// side, and the least its input region holds (as a square of that side),
@@ -61,8 +64,9 @@ pub const MIN_SIDE: i32 = 32;
 /// the scene).
 pub const PROTECTED_NAMESPACES: [&str; 2] = ["victi-polkit", "victi-netagent"];
 
-/// The program a protected dialog runs in (`/proc/PID/exe`'s file name).
-pub const PROTECTED_PROGRAM: &str = "scaena";
+/// The layer-shell namespace of the portal's consent dialogs (which screen
+/// or window to share, `victi-portal`).
+pub const PORTAL_NAMESPACE: &str = "victi-portal";
 
 /// The most rectangles of an input region that are added up; a region of
 /// more counts as too small (no dialog's needs so many).
@@ -76,6 +80,14 @@ pub fn protected_namespace(namespace: &str) -> bool {
             .strip_prefix(p)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
     })
+}
+
+/// Whether `namespace` is [`PORTAL_NAMESPACE`], alone or with a name after
+/// a dot (not `victi-portal-inhibit`, its invisible idle holder).
+pub fn portal_namespace(namespace: &str) -> bool {
+    namespace
+        .strip_prefix(PORTAL_NAMESPACE)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
 }
 
 /// The area of `region` inside `bounds` (surface-local), in logical pixels
@@ -117,51 +129,19 @@ pub fn region_area(region: Option<&RegionAttributes>, bounds: Rectangle<i32, Log
         .sum()
 }
 
-/// Whether the program of a client is [`PROTECTED_PROGRAM`], or the client
-/// is in limen's own process (a test's).
-fn client_program_protected(limen: &Limen, surface: &WlSurface) -> bool {
-    let Some(client) = surface.client() else {
-        return false;
-    };
-    let Some(data) = client.get_data::<ClientState>() else {
-        return false;
-    };
-    if data.security_context.is_some() {
-        return false;
-    }
-    *data.program_protected.get_or_init(|| {
-        let Ok(credentials) = client.get_credentials(&limen.display_handle) else {
-            return false;
-        };
-        let pid = credentials.pid;
-        if pid == std::process::id() as i32 {
-            return true;
-        }
-        if pid <= 0 {
-            return false;
-        }
-        std::fs::read_link(format!("/proc/{pid}/exe"))
-            .ok()
-            .and_then(|exe| {
-                let name = exe.file_name()?.to_str()?.to_owned();
-                // A program replaced on disk while it runs (an upgrade).
-                Some(name.strip_suffix(" (deleted)").unwrap_or(&name).to_owned())
-            })
-            .is_some_and(|name| name == PROTECTED_PROGRAM)
-    })
+/// What program the client of `surface` is (`input::program`): read when
+/// it connected.
+pub(crate) fn program_of(surface: &WlSurface) -> Program {
+    surface
+        .client()
+        .and_then(|c| c.get_data::<ClientState>().map(|d| d.program))
+        .unwrap_or_default()
 }
 
 impl Limen {
     /// Whether a layer surface is protected (see the module documentation).
     pub(crate) fn layer_protected(&self, layer: &LayerNode) -> bool {
-        let surface = layer.surface.wl_surface();
-        let trusted = surface
-            .client()
-            .and_then(|c| c.get_data::<ClientState>().map(|d| d.trusted))
-            .unwrap_or(false);
-        trusted
-            || (protected_namespace(layer.surface.namespace())
-                && client_program_protected(self, surface))
+        layer_protected(layer)
     }
 
     /// Why a layer surface that asks for the keyboard exclusively may not
@@ -231,6 +211,39 @@ impl Limen {
     }
 }
 
+/// Whether a layer surface is protected (see the module documentation):
+/// of a client the launcher handed in, or of one of VictiDE's dialogs by
+/// its namespace and its program.
+pub(crate) fn layer_protected(layer: &LayerNode) -> bool {
+    let surface = layer.surface.wl_surface();
+    let trusted = surface
+        .client()
+        .and_then(|c| c.get_data::<ClientState>().map(|d| d.trusted))
+        .unwrap_or(false);
+    trusted || protected_layer_of(layer.surface.namespace(), program_of(surface))
+}
+
+/// Whether a layer surface is one of VictiDE's dialogs, which limen draws
+/// over every other layer surface (`scene::tree`'s `visible_surfaces`): by
+/// its namespace and its program, as [`protected_layer_of`] says. A client
+/// the launcher handed in is not raised so: the window manager's own layer
+/// surfaces stay where their layer puts them.
+pub(crate) fn dialog_layer(layer: &LayerNode) -> bool {
+    protected_layer_of(
+        layer.surface.namespace(),
+        program_of(layer.surface.wl_surface()),
+    )
+}
+
+/// Whether a surface of `namespace`, made by `program`, is one of VictiDE's
+/// dialogs: a password dialog by VictiDE's own scenes, a consent dialog by
+/// its portal (a client in limen's own process, a test's, counts as either).
+pub fn protected_layer_of(namespace: &str, program: Program) -> bool {
+    let scene = matches!(program, Program::ShellScene | Program::Limen);
+    let portal = matches!(program, Program::Portal | Program::Limen);
+    (scene && protected_namespace(namespace)) || (portal && portal_namespace(namespace))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,6 +270,20 @@ mod tests {
         ] {
             assert!(protected_namespace(ns), "{ns}");
         }
+        assert!(portal_namespace("victi-portal"));
+        assert!(!portal_namespace("victi-portal-inhibit"));
+        // By its program: a look's scene or host never, the portal only for
+        // its own dialogs, VictiDE's scenes only for theirs.
+        assert!(protected_layer_of("victi-polkit", Program::ShellScene));
+        assert!(!protected_layer_of("victi-polkit", Program::Scene));
+        assert!(!protected_layer_of("victi-polkit", Program::Portal));
+        assert!(!protected_layer_of("victi-polkit", Program::Other));
+        assert!(!protected_layer_of("victi-polkit", Program::Look));
+        assert!(!protected_layer_of("victi-portal", Program::Look));
+        assert!(protected_layer_of("victi-portal", Program::Portal));
+        assert!(!protected_layer_of("victi-portal", Program::ShellScene));
+        assert!(!protected_layer_of("victi-portal", Program::Scene));
+        assert!(!protected_layer_of("victi-bar", Program::ShellScene));
         for ns in [
             "victi-polkitx",
             "victi-bar-DP-1",

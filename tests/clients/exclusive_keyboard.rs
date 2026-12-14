@@ -305,3 +305,135 @@ fn the_overlay_layer_goes_before_the_top_layer() {
     assert_eq!(focused_layers(&c), ["victi-session-menu"]);
     let _ = launcher;
 }
+
+/// Whether the layer of `namespace` is mapped.
+fn mapped(c: &Compositor, namespace: &str) -> bool {
+    c.state.debug_state()["layers"].as_array().is_some_and(|l| {
+        l.iter()
+            .any(|l| l["namespace"] == namespace && l["mapped"] == true)
+    })
+}
+
+/// The middle pixel of the last frame.
+fn middle(c: &Compositor) -> [u8; 3] {
+    let frame = c.frame();
+    let p = frame.pixel(frame.width / 2, frame.height / 2);
+    [p[0], p[1], p[2]]
+}
+
+/// A full-screen surface on the overlay layer of another program, made
+/// after VictiDE's dialog to cover it and take its keyboard (it could draw
+/// a copy of the dialog and take the password typed into it), neither
+/// hides the dialog nor takes the keys: VictiDE's password dialog and the
+/// portal's consent dialog are drawn over every other layer surface, and
+/// what the person presses or types where they are goes to them.
+#[test]
+fn a_full_screen_overlay_made_later_neither_hides_nor_outranks_the_dialogs() {
+    let mut c = Compositor::start_fallback("dialogs-on-top");
+    // The polkit dialog (a client in the test's process counts as
+    // VictiDE's scenes), green.
+    let mut dialog = TestClient::connect(&mut c);
+    let (_dseat, _dpointer, _dkeyboard) = dialog.seat();
+    exclusive(
+        &mut dialog,
+        &mut c,
+        &Spec::new("victi-polkit", Layer::Overlay, (420, 260)),
+    );
+    // Another program's full-screen overlay, red, made after it, asking
+    // for the keyboard too.
+    let cover = c.spawn_client(&[
+        "--layer",
+        "victi-bar-HEADLESS-1.cover=#ff0000",
+        "--layer-layer",
+        "overlay",
+        "--layer-keyboard",
+        "exclusive",
+        "--layer-anchor",
+        "top,bottom,left,right",
+    ]);
+    c.run_until("the cover", |c| mapped(c, "victi-bar-HEADLESS-1.cover"));
+    dialog.roundtrip(&mut c).unwrap();
+    c.settle();
+    let m = middle(&c);
+    assert!(
+        m[1] > 0x80 && m[0] < 0x80,
+        "the dialog is hidden by the overlay made after it: {m:?}"
+    );
+    assert_eq!(focused_layers(&c), ["victi-polkit"]);
+    let before = keys(&dialog);
+    c.state.tap(KEY_A);
+    dialog.roundtrip(&mut c).unwrap();
+    assert_eq!(keys(&dialog), before + 2, "the dialog lost a key");
+    // A press in the middle is the dialog's, not the cover's.
+    let frame = c.frame();
+    let point = (f64::from(frame.width / 2), f64::from(frame.height / 2)).into();
+    let under = c
+        .state
+        .scene
+        .surface_under(point)
+        .and_then(|(s, _)| match s.owner {
+            limen::scene::tree::Owner::Layer(id) => c
+                .state
+                .scene
+                .layer(id)
+                .map(|l| l.surface.namespace().to_owned()),
+            _ => None,
+        });
+    assert_eq!(
+        under.as_deref(),
+        Some("victi-polkit"),
+        "a press in the middle"
+    );
+    drop(dialog);
+    c.client(cover).terminate();
+    c.run_until("the dialog and the cover to go", |c| {
+        c.state.scene.layers().count() == 0
+    });
+
+    // The portal's consent dialog: the program `victi-portal`, blue. The
+    // same program under another name, and another namespace of the
+    // portal's program, are not protected.
+    c.spawn_client_named(
+        "victi-portal",
+        &[
+            "--layer",
+            "victi-portal=#0000ff",
+            "--layer-layer",
+            "overlay",
+            "--layer-keyboard",
+            "exclusive",
+            "--layer-size",
+            "500x300",
+        ],
+    );
+    c.run_until("the portal's dialog", |c| mapped(c, "victi-portal"));
+    c.spawn_client(&[
+        "--layer",
+        "victi-portal.copy=#00ff00",
+        "--layer-layer",
+        "top",
+        "--layer-size",
+        "100x100",
+    ]);
+    c.run_until("the copy", |c| mapped(c, "victi-portal.copy"));
+    assert_eq!(refused(&c, "victi-portal"), (None, true));
+    assert!(!refused(&c, "victi-portal.copy").1);
+    c.spawn_client(&[
+        "--layer",
+        "victi-bar-HEADLESS-1.cover=#ff0000",
+        "--layer-layer",
+        "overlay",
+        "--layer-keyboard",
+        "exclusive",
+        "--layer-anchor",
+        "top,bottom,left,right",
+    ]);
+    c.run_until("the cover", |c| mapped(c, "victi-bar-HEADLESS-1.cover"));
+    c.settle();
+    let m = middle(&c);
+    assert!(
+        m[2] > 0x80 && m[0] < 0x80,
+        "the portal's dialog is hidden by the overlay made after it: {m:?}"
+    );
+    assert_eq!(focused_layers(&c), ["victi-portal"]);
+}

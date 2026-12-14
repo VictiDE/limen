@@ -248,9 +248,9 @@ pub struct ClientState {
     /// global it was told of stays one it may bind (`protocol::materials`'
     /// `ManagerGlobal`). `None`: allowed.
     pub material_shaders: Option<bool>,
-    /// Whether its program is the one VictiDE's password dialogs run in,
-    /// read once (`input::exclusive`).
-    pub program_protected: std::sync::OnceLock<bool>,
+    /// What program it is, read once when it connected
+    /// (`input::program`).
+    pub program: crate::input::program::Program,
 }
 
 impl ClientData for ClientState {
@@ -349,6 +349,11 @@ pub struct Limen {
     /// Globals withheld from clients that connect from now on (the debug
     /// socket's `test-withhold-global`; `protocol::security::WITHHOLDABLE`).
     pub(crate) withheld_globals: Arc<Vec<String>>,
+    /// Test hook: what program the clients that connect from now on count
+    /// as, instead of the one read (`input::program`); tests connect from
+    /// limen's own process.
+    #[doc(hidden)]
+    pub test_program: Option<crate::input::program::Program>,
     pub layer_shell_state: WlrLayerShellState,
     pub activation_state: XdgActivationState,
     pub wm: WmState,
@@ -702,6 +707,7 @@ impl Limen {
             popups: PopupManager::default(),
             deferred_popups: Vec::new(),
             withheld_globals: Arc::default(),
+            test_program: None,
             materials,
             window_shaders: Default::default(),
             dmabuf_state: DmabufState::new(),
