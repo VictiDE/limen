@@ -255,12 +255,11 @@ fn copy_keymap(fd: &std::os::fd::OwnedFd, size: u32) -> Result<std::os::fd::Owne
     copy.map_err(|_| "the keymap cannot be copied")
 }
 
-/// Whether `surface` belongs to a sandboxed client.
 /// Whether the client of `surface` may never inhibit the window manager's
-/// shortcuts: a sandboxed one, or a look's (`input::program`).
+/// shortcuts: a sandboxed one, a look's or a plugin's (`input::program`).
 fn surface_is_restricted(surface: &WlSurface) -> bool {
     smithay::reexports::wayland_server::Resource::client(surface)
-        .is_none_or(|c| is_restricted(&c) || super::security::is_look(&c))
+        .is_none_or(|c| is_restricted(&c) || super::security::is_held(&c))
 }
 
 impl InputMethodHandler for Limen {
