@@ -42,6 +42,16 @@
 //! So a protected dialog that is open keeps the keyboard whatever is made
 //! after it, and a surface on the top layer never takes it from one on the
 //! overlay layer.
+//!
+//! **The sign.** While a surface that is not protected and not of
+//! VictiDE's own programs (`input::program::Program::is_own`: not its own
+//! scenes, not its portal) holds the keyboard so, limen draws a band of
+//! [`SIGN_COLOUR`] along every edge of that surface's output, over
+//! everything: what is typed goes to another program than VictiDE's, a
+//! look's part or a launcher of the person's own. Nothing a client draws
+//! covers it, and nothing a client says takes it away while it holds the
+//! keyboard; a surface that draws a password prompt like VictiDE's own
+//! shows it. VictiDE's own scenes (its launcher, its session menu) do not.
 
 use smithay::{
     reexports::wayland_server::{Resource, protocol::wl_surface::WlSurface},
@@ -53,6 +63,12 @@ use smithay::{
 };
 
 use crate::{Limen, input::program::Program, scene::node::LayerNode, state::ClientState};
+
+/// The sign's width, in logical pixels.
+pub const SIGN_WIDTH: f64 = 4.0;
+
+/// The sign's colour, linear (sRGB `#ffb000`, amber).
+pub const SIGN_COLOUR: [f32; 3] = [1.0, 0.434, 0.0];
 
 /// The least a surface that takes the keyboard exclusively measures on each
 /// side, and the least its input region holds (as a square of that side),
@@ -183,6 +199,42 @@ impl Limen {
             return Some("its input region is smaller than 32 x 32");
         }
         None
+    }
+
+    /// The output on which limen draws the sign (see the module
+    /// documentation), if it draws one.
+    pub(crate) fn keyboard_sign(&self) -> Option<smithay::output::Output> {
+        let holder = self.exclusive_keyboard_layer()?;
+        let layer = self
+            .scene
+            .layers()
+            .find(|l| *l.surface.wl_surface() == holder)?;
+        let own = program_of(&holder).is_own();
+        (!own && !layer_protected(layer)).then(|| layer.output.clone())
+    }
+
+    /// The sign's bands on `output`, in global logical coordinates, with
+    /// their colour (`Renderer::signs`); none when it is not drawn there.
+    pub(crate) fn keyboard_sign_bands(
+        &self,
+        output: &smithay::output::Output,
+    ) -> Vec<([f64; 4], [f32; 3])> {
+        if self.scene.lock.is_locked() || self.keyboard_sign().as_ref() != Some(output) {
+            return Vec::new();
+        }
+        let area = crate::output::logical_area(output);
+        let (x, y) = (f64::from(area.loc.x), f64::from(area.loc.y));
+        let (w, h) = (f64::from(area.size.w), f64::from(area.size.h));
+        let b = SIGN_WIDTH.min(w / 2.0).min(h / 2.0);
+        [
+            [x, y, w, b],
+            [x, y + h - b, w, b],
+            [x, y + b, b, h - 2.0 * b],
+            [x + w - b, y + b, b, h - 2.0 * b],
+        ]
+        .into_iter()
+        .map(|r| (r, SIGN_COLOUR))
+        .collect()
     }
 
     /// The layer surface that holds the keyboard exclusively now, if one

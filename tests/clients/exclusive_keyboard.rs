@@ -437,3 +437,107 @@ fn a_full_screen_overlay_made_later_neither_hides_nor_outranks_the_dialogs() {
     );
     assert_eq!(focused_layers(&c), ["victi-portal"]);
 }
+
+/// While a surface of another program than VictiDE's holds the keyboard,
+/// limen draws a band along the edges of its screen, over everything: a
+/// look's part or a launcher of the person's own that draws a password
+/// prompt like VictiDE's shows it, and a full-screen surface drawn over the
+/// edges does not hide it. VictiDE's own scenes (a client in the test's
+/// process counts as one) and its dialogs do not show it.
+#[test]
+fn another_programs_surface_that_holds_the_keyboard_shows_the_edge_sign() {
+    const AMBER: [u8; 3] = [0xff, 0xb0, 0x00];
+    let mut c = Compositor::start_fallback("keyboard-sign");
+    let edge = |c: &Compositor| {
+        let frame = c.frame();
+        let p = |x: u32, y: u32| {
+            let p = frame.pixel(x, y);
+            [p[0], p[1], p[2]]
+        };
+        [
+            p(1, 1),
+            p(frame.width / 2, 1),
+            p(1, frame.height / 2),
+            p(frame.width - 2, frame.height / 2),
+            p(frame.width / 2, frame.height - 2),
+        ]
+    };
+    let amber = |p: [u8; 3]| p.iter().zip(AMBER).all(|(a, e)| a.abs_diff(e) <= 3);
+
+    // VictiDE's own launcher: no sign.
+    let mut own = TestClient::connect(&mut c);
+    let (_oseat, _opointer, _okeyboard) = own.seat();
+    let (_own_surface, own_layer) = exclusive(
+        &mut own,
+        &mut c,
+        &Spec::new("victi-launcher", Layer::Overlay, (400, 300)),
+    );
+    c.settle();
+    assert_eq!(focused_layers(&c), ["victi-launcher"]);
+    assert!(
+        !edge(&c).into_iter().any(amber),
+        "VictiDE's own launcher shows the sign"
+    );
+    own_layer.destroy();
+    own.roundtrip(&mut c).unwrap();
+
+    // Another program's prompt that takes the keyboard, then another
+    // surface of it over the whole screen, not asking for the keyboard,
+    // dark: the sign is on every edge.
+    let prompt = c.spawn_client(&[
+        "--layer",
+        "victi-bar-HEADLESS-1.prompt=#202020",
+        "--layer-layer",
+        "overlay",
+        "--layer-keyboard",
+        "exclusive",
+        "--layer-size",
+        "400x300",
+        "--layer",
+        "victi-bar-HEADLESS-1.cover=#101010",
+        "--layer-layer",
+        "overlay",
+        "--layer-anchor",
+        "top,bottom,left,right",
+    ]);
+    c.run_until("the prompt and the cover", |c| {
+        mapped(c, "victi-bar-HEADLESS-1.prompt") && mapped(c, "victi-bar-HEADLESS-1.cover")
+    });
+    c.settle();
+    assert_eq!(focused_layers(&c), ["victi-bar-HEADLESS-1.prompt"]);
+    let seen = edge(&c);
+    assert!(
+        seen.into_iter().all(amber),
+        "the sign is not on every edge: {seen:?}"
+    );
+    let m = middle(&c);
+    assert!(!amber(m), "the sign covers the middle: {m:?}");
+
+    // VictiDE's dialog takes the keyboard: no sign while it has it.
+    let mut dialog = TestClient::connect(&mut c);
+    let (_dseat, _dpointer, _dkeyboard) = dialog.seat();
+    exclusive(
+        &mut dialog,
+        &mut c,
+        &Spec::new("victi-polkit", Layer::Overlay, (420, 260)),
+    );
+    c.settle();
+    assert_eq!(focused_layers(&c), ["victi-polkit"]);
+    assert!(
+        !edge(&c).into_iter().any(amber),
+        "the sign while the dialog has the keyboard"
+    );
+    drop(dialog);
+    c.run_until("the dialog to go", |c| !mapped(c, "victi-polkit"));
+    c.settle();
+    assert!(
+        edge(&c).into_iter().all(amber),
+        "no sign once the dialog went"
+    );
+
+    // The prompt goes: no sign.
+    c.client(prompt).terminate();
+    c.run_until("the prompt to go", |c| c.state.scene.layers().count() == 0);
+    c.settle();
+    assert!(!edge(&c).into_iter().any(amber), "the sign stays");
+}

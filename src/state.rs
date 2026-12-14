@@ -1347,10 +1347,15 @@ impl Limen {
         // Direct scan-out (DRM, `--drm-direct-scanout`): a full-screen
         // client buffer on the primary plane, nothing composed.
         let mut direct = false;
+        // The sign that another program holds the keyboard
+        // (`input::exclusive`), over everything of this frame.
+        self.renderer.signs = self.keyboard_sign_bands(output);
         if !lost
             && let Backend::Drm(b) = &self.backend
             && b.direct_scanout_enabled()
             && !locked
+            // The sign is composed over the frame.
+            && self.renderer.signs.is_empty()
             && !self.renderer.verify_damage
             && !self.capture_counts().outputs.contains_key(&output.name())
             // Screen colour samples the composed frame.
