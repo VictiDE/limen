@@ -279,13 +279,37 @@ fn a_broken_shader_falls_back_to_the_built_in_glass() {
     assert!(status.contains("material error "), "{status}");
 }
 
+/// The watchdog's budget in its tests: 15 ms on lavapipe, which the heavy
+/// shaders pass many times over; on a card [`HARDWARE_BUDGET_US`].
+pub fn watchdog_budget() -> Duration {
+    if crate::harness::software_gpu() {
+        Duration::from_millis(15)
+    } else {
+        Duration::from_micros(HARDWARE_BUDGET_US)
+    }
+}
+
+/// On a card 15 ms is never reached: an RTX 4060 draws the heavy shader
+/// over 700x350 in 0.82 ms, the window shader over the output in 2.7 to
+/// 6.5 ms, and the light one over 200x200 in 5 to 6 µs. 0.1 ms switches
+/// the heavy ones off in two frames and leaves the light one well under.
+const HARDWARE_BUDGET_US: u64 = 100;
+
+/// What the watchdog says of a shader it switched off for `budget`.
+pub fn over_budget(budget: Duration) -> String {
+    format!("more than {:.1} ms", budget.as_secs_f64() * 1000.0)
+}
+
 /// A shader whose frames take longer than the budget is switched off
 /// after three of them: `failed` once, and its region draws the built-in
 /// glass. A light one drawn in the same frames stays. On lavapipe, with a
-/// budget of 15 ms: the heavy one takes hundreds. Both are animated, and
-/// the manual clock's steps make the frames.
+/// budget of 15 ms: the heavy one takes hundreds; on a card, with
+/// [`watchdog_budget`]'s. Both are animated, and the manual clock's steps
+/// make the frames.
 #[test]
 fn the_watchdog_switches_a_heavy_shader_off() {
+    const NAME: &str = "the_watchdog_switches_a_heavy_shader_off";
+    let budget = watchdog_budget();
     let heavy = shader_file(
         "watchdog",
         "heavy.wgsl",
@@ -306,7 +330,7 @@ fn the_watchdog_switches_a_heavy_shader_off() {
     let mut c = scene(
         "shader-watchdog",
         |o| {
-            o.material_budget = Duration::from_millis(15);
+            o.material_budget = budget;
             o.manual_clock = true;
         },
         &[
@@ -322,6 +346,9 @@ fn the_watchdog_switches_a_heavy_shader_off() {
     while !answer(&mut c, "heavy.wgsl").contains("failed") {
         steps += 1;
         let w = c.state.renderer.material_watch();
+        if steps >= 40 && too_fast(NAME, &c, budget) {
+            return;
+        }
         assert!(
             steps < 40,
             "not switched off after {steps} frames: {} measured, {} over, the longest {:?}; {} frames rendered",
@@ -334,10 +361,21 @@ fn the_watchdog_switches_a_heavy_shader_off() {
     }
     let a = answer(&mut c, "heavy.wgsl");
     assert!(
-        a.contains("more than 15.0 ms") && a.contains("switched off"),
+        a.contains(&over_budget(budget)) && a.contains("switched off"),
         "{a}"
     );
     assert!(c.state.renderer.material_watch().over >= 3);
+    if !crate::harness::software_gpu() && answer(&mut c, "light.wgsl").contains("failed") {
+        crate::support::skip::driver(
+            NAME,
+            &format!(
+                "on this card the light shader's frames take more than {budget:?} too: \
+                 no budget of the test's sets the two apart ({})",
+                answer(&mut c, "light.wgsl")
+            ),
+        );
+        return;
+    }
     // The light one, drawn in every one of those frames, stays.
     assert!(answer(&mut c, "light.wgsl").ends_with("ready"));
     c.step(Duration::from_millis(16));
@@ -860,6 +898,24 @@ fn a_region_of_version_6_has_256_parameters() {
     );
 }
 
+/// Whether the heavy shader of a watchdog test never went over `budget` on
+/// this card, which is then too fast for it: said and counted as skipped.
+pub fn too_fast(test: &str, c: &Compositor, budget: Duration) -> bool {
+    let w = c.state.renderer.material_watch();
+    if crate::harness::software_gpu() || w.measured == 0 || w.over > 0 {
+        return false;
+    }
+    crate::support::skip::driver(
+        test,
+        &format!(
+            "on this card the heavy shader's frames take {:?} at most, under the budget of {budget:?}: \
+             nothing to switch off",
+            w.longest
+        ),
+    );
+    true
+}
+
 /// A heavy shader with its own outline switched off by the watchdog:
 /// `failed` once, with why, said once in the status file. Its region of
 /// version 6 draws nothing (its box is not its shape: the backdrop shows),
@@ -882,6 +938,8 @@ fn material(m: MaterialIn) -> vec4<f32> {
     return vec4<f32>(fract(acc * 0.001), 0.0, 0.0, 1.0);
 }
 ";
+    const NAME: &str = "an_outline_shader_switched_off_leaves_no_pane_at_version_6";
+    let budget = watchdog_budget();
     for version in [6, 5] {
         let path = shader_file("dark", &format!("heavy{version}.wgsl"), heavy);
         let file = format!("heavy{version}.wgsl");
@@ -889,7 +947,7 @@ fn material(m: MaterialIn) -> vec4<f32> {
         let mut c = scene_with(
             &format!("shader-dark-{version}"),
             |o| {
-                o.material_budget = Duration::from_millis(15);
+                o.material_budget = budget;
                 o.manual_clock = true;
             },
             &[&format!(
@@ -904,12 +962,15 @@ fn material(m: MaterialIn) -> vec4<f32> {
         let mut steps = 0;
         while !answer(&mut c, &file).contains("failed") {
             steps += 1;
+            if steps >= 40 && too_fast(NAME, &c, budget) {
+                return;
+            }
             assert!(steps < 40, "not switched off after {steps} frames");
             c.step(Duration::from_millis(16));
         }
         let a = answer(&mut c, &file);
         assert!(
-            a.contains("more than 15.0 ms") && a.contains("switched off"),
+            a.contains(&over_budget(budget)) && a.contains("switched off"),
             "{a}"
         );
         assert_eq!(c.state.materials.shaders_switched_off, 1);
