@@ -206,10 +206,11 @@ impl Limen {
         let Some(local) = local else {
             return;
         };
-        // A look's surfaces never lock or confine the pointer: a part could
-        // keep the person's pointer from every other control.
+        // A look's part's (or a plugin's) surfaces never lock or confine
+        // the pointer: a part could keep the person's pointer from every
+        // other control. (A shell look's, a program's, may.)
         if smithay::reexports::wayland_server::Resource::client(&surface)
-            .is_some_and(|c| crate::protocol::security::is_look(&c))
+            .is_some_and(|c| crate::protocol::security::is_withheld(&c))
         {
             return;
         }
@@ -397,6 +398,9 @@ impl Limen {
             Touch::Down { slot, x, y } => {
                 let point: Point<f64, Logical> = (x, y).into();
                 let Some((surface, local)) = self.scene.surface_under(point) else {
+                    // A touch on nothing: the person turned away from what
+                    // they touched before (`input::rights`).
+                    self.rights.pressed(SERIAL_COUNTER.next_serial(), None);
                     return;
                 };
                 let origin = point - local;
@@ -406,6 +410,8 @@ impl Limen {
                 {
                     self.clients.note_press(serial, client.id());
                 }
+                self.held_grab_press(Some(&surface.surface));
+                self.rights.pressed(serial, Some(&surface.surface));
                 self.clients
                     .pointer
                     .touch_focus

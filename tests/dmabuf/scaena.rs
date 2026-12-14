@@ -52,6 +52,10 @@ fn scaena_bar_in_dmabufs() {
         .env("WAYLAND_DISPLAY", &compositor.state.socket_name)
         .env_remove("WAYLAND_SOCKET")
         .env_remove("DISPLAY")
+        // Its frames of its own are said only while debugging: "N frames of
+        // our own ... handed to the compositor", on the card or in shared
+        // memory.
+        .env("PLEAMAR_DEBUG", "1")
         // No session bus: scaena would otherwise ask the desktop portal.
         .env(
             "DBUS_SESSION_BUS_ADDRESS",
@@ -87,8 +91,13 @@ fn scaena_bar_in_dmabufs() {
     };
     assert!(differs(20), "the bar's row 20 is all background");
     assert!(!differs(80), "something is drawn below the bar");
+    // On the card, not in shared memory (which it says with why).
+    let own = lines
+        .iter()
+        .filter(|l| l.contains("frames of our own") && l.contains("handed to the compositor"))
+        .collect::<Vec<_>>();
     assert!(
-        lines.iter().any(|l| l.contains("handed to the compositor")),
-        "scaena did not use its own dmabufs: {lines:?}"
+        !own.is_empty() && own.iter().all(|l| !l.contains("in shared memory")),
+        "scaena did not use its own dmabufs: {own:?} of {lines:?}"
     );
 }

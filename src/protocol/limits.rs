@@ -509,6 +509,8 @@ impl Limen {
         } else {
             crate::input::program::of_stream(&stream)
         };
+        // The portal's process, by the pidfd the launcher handed in.
+        data.portal = data.security_context.is_none() && self.portal_connection(&stream);
         let pid = rustix::net::sockopt::socket_peercred(&stream)
             .ok()
             .map(|c| c.pid.as_raw_nonzero().get());

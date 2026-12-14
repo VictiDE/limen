@@ -30,6 +30,7 @@ mod gamma;
 mod layer;
 mod lock;
 mod lock_attack;
+mod look_keyboard;
 mod material_shader;
 mod output_management;
 mod output_power;

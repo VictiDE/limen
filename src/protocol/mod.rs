@@ -37,6 +37,8 @@
 //! - [`security`]: security contexts and the predicate for privileged globals
 //! - [`launcher`]: the launcher channel, how the window manager and the
 //!   lock program are handed in (`--launcher-fd`)
+//! - [`handing`]: the shell channel, how the connections of VictiDE's own
+//!   scenes and of looks' scenes are handed in (`--shell-fd`)
 //! - [`shell_ext`]: dialogs, toplevel icons, xdg-foreign, the system bell
 //!
 //! The seat lives in `input::seat`.
@@ -50,6 +52,7 @@ pub mod fixes;
 pub mod foreign;
 pub mod frame_callbacks;
 pub mod gamma;
+pub mod handing;
 pub mod idle;
 pub mod keyboard_ext;
 pub mod launcher;

@@ -16,6 +16,12 @@
 //!   time, as always).
 //! - `l`: the lock program. It sees `ext_session_lock_manager_v1` and may
 //!   lock, and take over a lock whose program died (`protocol::lock`).
+//! - `p`: the portal's process, with a pidfd of it (not a connection: the
+//!   portal makes several, one per picker it shows). A connection whose
+//!   process is that one, while it runs, is VictiDE's own and its consent
+//!   dialog (`victi-portal`) is protected (`input::exclusive`). A later
+//!   `p` (the portal restarted) replaces it. The pidfd names the process
+//!   itself, never a later one with the same number.
 //!
 //! Anything else is refused (its descriptor closed). With the channel limen
 //! binds no window-manager socket at all, so there is no path a process
@@ -58,7 +64,7 @@ use std::{
     io::{IoSlice, IoSliceMut},
     mem::MaybeUninit,
     os::{
-        fd::{AsFd, OwnedFd},
+        fd::{AsFd, AsRawFd, OwnedFd},
         unix::net::UnixStream,
     },
     sync::Arc,
@@ -81,6 +87,8 @@ use crate::{Limen, state::ClientState};
 pub const ROLE_WM: u8 = b'w';
 /// The role byte of the lock program.
 pub const ROLE_LOCK: u8 = b'l';
+/// The role byte of the portal's process (a pidfd).
+pub const ROLE_PORTAL: u8 = b'p';
 /// Reply: a message was refused.
 pub const REPLY_REFUSED: u8 = b'?';
 /// Reply: the session became locked.
@@ -370,6 +378,43 @@ impl Limen {
         }
     }
 
+    /// The portal's process the launcher handed in, as a pidfd.
+    fn launcher_portal(&mut self, fd: OwnedFd) {
+        match pidfd_pid(&fd) {
+            Some(pid) if !crate::input::program::ended(&fd) => {
+                tracing::info!(pid, "the portal's process from the launcher");
+                self.portal_process = Some(fd);
+                self.launcher_reply(ROLE_PORTAL);
+            }
+            _ => {
+                tracing::warn!("a portal message without a running process's pidfd: refused");
+                self.launcher_reply(REPLY_REFUSED);
+            }
+        }
+    }
+
+    /// Whether `stream`'s peer is the portal's process the launcher handed
+    /// in: that process still runs (so its number is not another's), the
+    /// connection's credentials name it, and the process that connected
+    /// still runs too (one that connected and died before the portal took
+    /// its number is not the portal).
+    pub(crate) fn portal_connection(&self, stream: &UnixStream) -> bool {
+        let Some(portal) = &self.portal_process else {
+            return false;
+        };
+        if crate::input::program::ended(portal) {
+            return false;
+        }
+        let Some(pid) = pidfd_pid(portal) else {
+            return false;
+        };
+        let named = rustix::net::sockopt::socket_peercred(stream)
+            .is_ok_and(|c| c.pid.as_raw_nonzero().get() == pid);
+        named
+            && crate::input::program::peer_pidfd(stream)
+                .is_none_or(|peer| !crate::input::program::ended(&peer))
+    }
+
     /// A client the launcher handed over.
     fn launcher_client(&mut self, role: u8, fd: Option<OwnedFd>) {
         let Some(fd) = fd else {
@@ -377,6 +422,10 @@ impl Limen {
             self.launcher_reply(REPLY_REFUSED);
             return;
         };
+        if role == ROLE_PORTAL {
+            self.launcher_portal(fd);
+            return;
+        }
         let (privileged, locker) = match role {
             ROLE_WM => (true, false),
             ROLE_LOCK => (false, true),
@@ -413,6 +462,19 @@ impl Limen {
             }
         }
     }
+}
+
+/// The process number a pidfd names (`/proc/self/fdinfo`), if it is one
+/// of a process that has not been reaped.
+fn pidfd_pid(fd: &OwnedFd) -> Option<i32> {
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd())).ok()?;
+    let pid: i32 = info
+        .lines()
+        .find_map(|l| l.strip_prefix("Pid:"))?
+        .trim()
+        .parse()
+        .ok()?;
+    (pid > 0).then_some(pid)
 }
 
 #[cfg(test)]

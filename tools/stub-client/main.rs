@@ -14,7 +14,11 @@
 //!             [--gamma R,G,B [--gamma-output NAME]]
 //!             [--watch toplevels|workspaces|pointer[,...]]
 //! stub-client --cast window:APP_ID|output:NAME [--cast-png PATH] [--duration SECONDS]
+//! stub-client --globals FILE
 //! ```
+//!
+//! `--globals FILE` writes the interfaces of the globals limen offers this
+//! client to FILE, one a line, and ends.
 //!
 //! COLOR is `rrggbb` or `aarrggbb` (straight alpha; the client premultiplies).
 //! Opaque colours use `Xrgb8888` buffers, translucent ones `Argb8888`;
@@ -603,6 +607,9 @@ struct Args {
     cast: Option<cast::Target>,
     /// `--cast-png`: where the latest frame of the cast goes.
     cast_png: Option<std::path::PathBuf>,
+    /// `--globals FILE`: write the globals limen offers (one interface a
+    /// line) to FILE, then end.
+    globals: Option<std::path::PathBuf>,
 }
 
 fn parse_pair<T: std::str::FromStr>(v: &str, separator: char) -> Option<(T, T)> {
@@ -620,6 +627,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         let mut value = |name: &str| args.next().ok_or(format!("{name} needs a value"));
         match arg.as_str() {
             "--dmabuf" => out.dmabuf = Some(out.dmabuf.flatten()),
+            "--globals" => out.globals = Some(std::path::PathBuf::from(value("--globals")?)),
             "--dmabuf-format" => {
                 let v = value("--dmabuf-format")?;
                 let code = v
@@ -902,6 +910,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         && out.layers.is_empty()
         && out.gamma.is_none()
         && out.watch.is_empty()
+        && out.globals.is_none()
     {
         return Err(
             "at least one --window APP_ID=COLOR, --layer NAMESPACE=COLOR or --gamma R,G,B is needed"
@@ -1100,6 +1109,21 @@ fn run(args: Args) -> Result<(), String> {
     let conn = Connection::connect_to_env().map_err(|e| format!("cannot connect: {e}"))?;
     let (globals, mut queue): (GlobalList, EventQueue<App>) =
         registry_queue_init(&conn).map_err(|e| format!("registry: {e}"))?;
+    if let Some(path) = &args.globals {
+        let mut list: Vec<String> = globals
+            .contents()
+            .clone_list()
+            .into_iter()
+            .map(|g| g.interface)
+            .collect();
+        list.sort();
+        list.dedup();
+        // Written whole, then renamed: the reader never sees half of it.
+        let part = path.with_extension("part");
+        std::fs::write(&part, list.join("\n") + "\n").map_err(|e| e.to_string())?;
+        std::fs::rename(&part, path).map_err(|e| e.to_string())?;
+        return Ok(());
+    }
     let qh = queue.handle();
 
     fn bind_err(name: &'static str) -> impl Fn(wayland_client::globals::BindError) -> String {

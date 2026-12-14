@@ -36,6 +36,9 @@ pub enum Need {
     Program,
     /// Part of a test (one format of several): noted, never fatal.
     Part,
+    /// What the device is rather than what it lacks (a card too fast for a
+    /// test's slow shader): counted, never fatal.
+    Driver,
 }
 
 static SKIPPED: AtomicUsize = AtomicUsize::new(0);
@@ -106,6 +109,12 @@ pub fn skip(test: &str, need: Need, why: &str) {
 #[track_caller]
 pub fn gpu(test: &str, why: &str) {
     skip(test, Need::Gpu, why);
+}
+
+/// [`skip`]: what the test needs does not happen on this device.
+#[track_caller]
+pub fn driver(test: &str, why: &str) {
+    skip(test, Need::Driver, why);
 }
 
 /// [`skip`] for want of a program or setting.
