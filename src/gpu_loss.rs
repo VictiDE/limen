@@ -160,11 +160,14 @@ impl Limen {
         // Client material shaders too, but those drawn in the last frame.
         let programs = old_renderer.material.program_sources();
         let suspects = std::mem::take(&mut self.materials.last_drawn);
+        // Clients' masks (version 7): their fields, made into textures again.
+        let masks = old_renderer.material.mask_fields();
         // Buffers the old renderer still held for the GPU go back now.
         drop(old_renderer);
         self.effects_device_replaced(sources);
         self.window_shaders_device_replaced(window_sources);
         self.material_shaders_device_replaced(programs, suspects);
+        self.masks_device_replaced(masks);
         self.clients.cursor.forget_uploads();
         self.capture_device_replaced();
         self.screen_colour_device_replaced();

@@ -180,8 +180,8 @@ fn material_shaders_can_be_forbidden_in_the_settings() {
     let mut early = TestClient::connect(&mut c);
     assert_eq!(manager_version(&early), [4]);
 
-    // Allowed again, live: a new client sees version 6 (paced shaders)
-    // and makes one.
+    // Allowed again, live: a new client sees the manager's own version
+    // (6 and up: paced shaders) and makes one.
     write_config(&dir, "[render]\nmaterial_shaders = true\n");
     c.run_until("shaders allowed", |c| c.state.material_shaders_allowed());
     let mut client = TestClient::connect(&mut c);
@@ -189,7 +189,7 @@ fn material_shaders_can_be_forbidden_in_the_settings() {
         manager_version(&client),
         [limen_protocols::materials::VERSION]
     );
-    assert_eq!(limen_protocols::materials::VERSION, 6);
+    const { assert!(limen_protocols::materials::VERSION >= 6) };
     let _shader = create(&client, INVERT, 1);
     client.roundtrip(&mut c).unwrap();
     assert!(client.state.has("shader 1 ready"), "{:?}", client.state.log);

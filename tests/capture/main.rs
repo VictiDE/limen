@@ -1356,3 +1356,377 @@ fn a_capture_the_card_has_no_memory_for_fails_cleanly() {
     assert_same(&image, &screenshot, "the capture after the refused one");
     assert_eq!(c.state.renderer.gpu_errors.total, 0);
 }
+
+/// A window manager that enabled `capture_marks` hears `cast` when a window
+/// is shared alone: not for its first frame (a screenshot), once a second
+/// frame is asked for (before the window changes), and 0 again when the
+/// session goes. One that did not
+/// enable it hears nothing.
+#[test]
+fn a_window_being_cast_is_told_to_the_window_manager() {
+    use limen_protocols::window_management::client::limen_window_manager_v1::Capabilities;
+    let mut c = start("capture-marks");
+    let wm = c.connect_wm();
+    c.wm(wm).state.policy = Some(Box::new(|wm, qh| {
+        let ids: Vec<String> = wm
+            .windows
+            .iter()
+            .filter(|w| !w.closed)
+            .filter_map(|w| w.app_id.clone())
+            .collect();
+        for app_id in ids {
+            wm.place(&app_id, qh, (0, 0, 160, 120));
+        }
+    }));
+    c.run_until("the capabilities", |c| {
+        c.wm(wm).state.capabilities.is_some()
+    });
+    let caps = c.wm(wm).state.capabilities.unwrap();
+    assert!(caps & Capabilities::CaptureMarks.bits() != 0, "{caps:#x}");
+    let said = |c: &mut Compositor| -> Vec<String> {
+        c.wm(wm)
+            .state
+            .log
+            .iter()
+            .filter(|l| l.contains("Cast"))
+            .cloned()
+            .collect()
+    };
+
+    let mut client = CaptureClient::connect(&mut c);
+    let mut window = client.window(&mut c, "mine", [0, 0, 255, 255]);
+    client.pump_for(&mut c, Duration::from_millis(50));
+    client.paint(&mut c, &mut window, [0, 0, 255, 255]);
+    c.wait_for_windows(&["mine"]);
+    let source = client.toplevel_source(&mut c, "mine");
+
+    // Not enabled: a cast is not told.
+    let session = client.session(&mut c, &source, false);
+    let (_, events) = client.capture_shm(&mut c, &session, wl_shm::Format::Xrgb8888);
+    assert!(events.ready);
+    client.paint(&mut c, &mut window, [0, 255, 0, 255]);
+    let (_, events) = client.capture_shm(&mut c, &session, wl_shm::Format::Xrgb8888);
+    assert!(events.ready);
+    c.run_for(Duration::from_millis(200));
+    assert!(
+        said(&mut c).is_empty(),
+        "told before it was asked for: {:?}",
+        said(&mut c)
+    );
+    session.destroy();
+    client.pump_for(&mut c, Duration::from_millis(50));
+
+    c.wm(wm)
+        .state
+        .manager()
+        .enable_features(Capabilities::CaptureMarks);
+    c.run_for(Duration::from_millis(100));
+    // One frame: a screenshot, not a cast.
+    let session = client.session(&mut c, &source, false);
+    let (_, events) = client.capture_shm(&mut c, &session, wl_shm::Format::Xrgb8888);
+    assert!(events.ready);
+    c.run_for(Duration::from_millis(200));
+    assert!(
+        said(&mut c).is_empty(),
+        "a single frame counted: {:?}",
+        said(&mut c)
+    );
+    // A second frame asked for: shared, though the window has not changed
+    // and the frame waits for a change (a document shown in a call).
+    let size = client.session_events(&session).size.unwrap();
+    let buffer = client.shm_buffer(size, wl_shm::Format::Xrgb8888);
+    let frame = client.capture(&session, &buffer.buffer, size);
+    client.roundtrip(&mut c);
+    c.run_until("the cast", |c| {
+        said(c).iter().any(|l| l.contains("sessions: 1"))
+    });
+    assert!(
+        !client.frame_events(&frame).ready,
+        "the frame came without a change"
+    );
+    client.paint(&mut c, &mut window, [255, 0, 0, 255]);
+    assert!(client.wait_frame(&mut c, &frame).ready);
+    frame.destroy();
+    // The session goes: no longer shared.
+    session.destroy();
+    client.pump_for(&mut c, Duration::from_millis(50));
+    c.run_until("the cast's end", |c| {
+        said(c).iter().any(|l| l.contains("sessions: 0"))
+    });
+    assert_eq!(said(&mut c).len(), 2, "{:?}", said(&mut c));
+}
+
+/// What the person is shown of captures, told to a window manager that
+/// enabled `capture_state` (`screen_capture`): one capture per client and
+/// source, of either protocol; a cursor session does not count; a capture
+/// counts for `shown_after` past its end, so a single screenshot is told
+/// too; a client that dies ends its captures. One that did not enable it
+/// hears nothing.
+#[test]
+fn live_captures_are_told_to_the_window_manager() {
+    use limen_protocols::window_management::client::limen_window_manager_v1::Capabilities;
+    assert_eq!(limen::capture::SHOWN_AFTER, Duration::from_secs(3));
+    let mut c = start("capture-state");
+    c.state.capture.shown_after = Duration::from_millis(300);
+    let wm = c.connect_wm();
+    c.wm(wm).state.policy = Some(Box::new(|wm, qh| {
+        let ids: Vec<String> = wm
+            .windows
+            .iter()
+            .filter(|w| !w.closed)
+            .filter_map(|w| w.app_id.clone())
+            .collect();
+        for app_id in ids {
+            wm.place(&app_id, qh, (0, 0, 160, 120));
+        }
+    }));
+    c.run_until("the capabilities", |c| {
+        c.wm(wm).state.capabilities.is_some()
+    });
+    let caps = c.wm(wm).state.capabilities.unwrap();
+    assert!(caps & Capabilities::CaptureState.bits() != 0, "{caps:#x}");
+    let told = |c: &mut Compositor| -> Vec<String> {
+        c.wm(wm)
+            .state
+            .log
+            .iter()
+            .filter(|l| l.starts_with("ScreenCapture"))
+            .cloned()
+            .collect()
+    };
+    let now = |outputs: u32, windows: u32| {
+        move |c: &mut Compositor| {
+            told(c).last().map(String::as_str)
+                == Some(
+                    format!("ScreenCapture {{ outputs: {outputs}, windows: {windows} }}").as_str(),
+                )
+        }
+    };
+
+    let mut a = CaptureClient::connect(&mut c);
+    let mut window = a.window(&mut c, "mine", [0, 0, 255, 255]);
+    a.pump_for(&mut c, Duration::from_millis(50));
+    a.paint(&mut c, &mut window, [0, 0, 255, 255]);
+    c.wait_for_windows(&["mine"]);
+    let output = a.output_source(&mut c);
+
+    // Not enabled: counted, not told.
+    let first = a.session(&mut c, &output, false);
+    assert_eq!(c.state.capture_shared(), [1, 0]);
+    c.run_for(Duration::from_millis(100));
+    assert!(told(&mut c).is_empty(), "{:?}", told(&mut c));
+
+    // Enabled: told with the next update.
+    c.wm(wm)
+        .state
+        .manager()
+        .enable_features(Capabilities::CaptureState);
+    c.run_until("the first count", now(1, 0));
+    // A second session of the same client and output is the same capture;
+    // a cursor session is none.
+    let second = a.session(&mut c, &output, false);
+    let cursor = a.cursor_session(&mut c, &output);
+    assert_eq!(c.state.capture_shared(), [1, 0]);
+
+    {
+        // Another client: the window alone, and the output through
+        // wlr-screencopy.
+        let mut b = CaptureClient::connect(&mut c);
+        let mine = b.toplevel_source(&mut c, "mine");
+        let _session = b.session(&mut c, &mine, false);
+        c.run_until("the window", now(1, 1));
+        let frame = b.wlr_frame(&mut c, false, None);
+        let buffer = b.shm_buffer(SIZE, wl_shm::Format::Xrgb8888);
+        frame.copy(&buffer.buffer);
+        assert!(b.wait_wlr(&mut c, &frame).ready);
+        c.run_until("two outputs and a window", now(2, 1));
+        assert_eq!(c.state.debug_state()["capture"]["shared"]["outputs"], 2);
+
+        // The first client's sessions end: held a moment, then gone.
+        first.destroy();
+        second.destroy();
+        cursor.destroy();
+        a.roundtrip(&mut c);
+        assert_eq!(c.state.capture_shared(), [2, 1], "held past its end");
+        c.run_until("the first client's end", now(1, 1));
+        // The second client dies with its session and its frame.
+        drop(b);
+    }
+    c.run_until("the second client's end", now(0, 0));
+    assert_eq!(c.state.capture_shared(), [0, 0]);
+
+    // A single screenshot: told, held, then gone.
+    let before = told(&mut c).len();
+    let shot = a.session(&mut c, &output, false);
+    let (_, events) = a.capture_shm(&mut c, &shot, wl_shm::Format::Xrgb8888);
+    assert!(events.ready);
+    shot.destroy();
+    a.roundtrip(&mut c);
+    c.run_until("the screenshot's end", |c| told(c).len() >= before + 2);
+    assert_eq!(
+        told(&mut c)[before..],
+        [
+            "ScreenCapture { outputs: 1, windows: 0 }",
+            "ScreenCapture { outputs: 0, windows: 0 }"
+        ]
+    );
+    // Nothing more is told.
+    c.run_for(Duration::from_millis(400));
+    assert_eq!(told(&mut c).len(), before + 2);
+}
+
+/// A secret window's plate in a capture: sRGB 46 grey (`PLATE`).
+const PLATE: [u8; 3] = [46, 46, 46];
+
+/// Whether every pixel of `image` inside x0..x1, y0..y1 is `rgb` (within 1).
+fn all_of(image: &RgbaImage, (x0, y0, x1, y1): (u32, u32, u32, u32), rgb: [u8; 3]) -> bool {
+    (y0..y1).all(|y| {
+        (x0..x1).all(|x| {
+            let p = image.pixel(x, y);
+            (0..3).all(|i| p[i].abs_diff(rgb[i]) <= 1)
+        })
+    })
+}
+
+/// Whether any pixel of `image` is `rgb` (exactly).
+fn any_of(image: &RgbaImage, rgb: [u8; 3]) -> bool {
+    image
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|p| p[..3] == rgb)
+}
+
+/// A window marked secret by the window manager, and a password prompt by
+/// its app id, are plain plates in every capture (an output's through both
+/// protocols, a cast's later frames, the window's own) while the screen
+/// shows them; unmarked, or with `[capture] hide_secret` off, they show.
+#[test]
+fn secret_windows_are_plates_in_captures() {
+    let mut c = start("capture-secret");
+    let wm = c.connect_wm();
+    c.wm(wm).state.policy = Some(Box::new(|wm, qh| {
+        for (app_id, rect) in [
+            ("red", (0, 0, 160, 240)),
+            ("keeper", (160, 0, 160, 120)),
+            ("pinentry-qt", (160, 120, 160, 120)),
+        ] {
+            if wm.window_index(app_id).is_some() {
+                wm.place(app_id, qh, rect);
+            }
+        }
+    }));
+    c.spawn_client(&[
+        "--window",
+        "red=ff0000",
+        "--window",
+        "keeper=00ff00",
+        "--window",
+        "pinentry-qt=0000ff",
+    ]);
+    c.wait_for_windows(&["red", "keeper", "pinentry-qt"]);
+    c.wm(wm).state.window("keeper").object.set_secret(1);
+    c.settle();
+    let screenshot = c.frame();
+    c.save(&screenshot, "screenshot");
+    // On the screen: as they are.
+    harness::assert_pixel(&screenshot, 240, 60, [0, 255, 0], 0);
+    harness::assert_pixel(&screenshot, 240, 180, [0, 0, 255], 0);
+
+    let keeper = (160, 0, 320, 120);
+    let prompt = (160, 120, 320, 240);
+    let mut client = CaptureClient::connect(&mut c);
+    let source = client.output_source(&mut c);
+    let check = |image: &RgbaImage, what: &str| {
+        assert!(
+            all_of(image, keeper, PLATE),
+            "{what}: the secret window is not a plate"
+        );
+        assert!(
+            all_of(image, prompt, PLATE),
+            "{what}: the prompt is not a plate"
+        );
+        assert!(
+            all_of(image, (0, 0, 160, 240), [255, 0, 0]),
+            "{what}: the other window is not as it is"
+        );
+        assert!(
+            !any_of(image, [0, 255, 0]) && !any_of(image, [0, 0, 255]),
+            "{what}: a secret pixel"
+        );
+    };
+    for format in [wl_shm::Format::Xrgb8888, wl_shm::Format::Argb8888] {
+        let session = client.session(&mut c, &source, false);
+        let (image, events) = client.capture_shm(&mut c, &session, format);
+        assert!(events.ready, "{format:?}: {events:?}");
+        c.save(&image, &format!("secret-{format:?}").to_lowercase());
+        check(&image, &format!("{format:?}"));
+    }
+    // wlr-screencopy, whole and a region across both.
+    let frame = client.wlr_frame(&mut c, false, None);
+    let buffer = client.shm_buffer(SIZE, wl_shm::Format::Xrgb8888);
+    frame.copy(&buffer.buffer);
+    assert!(client.wait_wlr(&mut c, &frame).ready);
+    check(&buffer.read_rgba(), "wlr whole output");
+    let frame = client.wlr_frame(&mut c, false, Some([100, 50, 120, 100]));
+    let buffer = client.shm_buffer((120, 100), wl_shm::Format::Xrgb8888);
+    frame.copy(&buffer.buffer);
+    assert!(client.wait_wlr(&mut c, &frame).ready);
+    let region = buffer.read_rgba();
+    assert!(
+        all_of(&region, (60, 0, 120, 100), PLATE),
+        "wlr region: the plate"
+    );
+    assert!(
+        all_of(&region, (0, 0, 60, 100), [255, 0, 0]),
+        "wlr region: the other window"
+    );
+
+    // A cast of the output: frame after frame, the plate stays.
+    let session = client.session(&mut c, &source, false);
+    let (first, _) = client.capture_shm(&mut c, &session, wl_shm::Format::Xrgb8888);
+    check(&first, "a cast's first frame");
+    move_window(&mut c, "red", rect(0, 0, 150, 240));
+    let (second, events) = client.capture_shm(&mut c, &session, wl_shm::Format::Xrgb8888);
+    assert!(events.ready);
+    assert!(
+        all_of(&second, keeper, PLATE) && all_of(&second, prompt, PLATE),
+        "a cast's later frame"
+    );
+    assert!(
+        !any_of(&second, [0, 255, 0]) && !any_of(&second, [0, 0, 255]),
+        "a cast's later frame: a secret pixel"
+    );
+
+    // The secret window captured alone: all plate.
+    let alone = client.toplevel_source(&mut c, "keeper");
+    let session = client.session(&mut c, &alone, false);
+    let (image, events) = client.capture_shm(&mut c, &session, wl_shm::Format::Xrgb8888);
+    assert!(events.ready);
+    assert!(
+        all_of(&image, (0, 0, image.width, image.height), PLATE),
+        "the secret window alone"
+    );
+
+    // Unmarked: it shows (the prompt stays a plate, whatever the window
+    // manager says).
+    c.wm(wm).state.window("keeper").object.set_secret(0);
+    c.wm(wm).state.window("pinentry-qt").object.set_secret(0);
+    c.settle();
+    let session = client.session(&mut c, &source, false);
+    let (image, _) = client.capture_shm(&mut c, &session, wl_shm::Format::Xrgb8888);
+    assert!(
+        all_of(&image, keeper, [0, 255, 0]),
+        "unmarked, the window shows"
+    );
+    assert!(all_of(&image, prompt, PLATE), "the prompt stays a plate");
+
+    // With hide_secret off: the capture is the screenshot.
+    c.wm(wm).state.window("keeper").object.set_secret(1);
+    c.state.capture.hide_secret = false;
+    c.settle();
+    let session = client.session(&mut c, &source, false);
+    let (image, _) = client.capture_shm(&mut c, &session, wl_shm::Format::Xrgb8888);
+    assert_same(&image, &c.frame(), "hide_secret off");
+}

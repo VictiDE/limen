@@ -1054,6 +1054,48 @@ impl Dispatch<LimenSeatV1, ObjectData> for Limen {
                         button,
                         modifiers: bits(modifiers, crate::input::keyboard::BINDING_MODIFIERS),
                         enabled: false,
+                        wheel: None,
+                    });
+                }
+            }
+            Request::GetWheelBinding {
+                id,
+                step,
+                modifiers,
+            } => {
+                let binding = state
+                    .wm
+                    .current_mut(session)
+                    .map(|s| {
+                        let id = s.next_binding;
+                        s.next_binding += 1;
+                        id
+                    })
+                    .unwrap_or(0);
+                let object = data_init.init(
+                    id,
+                    BindingData {
+                        session: if live { session } else { 0 },
+                        id: binding,
+                    },
+                );
+                let step = match step {
+                    WEnum::Value(s) => u32::from(s),
+                    WEnum::Unknown(s) => s,
+                };
+                // A step limen does not know never matches.
+                let Some(wheel) = crate::input::wheel::WheelStep::from_wire(step) else {
+                    tracing::debug!("get_wheel_binding: unknown step {step}");
+                    return;
+                };
+                if let Some(s) = state.wm.current_mut(session) {
+                    s.pointer_bindings.push(PointerBinding {
+                        id: binding,
+                        object,
+                        button: 0,
+                        modifiers: bits(modifiers, crate::input::keyboard::BINDING_MODIFIERS),
+                        enabled: false,
+                        wheel: Some(wheel),
                     });
                 }
             }
@@ -1140,6 +1182,9 @@ impl Dispatch<LimenSeatV1, ObjectData> for Limen {
                     }
                     Request::SetKeyboardLayout { index } => Op::KeyboardLayout(index),
                     Request::ToggleShortcutsInhibitor => Op::ToggleShortcutsInhibitor,
+                    Request::WarpPointer { x, y } if x.is_finite() && y.is_finite() => {
+                        Op::WarpPointer([x, y])
+                    }
                     _ => return,
                 };
                 state.wm_push(session, op);

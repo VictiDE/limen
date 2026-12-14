@@ -799,7 +799,11 @@ fn a_window_manager_of_an_earlier_revision_is_refused() {
                 | limen_window_manager_v1::Capabilities::EffectHooks
                 | limen_window_manager_v1::Capabilities::KeyRemaps
                 | limen_window_manager_v1::Capabilities::CaptureIdentifiers
-                | limen_window_manager_v1::Capabilities::SecretWindows)
+                | limen_window_manager_v1::Capabilities::SecretWindows
+                | limen_window_manager_v1::Capabilities::CaptureMarks
+                | limen_window_manager_v1::Capabilities::PointerWarp
+                | limen_window_manager_v1::Capabilities::WheelBindings
+                | limen_window_manager_v1::Capabilities::CaptureState)
                 .bits()
         )
     );
@@ -1982,6 +1986,219 @@ fn pointer_tracking_reports_the_window_under_the_pointer() {
         Some(&blue)
     );
     assert!(c.wm(wm).conn.protocol_error().is_none());
+}
+
+/// `limen_seat_v1.warp_pointer` moves the pointer with the update: the
+/// window there is under it (as pointer tracking says), the position is the
+/// one asked for. With a button held it is ignored. Only the window manager
+/// has a seat: a client of the ordinary socket does not see the global a
+/// seat comes from, and a second window manager is refused before it has
+/// one, so neither can move the pointer.
+#[test]
+fn the_window_manager_moves_the_pointer_and_no_other_client_can() {
+    let mut c = Compositor::start("wm-warp");
+    let wm = c.connect_wm();
+    let warp: Rc<Cell<Option<(f64, f64)>>> = Rc::new(Cell::new(None));
+    let policy_warp = warp.clone();
+    c.wm(wm).state.policy = Some(Box::new(move |wm, qh| {
+        wm.place("red", qh, (0, 100, 400, 300));
+        wm.place("blue", qh, (600, 100, 400, 300));
+        wm.seats[0]
+            .object
+            .set_pointer_tracking(limen_seat_v1::PointerTracking::Windows);
+        if let Some((x, y)) = policy_warp.take() {
+            wm.seats[0].object.warp_pointer(x, y);
+        }
+    }));
+    c.run_until("the capabilities", |c| {
+        c.wm(wm).state.capabilities.is_some()
+    });
+    let caps = c.wm(wm).state.capabilities.unwrap();
+    assert_ne!(
+        caps & limen_window_manager_v1::Capabilities::PointerWarp.bits(),
+        0
+    );
+    c.spawn_client(&["--window", "red=ff0000", "--window", "blue=0000ff"]);
+    c.wait_for_windows(&["red", "blue"]);
+    c.state.pointer_to(100.0, 200.0);
+    let red = c.wm(wm).state.window("red").object.clone();
+    let blue = c.wm(wm).state.window("blue").object.clone();
+    c.run_until("red under the pointer", |c| {
+        c.wm(wm).state.seats[0]
+            .pointer_windows
+            .last()
+            .cloned()
+            .flatten()
+            .as_ref()
+            == Some(&red)
+    });
+
+    // Into the middle of blue.
+    warp.set(Some((800.0, 250.0)));
+    c.wm(wm).request_update();
+    c.run_until("blue under the pointer", |c| {
+        c.wm(wm).state.seats[0]
+            .pointer_windows
+            .last()
+            .unwrap()
+            .as_ref()
+            == Some(&blue)
+    });
+    assert_eq!(c.state.input.pointer, [800.0, 250.0]);
+    // Past every output: onto the nearest edge of the layout.
+    warp.set(Some((-500.0, 250.0)));
+    c.wm(wm).request_update();
+    c.run_until("the pointer at the left edge", |c| {
+        c.state.input.pointer[0] == 0.0
+    });
+    assert_eq!(c.state.input.pointer[1], 250.0);
+
+    // A button held (a drag of the person's): the pointer stays.
+    const BTN_LEFT: u32 = 0x110;
+    c.state.pointer_to(100.0, 200.0);
+    c.state.button(BTN_LEFT, true);
+    let updates = c.wm(wm).state.updates;
+    warp.set(Some((800.0, 250.0)));
+    c.wm(wm).request_update();
+    c.run_until("the update", |c| c.wm(wm).state.updates > updates);
+    c.settle();
+    assert_eq!(c.state.input.pointer, [100.0, 200.0]);
+    c.state.button(BTN_LEFT, false);
+    assert!(c.wm(wm).conn.protocol_error().is_none());
+
+    // No other client gets a seat: the ordinary socket has no global for
+    // it, and a second window manager is refused.
+    let mut plain = crate::support::wm::TestWm::connect_registry_only(&c.socket_path()).unwrap();
+    let deadline = std::time::Instant::now() + crate::harness::TIMEOUT;
+    while !plain.state.registry_done {
+        assert!(std::time::Instant::now() < deadline);
+        c.dispatch(Duration::from_millis(5));
+        plain.pump().unwrap();
+    }
+    assert!(!plain.has_global("limen_window_manager_v1"));
+    let second = c.connect_wm();
+    c.run_until("the second one refused", |c| {
+        c.wm(second).conn.protocol_error().is_some()
+    });
+    assert!(c.wm(second).state.seats.is_empty());
+    assert_eq!(c.state.input.pointer, [100.0, 200.0]);
+}
+
+/// Wheel bindings: with Super held, a notch of the wheel down is one press
+/// and release of the Super+wheel-down binding, the window under the
+/// pointer hears nothing of it (nor of a notch up, which no binding has),
+/// a high-resolution wheel steps once its fractions make a notch, and the
+/// touchpad steps every 15 pixels of the fingers; without Super the wheel
+/// is the window's again.
+#[test]
+fn wheel_bindings_take_steps_of_the_wheel_and_the_touchpad() {
+    use limen::input::InputEvent;
+    use smithay::backend::input::AxisSource;
+    const KEY_LEFTMETA: u32 = 125;
+    let mut c = Compositor::start("wm-wheel");
+    let wm = c.connect_wm();
+    c.wm(wm).state.policy = Some(Box::new(move |wm, qh| {
+        wm.place("red", qh, (0, 0, 400, 300));
+        if wm.pointer_bindings.is_empty() {
+            for step in [
+                limen_seat_v1::WheelStep::WheelDown,
+                limen_seat_v1::WheelStep::TouchpadRight,
+            ] {
+                let object = wm.seats[0].object.get_wheel_binding(
+                    step,
+                    limen_seat_v1::Modifiers::Mod4,
+                    qh,
+                    Tag,
+                );
+                object.enable();
+                wm.pointer_bindings.push(WmPointerBinding {
+                    object,
+                    pressed: 0,
+                    released: 0,
+                    pressed_on: None,
+                });
+            }
+        }
+    }));
+    c.run_until("the capabilities", |c| {
+        c.wm(wm).state.capabilities.is_some()
+    });
+    let caps = c.wm(wm).state.capabilities.unwrap();
+    assert_ne!(
+        caps & limen_window_manager_v1::Capabilities::WheelBindings.bits(),
+        0
+    );
+    let client = c.spawn_client(&["--window", "red=ff0000"]);
+    c.wait_for_windows(&["red"]);
+    c.state.pointer_to(100.0, 100.0);
+    c.settle();
+    let wheel = |c: &mut Compositor, v120: i32| {
+        c.state.inject(InputEvent::PointerAxis {
+            source: AxisSource::Wheel,
+            horizontal: 0.0,
+            vertical: f64::from(v120) / 8.0,
+            v120: (None, Some(v120)),
+            stop: false,
+        });
+        c.settle();
+    };
+    let presses = |c: &mut Compositor, n: usize| {
+        let b = &c.wm(wm).state.pointer_bindings[n];
+        (b.pressed, b.released)
+    };
+
+    wheel(&mut c, 120);
+    c.run_until("the window scrolled", |c| {
+        c.client(client).has_line("axis red vertical 15 v120 120")
+    });
+    assert_eq!(presses(&mut c, 0), (0, 0));
+
+    c.state.key(KEY_LEFTMETA, true);
+    wheel(&mut c, 240);
+    c.run_until("two steps down", |c| presses(c, 0) == (2, 2));
+    let red = c.wm(wm).state.window("red").object.clone();
+    assert_eq!(
+        c.wm(wm).state.pointer_bindings[0].pressed_on,
+        Some((Some(red), 100.0, 100.0))
+    );
+    // Up has no binding: still not the window's.
+    wheel(&mut c, -120);
+    // A high-resolution wheel: three quarters, then the fourth.
+    for _ in 0..3 {
+        wheel(&mut c, 30);
+    }
+    assert_eq!(presses(&mut c, 0), (2, 2));
+    wheel(&mut c, 30);
+    c.run_until("a step of fractions", |c| presses(c, 0) == (3, 3));
+    // Two fingers to the right: 31 pixels are two steps.
+    c.state.inject(InputEvent::PointerAxis {
+        source: AxisSource::Finger,
+        horizontal: 31.0,
+        vertical: 0.0,
+        v120: (None, None),
+        stop: false,
+    });
+    c.run_until("two touchpad steps", |c| presses(c, 1) == (2, 2));
+    c.state.key(KEY_LEFTMETA, false);
+    c.settle();
+    for line in [
+        "axis red vertical 30 v120 240",
+        "axis red vertical -15 v120 -120",
+        "axis red vertical 3.75 v120 30",
+        "axis red horizontal 31",
+    ] {
+        assert!(
+            !c.client(client).has_line(line),
+            "{line} reached the window"
+        );
+    }
+
+    // Without Super the wheel is the window's again.
+    wheel(&mut c, 360);
+    c.run_until("the window scrolled again", |c| {
+        c.client(client).has_line("axis red vertical 45 v120 360")
+    });
+    assert_eq!(presses(&mut c, 0), (3, 3));
 }
 
 /// Pointer regions (hot corners): once declared, entering one, leaving it,

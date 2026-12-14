@@ -13,6 +13,7 @@
 //!             [--dmabuf [--dmabuf-format FOURCC]]
 //!             [--gamma R,G,B [--gamma-output NAME]]
 //!             [--watch toplevels|workspaces|pointer[,...]]
+//! stub-client --cast window:APP_ID|output:NAME [--cast-png PATH] [--duration SECONDS]
 //! stub-client --globals FILE
 //! ```
 //!
@@ -45,7 +46,11 @@
 //!   `shader NAME ready` or `shader NAME failed MESSAGE` with NAME the
 //!   file's name), `flags=animated+pointer` (either or both),
 //!   `param=I,X,Y,Z,W` (repeatable) and `colour=I,AARRGGBB` (a parameter
-//!   given as a colour; repeatable). `inset=N`
+//!   given as a colour; repeatable), and from version 7 `mask=W,H,PATH`
+//!   (the region in the shape of a mask made from that file of W × H
+//!   bytes of coverage, said `mask NAME ready` or `mask NAME failed
+//!   MESSAGE` with NAME the file's name; `soft=S` makes it with a
+//!   softness of S texels). `inset=N`
 //!   covers the whole surface but N pixels at each side, and follows the
 //!   surface's size: a new size sends the new shape in the same commit as
 //!   the new buffer.
@@ -135,6 +140,10 @@
 //! `pointer X Y OUTPUT OX OY`). With `--watch` the client needs no window
 //! and runs until stopped (or `--duration`).
 //!
+//! `--cast window:APP_ID` or `--cast output:NAME` shares that window or
+//! output as a screen cast does, frame after frame, with no window of its
+//! own (`cast.rs`; `--cast-png PATH` keeps the latest frame there).
+//!
 //! `--activate APP` asks (xdg-activation-v1) for the window APP of this
 //! client to be activated when the client first gets keyboard focus, with a
 //! token made with the serial of that keyboard enter (one the compositor
@@ -157,6 +166,7 @@
 //! SIGTERM or SIGINT, after `--duration`, when every window was closed, or
 //! when the compositor goes away.
 
+mod cast;
 // Shared with the dmabuf tests, which use more of it.
 #[allow(dead_code)]
 mod gpu;
@@ -179,6 +189,7 @@ use std::{
 use limen_protocols::materials::client::{
     limen_material_group_v1::LimenMaterialGroupV1,
     limen_material_manager_v1::{self, LimenMaterialManagerV1},
+    limen_material_mask_v1::{self, LimenMaterialMaskV1},
     limen_material_region_v1::LimenMaterialRegionV1,
     limen_material_shader_v1::{self, LimenMaterialShaderV1},
     limen_surface_materials_v1::LimenSurfaceMaterialsV1,
@@ -348,6 +359,10 @@ struct MaterialSpec {
     /// Shader parameters: index and four numbers, or a colour.
     params: Vec<(u32, [f32; 4])>,
     colours: Vec<(u32, Argb)>,
+    /// A mask's size and file of coverage (version 7).
+    mask: Option<(u32, u32, String)>,
+    /// Its height's blur in texels (0: none).
+    soft: f64,
 }
 
 impl MaterialSpec {
@@ -374,6 +389,8 @@ impl MaterialSpec {
             shader: None,
             params: Vec::new(),
             colours: Vec::new(),
+            mask: None,
+            soft: 0.0,
         };
         let mut has_rect = false;
         let mut flags = 0;
@@ -434,6 +451,21 @@ impl MaterialSpec {
                     out.group = Some((g as u32, fillet));
                 }
                 "shader" => out.shader = Some((value.trim().to_string(), 0)),
+                "mask" => {
+                    let mut parts = value.splitn(3, ',');
+                    let mut size = || -> Result<u32, String> {
+                        parts
+                            .next()
+                            .and_then(|n| n.trim().parse::<u32>().ok())
+                            .ok_or_else(|| bad("mask"))
+                    };
+                    let (w, h) = (size()?, size()?);
+                    let path = parts.next().ok_or_else(|| bad("mask"))?;
+                    out.mask = Some((w, h, path.trim().to_string()));
+                }
+                "soft" => {
+                    out.soft = value.trim().parse().map_err(|_| bad("soft"))?;
+                }
                 "flags" => {
                     for f in value.split('+') {
                         flags |= match f.trim() {
@@ -571,6 +603,10 @@ struct Args {
     /// `--materials-version`: bind `limen_material_manager_v1` at most at
     /// this version (as an older client would).
     materials_version: Option<u32>,
+    /// `--cast`: what to share, as a screen cast.
+    cast: Option<cast::Target>,
+    /// `--cast-png`: where the latest frame of the cast goes.
+    cast_png: Option<std::path::PathBuf>,
     /// `--globals FILE`: write the globals limen offers (one interface a
     /// line) to FILE, then end.
     globals: Option<std::path::PathBuf>,
@@ -849,8 +885,26 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                     out.watch.push(what.to_string());
                 }
             }
+            "--cast" => out.cast = Some(cast::Target::parse(&value("--cast")?)?),
+            "--cast-png" => out.cast_png = Some(value("--cast-png")?.into()),
             other => return Err(format!("unknown argument {other:?}")),
         }
+    }
+    if out.cast.is_some() {
+        if !(out.windows.is_empty()
+            && out.layers.is_empty()
+            && out.gamma.is_none()
+            && out.watch.is_empty())
+        {
+            return Err(
+                "--cast shares what is there: no --window, --layer, --gamma or --watch with it"
+                    .into(),
+            );
+        }
+        return Ok(out);
+    }
+    if out.cast_png.is_some() {
+        return Err("--cast-png goes with --cast".into());
     }
     if out.windows.is_empty()
         && out.layers.is_empty()
@@ -1048,6 +1102,9 @@ fn run(args: Args) -> Result<(), String> {
     for signal in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
         signal_hook::flag::register(signal, Arc::clone(&stop)).map_err(|e| e.to_string())?;
     }
+    if let Some(target) = args.cast {
+        return cast::run(target, args.cast_png, stop, args.duration);
+    }
 
     let conn = Connection::connect_to_env().map_err(|e| format!("cannot connect: {e}"))?;
     let (globals, mut queue): (GlobalList, EventQueue<App>) =
@@ -1094,7 +1151,7 @@ fn run(args: Args) -> Result<(), String> {
         .iter()
         .flat_map(|w| &w.materials)
         .chain(args.layers.iter().flat_map(|l| &l.materials))
-        .any(|m| m.shader.is_some());
+        .any(|m| m.shader.is_some() || m.mask.is_some());
     let material_manager: Option<LimenMaterialManagerV1> = globals
         .bind(
             &qh,
@@ -2285,6 +2342,24 @@ fn create_regions(
                     );
                 }
             }
+            // Version 7: the mask, made from the file as it is.
+            if let Some((w, h, path)) = &spec.mask
+                && region.version() >= 7
+            {
+                let name = std::path::Path::new(path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                match std::fs::File::open(path) {
+                    Ok(file) => {
+                        use std::os::fd::AsFd;
+                        let mask =
+                            manager.create_mask(file.as_fd(), *w, *h, *w, spec.soft, qh, name);
+                        region.set_mask(Some(&mask));
+                    }
+                    Err(e) => say(format_args!("mask {name} unreadable {e}")),
+                }
+            }
             region
         })
         .collect();
@@ -2904,6 +2979,24 @@ impl Dispatch<LimenMaterialShaderV1, String> for App {
             limen_material_shader_v1::Event::Ready => say(format_args!("shader {name} ready")),
             limen_material_shader_v1::Event::Failed { message } => {
                 say(format_args!("shader {name} failed {message}"))
+            }
+            _ => {}
+        }
+    }
+}
+impl Dispatch<LimenMaterialMaskV1, String> for App {
+    fn event(
+        _: &mut Self,
+        _: &LimenMaterialMaskV1,
+        event: limen_material_mask_v1::Event,
+        name: &String,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            limen_material_mask_v1::Event::Ready => say(format_args!("mask {name} ready")),
+            limen_material_mask_v1::Event::Failed { message } => {
+                say(format_args!("mask {name} failed {message}"))
             }
             _ => {}
         }

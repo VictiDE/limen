@@ -45,15 +45,18 @@
 //! as one instance, at the place of the first member, with its material.
 //! The members' rounded rectangles go to a storage buffer; the shader folds
 //! their signed distances with the protocol's smooth minimum
-//! (`smin(a, b, k) = min(a, b) − h²k/4`, `h = max(k − |a − b|, 0)/k`) and
+//! (`smin(a, b, k) = min(a, b) − h²k'/4`, `h = max(k' − |a − b|, 0)/k'`,
+//! with the fillet kept to corners: `k' = k · clamp(1 − ĝa · ĝb, 0, 1)` of
+//! the two unit gradients, so two flush sides do not bulge) and
 //! takes the gradient of the fold as the edge's direction, so the bevel,
 //! the refraction and the rim light follow the united outline. A side of a
 //! member that lies on another member's opposite side, within it, is joined
 //! on the CPU ([`group_members`]): the member is extended on into the other
 //! with square corners there, so the shared side is not an edge in the
 //! field and draws no seam. The instance covers the members'
-//! bounding box (a concave fillet lies inside it; a flush bulge reaches at
-//! most k/4 beyond it). Cost per pixel of the box: two rounded-rectangle
+//! bounding box (a concave fillet lies inside it; where two sides meet at a
+//! shallow angle, a fillet's bulge reaches at most k/4 beyond it). Cost per
+//! pixel of the box: two rounded-rectangle
 //! distances (the outline and the bevel's) and two smooth minima per member,
 //! next to one distance of each for a plain region; the backdrop reads are
 //! the same.
@@ -234,6 +237,40 @@ pub struct GlassRegion {
     /// Drawn by a client's shader instead of the glass (version 5); the
     /// fields above stay what the built-in glass would draw.
     pub custom: Option<CustomDraw>,
+    /// In the shape of a client's mask (version 7) stretched over `rect`,
+    /// instead of the rounded rectangle.
+    pub mask: Option<MaskDraw>,
+}
+
+/// A region in the shape of a mask, in one frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MaskDraw {
+    /// The mask (`protocol::materials`' id).
+    pub id: u64,
+    /// Its texels, wide and high.
+    pub size: [f32; 2],
+    /// Its height's blur in texels; 0 for a mask without a height.
+    pub softness: f32,
+}
+
+/// What building glass needs to know of a mask.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MaskInfo {
+    pub width: u32,
+    pub height: u32,
+    /// The shape's depth in texels (`render::mask::Field::depth`).
+    pub depth: f32,
+    /// Its height's blur in texels (`render::mask::Field::softness`).
+    pub softness: f32,
+}
+
+/// A mask's texture and the bind group that reads it; with its field, to
+/// make it again on a new device.
+#[derive(Debug)]
+struct MaskTexture {
+    field: std::sync::Arc<crate::render::mask::Field>,
+    bind_group: wgpu::BindGroup,
+    _texture: wgpu::Texture,
 }
 
 /// How far a material shader may read what is behind it beyond its box,
@@ -312,6 +349,9 @@ pub struct GlassContext<'a> {
     /// The pointer in this frame's pixels, when it is on its output.
     pub pointer: Option<[f32; 2]>,
     pub reduced_motion: bool,
+    /// The usable masks (version 7), by id: a region whose mask is not
+    /// among them draws nothing.
+    pub masks: &'a std::collections::HashMap<u64, MaskInfo>,
 }
 
 /// No programs: for frames that draw no client shader.
@@ -319,6 +359,8 @@ static NO_PROGRAMS: std::sync::LazyLock<std::collections::HashMap<u64, ProgramIn
     std::sync::LazyLock::new(std::collections::HashMap::new);
 static NO_DARK: std::sync::LazyLock<std::collections::HashSet<u64>> =
     std::sync::LazyLock::new(std::collections::HashSet::new);
+static NO_MASKS: std::sync::LazyLock<std::collections::HashMap<u64, MaskInfo>> =
+    std::sync::LazyLock::new(std::collections::HashMap::new);
 
 impl GlassContext<'static> {
     /// Glass as the protocol's built-in material only.
@@ -330,6 +372,7 @@ impl GlassContext<'static> {
             now: std::time::Duration::ZERO,
             pointer: None,
             reduced_motion: false,
+            masks: &NO_MASKS,
         }
     }
 }
@@ -618,6 +661,7 @@ pub fn glass_of(
             fill: None,
             members: Vec::new(),
             custom: None,
+            mask: None,
         });
     }
 
@@ -629,6 +673,10 @@ pub fn glass_of(
         let (Some(id), Some(shape)) = (region.group, region.shape) else {
             continue;
         };
+        // A region with a mask is drawn on its own (version 7).
+        if region.mask.is_some() {
+            continue;
+        }
         if !(shape.width > 0.0 && shape.height > 0.0) {
             continue;
         }
@@ -672,6 +720,16 @@ pub fn glass_of(
         if !(shape.width > 0.0 && shape.height > 0.0) || region_opacity <= 0.0 {
             continue;
         }
+        // Version 7: in the shape of its mask, drawn with the built-in
+        // material; nothing while the mask is not usable (failed,
+        // destroyed), as its rectangle is not the shape meant.
+        let mask = match region.mask {
+            Some(id) => match context.masks.get(&id) {
+                Some(info) => Some((id, *info)),
+                None => continue,
+            },
+            None => None,
+        };
         // A group is drawn at its first member, with that one's material;
         // the other members only lend it their shapes.
         let group = member_of[i].map(|g| &groups[g].1);
@@ -696,12 +754,21 @@ pub fn glass_of(
         };
         let ((rect, radii), _) = shapes[0];
         // Depth and band are each at most half the smaller side (of a
-        // group's largest member).
-        let half = 0.5
-            * shapes
-                .iter()
-                .map(|((r, _), _)| r[2].min(r[3]))
-                .fold(0.0, f32::max);
+        // group's largest member); a mask's, its shape's depth, in output
+        // pixels as it is stretched.
+        let half = match mask {
+            Some((_, info)) => {
+                let across = 0.5
+                    * (rect[2] / info.width.max(1) as f32 + rect[3] / info.height.max(1) as f32);
+                info.depth * across
+            }
+            None => {
+                0.5 * shapes
+                    .iter()
+                    .map(|((r, _), _)| r[2].min(r[3]))
+                    .fold(0.0, f32::max)
+            }
+        };
         let (mut depth, mut band) = (
             (region.refraction.0 as f32 * scale).min(half),
             (region.refraction.1 as f32 * scale).min(half),
@@ -710,7 +777,9 @@ pub fn glass_of(
             (depth, band) = (0.0, 0.0);
         }
         let bevel_radii = clamp_radii(radii.map(|r| r.max(band)), rect[2], rect[3]);
-        let (rect, radii, bevel_radii, members, reach) = if group.is_some() {
+        let (rect, radii, bevel_radii, members, reach) = if mask.is_some() {
+            (rect, [0.0; 4], [0.0; 4], Vec::new(), 0.0)
+        } else if group.is_some() {
             let members = group_members(&shapes, band, scale);
             let bbox = shapes
                 .iter()
@@ -719,7 +788,8 @@ pub fn glass_of(
                     Some(b.map_or(e, |b| union(b, e)))
                 });
             let [x0, y0, x1, y1] = bbox.expect("a group has a member");
-            // A flush join bulges by up to a quarter of the fillet.
+            // Two sides meeting at a shallow angle bulge by less than a
+            // quarter of the fillet.
             let bulge = 0.25 * members.iter().map(|m| m.fillet).fold(0.0, f32::max);
             (
                 [x0, y0, x1 - x0, y1 - y0],
@@ -739,7 +809,7 @@ pub fn glass_of(
         // contrast every region is the fill.
         let custom = region
             .shader
-            .filter(|_| !high_contrast)
+            .filter(|_| !high_contrast && mask.is_none())
             .and_then(|id| context.programs.get(&id).map(|p| (id, p)))
             .map(|(id, p)| {
                 let time = if p.animated && !context.reduced_motion {
@@ -792,6 +862,11 @@ pub fn glass_of(
             fill,
             members: members.clone(),
             custom: custom.clone(),
+            mask: mask.map(|(id, info)| MaskDraw {
+                id,
+                size: [info.width as f32, info.height as f32],
+                softness: info.softness,
+            }),
         });
     }
     out
@@ -812,8 +887,8 @@ pub type MemberShape = (([f32; 4], [f32; 4]), f32);
 /// either distance field, so the glass has no seam there.
 ///
 /// How far: through the other but for a margin, so that the two fields do
-/// not run flush at the other's far side (the smooth union would bulge
-/// there) and the extended corners stay inside the other's rounded ones.
+/// not run flush at the other's far side and the extended corners stay
+/// inside the other's rounded ones.
 /// The margin is the pair's fillet or the radius of a far corner the member
 /// reaches, whichever is larger; at least half the other's depth is taken
 /// when that fits inside it. Between the extended side and the shared one
@@ -857,6 +932,16 @@ pub fn group_members(shapes: &[MemberShape], band: f32, scale: f32) -> Vec<Group
             let mut ends: [Option<f32>; 4] = [None; 4];
             let mut end =
                 |c: usize, by: f32| ends[c] = Some(ends[c].map_or(by, |e: f32| e.min(by)));
+            // How much an ended corner whose side runs on flush along the
+            // other's may be rounded: no more than the extension reaches
+            // beyond the other's corner at the joined side.
+            let mut cap: [Option<f32>; 4] = [None; 4];
+            let mut flush = |c: usize, is: bool, by: f32, near_corner: f32| {
+                if is {
+                    let most = (by - near_corner).max(0.0);
+                    cap[c] = Some(cap[c].map_or(most, |m: f32| m.min(most)));
+                }
+            };
             for (j, &((o, or), ofillet)) in shapes.iter().enumerate() {
                 if i == j {
                     continue;
@@ -873,24 +958,32 @@ pub fn group_members(shapes: &[MemberShape], band: f32, scale: f32) -> Vec<Group
                     x1 = x1.max(x + w + by);
                     end(1, by);
                     end(2, by);
+                    flush(1, near(y, oy), by, or[0]);
+                    flush(2, near(y + h, oy + oh), by, or[3]);
                 }
                 if across_x && near(x, ox + ow) {
                     let by = reach(ow, pair, far(or, 0, 3, y, y + h, oy, oy + oh));
                     x0 = x0.min(x - by);
                     end(0, by);
                     end(3, by);
+                    flush(0, near(y, oy), by, or[1]);
+                    flush(3, near(y + h, oy + oh), by, or[2]);
                 }
                 if across_y && near(y + h, oy) {
                     let by = reach(oh, pair, far(or, 3, 2, x, x + w, ox, ox + ow));
                     y1 = y1.max(y + h + by);
                     end(2, by);
                     end(3, by);
+                    flush(3, near(x, ox), by, or[0]);
+                    flush(2, near(x + w, ox + ow), by, or[1]);
                 }
                 if across_y && near(y, oy + oh) {
                     let by = reach(oh, pair, far(or, 0, 1, x, x + w, ox, ox + ow));
                     y0 = y0.min(y - by);
                     end(0, by);
                     end(1, by);
+                    flush(0, near(x, ox), by, or[3]);
+                    flush(1, near(x + w, ox + ow), by, or[2]);
                 }
             }
             let rect = [x0, y0, x1 - x0, y1 - y0];
@@ -900,16 +993,28 @@ pub fn group_members(shapes: &[MemberShape], band: f32, scale: f32) -> Vec<Group
             // itself, and it gives way to the other's own edge and corners
             // where the two meet the outline (a square corner there would
             // tie with the other's distance along a diagonal and draw it).
+            // But where the member's side is flush with the other's (a sheet
+            // as wide as the island it hangs from), the extension's side
+            // runs on along the other's straight side, and its corner is
+            // rounded no further than the extension reaches beyond the
+            // other's own corner at the joined side: else the two rounded
+            // corners would overlap along the common side, both falling
+            // short of it, and leave a notch there. (The bevel's field keeps
+            // its rounding.)
             // As for a region, the bevel follows a rounder outline
             // elsewhere.
             let across = 0.5 * rect[2].min(rect[3]);
-            let ended = |r: [f32; 4]| -> [f32; 4] {
-                std::array::from_fn(|c| ends[c].map_or(r[c], |by| by.min(across)))
+            let ended = |r: [f32; 4], capped: bool| -> [f32; 4] {
+                std::array::from_fn(|c| match (ends[c], cap[c]) {
+                    (Some(by), Some(most)) if capped => by.min(across).min(most),
+                    (Some(by), _) => by.min(across),
+                    (None, _) => r[c],
+                })
             };
             GroupMember {
                 rect,
-                radii: ended(radii),
-                bevel_radii: ended(clamp_radii(radii.map(|r| r.max(band)), w, h)),
+                radii: ended(radii, true),
+                bevel_radii: ended(clamp_radii(radii.map(|r| r.max(band)), w, h), false),
                 fillet,
             }
         })
@@ -1045,7 +1150,7 @@ struct Instance {
     clip_radii: [f32; 4],
     tone: [f32; 4],
     /// The group's first member in the members buffer and their count (0:
-    /// a plain region).
+    /// a plain region); for a mask, its texels wide and high.
     group: [f32; 4],
 }
 
@@ -1367,6 +1472,13 @@ pub struct CustomShown {
     pub drawn: Vec<u64>,
 }
 
+/// The material pass's shader: material.wgsl with the masks' entry points.
+const MATERIAL_WITH_MASKS: &str = concat!(
+    include_str!("../shaders/material.wgsl"),
+    "\n",
+    include_str!("../shaders/material_mask.wgsl")
+);
+
 /// The instance's vertex attributes, as the glass's vertex stage reads them.
 const INSTANCE_ATTRIBUTES: [wgpu::VertexAttribute; 12] = wgpu::vertex_attr_array![
     0 => Float32x4,
@@ -1397,7 +1509,13 @@ impl Instance {
             bevel_radii: r.bevel_radii,
             optics: [r.sigma, r.frost_sigma(), r.depth, r.band],
             tint,
-            light: [r.rim[0], r.rim[1], r.opacity, r.top_step() as f32],
+            // A fill has no rim light (a mask's lean fill adds one).
+            light: [
+                if r.fill.is_some() { 0.0 } else { r.rim[0] },
+                r.rim[1],
+                r.opacity,
+                r.top_step() as f32,
+            ],
             frost: [halo_sigma, halo_mix, bevel_tilt(r.depth, r.band), 0.0],
             // A width of 0 means no clip.
             clip_rect: r.clip.map(|c| c.rect).unwrap_or_default(),
@@ -1408,7 +1526,10 @@ impl Instance {
             } else {
                 r.tone
             },
-            group: [first_member as f32, r.members.len() as f32, 0.0, 0.0],
+            group: match r.mask {
+                Some(m) => [m.size[0], m.size[1], m.softness, 0.0],
+                None => [first_member as f32, r.members.len() as f32, 0.0, 0.0],
+            },
         }
     }
 }
@@ -1577,6 +1698,16 @@ impl GlassOutputState {
 pub struct MaterialPass {
     glass_pipeline: wgpu::RenderPipeline,
     fill_pipeline: wgpu::RenderPipeline,
+    /// Regions in the shape of a mask (version 7): the second bind group's
+    /// layout (the mask's field and its sampler), the pipelines, and each
+    /// mask's texture.
+    mask_layout: wgpu::BindGroupLayout,
+    mask_glass_pipeline: wgpu::RenderPipeline,
+    mask_fill_pipeline: wgpu::RenderPipeline,
+    mask_sampler: wgpu::Sampler,
+    masks: std::collections::HashMap<u64, MaskTexture>,
+    /// The usable ones, for building glass.
+    pub mask_info: std::collections::HashMap<u64, MaskInfo>,
     glass_layout: wgpu::BindGroupLayout,
     globals: wgpu::Buffer,
     fill_group: wgpu::BindGroup,
@@ -1632,7 +1763,12 @@ pub struct MaterialFrame {
 impl MaterialPass {
     pub fn new(gpu: &crate::render::GpuDevice) -> Self {
         let device = &gpu.device;
-        let shader = device.create_shader_module(wgpu::include_wgsl!("../shaders/material.wgsl"));
+        // The masks' entry points read a second bind group of their own, so
+        // they are not in material.wgsl, which client shaders include.
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("material"),
+            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(MATERIAL_WITH_MASKS)),
+        });
         let uniform = wgpu::BindGroupLayoutEntry {
             binding: 0,
             visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
@@ -1683,10 +1819,28 @@ impl MaterialPass {
             label: Some("material fill"),
             entries: &[uniform, storage],
         });
+        let mask_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("material mask"),
+            entries: &[
+                texture(0),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
         let pipeline = |layout: &wgpu::BindGroupLayout, entry: &str| {
+            let with_mask = entry.ends_with("_mask");
+            let layouts = [Some(layout), Some(&mask_layout)];
             let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("material"),
-                bind_group_layouts: &[Some(layout)],
+                bind_group_layouts: if with_mask {
+                    &layouts[..]
+                } else {
+                    &layouts[..1]
+                },
                 immediate_size: 0,
             });
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -1724,6 +1878,17 @@ impl MaterialPass {
         };
         let glass_pipeline = pipeline(&glass_layout, "limen_fs_glass");
         let fill_pipeline = pipeline(&fill_layout, "limen_fs_fill");
+        let mask_glass_pipeline = pipeline(&glass_layout, "limen_fs_glass_mask");
+        let mask_fill_pipeline = pipeline(&fill_layout, "limen_fs_fill_mask");
+        // The field between texels is linear: the outline falls between them.
+        let mask_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("material mask"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
         let custom_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("material shader"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -1773,6 +1938,12 @@ impl MaterialPass {
         Self {
             glass_pipeline,
             fill_pipeline,
+            mask_layout,
+            mask_glass_pipeline,
+            mask_fill_pipeline,
+            mask_sampler,
+            masks: std::collections::HashMap::new(),
+            mask_info: std::collections::HashMap::new(),
             glass_layout,
             globals,
             fill_group,
@@ -1925,6 +2096,121 @@ impl MaterialPass {
     /// How many client shaders have a pipeline.
     pub fn programs(&self) -> usize {
         self.programs.len()
+    }
+
+    /// Makes mask `id`'s texture from its field (version 7), inside an
+    /// error scope: a texture the device refuses is an error, and `id` has
+    /// none.
+    pub fn set_mask(
+        &mut self,
+        gpu: &crate::render::GpuDevice,
+        id: u64,
+        field: std::sync::Arc<crate::render::mask::Field>,
+    ) -> Result<(), String> {
+        self.remove_mask(id);
+        let device = &gpu.device;
+        let scope = crate::render::errors::Scope::push(device);
+        let size = wgpu::Extent3d {
+            width: field.width,
+            height: field.height,
+            depth_or_array_layers: 1,
+        };
+        let texture = crate::render::accounting::texture(
+            device,
+            crate::render::accounting::Kind::Material,
+            "material pass",
+            "material mask",
+            &wgpu::TextureDescriptor {
+                label: None,
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: if field.heights.is_empty() {
+                    wgpu::TextureFormat::R16Float
+                } else {
+                    wgpu::TextureFormat::Rg16Float
+                },
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            },
+        );
+        gpu.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytemuck::cast_slice(&field.texture_texels()),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(if field.heights.is_empty() { 2 } else { 4 } * field.width),
+                rows_per_image: Some(field.height),
+            },
+            size,
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("material mask"),
+            layout: &self.mask_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.mask_sampler),
+                },
+            ],
+        });
+        let errors = scope.pop();
+        if !errors.is_empty() {
+            return Err(errors
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; "));
+        }
+        self.mask_info.insert(
+            id,
+            MaskInfo {
+                width: field.width,
+                height: field.height,
+                depth: field.depth,
+                softness: field.softness,
+            },
+        );
+        self.masks.insert(
+            id,
+            MaskTexture {
+                field,
+                bind_group,
+                _texture: texture,
+            },
+        );
+        Ok(())
+    }
+
+    /// Mask `id` is gone: its regions draw nothing. Whether it had a
+    /// texture.
+    pub fn remove_mask(&mut self, id: u64) -> bool {
+        self.mask_info.remove(&id);
+        self.masks.remove(&id).is_some()
+    }
+
+    /// The masks' fields, to make them again on a new device.
+    pub fn mask_fields(&self) -> Vec<(u64, std::sync::Arc<crate::render::mask::Field>)> {
+        self.masks
+            .iter()
+            .map(|(id, m)| (*id, m.field.clone()))
+            .collect()
+    }
+
+    /// How many masks have a texture.
+    pub fn masks(&self) -> usize {
+        self.masks.len()
     }
 
     fn members_buffer(device: &wgpu::Device, count: u64) -> wgpu::Buffer {
@@ -2109,6 +2395,8 @@ impl MaterialPass {
                 ..Default::default()
             });
             stats.pass();
+            // Whether the pass has a mask's pipeline set (version 7).
+            let mut masked = false;
             match program.and_then(|id| self.programs.get(&id)) {
                 Some(p) => {
                     let slot = self.custom_slots[g as usize].unwrap_or(0);
@@ -2131,6 +2419,36 @@ impl MaterialPass {
                 let rects = scissors.of(k as usize);
                 if rects.is_empty() {
                     continue;
+                }
+                // A region in the shape of a mask: the mask's pipeline and
+                // its field; the next one without, the plain pipeline again.
+                // A client shader's region has no mask.
+                if program.is_none() {
+                    let mask = regions[k as usize].mask.and_then(|m| self.masks.get(&m.id));
+                    match mask {
+                        Some(m) => {
+                            if !masked {
+                                pass.set_pipeline(if fill {
+                                    &self.mask_fill_pipeline
+                                } else {
+                                    &self.mask_glass_pipeline
+                                });
+                                masked = true;
+                            }
+                            pass.set_bind_group(1, &m.bind_group, &[]);
+                        }
+                        // Gone since the glass was built: nothing.
+                        None if regions[k as usize].mask.is_some() => continue,
+                        None if masked => {
+                            pass.set_pipeline(if fill {
+                                &self.fill_pipeline
+                            } else {
+                                &self.glass_pipeline
+                            });
+                            masked = false;
+                        }
+                        None => {}
+                    }
                 }
                 drawn += 1;
                 if let Some(id) = program {
@@ -2159,6 +2477,11 @@ impl Renderer {
     /// Counters of the material pass.
     pub fn material_stats(&self) -> MaterialStats {
         self.material.stats
+    }
+
+    /// How many clients' masks have a texture (version 7).
+    pub fn material_masks(&self) -> usize {
+        self.material.masks()
     }
 
     /// The material shaders' watchdog (its budget and what it measured).
@@ -2869,6 +3192,7 @@ mod tests {
             fill: None,
             members: Vec::new(),
             custom: None,
+            mask: None,
         }
     }
 
@@ -3304,6 +3628,90 @@ mod tests {
         // rounded by half its height (it reached 136).
         assert_eq!(members[0].radii, [24.0, 70.0, 70.0, 24.0]);
         assert_eq!(members[0].bevel_radii, [24.0, 70.0, 70.0, 24.0]);
+    }
+
+    /// A region with a mask (version 7) is drawn in its shape with the
+    /// built-in material, its refraction no deeper than the shape at the
+    /// surface's scale, never as a group's member nor with its shader;
+    /// with a mask that is not usable, nothing.
+    #[test]
+    fn a_masked_region_is_its_mask_or_nothing() {
+        let mut region =
+            MaterialRegion::window_blur([10.0, 20.0, 100.0, 50.0], [8.0; 4], 0.0, [0.0; 4], 1.0);
+        region.refraction = (30.0, 40.0);
+        region.mask = Some(7);
+        region.shader = Some(3);
+        region.group = Some(1);
+        let mapping = SurfaceMapping {
+            dst: [0.0, 0.0, 400.0, 300.0],
+            logical: [200.0, 150.0],
+            opacity: 1.0,
+            clip: None,
+            bounds: None,
+        };
+        let programs = std::collections::HashMap::from([(
+            3,
+            ProgramInfo {
+                outline: false,
+                animated: false,
+                pointer: false,
+                fps: None,
+                created: std::time::Duration::ZERO,
+            },
+        )]);
+        let masks = std::collections::HashMap::from([(
+            7,
+            MaskInfo {
+                width: 200,
+                height: 100,
+                depth: 6.5,
+                softness: 3.0,
+            },
+        )]);
+        let mut context = GlassContext::plain(false);
+        context.programs = &programs;
+        context.masks = &masks;
+        let glass = glass_of(std::slice::from_ref(&region), &[], mapping, &context);
+        assert_eq!(glass.len(), 1);
+        let g = &glass[0];
+        assert_eq!(g.rect, [20.0, 40.0, 200.0, 100.0]);
+        assert_eq!(
+            g.mask,
+            Some(MaskDraw {
+                id: 7,
+                size: [200.0, 100.0],
+                softness: 3.0,
+            })
+        );
+        assert_eq!(g.radii, [0.0; 4]);
+        assert!(g.custom.is_none() && g.members.is_empty());
+        // A texel is a pixel of the output here: 6.5 px deep at most.
+        assert_eq!((g.depth, g.band), (6.5, 6.5));
+
+        let none = std::collections::HashMap::new();
+        context.masks = &none;
+        assert!(glass_of(&[region], &[], mapping, &context).is_empty());
+    }
+
+    #[test]
+    fn a_flush_side_ends_its_reach_rounded_above_the_other_s_corner() {
+        // An island (radius 12) and a neck as wide as its right part,
+        // their right sides flush: the neck reaches up into the island
+        // (24: its depth but for its far corner), rounded on the flush side
+        // only as far as it reaches beyond the island's corner there (24 −
+        // 12; a rounder corner and the island's own would both fall short
+        // of the common side), on the other by half its width.
+        let members = group_members(
+            &[
+                member([300.0, 40.0, 400.0, 36.0], [12.0; 4], 0.0),
+                member([340.0, 76.0, 360.0, 14.0], [0.0; 4], 8.0),
+            ],
+            0.0,
+            1.0,
+        );
+        let [_, y, _, h] = members[1].rect;
+        assert_eq!((y, y + h), (52.0, 90.0));
+        assert_eq!(members[1].radii, [19.0, 12.0, 0.0, 0.0]);
     }
 
     #[test]

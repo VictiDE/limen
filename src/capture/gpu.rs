@@ -926,8 +926,10 @@ impl<T> CaptureGpu<T> {
     }
 
     /// Converts `input` (cut to `crop`, for shm targets) into `target` with
-    /// the screen's cursor laid over it if asked, submits, and keeps the
+    /// the screen's cursor laid over it if asked and `plates` (rectangles
+    /// of the working image) shown as plain plates, submits, and keeps the
     /// job until [`Self::poll`] finds it done.
+    #[allow(clippy::too_many_arguments)]
     pub fn submit(
         &mut self,
         renderer: &mut Renderer,
@@ -935,6 +937,7 @@ impl<T> CaptureGpu<T> {
         target: Target,
         crop: Option<Crop>,
         cursor: Option<CursorDraw>,
+        plates: &[[f32; 4]],
         tag: T,
     ) {
         let device = &renderer.gpu.device;
@@ -963,6 +966,7 @@ impl<T> CaptureGpu<T> {
                     None,
                     input.size,
                     cursor.as_ref(),
+                    plates,
                 );
                 let importer = self
                     .targets
@@ -1073,6 +1077,7 @@ impl<T> CaptureGpu<T> {
                     None,
                     input.size,
                     cursor.as_ref(),
+                    plates,
                 );
                 let buffer = match self.readbacks.iter().position(|b| b.size() == size) {
                     Some(i) => self.readbacks.swap_remove(i),

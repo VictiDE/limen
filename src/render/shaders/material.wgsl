@@ -191,17 +191,30 @@ fn limen_rounded_rect(p: vec2<f32>, rect: vec4<f32>, r: vec4<f32>) -> vec3<f32> 
 }
 
 // The protocol's smooth union of two fields (distance, gradient):
-// min(a, b) − h²k/4 with h = max(k − |a − b|, 0)/k, and its gradient, the
-// two gradients mixed with h/2 for the farther one. w is h: 1 where the two
-// are equally far, 0 where the fillet does not reach. k 0 is the plain
-// union.
+// min(a, b) − h²k'/4 with h = max(k' − |a − b|, 0)/k', and its gradient,
+// the two gradients mixed with h/2 for the farther one. The fillet keeps to
+// corners: k' = k · clamp(1 − ĝa · ĝb, 0, 1), so two sides that face the
+// same way (flush: the gradients agree) get none and do not bulge, while a
+// concave corner (at right angles) and two sides facing each other across
+// a gap keep the whole k. x is the field, y and z its gradient, w is h (1
+// where the two are equally far, 0 where the fillet does not reach) and
+// the fillet's width k' is `limen_melt_width` of the same arguments. k 0 is
+// the plain union.
+fn limen_melt_width(a: vec3<f32>, b: vec3<f32>, k: f32) -> f32 {
+    return k * clamp(1.0 - dot(a.yz, b.yz), 0.0, 1.0);
+}
+
 fn limen_melt(a: vec3<f32>, b: vec3<f32>, k: f32) -> vec4<f32> {
     let near = select(b, a, a.x <= b.x);
     let far = select(a, b, a.x <= b.x);
     if k <= 0.0 {
         return vec4<f32>(near, 0.0);
     }
-    let h = max(k - abs(a.x - b.x), 0.0) / k;
+    let width = limen_melt_width(a, b, k);
+    if width <= 1e-3 {
+        return vec4<f32>(near, 0.0);
+    }
+    let h = max(width - abs(a.x - b.x), 0.0) / width;
     if h <= 0.0 {
         return vec4<f32>(near, 0.0);
     }
@@ -212,7 +225,7 @@ fn limen_melt(a: vec3<f32>, b: vec3<f32>, k: f32) -> vec4<f32> {
     } else {
         g = near.yz;
     }
-    return vec4<f32>(near.x - h * h * k * 0.25, g, h);
+    return vec4<f32>(near.x - h * h * width * 0.25, g, h);
 }
 
 // The outline at `p`: the region's rounded rectangle, or a group's members
@@ -247,14 +260,15 @@ fn limen_outline(p: vec2<f32>, rect: vec4<f32>, radii: vec4<f32>, bevel_radii: v
     for (var i = 1u; i < count; i++) {
         let m = limen_members[first + i];
         let k = m.extra.x;
-        let s = limen_melt(o.shape, limen_rounded_rect(p, m.rect, m.radii), k);
+        let d = limen_rounded_rect(p, m.rect, m.radii);
+        let s = limen_melt(o.shape, d, k);
+        if s.w > o.fillet {
+            o.fillet = s.w;
+            o.width = limen_melt_width(o.shape, d, k);
+        }
         o.shape = s.xyz;
         if bevel {
             o.bevel = limen_melt(o.bevel, limen_rounded_rect(p, m.rect, m.bevel_radii), k).xyz;
-        }
-        if s.w > o.fillet {
-            o.fillet = s.w;
-            o.width = k;
         }
     }
     return o;
@@ -493,11 +507,22 @@ const limen_RIM_GAIN: f32 = 0.55;
 fn limen_fs_glass(in: limen_VertexOutput) -> @location(0) vec4<f32> {
     let p = in.position.xy;
     let o = limen_outline(p, in.rect, in.radii, in.bevel_radii, in.group, in.optics.z > 0.0 && in.optics.w > 0.0);
+    let c = limen_glass(in, p, o);
+    if c.a <= 0.0 {
+        discard;
+    }
+    return c;
+}
+
+// The glass at `p` with the outline `o` (the region's rounded rectangle, a
+// group's members, or a mask's picture: material_mask.wgsl); nothing where
+// it does not cover the pixel.
+fn limen_glass(in: limen_VertexOutput, p: vec2<f32>, o: limen_Outline) -> vec4<f32> {
     let shape = o.shape;
     let coverage = clamp(0.5 - shape.x, 0.0, 1.0) * in.light.z
         * limen_clip_coverage(p, in.clip_rect, in.clip_radii);
     if coverage <= 0.0 {
-        discard;
+        return vec4<f32>(0.0);
     }
 
     let sigma = in.optics.x;
@@ -580,19 +605,29 @@ fn limen_fs_glass(in: limen_VertexOutput) -> @location(0) vec4<f32> {
 @fragment
 fn limen_fs_fill(in: limen_VertexOutput) -> @location(0) vec4<f32> {
     let shape = limen_outline(in.position.xy, in.rect, in.radii, in.bevel_radii, in.group, false).shape;
-    let cover = clamp(0.5 - shape.x, 0.0, 1.0) * in.light.z
+    let c = limen_fill(in, shape.x);
+    if c.a <= 0.0 {
+        discard;
+    }
+    return c;
+}
+
+// The fill where the outline's distance is `d`; nothing where it does not
+// cover the pixel.
+fn limen_fill(in: limen_VertexOutput, d: f32) -> vec4<f32> {
+    let cover = clamp(0.5 - d, 0.0, 1.0) * in.light.z
         * limen_clip_coverage(in.position.xy, in.clip_rect, in.clip_radii);
     if in.tone.w < 1.0 {
         let behind = limen_srgb_decode1(in.tone.w) * (1.0 - in.tint.a);
         let alpha = cover * (1.0 - behind);
         if alpha <= 0.0 {
-            discard;
+            return vec4<f32>(0.0);
         }
         return vec4<f32>(in.tint.rgb * cover * in.tint.a, alpha);
     }
     let coverage = cover * in.tint.a;
     if coverage <= 0.0 {
-        discard;
+        return vec4<f32>(0.0);
     }
     return vec4<f32>(in.tint.rgb * coverage, coverage);
 }

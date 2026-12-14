@@ -76,6 +76,8 @@ pub enum Op {
     PointerRegions(Vec<[i32; 4]>),
     /// `limen_seat_v1.set_key_remaps`: the table (`input::remap`).
     KeyRemaps(Vec<crate::input::remap::Rule>),
+    /// `limen_seat_v1.warp_pointer`: the point the pointer goes to.
+    WarpPointer([f64; 2]),
 }
 
 /// The requests of one update, in order.
@@ -112,6 +114,9 @@ pub struct Applied {
     /// The regions declared last in the update, if any were.
     pub pointer_regions: Option<Vec<[i32; 4]>>,
     pub key_remaps: Option<Vec<crate::input::remap::Rule>>,
+    /// Where `limen_seat_v1.warp_pointer` put the pointer last in the
+    /// update, if it did.
+    pub warp_pointer: Option<[f64; 2]>,
 }
 
 /// xdg_toplevel states from `limen_window_v1.states`.
@@ -349,6 +354,7 @@ impl Limen {
                 Op::PointerTracking(on) => applied.pointer_tracking = Some(on),
                 Op::PointerRegions(regions) => applied.pointer_regions = Some(regions),
                 Op::KeyRemaps(rules) => applied.key_remaps = Some(rules),
+                Op::WarpPointer(point) => applied.warp_pointer = Some(point),
             }
         }
 

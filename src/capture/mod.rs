@@ -36,8 +36,30 @@
 //!
 //! Privacy: [`Limen::capture_policy`] is the one place that says what a
 //! capture may see; the session lock decides it. Every live session is
-//! counted per output and per window ([`Limen::capture_counts`]), for an
-//! indicator, and shown in the debug socket's `state`.
+//! counted per output and per window ([`Limen::capture_counts`]), and shown
+//! in the debug socket's `state`. What the person at the screen is shown
+//! is [`Limen::capture_shared`]: the captures of whole outputs and of
+//! single windows, one per client and source, of both protocols, each
+//! counted from the moment it is asked for until [`SHOWN_AFTER`] after it
+//! ended, so a single screenshot is seen too; told to the window manager as
+//! `limen_window_manager_v1.screen_capture` (capability `capture_state`).
+//! Not counted: limen's own debug socket (off unless asked for: tests) and
+//! `limen_screen_colour_v1` (8 × 8 averages, which the shell shows as its
+//! own indicator). X11 programs that read other X11 windows through the
+//! X server never reach limen at all.
+//!
+//! Secret windows (`limen.toml` `[capture] hide_secret`, on by default):
+//! a window the window manager marked secret (`limen_window_v1.set_secret`:
+//! metator marks the well-known password managers and what its rules say)
+//! or a password, polkit or secret prompt by its app id is a plain plate
+//! (sRGB 46 grey) in every capture, never on the screen: in a capture of
+//! an output, where its surfaces were drawn ([`CaptureState::note_secret`],
+//! its closing and resizing pictures included, and glass that read them,
+//! as screen colour blanks them); a capture of the window itself is all
+//! plate. A frame that draws a secret window away from its place (an
+//! animation that is not its own shader) or the lock's fading picture
+//! while a secret window is about is a plate whole. The pointer is drawn
+//! over the plates; the frames' sizes and timing are unchanged.
 
 mod copy;
 pub mod cursor;
@@ -46,7 +68,7 @@ mod screencopy;
 mod source;
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     time::{Duration, Instant},
 };
 
@@ -54,6 +76,7 @@ use calloop::{
     RegistrationToken,
     timer::{TimeoutAction, Timer},
 };
+use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::{
     output::Output,
     reexports::{
@@ -81,6 +104,36 @@ use crate::{
 };
 
 use gpu::{CaptureGpu, Crop, CursorDraw, JobResult, Target, TargetError};
+
+/// What a secret window's capture shows: a plain plate, as the present
+/// pass draws one over a secret window's place in an output's capture
+/// (`PLATE` in present.wgsl, sRGB 46).
+const PLATE: LinearRgba = LinearRgba {
+    r: 0.0273,
+    g: 0.0273,
+    b: 0.0273,
+    a: 1.0,
+};
+
+/// Whether what `owner` draws is a secret window's: one the window manager
+/// marked secret (`limen_window_v1.set_secret`; metator marks the
+/// password managers and what `[[rules]]` say), or a password, polkit or
+/// secret prompt by its app id. Its decorations and views count with it.
+pub fn secret_owner(scene: &Scene, owner: crate::scene::Owner) -> bool {
+    use crate::scene::Owner;
+    let node = |id: NodeId| {
+        scene.node(id).is_some_and(|n| {
+            n.secret
+                || n.app_id()
+                    .is_some_and(|a| victi_config::plugin::keys::protected_app(&a))
+        })
+    };
+    match owner {
+        Owner::Window(id) | Owner::Decoration(id) => node(id),
+        Owner::View(view) => scene.view(view).is_none_or(|v| node(v.window)),
+        _ => false,
+    }
+}
 
 /// What a window's capture shows while locked: black, opaque.
 const LOCKED_BLACK: LinearRgba = LinearRgba {
@@ -113,8 +166,8 @@ pub enum SourceKind {
     Gone,
 }
 
-/// Live captures per output (by name) and per window: what an indicator
-/// shows.
+/// Live captures per output (by name) and per window, every session of
+/// each (cursor sessions too): the debug socket's.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CaptureCounts {
     pub outputs: BTreeMap<String, usize>,
@@ -126,6 +179,22 @@ impl CaptureCounts {
         self.outputs.is_empty() && self.windows.is_empty()
     }
 }
+
+/// How long a capture goes on counting for the person after it ended
+/// ([`Limen::capture_shared`]): a screenshot, which ends within a frame or
+/// two, is shown that long, long enough to be seen.
+pub const SHOWN_AFTER: Duration = Duration::from_secs(3);
+
+/// What a capture is of, for [`Limen::capture_shared`]: a whole output (a
+/// region of one counts as the output), or one window.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Shared {
+    Output(String),
+    Window(NodeId),
+}
+
+/// One client capturing one source.
+type SharedKey = (Option<ClientId>, Shared);
 
 /// The constraints last sent to a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,6 +281,9 @@ fn painted(
 #[derive(Debug)]
 struct Session {
     resource: ExtImageCopyCaptureSessionV1,
+    /// Its client, for [`Limen::capture_shared`] (one capture per client
+    /// and source).
+    client: Option<ClientId>,
     source: SourceKind,
     /// A cursor session's image session (`get_capture_session`).
     cursor: Option<u64>,
@@ -226,6 +298,11 @@ struct Session {
     window_damage: Region,
     /// The scale a window source is captured at, as last worked out.
     scale: f64,
+    /// Frames it has asked for (counted up to 2: a session that asks for
+    /// a frame after its first is a cast, not a screenshot). Asked, not
+    /// delivered: a window that does not change gets no second frame, and
+    /// is shared all the same (a document shown in a call).
+    asked: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -373,6 +450,19 @@ pub struct CaptureState {
     /// Set by tests; otherwise [`Limen::capture_policy`] decides.
     forced_policy: Option<CapturePolicy>,
     next_id: u64,
+    /// `limen.toml`'s `[capture] hide_secret`: secret windows as plates.
+    pub hide_secret: bool,
+    /// Per output, the surfaces of secret windows its last frame drew
+    /// (their closing and resizing pictures included): shown as plates.
+    secret_surfaces: HashMap<String, HashSet<ObjectId>>,
+    /// Each capture as last seen live ([`Limen::capture_shared`]): it
+    /// counts until `shown_after` past that.
+    shared_seen: HashMap<SharedKey, Instant>,
+    /// How long a capture counts after it ended: [`SHOWN_AFTER`] (tests
+    /// shorten it).
+    pub shown_after: Duration,
+    /// Wakes the loop when the next ended capture stops counting, and when.
+    shared_timer: Option<(RegistrationToken, Instant)>,
 }
 
 impl std::fmt::Debug for CaptureState {
@@ -426,6 +516,106 @@ impl CaptureState {
             locked: false,
             forced_policy: None,
             next_id: 1,
+            hide_secret: true,
+            secret_surfaces: HashMap::new(),
+            shared_seen: HashMap::new(),
+            shown_after: SHOWN_AFTER,
+            shared_timer: None,
+        }
+    }
+
+    /// The captures live now: every session of an output or a window that
+    /// has not stopped (not a cursor session, which carries only the
+    /// pointer), and every wlr-screencopy frame not yet handed over.
+    fn shared_live(&self) -> HashSet<SharedKey> {
+        let sessions = self.sessions.values().filter_map(|s| {
+            if s.stopped || s.cursor.is_some() {
+                return None;
+            }
+            let of = match &s.source {
+                SourceKind::Output(output) => Shared::Output(output.name()),
+                SourceKind::Toplevel(node) => Shared::Window(*node),
+                SourceKind::Gone => return None,
+            };
+            Some((s.client.clone(), of))
+        });
+        let frames = self
+            .wlr_frames
+            .values()
+            .filter(|f| f.state != FrameState::Done)
+            .map(|f| (f.client.clone(), Shared::Output(f.output.name())));
+        sessions.chain(frames).collect()
+    }
+
+    /// Notes which surfaces of the frame about to be drawn on `output` are
+    /// a secret window's ([`secret_owner`]): those drawn live, and the
+    /// closing or resizing pictures of surfaces that were one's. Whether the
+    /// whole frame is to be a plate in captures: a secret window drawn
+    /// outside its place by an animation that is not its own shader (the
+    /// plates follow the surfaces' places), or the lock's fading picture
+    /// while a secret window is about.
+    pub fn note_secret(
+        &mut self,
+        output: &str,
+        scene: &Scene,
+        surfaces: &[crate::scene::SceneSurface],
+        effects: &[crate::render::effects::FrameEffect],
+        veil: &[crate::render::effects::FrozenDraw],
+    ) -> bool {
+        use crate::render::effects::EffectKind;
+        let known = |id: &ObjectId| self.secret_surfaces.values().any(|set| set.contains(id));
+        let mut now: HashSet<ObjectId> = surfaces
+            .iter()
+            .filter(|s| secret_owner(scene, s.owner))
+            .map(|s| smithay::reexports::wayland_server::Resource::id(&s.surface))
+            .collect();
+        for frozen in effects
+            .iter()
+            .flat_map(|e| e.frozen.iter().chain(e.prev.iter()))
+        {
+            if known(&frozen.surface.id) {
+                now.insert(frozen.surface.id.clone());
+            }
+        }
+        let moved = effects.iter().any(|e| {
+            !matches!(e.kind, EffectKind::Window | EffectKind::Post)
+                && surfaces
+                    .get(e.live.clone())
+                    .is_some_and(|live| live.iter().any(|s| secret_owner(scene, s.owner)))
+        });
+        let veiled = !veil.is_empty()
+            && (!now.is_empty() || self.secret_surfaces.values().any(|s| !s.is_empty()));
+        if now.is_empty() {
+            self.secret_surfaces.remove(output);
+        } else {
+            self.secret_surfaces.insert(output.to_owned(), now);
+        }
+        moved || veiled
+    }
+
+    /// The plates of a capture of `output`'s last frame, in its working
+    /// image's pixels: where the secret windows' surfaces were drawn, and
+    /// glass that read them; all of the frame when `whole` or when what it
+    /// drew is not known (a reset) while a secret window is about.
+    fn output_plates(&self, output: &str, state: &OutputRenderState, whole: bool) -> Vec<[f32; 4]> {
+        let secret = self.secret_surfaces.get(output);
+        if !self.hide_secret || (secret.is_none() && !whole) {
+            return Vec::new();
+        }
+        let Some((source, description)) = state.sample_source() else {
+            return Vec::new();
+        };
+        let frame = [
+            source.offset.0 as f32,
+            source.offset.1 as f32,
+            (source.offset.0 + source.size.0) as f32,
+            (source.offset.1 + source.size.1) as f32,
+        ];
+        match (description, secret) {
+            (Some(d), Some(set)) if !whole => {
+                crate::protocol::screen_colour::blank_rects(d, |id| set.contains(id))
+            }
+            _ => vec![frame],
         }
     }
 
@@ -473,6 +663,23 @@ impl CaptureState {
                 && s.cursor.is_none()
                 && matches!(s.source, SourceKind::Toplevel(n) if n == id)
         })
+    }
+
+    /// How many live sessions share window `id` on its own: those that
+    /// asked for a frame after their first (a screen cast or a recording,
+    /// whether or not the window changed since; a single screenshot never
+    /// counts). Told to the window manager as `limen_window_v1.cast`
+    /// (capability `capture_marks`).
+    pub fn casts(&self, id: NodeId) -> u32 {
+        self.sessions
+            .values()
+            .filter(|s| {
+                !s.stopped
+                    && s.cursor.is_none()
+                    && s.asked >= 2
+                    && matches!(s.source, SourceKind::Toplevel(n) if n == id)
+            })
+            .count() as u32
     }
 
     /// The node a foreign toplevel handle names.
@@ -536,6 +743,8 @@ pub struct FrameInfo<'a> {
     /// The cursor over each of `windows` it is over, in that window's own
     /// logical coordinates, at the window's capture scale.
     pub window_cursors: &'a [(NodeId, crate::cursor::CursorDraw)],
+    /// The whole frame is a plate in captures ([`CaptureState::note_secret`]).
+    pub secret_whole: bool,
 }
 
 /// Serves the frames that are due, after `output` rendered (or found
@@ -624,12 +833,14 @@ pub fn frame_rendered(
                     time: info.time,
                     damage,
                 };
+                let plates = capture.output_plates(&name, output_state, info.secret_whole);
                 start_ext_frame(
                     capture,
                     renderer,
                     frame_id,
                     last,
                     cursor.map(|c| c.draw),
+                    &plates,
                     delivered,
                     meta,
                 );
@@ -644,9 +855,16 @@ pub fn frame_rendered(
                     continue;
                 };
                 // While locked a window's capture is black: drawn from no
-                // surfaces at all over the locked background.
+                // surfaces at all over the locked background. A secret
+                // window's is a plate, the same way.
                 let locked = info.policy == CapturePolicy::LockSurfacesOnly;
-                let surfaces = if locked { Vec::new() } else { surfaces };
+                let plate =
+                    capture.hide_secret && secret_owner(scene, crate::scene::Owner::Window(node));
+                let surfaces = if locked || plate {
+                    Vec::new()
+                } else {
+                    surfaces
+                };
                 let size = buffer_size(logical, scale);
                 if capture.sessions[&session_id].sent.map(|c| c.size) != Some(size) {
                     // The window changed size: new constraints, and this
@@ -672,6 +890,8 @@ pub fn frame_rendered(
                     scale,
                     if locked {
                         LOCKED_BLACK
+                    } else if plate {
+                        PLATE
                     } else {
                         info.background
                     },
@@ -685,7 +905,7 @@ pub fn frame_rendered(
                     .window_cursors
                     .iter()
                     .find(|(n, _)| *n == node)
-                    .filter(|_| session.paint_cursors && !locked)
+                    .filter(|_| session.paint_cursors && !locked && !plate)
                     .map(|(_, c)| painted(c, &crate::render::frame::FrameView::plain(scale), size));
                 let delivered = Delivered {
                     serial: 0,
@@ -741,6 +961,7 @@ pub fn frame_rendered(
                     target,
                     None,
                     cursor.map(|c| c.draw),
+                    &[],
                     JobTag::Ext {
                         frame: frame_id,
                         meta,
@@ -817,6 +1038,7 @@ fn start_ext_frame(
     frame_id: u64,
     input: crate::render::frame::LastFrame<'_>,
     cursor: Option<CursorDraw>,
+    plates: &[[f32; 4]],
     delivered: Delivered,
     meta: FrameMeta,
 ) {
@@ -829,6 +1051,7 @@ fn start_ext_frame(
         target,
         None,
         cursor,
+        plates,
         JobTag::Ext {
             frame: frame_id,
             meta,
@@ -1066,6 +1289,74 @@ impl Limen {
         self.schedule_frame();
     }
 
+    /// The captures of whole outputs and of single windows the person is
+    /// to be shown, `[outputs, windows]`: one per client and source,
+    /// whatever protocol and buffer (shared memory or dmabuf), each from
+    /// the moment it is asked for (a session made, a wlr-screencopy frame
+    /// asked for) until [`CaptureState::shown_after`] after it was last
+    /// seen live. A client that disconnects has ended its captures.
+    pub fn capture_shared(&self) -> [u32; 2] {
+        let mut all = self.capture.shared_live();
+        let now = Instant::now();
+        all.extend(
+            self.capture
+                .shared_seen
+                .iter()
+                .filter(|(_, at)| now.duration_since(**at) < self.capture.shown_after)
+                .map(|(k, _)| k.clone()),
+        );
+        let outputs = all
+            .iter()
+            .filter(|(_, of)| matches!(of, Shared::Output(_)))
+            .count();
+        [outputs as u32, (all.len() - outputs) as u32]
+    }
+
+    /// Notes the captures live now as seen, forgets those that stopped
+    /// counting, and wakes the loop when the next one stops (the window
+    /// manager is then told).
+    fn capture_note_shared(&mut self) {
+        let now = Instant::now();
+        let live = self.capture.shared_live();
+        for key in &live {
+            self.capture.shared_seen.insert(key.clone(), now);
+        }
+        let after = self.capture.shown_after;
+        self.capture
+            .shared_seen
+            .retain(|_, at| now.duration_since(*at) < after);
+        // When the first of those that ended stops counting.
+        let next = self
+            .capture
+            .shared_seen
+            .iter()
+            .filter(|(key, _)| !live.contains(*key))
+            .map(|(_, at)| *at + after)
+            .min();
+        if next == self.capture.shared_timer.as_ref().map(|(_, at)| *at) {
+            return;
+        }
+        if let Some((token, _)) = self.capture.shared_timer.take() {
+            self.loop_handle.remove(token);
+        }
+        let Some(next) = next else {
+            return;
+        };
+        let token = self
+            .loop_handle
+            .insert_source(Timer::from_deadline(next), |_, _, state| {
+                crate::wakes::woke("capture-shared");
+                state.capture.shared_timer = None;
+                // The loop's after-dispatch tells the window manager, and
+                // arms the next one.
+                TimeoutAction::Drop
+            });
+        match token {
+            Ok(token) => self.capture.shared_timer = Some((token, next)),
+            Err(err) => tracing::error!("cannot insert the capture count timer: {err}"),
+        }
+    }
+
     /// Live captures per output and per window: sessions that have not
     /// stopped (cursor sessions included), and wlr-screencopy clients that
     /// copied within the last second.
@@ -1096,7 +1387,9 @@ impl Limen {
     /// The capture part of the debug socket's `state`.
     pub fn capture_json(&self) -> serde_json::Value {
         let counts = self.capture_counts();
+        let [shared_outputs, shared_windows] = self.capture_shared();
         serde_json::json!({
+            "shared": { "outputs": shared_outputs, "windows": shared_windows },
             "outputs": counts.outputs,
             "windows": counts
                 .windows
@@ -1116,6 +1409,7 @@ impl Limen {
         self.capture_refresh_sessions();
         self.capture_track_pointer();
         self.capture_poll();
+        self.capture_note_shared();
         self.capture
             .wlr_active
             .retain(|_, (_, at)| at.elapsed() < WLR_ACTIVE * 10);
