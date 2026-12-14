@@ -22,7 +22,11 @@
 //!   or that does not match the seat's current grab, dismisses the popup
 //!   at once, as the protocol asks. While the session is locked no popup
 //!   grab is granted at all (a grab takes the
-//!   keyboard, and smithay's popup grab ignores later focus changes).
+//!   keyboard, and smithay's popup grab ignores later focus changes). A
+//!   look's or a plugin's popup grabs only as `input::rights` allows: with
+//!   a button or touch press on its own parent at most a second old (never
+//!   a key), or nested in a grab of its client's that holds; and Escape
+//!   dismisses its grab.
 //! - **Layer surfaces.** `zwlr_layer_surface_v1.get_popup` gives an xdg
 //!   popup a layer surface as parent; it is placed and drawn with the layer.
 //! - **Chains.** A popup's parents lead to its root: a toplevel, a layer
@@ -115,7 +119,7 @@ pub(crate) enum PopupChain {
 }
 
 /// The parent of a popup's surface, if it has one yet.
-fn popup_parent(surface: &WlSurface) -> Option<WlSurface> {
+pub(crate) fn popup_parent(surface: &WlSurface) -> Option<WlSurface> {
     with_states(surface, |states| {
         states
             .data_map
@@ -613,7 +617,21 @@ impl Limen {
             surface.send_popup_done();
             return;
         }
+        // A look's or a plugin's popup: only as `input::rights` allows.
+        let held = crate::input::rights::held(surface.wl_surface());
+        if held {
+            let parent = popup_parent(surface.wl_surface()).unwrap_or_else(|| root.clone());
+            if let Err(why) = self.held_popup_grab(&parent, &root, serial) {
+                tracing::debug!(
+                    ?serial,
+                    "a look's or plugin's popup grab: dismissed ({why})"
+                );
+                surface.send_popup_done();
+                return;
+            }
+        }
         let kind = PopupKind::Xdg(surface.clone());
+        let held_root = root.clone();
         let mut grab = match self.popups.grab_popup(root.into(), kind, &seat, serial) {
             Ok(grab) => grab,
             Err(err) => {
@@ -647,9 +665,13 @@ impl Limen {
             pointer.set_grab(self, PopupPointerGrab::new(&grab), serial, Focus::Keep);
         }
         if let Some(keyboard) = keyboard {
+            // Known before the popup is entered: a look's or a plugin's
+            // popup hears keys only within the grab limen let begin
+            // (`input::rights`).
+            self.input.popup_grab = Some(grab.clone());
+            self.grab_began(held.then_some(&held_root));
             keyboard.set_focus(self, grab.current_grab(), serial);
             keyboard.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
-            self.input.popup_grab = Some(grab.clone());
         }
     }
 }

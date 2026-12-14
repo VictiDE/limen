@@ -10,7 +10,7 @@ use limen::{BackendKind, Options, RunExtras, state::parse_size};
 
 const USAGE: &str = "\
 usage: limen [--backend headless|drm|nested] [--socket NAME] [--wm-socket NAME]
-             [--launcher-fd N [--allow-any-lock-client]] [--state-file NAME]
+             [--launcher-fd N [--allow-any-lock-client]] [--shell-fd N] [--state-file NAME]
              [--size WxH] [--outputs SPEC,... | --output SPEC...] [--nested-outputs N]
              [--fallback-placement] [--screenshot-on-exit FILE.png]
              [--debug-socket NAME] [--high-contrast] [--no-dmabuf] [--no-explicit-sync]
@@ -33,6 +33,9 @@ usage: limen [--backend headless|drm|nested] [--socket NAME] [--wm-socket NAME]
                         manager and the lock program are handed in over it, no window-manager
                         socket is bound, and only the lock program may lock (docs/architecture.md)
   --allow-any-lock-client  with --launcher-fd, still let any unsandboxed client lock
+  --shell-fd N          the shell's channel (an inherited Unix socket): the connections of the
+                        scenes the shell starts are handed in over it; only those are VictiDE's
+                        own (docs/architecture.md, Who is VictiDE's own)
   --state-file NAME     where the lock state (`locked` or `unlocked`) is written at start and
                         at every lock and unlock, and left at exit: a name in $XDG_RUNTIME_DIR
                         or an absolute path (default: the socket's path with .state appended)
@@ -111,6 +114,10 @@ const FEATURES: &[&str] = &[
     "launcher-replies",
     // limen exits with status 4 when the launcher channel closes.
     "launcher-gone-exit",
+    // --shell-fd: VictiDE's own scenes and looks' scenes handed in.
+    "shell-fd",
+    // The launcher channel's `p`: the portal's process, as a pidfd.
+    "launcher-portal",
     // --allow-any-lock-client.
     "allow-any-lock-client",
     // Exit status 3 when stopped (or panicking) while locked.
@@ -268,6 +275,15 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
                     return Err(format!("--launcher-fd {fd} is not an inherited descriptor"));
                 }
                 options.launcher_fd = Some(fd);
+            }
+            "--shell-fd" => {
+                let fd: i32 = value("--shell-fd")?
+                    .parse()
+                    .map_err(|_| "--shell-fd needs a descriptor number".to_string())?;
+                if fd < 3 {
+                    return Err(format!("--shell-fd {fd} is not an inherited descriptor"));
+                }
+                options.shell_fd = Some(fd);
             }
             "--allow-any-lock-client" => options.allow_any_lock_client = true,
             "--state-file" => options.state_file = Some(value("--state-file")?),
@@ -459,6 +475,9 @@ mod tests {
         assert!(options.allow_any_lock_client);
         assert!(parse(&["--launcher-fd", "1"]).is_err());
         assert!(parse(&["--launcher-fd", "x"]).is_err());
+        let (options, _) = parse(&["--shell-fd", "6"]).unwrap();
+        assert_eq!(options.shell_fd, Some(6));
+        assert!(parse(&["--shell-fd", "2"]).is_err());
         let (options, _) = parse(&["--state-file", "limen.state"]).unwrap();
         assert_eq!(options.state_file.as_deref(), Some("limen.state"));
         let (options, _) = parse(&["--scale", "1.5", "--draw-cursor"]).unwrap();

@@ -19,6 +19,10 @@ use crate::{
     scene::{Owner, SceneSurface, tree::plain_surface_tree},
 };
 
+/// The largest client cursor surface limen draws as it is, in logical
+/// pixels on each side (`Limen::cursor_surface_allowed`).
+pub const MAX_CURSOR_SIDE: i32 = 128;
+
 /// Options of the client protocols.
 #[derive(Debug, Clone)]
 pub struct ClientOptions {
@@ -203,13 +207,26 @@ impl Limen {
     ) -> Vec<CursorDraw> {
         let area = crate::output::logical_area(output);
         let meets = |s: &SceneSurface| crate::output::overlap(s.dst, area) > 0.0;
-        // The drag icon, drawn with or without a cursor.
+        // The drag icon, drawn with or without a cursor: over every
+        // surface but VictiDE's dialogs (a program's drag icon could
+        // otherwise be a picture laid over a password dialog), and under
+        // the band, which the frame draws last.
         if let Some((icon, origin)) = self.dnd_icon() {
-            surfaces.extend(
-                plain_surface_tree(&icon, origin, Owner::Cursor)
-                    .into_iter()
-                    .filter(meets),
-            );
+            let at = surfaces
+                .iter()
+                .position(|s| match s.owner {
+                    Owner::Layer(id) => self
+                        .scene
+                        .layer(id)
+                        .is_some_and(crate::input::exclusive::dialog_layer),
+                    _ => false,
+                })
+                .unwrap_or(surfaces.len());
+            let icon: Vec<SceneSurface> = plain_surface_tree(&icon, origin, Owner::Cursor)
+                .into_iter()
+                .filter(meets)
+                .collect();
+            surfaces.splice(at..at, icon);
         }
         if !self.clients.cursor.draw {
             return Vec::new();
@@ -220,25 +237,71 @@ impl Limen {
             .collect()
     }
 
+    /// Whether a client's cursor surface is drawn as it is, with its
+    /// origin at `origin` (global logical coordinates); if not, limen
+    /// draws its own arrow there. It is drawn when:
+    ///
+    /// - the session is not locked, or it is the lock client's (the one
+    ///   with pointer focus): never a session client's over the lock;
+    /// - it is at most [`MAX_CURSOR_SIDE`] logical pixels on each side, at
+    ///   any scale (the largest cursor a desktop offers, GNOME's and KDE's
+    ///   biggest accessibility size, is 96; anything bigger is a picture
+    ///   laid over the screen, not a pointer);
+    /// - it meets none of VictiDE's dialogs of another client
+    ///   (`input::exclusive::dialog_layer`): what is over a password
+    ///   dialog is the dialog's or limen's.
+    ///
+    /// Whichever cursor is drawn, it is cut to the output inside the band
+    /// while the band is drawn (`render::frame::crop_cursor`).
+    pub(crate) fn cursor_surface_allowed(
+        &self,
+        surface: &WlSurface,
+        origin: smithay::utils::Point<i32, smithay::utils::Logical>,
+    ) -> bool {
+        use smithay::reexports::wayland_server::Resource;
+        if !surface.is_alive() {
+            return false;
+        }
+        let focus_client = self
+            .input
+            .pointer_focus
+            .as_ref()
+            .is_some_and(|f| f.id().same_client_as(&surface.id()));
+        if self.scene.lock.is_locked() && !focus_client {
+            return false;
+        }
+        let size = crate::scene::tree::surface_size(surface);
+        if size.w > MAX_CURSOR_SIDE || size.h > MAX_CURSOR_SIDE {
+            return false;
+        }
+        let rect = [
+            f64::from(origin.x),
+            f64::from(origin.y),
+            f64::from(size.w),
+            f64::from(size.h),
+        ];
+        let over_dialog = self.scene.layers().any(|l| {
+            l.mapped
+                && !l.hidden
+                && crate::input::exclusive::dialog_layer(l)
+                && !l.surface.wl_surface().id().same_client_as(&surface.id())
+                && crate::output::overlap(rect, self.scene.layer_geometry(l)) > 0.0
+        });
+        !over_dialog
+    }
+
     /// The cursor as the screen shows it with the pointer at `pointer`
     /// (global logical coordinates, or a captured window's own) on an
     /// output of `scale`: the client's cursor surface (its hotspot at the
     /// pointer), a theme shape, or nothing when hidden. Used by the frames
     /// and by captures, which paint the same picture.
     pub(crate) fn cursor_draw(&mut self, pointer: [f64; 2], scale: f64) -> Option<CursorDraw> {
-        // While locked a cursor surface is drawn only if it is the lock
-        // client's (the one with pointer focus), never a session client's:
-        // the default arrow instead.
+        // A client's cursor surface only where `cursor_surface_allowed`
+        // says; else the default arrow.
         let surface = self.clients.cursor.surface(pointer);
-        let allowed = surface.as_ref().is_some_and(|(surface, _)| {
-            use smithay::reexports::wayland_server::Resource;
-            !self.scene.lock.is_locked()
-                || self
-                    .input
-                    .pointer_focus
-                    .as_ref()
-                    .is_some_and(|f| f.id().same_client_as(&surface.id()))
-        });
+        let allowed = surface
+            .as_ref()
+            .is_some_and(|(surface, origin)| self.cursor_surface_allowed(surface, *origin));
         if let Some((surface, origin)) = surface.filter(|_| allowed) {
             // A buffer the GPU cannot take: the default arrow.
             if let Some(draw) =

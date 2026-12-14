@@ -589,6 +589,13 @@ impl Limen {
         {
             self.clients.note_press(serial, client.id());
         }
+        // The person turned to what they pressed, or to nothing
+        // (`input::rights`).
+        if pressed {
+            let on = pointer.current_focus();
+            self.held_grab_press(on.as_ref());
+            self.rights.pressed(serial, on.as_ref());
+        }
         let event = ButtonEvent {
             serial,
             time: self.input.time_ms(),

@@ -196,5 +196,213 @@ fn the_window_manager_socket_has_cursor_shapes() {
     assert!(wm.has_global("wp_cursor_shape_manager_v1"));
 }
 
+/// A layer surface on the overlay layer of `client`: `size` (0 along an
+/// edge it stretches over), anchored to `anchor`, taking the keyboard as
+/// `keyboard` says, mapped in `colour`.
+fn overlay(
+    client: &mut TestClient,
+    c: &mut Compositor,
+    namespace: &str,
+    size: (u32, u32),
+    anchor: wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::Anchor,
+    keyboard: wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::KeyboardInteractivity,
+    colour: u32,
+) -> wayland_client::protocol::wl_surface::WlSurface {
+    use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::{
+        Layer, ZwlrLayerShellV1,
+    };
+    let shell: ZwlrLayerShellV1 = client.bind(4);
+    let surface = client.surface();
+    let layer = shell.get_layer_surface(
+        &surface,
+        None,
+        Layer::Overlay,
+        namespace.into(),
+        &client.qh,
+        (),
+    );
+    layer.set_size(size.0, size.1);
+    layer.set_anchor(anchor);
+    layer.set_keyboard_interactivity(keyboard);
+    surface.commit();
+    let key = format!("layer-configure {}", crate::client::pid(&layer));
+    client.pump_until(c, "the layer's configure", |s, _| {
+        s.values.contains_key(&key)
+    });
+    let serial: u32 = client.state.values[&key].parse().unwrap();
+    layer.ack_configure(serial);
+    let prefix = format!("layer-configure {} ", crate::client::pid(&layer));
+    let (w, h) = client
+        .state
+        .log
+        .iter()
+        .rev()
+        .find_map(|l| {
+            let (w, h) = l.strip_prefix(&prefix)?.split_once(' ')?;
+            Some((w.parse::<i32>().ok()?, h.parse::<i32>().ok()?))
+        })
+        .expect("the layer's configured size");
+    let buffer = client.solid(w, h, colour);
+    surface.attach(Some(&buffer), 0, 0);
+    surface.commit();
+    client.roundtrip(c).unwrap();
+    c.settle();
+    std::mem::forget(layer);
+    surface
+}
+
+/// No other client's cursor surface or drag icon is drawn over VictiDE's
+/// password dialog, and no cursor surface larger than 128 x 128: a picture
+/// laid over the dialog (a copy of it that takes what is typed) or over the
+/// screen. limen's arrow is drawn instead of such a cursor; a drag icon is
+/// drawn under the dialog.
+#[test]
+fn no_other_clients_cursor_or_drag_icon_covers_a_dialog_and_no_cursor_is_huge() {
+    use wayland_client::protocol::wl_data_device_manager::WlDataDeviceManager;
+    use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{
+        Anchor, KeyboardInteractivity,
+    };
+    const BTN_LEFT: u32 = 0x110;
+    const MAGENTA: u32 = 0xff00ff;
+    const GREEN: u32 = 0x00ff00;
+    let mut c = Compositor::start_with("cursor-over-dialog", |o| {
+        o.fallback_placement = true;
+        o.clients.draw_cursor = true;
+    });
+    // VictiDE's dialog (a client in the test's process counts as one of
+    // its scenes), green, 420 x 260 in the middle: x 430..850, y 230..490.
+    let mut dialog = TestClient::connect(&mut c);
+    let (_dseat, _dpointer, _dkeyboard) = dialog.seat();
+    overlay(
+        &mut dialog,
+        &mut c,
+        "victi-polkit",
+        (420, 260),
+        Anchor::empty(),
+        KeyboardInteractivity::Exclusive,
+        GREEN,
+    );
+    // Another client's panel along the left edge, 425 wide, dark.
+    let mut other = TestClient::connect(&mut c);
+    let (seat, pointer, _keyboard) = other.seat();
+    let panel_surface = overlay(
+        &mut other,
+        &mut c,
+        "panel",
+        (425, 0),
+        Anchor::Top | Anchor::Bottom | Anchor::Left,
+        KeyboardInteractivity::None,
+        0x000000,
+    );
+    let cursor = |other: &mut TestClient, c: &mut Compositor, side: i32| {
+        let surface = other.surface();
+        let buffer = other.solid(side, side, MAGENTA);
+        surface.attach(Some(&buffer), 0, 0);
+        surface.commit();
+        pointer.set_cursor(other.state.enter_serial, Some(&surface), 0, 0);
+        other.roundtrip(c).unwrap();
+        c.settle();
+        surface
+    };
+
+    // 128 x 128, away from the dialog: drawn as it is.
+    c.state.pointer_to(100.0, 100.0);
+    other.roundtrip(&mut c).unwrap();
+    let _small = cursor(&mut other, &mut c, 128);
+    let frame = c.frame();
+    c.save(&frame, "128");
+    assert_pixel(&frame, 220, 220, rgb(MAGENTA), 1);
+    // 256 x 256: limen's arrow, nothing magenta.
+    let _huge = cursor(&mut other, &mut c, 256);
+    let frame = c.frame();
+    c.save(&frame, "256");
+    assert_pixel(&frame, 300, 300, [0, 0, 0], 1);
+    // 64 x 64 at the dialog's edge, meeting it: the arrow, the dialog
+    // green where the cursor would have been.
+    c.state.pointer_to(400.0, 300.0);
+    other.roundtrip(&mut c).unwrap();
+    let _edge = cursor(&mut other, &mut c, 64);
+    let frame = c.frame();
+    c.save(&frame, "edge");
+    assert_pixel(&frame, 450, 340, rgb(GREEN), 1);
+    // The same away from it: drawn.
+    c.state.pointer_to(300.0, 300.0);
+    other.roundtrip(&mut c).unwrap();
+    let frame = {
+        c.settle();
+        c.frame()
+    };
+    assert_pixel(&frame, 340, 340, rgb(MAGENTA), 1);
+
+    // A drag from the panel with a 400 x 400 magenta icon over the
+    // dialog: the dialog is drawn over it.
+    let dm: WlDataDeviceManager = other.bind(3);
+    let device = dm.get_data_device(&seat, &other.qh, ());
+    c.state.pointer_to(300.0, 300.0);
+    c.state.button(BTN_LEFT, true);
+    other.roundtrip(&mut c).unwrap();
+    let source = dm.create_data_source(&other.qh, ());
+    source.offer("text/plain".into());
+    let icon = other.surface();
+    let buffer = other.solid(400, 400, MAGENTA);
+    icon.attach(Some(&buffer), 0, 0);
+    icon.commit();
+    device.start_drag(
+        Some(&source),
+        &panel_surface,
+        Some(&icon),
+        other.state.input_serial,
+    );
+    other.roundtrip(&mut c).unwrap();
+    c.state.pointer_to(310.0, 310.0);
+    other.roundtrip(&mut c).unwrap();
+    c.settle();
+    let frame = c.frame();
+    c.save(&frame, "drag");
+    assert_pixel(&frame, 360, 360, rgb(MAGENTA), 1);
+    assert_pixel(&frame, 600, 400, rgb(GREEN), 1);
+    c.state.button(BTN_LEFT, false);
+    other.roundtrip(&mut c).unwrap();
+}
+
+/// While the band shows that another program has the keyboard, no cursor
+/// covers it, limen's arrow included: the arrow at the top edge is cut
+/// where the band is.
+#[test]
+fn the_band_is_drawn_over_the_cursor() {
+    let mut c = Compositor::start_with("cursor-under-band", |o| {
+        o.fallback_placement = true;
+        o.clients.draw_cursor = true;
+    });
+    c.spawn_client(&[
+        "--layer",
+        "prompt=#202020",
+        "--layer-layer",
+        "overlay",
+        "--layer-keyboard",
+        "exclusive",
+        "--layer-size",
+        "400x300",
+    ]);
+    c.run_until("the prompt to hold the keyboard", |c| {
+        c.state.keyboard_sign()
+    });
+    // The arrow with its tip at the top edge, over nothing.
+    c.state.pointer_to(100.0, 0.0);
+    c.settle();
+    let frame = c.frame();
+    c.save(&frame, "band");
+    for (x, y) in [(101, 1), (102, 2), (101, 3)] {
+        assert_pixel(&frame, x, y, [0xff, 0xb0, 0x00], 3);
+    }
+    // Below the band the arrow is drawn: not the background there.
+    let p = frame.pixel(102, 8);
+    assert_ne!(
+        [p[0], p[1], p[2]],
+        limen::state::DEFAULT_BACKGROUND.to_array(),
+        "no arrow under the band"
+    );
+}
+
 delegate_noop!(ClientState: ignore WpCursorShapeManagerV1);
 delegate_noop!(ClientState: ignore WpCursorShapeDeviceV1);

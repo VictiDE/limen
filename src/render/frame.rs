@@ -2344,6 +2344,32 @@ fn crop_uv(uv: &UvMap, dst: [f32; 4], crop: [f32; 4]) -> UvMap {
     }
 }
 
+/// Cuts `cursor` to `inside` (both global logical x, y, width, height):
+/// the part outside is not drawn, and what is left shows the same pixels
+/// it showed in the whole. False when nothing is left. While the keyboard
+/// band is drawn the cursor is cut to the output inside the band, so that
+/// no cursor, limen's or a client's, ever covers it (`input::exclusive`).
+pub fn crop_cursor(cursor: &mut crate::cursor::CursorDraw, inside: [f64; 4]) -> bool {
+    let [x, y, w, h] = cursor.dst;
+    let x0 = x.max(inside[0]);
+    let y0 = y.max(inside[1]);
+    let x1 = (x + w).min(inside[0] + inside[2]);
+    let y1 = (y + h).min(inside[1] + inside[3]);
+    if x1 <= x0 || y1 <= y0 || w <= 0.0 || h <= 0.0 {
+        return false;
+    }
+    if [x0, y0, x1 - x0, y1 - y0] == cursor.dst {
+        return true;
+    }
+    cursor.uv = crop_uv(
+        &cursor.uv,
+        [x as f32, y as f32, w as f32, h as f32],
+        [x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32],
+    );
+    cursor.dst = [x0, y0, x1 - x0, y1 - y0];
+    true
+}
+
 /// The whole pixels a cursor rectangle (x0, y0, x1, y1) touches.
 fn pixel_rect(r: [f32; 4]) -> [i32; 4] {
     [
