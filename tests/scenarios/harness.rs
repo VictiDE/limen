@@ -446,6 +446,33 @@ impl Compositor {
         self.clients.len() - 1
     }
 
+    /// [`Self::spawn_client`], with the stub client's program file named
+    /// `name` (a copy in the runtime directory): a client limen takes for
+    /// that program (`input::program`).
+    #[allow(dead_code, reason = "used by the client tests only")]
+    pub fn spawn_client_named(&mut self, name: &str, args: &[&str]) -> usize {
+        let copy = self.runtime_dir.path().join(name);
+        if !copy.exists() {
+            // Copied by `cp`, not by this process: a child another test
+            // forks meanwhile never holds the copy open for writing, which
+            // would keep it from running (ETXTBSY).
+            let copied = Command::new("cp")
+                .arg(env!("CARGO_BIN_EXE_stub-client"))
+                .arg(&copy)
+                .status()
+                .expect("running cp");
+            assert!(copied.success(), "copying the stub client");
+        }
+        let mut command = Command::new(&copy);
+        command
+            .args(args)
+            .env("XDG_RUNTIME_DIR", self.runtime_dir.path())
+            .env("WAYLAND_DISPLAY", &self.state.socket_name)
+            .env_remove("WAYLAND_SOCKET");
+        self.clients.push(ChildProcess::spawn(command));
+        self.clients.len() - 1
+    }
+
     pub fn client(&mut self, index: usize) -> &mut ChildProcess {
         &mut self.clients[index]
     }

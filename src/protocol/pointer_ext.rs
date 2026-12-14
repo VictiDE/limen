@@ -206,6 +206,13 @@ impl Limen {
         let Some(local) = local else {
             return;
         };
+        // A look's surfaces never lock or confine the pointer: a part could
+        // keep the person's pointer from every other control.
+        if smithay::reexports::wayland_server::Resource::client(&surface)
+            .is_some_and(|c| crate::protocol::security::is_look(&c))
+        {
+            return;
+        }
         with_pointer_constraint(&surface, &pointer, |constraint| {
             let Some(constraint) = constraint else {
                 return;

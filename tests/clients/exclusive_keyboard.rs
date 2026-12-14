@@ -305,3 +305,294 @@ fn the_overlay_layer_goes_before_the_top_layer() {
     assert_eq!(focused_layers(&c), ["victi-session-menu"]);
     let _ = launcher;
 }
+
+/// Whether the layer of `namespace` is mapped.
+fn mapped(c: &Compositor, namespace: &str) -> bool {
+    c.state.debug_state()["layers"].as_array().is_some_and(|l| {
+        l.iter()
+            .any(|l| l["namespace"] == namespace && l["mapped"] == true)
+    })
+}
+
+/// The middle pixel of the last frame.
+fn middle(c: &Compositor) -> [u8; 3] {
+    let frame = c.frame();
+    let p = frame.pixel(frame.width / 2, frame.height / 2);
+    [p[0], p[1], p[2]]
+}
+
+/// A full-screen surface on the overlay layer of another program, made
+/// after VictiDE's dialog to cover it and take its keyboard (it could draw
+/// a copy of the dialog and take the password typed into it), neither
+/// hides the dialog nor takes the keys: VictiDE's password dialog and the
+/// portal's consent dialog are drawn over every other layer surface, and
+/// what the person presses or types where they are goes to them.
+#[test]
+fn a_full_screen_overlay_made_later_neither_hides_nor_outranks_the_dialogs() {
+    let mut c = Compositor::start_fallback("dialogs-on-top");
+    // The polkit dialog (a client in the test's process counts as
+    // VictiDE's scenes), green.
+    let mut dialog = TestClient::connect(&mut c);
+    let (_dseat, _dpointer, _dkeyboard) = dialog.seat();
+    exclusive(
+        &mut dialog,
+        &mut c,
+        &Spec::new("victi-polkit", Layer::Overlay, (420, 260)),
+    );
+    // Another program's full-screen overlay, red, made after it, asking
+    // for the keyboard too.
+    let cover = c.spawn_client(&[
+        "--layer",
+        "victi-bar-HEADLESS-1.cover=#ff0000",
+        "--layer-layer",
+        "overlay",
+        "--layer-keyboard",
+        "exclusive",
+        "--layer-anchor",
+        "top,bottom,left,right",
+    ]);
+    c.run_until("the cover", |c| mapped(c, "victi-bar-HEADLESS-1.cover"));
+    dialog.roundtrip(&mut c).unwrap();
+    c.settle();
+    let m = middle(&c);
+    assert!(
+        m[1] > 0x80 && m[0] < 0x80,
+        "the dialog is hidden by the overlay made after it: {m:?}"
+    );
+    assert_eq!(focused_layers(&c), ["victi-polkit"]);
+    let before = keys(&dialog);
+    c.state.tap(KEY_A);
+    dialog.roundtrip(&mut c).unwrap();
+    assert_eq!(keys(&dialog), before + 2, "the dialog lost a key");
+    // A press in the middle is the dialog's, not the cover's.
+    let frame = c.frame();
+    let point = (f64::from(frame.width / 2), f64::from(frame.height / 2)).into();
+    let under = c
+        .state
+        .scene
+        .surface_under(point)
+        .and_then(|(s, _)| match s.owner {
+            limen::scene::tree::Owner::Layer(id) => c
+                .state
+                .scene
+                .layer(id)
+                .map(|l| l.surface.namespace().to_owned()),
+            _ => None,
+        });
+    assert_eq!(
+        under.as_deref(),
+        Some("victi-polkit"),
+        "a press in the middle"
+    );
+    drop(dialog);
+    c.client(cover).terminate();
+    c.run_until("the dialog and the cover to go", |c| {
+        c.state.scene.layers().count() == 0
+    });
+
+    // The portal's consent dialog: the program `victi-portal`, blue. The
+    // same program under another name, and another namespace of the
+    // portal's program, are not protected.
+    c.spawn_client_named(
+        "victi-portal",
+        &[
+            "--layer",
+            "victi-portal=#0000ff",
+            "--layer-layer",
+            "overlay",
+            "--layer-keyboard",
+            "exclusive",
+            "--layer-size",
+            "500x300",
+        ],
+    );
+    c.run_until("the portal's dialog", |c| mapped(c, "victi-portal"));
+    c.spawn_client(&[
+        "--layer",
+        "victi-portal.copy=#00ff00",
+        "--layer-layer",
+        "top",
+        "--layer-size",
+        "100x100",
+    ]);
+    c.run_until("the copy", |c| mapped(c, "victi-portal.copy"));
+    assert_eq!(refused(&c, "victi-portal"), (None, true));
+    assert!(!refused(&c, "victi-portal.copy").1);
+    c.spawn_client(&[
+        "--layer",
+        "victi-bar-HEADLESS-1.cover=#ff0000",
+        "--layer-layer",
+        "overlay",
+        "--layer-keyboard",
+        "exclusive",
+        "--layer-anchor",
+        "top,bottom,left,right",
+    ]);
+    c.run_until("the cover", |c| mapped(c, "victi-bar-HEADLESS-1.cover"));
+    c.settle();
+    let m = middle(&c);
+    assert!(
+        m[2] > 0x80 && m[0] < 0x80,
+        "the portal's dialog is hidden by the overlay made after it: {m:?}"
+    );
+    assert_eq!(focused_layers(&c), ["victi-portal"]);
+}
+
+/// While a surface of another program than VictiDE's holds the keyboard,
+/// limen draws a band along the edges of its screen, over everything: a
+/// look's part or a launcher of the person's own that draws a password
+/// prompt like VictiDE's shows it, and a full-screen surface drawn over the
+/// edges does not hide it. VictiDE's own scenes (a client in the test's
+/// process counts as one) and its dialogs do not show it.
+#[test]
+fn another_programs_surface_that_holds_the_keyboard_shows_the_edge_sign() {
+    const AMBER: [u8; 3] = [0xff, 0xb0, 0x00];
+    let mut c = Compositor::start_fallback("keyboard-sign");
+    let edge = |c: &Compositor| {
+        let frame = c.frame();
+        let p = |x: u32, y: u32| {
+            let p = frame.pixel(x, y);
+            [p[0], p[1], p[2]]
+        };
+        [
+            p(1, 1),
+            p(frame.width / 2, 1),
+            p(1, frame.height / 2),
+            p(frame.width - 2, frame.height / 2),
+            p(frame.width / 2, frame.height - 2),
+        ]
+    };
+    let amber = |p: [u8; 3]| p.iter().zip(AMBER).all(|(a, e)| a.abs_diff(e) <= 3);
+
+    // VictiDE's own launcher: no sign.
+    let mut own = TestClient::connect(&mut c);
+    let (_oseat, _opointer, _okeyboard) = own.seat();
+    let (_own_surface, own_layer) = exclusive(
+        &mut own,
+        &mut c,
+        &Spec::new("victi-launcher", Layer::Overlay, (400, 300)),
+    );
+    c.settle();
+    assert_eq!(focused_layers(&c), ["victi-launcher"]);
+    assert!(
+        !edge(&c).into_iter().any(amber),
+        "VictiDE's own launcher shows the sign"
+    );
+    own_layer.destroy();
+    own.roundtrip(&mut c).unwrap();
+
+    // Another program's prompt that takes the keyboard, then another
+    // surface of it over the whole screen, not asking for the keyboard,
+    // dark: the sign is on every edge.
+    let prompt = c.spawn_client(&[
+        "--layer",
+        "victi-bar-HEADLESS-1.prompt=#202020",
+        "--layer-layer",
+        "overlay",
+        "--layer-keyboard",
+        "exclusive",
+        "--layer-size",
+        "400x300",
+        "--layer",
+        "victi-bar-HEADLESS-1.cover=#101010",
+        "--layer-layer",
+        "overlay",
+        "--layer-anchor",
+        "top,bottom,left,right",
+    ]);
+    c.run_until("the prompt and the cover", |c| {
+        mapped(c, "victi-bar-HEADLESS-1.prompt") && mapped(c, "victi-bar-HEADLESS-1.cover")
+    });
+    c.settle();
+    assert_eq!(focused_layers(&c), ["victi-bar-HEADLESS-1.prompt"]);
+    let seen = edge(&c);
+    assert!(
+        seen.into_iter().all(amber),
+        "the sign is not on every edge: {seen:?}"
+    );
+    let m = middle(&c);
+    assert!(!amber(m), "the sign covers the middle: {m:?}");
+
+    // VictiDE's dialog takes the keyboard: no sign while it has it.
+    let mut dialog = TestClient::connect(&mut c);
+    let (_dseat, _dpointer, _dkeyboard) = dialog.seat();
+    exclusive(
+        &mut dialog,
+        &mut c,
+        &Spec::new("victi-polkit", Layer::Overlay, (420, 260)),
+    );
+    c.settle();
+    assert_eq!(focused_layers(&c), ["victi-polkit"]);
+    assert!(
+        !edge(&c).into_iter().any(amber),
+        "the sign while the dialog has the keyboard"
+    );
+    drop(dialog);
+    c.run_until("the dialog to go", |c| !mapped(c, "victi-polkit"));
+    c.settle();
+    assert!(
+        edge(&c).into_iter().all(amber),
+        "no sign once the dialog went"
+    );
+
+    // The prompt goes: no sign.
+    c.client(prompt).terminate();
+    c.run_until("the prompt to go", |c| c.state.scene.layers().count() == 0);
+    c.settle();
+    assert!(!edge(&c).into_iter().any(amber), "the sign stays");
+}
+
+/// A look's client (the host of its parts, a program it started) is given
+/// nothing that types for the person or reads the clipboard at will (no
+/// input method, no virtual keyboard, no clipboard control), and its
+/// surfaces never take the window manager's shortcuts away or lock the
+/// pointer: a part that broke out of its sandbox could otherwise type into
+/// any window, read every password copied, or keep the person from every
+/// key binding.
+#[test]
+fn a_looks_client_types_nothing_reads_no_clipboard_and_holds_no_shortcut_or_pointer() {
+    use limen::{input::program::Program, protocol::security::LOOK_WITHHELD};
+    use wayland_protocols::wp::{
+        keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1,
+        pointer_constraints::zv1::client::zwp_pointer_constraints_v1::{
+            Lifetime, ZwpPointerConstraintsV1,
+        },
+    };
+    let mut c = Compositor::start_fallback("look-globals");
+    let own = TestClient::connect(&mut c);
+    c.state.test_program = Some(Program::Look);
+    let mut look = TestClient::connect(&mut c);
+    c.state.test_program = None;
+    for global in LOOK_WITHHELD {
+        assert!(own.has_global(global), "VictiDE's own scenes lack {global}");
+        assert!(!look.has_global(global), "a look's client sees {global}");
+    }
+    let (seat, pointer, _keyboard) = look.seat();
+    let window = look.window(&mut c, "look-surface", 0x00ff00);
+    look.pump_until(&mut c, "the keyboard", |s, _| {
+        s.has(&format!("keyboard-enter {}", pid(&window.surface)))
+    });
+    let manager: ZwpKeyboardShortcutsInhibitManagerV1 = look.bind(1);
+    let _inhibitor = manager.inhibit_shortcuts(&window.surface, &seat, &look.qh, ());
+    look.roundtrip(&mut c).unwrap();
+    c.run_for(std::time::Duration::from_millis(50));
+    look.roundtrip(&mut c).unwrap();
+    assert!(!look.state.has("inhibitor-active"), "{:?}", look.state.log);
+    let g = c.window_geometry("look-surface");
+    c.state
+        .pointer_to(f64::from(g.loc.x + 40), f64::from(g.loc.y + 40));
+    look.roundtrip(&mut c).unwrap();
+    let constraints: ZwpPointerConstraintsV1 = look.bind(1);
+    let _lock = constraints.lock_pointer(
+        &window.surface,
+        &pointer,
+        None,
+        Lifetime::Persistent,
+        &look.qh,
+        (),
+    );
+    look.roundtrip(&mut c).unwrap();
+    c.run_for(std::time::Duration::from_millis(50));
+    look.roundtrip(&mut c).unwrap();
+    assert!(!look.state.has("locked"), "{:?}", look.state.log);
+}

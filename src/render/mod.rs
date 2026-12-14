@@ -103,6 +103,11 @@ pub struct Renderer {
     /// The largest blur σ a material may have, in logical pixels
     /// (`[render] max_blur_radius`).
     pub max_blur_sigma: Option<f32>,
+    /// Solid rectangles drawn over everything in the next frame, in global
+    /// logical coordinates, with their colour (linear, opaque): the sign
+    /// that another program's surface holds the keyboard
+    /// (`input::exclusive`'s `keyboard_sign`). Set for each output's frame.
+    pub signs: Vec<([f64; 4], [f32; 3])>,
     /// What the frames so far have cost (see [`profile`]).
     pub frame_stats: FrameStats,
     /// Bytes of shm pixels uploaded (imports happen outside a frame's
@@ -204,6 +209,7 @@ impl Renderer {
             dmabuf,
             retirement: Retirement::default(),
             max_blur_sigma: None,
+            signs: Vec::new(),
             frame_stats: FrameStats::default(),
             uploaded: std::sync::atomic::AtomicU64::new(0),
             upload_scratch: std::sync::Mutex::new(import::UploadScratch::default()),

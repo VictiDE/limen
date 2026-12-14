@@ -1016,12 +1016,15 @@ impl Scene {
         }
     }
 
-    fn push_layers(&self, out: &mut Vec<SceneSurface>, layer: Layer) {
-        for node in self
-            .layers
-            .iter()
-            .filter(|l| l.mapped && !l.hidden && l.surface.layer() == layer)
-        {
+    /// The layer surfaces of `layer` that are VictiDE's dialogs, or those
+    /// that are not, as `dialogs` says (`input::exclusive::dialog_layer`).
+    fn push_layers(&self, out: &mut Vec<SceneSurface>, layer: Layer, dialogs: bool) {
+        for node in self.layers.iter().filter(|l| {
+            l.mapped
+                && !l.hidden
+                && l.surface.layer() == layer
+                && crate::input::exclusive::dialog_layer(l) == dialogs
+        }) {
             let geometry = self.layer_geometry(node);
             let transform = NodeTransform::identity(geometry.loc);
             let owner = Owner::Layer(node.id);
@@ -1052,8 +1055,8 @@ impl Scene {
             }
             return out;
         }
-        self.push_layers(&mut out, Layer::Background);
-        self.push_layers(&mut out, Layer::Bottom);
+        self.push_layers(&mut out, Layer::Background, false);
+        self.push_layers(&mut out, Layer::Bottom, false);
         for id in &self.stacking {
             if let Some(node) = self.node(*id) {
                 if node.is_visible() {
@@ -1098,8 +1101,17 @@ impl Scene {
                 }
             }
         }
-        self.push_layers(&mut out, Layer::Top);
-        self.push_layers(&mut out, Layer::Overlay);
+        self.push_layers(&mut out, Layer::Top, false);
+        self.push_layers(&mut out, Layer::Overlay, false);
+        // VictiDE's password and consent dialogs over every other layer
+        // surface, whoever made one after them: a full-screen overlay of
+        // another program neither hides them nor takes the presses meant
+        // for them (what is pressed is what is drawn on top). Whatever
+        // layer one asked for, it is drawn here.
+        self.push_layers(&mut out, Layer::Background, true);
+        self.push_layers(&mut out, Layer::Bottom, true);
+        self.push_layers(&mut out, Layer::Top, true);
+        self.push_layers(&mut out, Layer::Overlay, true);
         out
     }
 
