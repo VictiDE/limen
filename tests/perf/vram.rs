@@ -339,14 +339,80 @@ fn the_standard_scene_stays_within_its_gpu_memory() {
         );
     }
     let (allocated, reserved) = (mib(report.allocated), mib(report.ours_total()));
+    let asked = asked_bytes(&report).map(mib);
+    if let Some(asked) = asked {
+        eprintln!(
+            "on {}: limen asked for {asked:.1} MiB, the driver placed it in {allocated:.1} MiB \
+             ({:.1} MiB more), the allocator holds {reserved:.1} MiB in its blocks",
+            report.device,
+            allocated - asked
+        );
+    }
+    if scene.c.state.renderer.gpu.info.device_type == wgpu::DeviceType::Cpu {
+        assert!(
+            allocated <= STANDARD_ALLOCATED_MIB * 1.05,
+            "the standard scene allocates {allocated:.1} MiB, more than {STANDARD_ALLOCATED_MIB} MiB + 5 %"
+        );
+        assert!(
+            reserved <= STANDARD_RESERVED_MIB * 1.05,
+            "the standard scene holds {reserved:.1} MiB, more than {STANDARD_RESERVED_MIB} MiB + 5 %"
+        );
+        return;
+    }
+    // On a card the driver places each image in more than it is, padded to
+    // its tiling: an RTX 4060 places a 2048x1080 image in 18.0 MiB, the
+    // bytes of 2048x1152, for its 16.9; each 1024x544 ladder in 7.2 for its
+    // 5.7; in all 162.5 MiB for the 147.3 limen asks for, the same items at
+    // the same sizes as on lavapipe. What limen asks for is held to the
+    // bound; what the driver made of it is said.
+    let asked = asked.expect("every format of the scene's items known to asked_bytes");
     assert!(
-        allocated <= STANDARD_ALLOCATED_MIB * 1.05,
-        "the standard scene allocates {allocated:.1} MiB, more than {STANDARD_ALLOCATED_MIB} MiB + 5 %"
+        asked <= STANDARD_ALLOCATED_MIB * 1.05,
+        "the standard scene asks for {asked:.1} MiB, more than {STANDARD_ALLOCATED_MIB} MiB + 5 %"
     );
-    assert!(
-        reserved <= STANDARD_RESERVED_MIB * 1.05,
-        "the standard scene holds {reserved:.1} MiB, more than {STANDARD_RESERVED_MIB} MiB + 5 %"
+    crate::support::skip::skip(
+        "the_standard_scene_stays_within_its_gpu_memory",
+        crate::support::skip::Need::Part,
+        &format!(
+            "the bound of {STANDARD_RESERVED_MIB} MiB held in blocks is lavapipe's: on {} the \
+             blocks hold images the driver padded ({reserved:.1} MiB held, not checked)",
+            report.device
+        ),
     );
+}
+
+/// What limen asked the device for: each item's bytes as its label says
+/// them (format, size and levels; a buffer, its length; wgpu's own, as
+/// placed), not as the driver placed it. `None` if an image's format is
+/// not known here.
+fn asked_bytes(report: &Report) -> Option<u64> {
+    report
+        .items
+        .iter()
+        .map(|i| {
+            if i.kind.is_none() {
+                return Some(i.bytes);
+            }
+            if i.format == "buffer" {
+                return i.size.parse().ok();
+            }
+            let texel: u64 = match i.format.as_str() {
+                "R8Unorm" => 1,
+                "Bgra8Unorm" | "Bgra8UnormSrgb" | "Rgba8Unorm" | "Rgba8UnormSrgb"
+                | "Rgb10a2Unorm" => 4,
+                "Rgba16Float" => 8,
+                "Rgba32Float" => 16,
+                _ => return None,
+            };
+            let (w, h) = i.size.split_once('x')?;
+            let (w, h): (u64, u64) = (w.parse().ok()?, h.parse().ok()?);
+            Some(
+                (0..i.mips)
+                    .map(|level| (w >> level).max(1) * (h >> level).max(1) * texel)
+                    .sum(),
+            )
+        })
+        .sum()
 }
 
 /// What the standard scene allocated and held when the bound was set
