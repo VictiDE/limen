@@ -104,12 +104,13 @@ pub fn withheld(client: &Client, interface: &str) -> bool {
         .is_some_and(|data| data.withheld.iter().any(|w| w == interface))
 }
 
-/// The privileged globals a look's clients never see
-/// (`input::program::Program::Look`): those that type for the person (an
+/// The privileged globals a look's clients, and a plugin's, never see
+/// (`input::program::Program::is_held`): those that type for the person (an
 /// input method, a virtual keyboard) or read and set the clipboard
 /// whenever they like. A look's scenes draw and take what the person types
 /// into their own surfaces; scaena binds none of these, so only a scene
-/// that broke out of its sandbox, or a program a look started, would ask.
+/// that broke out of its sandbox, or a program a look or a plugin started,
+/// would ask.
 pub const LOOK_WITHHELD: [&str; 4] = [
     "zwp_input_method_manager_v2",
     "zwp_virtual_keyboard_manager_v1",
@@ -117,21 +118,21 @@ pub const LOOK_WITHHELD: [&str; 4] = [
     "ext_data_control_manager_v1",
 ];
 
-/// Whether `client` is a look's (`input::program`): read when it
-/// connected.
-pub fn is_look(client: &Client) -> bool {
+/// Whether `client` is a look's or a plugin's
+/// (`input::program::Program::is_held`): read when it connected.
+pub fn is_held(client: &Client) -> bool {
     client
         .get_data::<ClientState>()
-        .is_some_and(|data| data.program == crate::input::program::Program::Look)
+        .is_some_and(|data| data.program.is_held())
 }
 
 /// Whether `client` may see the privileged global `interface`: not when
 /// it is sandboxed (`is_restricted`), nor when a test withheld it, nor one
-/// of [`LOOK_WITHHELD`] when it is a look's.
+/// of [`LOOK_WITHHELD`] when it is a look's or a plugin's.
 pub fn may_see(client: &Client, interface: &str) -> bool {
     !is_restricted(client)
         && !withheld(client, interface)
-        && !(is_look(client) && LOOK_WITHHELD.contains(&interface))
+        && !(is_held(client) && LOOK_WITHHELD.contains(&interface))
 }
 
 impl SecurityContextHandler for Limen {

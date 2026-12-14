@@ -596,3 +596,110 @@ fn a_looks_client_types_nothing_reads_no_clipboard_and_holds_no_shortcut_or_poin
     look.roundtrip(&mut c).unwrap();
     assert!(!look.state.has("locked"), "{:?}", look.state.log);
 }
+
+/// A program a look's part or a plugin runs is the look's (the plugin's)
+/// by where it runs, not by what its environment says: one that clears
+/// its environment, starts its own session and forks twice so that its
+/// parents end still sees none of the globals a look's client is denied,
+/// when it ran below a process with the look's token or below the box the
+/// shell runs such programs in (whose name, `victi:look` or
+/// `victi:plugin`, only the box's own process can change, and whose
+/// orphans come back to it). The same program started by nobody's sees
+/// them all.
+#[test]
+fn a_looks_or_plugins_program_that_clears_its_environment_and_leaves_its_parents_types_nothing() {
+    use limen::protocol::security::LOOK_WITHHELD;
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+
+    /// Makes `command`'s process the anchor of a box named `name`: it
+    /// keeps the name, takes every orphan below it and ends when the last
+    /// has; the program runs in a child of it.
+    fn boxed(command: &mut Command, name: &'static std::ffi::CStr) {
+        // SAFETY: system calls on numbers and a constant name only.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_NAME, name.as_ptr(), 0, 0, 0) != 0
+                    || libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let program = libc::fork();
+                if program < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if program > 0 {
+                    libc::syscall(libc::SYS_close_range, 3_i64, i64::from(u32::MAX), 0_i64);
+                    loop {
+                        let mut status = 0;
+                        if libc::waitpid(-1, &mut status, 0) < 0
+                            && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)
+                        {
+                            libc::_exit(0);
+                        }
+                    }
+                }
+                Ok(())
+            });
+        }
+    }
+
+    let mut c = Compositor::start_fallback("held-ancestry");
+    let dir = c.runtime_dir().to_owned();
+    let display = c.state.socket_name.clone();
+    let stub = env!("CARGO_BIN_EXE_stub-client");
+    let client = |out: &std::path::Path| {
+        format!(
+            "env -i XDG_RUNTIME_DIR='{}' WAYLAND_DISPLAY='{display}' '{stub}' --globals '{}'",
+            dir.display(),
+            out.display()
+        )
+    };
+    // (case, whether it is held, the program's process).
+    let mut cases: Vec<(&str, bool, Command)> = Vec::new();
+    for (case, held) in [
+        ("token", true),
+        ("look-box", true),
+        ("plugin-box", true),
+        ("nobody", false),
+    ] {
+        let out = dir.join(format!("globals-{case}"));
+        let mut command = Command::new("/bin/sh");
+        if case == "token" {
+            // Its parent stays and carries the token; it has none.
+            command
+                .arg("-c")
+                .arg(format!("{}; exit 0", client(&out)))
+                .env("VICTI_LOOK_TOKEN", "e2e");
+        } else {
+            // Forked away twice, its own session, no environment.
+            command
+                .arg("-c")
+                .arg(format!("( setsid {} & ) ; exit 0", client(&out)));
+        }
+        match case {
+            "look-box" => boxed(&mut command, c"victi:look"),
+            "plugin-box" => boxed(&mut command, c"victi:plugin"),
+            _ => {}
+        }
+        cases.push((case, held, command));
+    }
+    for (case, held, mut command) in cases {
+        let out = dir.join(format!("globals-{case}"));
+        let mut child = command.spawn().unwrap();
+        c.run_until(&format!("the {case} client's globals"), |_| out.exists());
+        let _ = child.wait();
+        let globals = std::fs::read_to_string(&out).unwrap();
+        assert!(
+            globals.lines().any(|l| l == "wl_compositor"),
+            "{case}: {globals}"
+        );
+        for global in LOOK_WITHHELD {
+            assert_eq!(
+                globals.lines().any(|l| l == global),
+                !held,
+                "{case}: {global} in {globals}"
+            );
+        }
+    }
+}
