@@ -504,6 +504,10 @@ impl Limen {
         self.exclusive_guard_keyboard();
         self.popups.cleanup();
         self.popup_grab_check();
+        // Escape dismisses a look's or a plugin's popup grab, whatever the
+        // popup does with it (`input::rights`): no client hears it, nor its
+        // release.
+        let escape = !locked && pressed && swallowed.is_none() && self.held_grab_escape(code);
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
         };
@@ -539,6 +543,9 @@ impl Limen {
             if let Some(id) = locked_binding {
                 return FilterResult::Intercept(KeyAction::Pressed(id));
             }
+            if escape {
+                return FilterResult::Intercept(KeyAction::Dropped);
+            }
             if locked {
                 if !state.lock_keyboard_clear() {
                     return FilterResult::Intercept(KeyAction::Dropped);
@@ -557,6 +564,9 @@ impl Limen {
                 None => FilterResult::Forward,
             }
         });
+        if escape {
+            self.input.swallowed_keys.insert(code, None);
+        }
         match action {
             Some(KeyAction::Pressed(id)) => {
                 self.input.swallowed_keys.insert(code, Some(id));

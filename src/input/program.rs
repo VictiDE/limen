@@ -1,17 +1,23 @@
-//! What program a client is, read once when it connects.
+//! What program a client is, read once when it connects: only ever whether
+//! it is held to what a look's or a plugin's program may do.
 //!
-//! Some rules trust a layer surface for the program that made it: VictiDE's
-//! password dialogs (`input::exclusive`), the portal's consent dialogs, the
-//! edge sign drawn while another program's surface holds the keyboard
-//! (`input::exclusive::Limen::keyboard_sign`). The program is read from
-//! `/proc/PID/exe`, its arguments and its environment, by the process id the
-//! socket's credentials give, at once when limen accepts the connection, and
-//! the answer is kept for the client's life: never read later, when the
-//! process could have ended and its number gone to another program. The
-//! socket's own handle on the process (`SO_PEERPIDFD`) says whether the
-//! process that connected still runs once it is read; if it ended first, the
-//! number may already name another process, and the client counts as any
-//! other program.
+//! Nothing read here makes a client VictiDE's own. A process's file name,
+//! its arguments and its environment are what the process says of itself
+//! (any program can be called `scaena` and run with `--own-scene
+//! --answer-as victi-polkit`, or run the real one so), so they may only
+//! ever hold a client back, never raise it. VictiDE's own scenes are the
+//! connections the shell hands limen (`protocol::handing`), the window
+//! manager and the lock program the ones the session launcher hands it
+//! (`protocol::launcher`); see `crate::state::ClientState::own`.
+//!
+//! The program is read from `/proc/PID/exe`, its arguments and its
+//! environment, by the process id the socket's credentials give, at once
+//! when limen accepts the connection, and the answer is kept for the
+//! client's life: never read later, when the process could have ended and
+//! its number gone to another program. The socket's own handle on the
+//! process (`SO_PEERPIDFD`) says whether the process that connected still
+//! runs once it is read; if it ended first, the number may already name
+//! another process, and the client counts as any other program.
 //!
 //! A look's and a plugin's programs are known by their ancestry too, not
 //! only by their own environment: a program whose environment was cleared
@@ -24,15 +30,18 @@
 //! which keeps the name. A process's name in `/proc/PID/comm` only that
 //! process sets, and its parent's number in `/proc/PID/stat` anyone may
 //! read, so the walk needs nothing the program could hide. If the walk
-//! cannot be read twice, the client is taken for a plugin's.
+//! cannot be read twice, the client is taken for a plugin's. A program
+//! that left both its ancestry and its environment behind by the session
+//! bus (`systemd-run --user`, a D-Bus activated service) is not known as a
+//! look's: it is a stranger, never VictiDE's own.
 
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 
 /// What program a client is (see the module documentation).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Program {
-    /// Any other program, one not read (handed in by the launcher, in a
-    /// sandbox), or one whose process ended before it was read.
+    /// Any other program, one not read (in a sandbox), or one whose
+    /// process ended before it was read.
     #[default]
     Other,
     /// A client in limen's own process (a test's).
@@ -41,34 +50,20 @@ pub enum Program {
     /// of a process it descends from, or below a plugin's box). It is
     /// held as a look's is ([`Program::is_held`]).
     Plugin,
-    /// scaena running VictiDE's own scenes: started with `--own-scene`, or
-    /// a host of VictiDE's own scenes (`scaena host --answer-as
-    /// victi-host.…` or `victi-host-private.…`), not a look's (no
-    /// `--look-part`, no `VICTI_LOOK_TOKEN` in its environment).
-    ShellScene,
     /// A look's: scaena running a look's part (`--look-part`) or the host
-    /// of a look's parts (`scaena host --answer-as victi-host-look.…`), or
-    /// any program a look started, or a look of the shell's own
-    /// (`VICTI_LOOK_TOKEN` in its environment), or a program below any of
-    /// those or below the box a look's part's programs run in. It sees
-    /// none of the globals that type or read for the person
-    /// (`protocol::security::LOOK_WITHHELD`), and its surfaces never
-    /// inhibit the window manager's shortcuts or lock the pointer.
+    /// of a look's parts (`scaena host --answer-as victi-host-look.…`), a
+    /// look's scene the shell handed in (`protocol::handing`), any program
+    /// a look started (`VICTI_LOOK_TOKEN` in its environment), or a program
+    /// below any of those or below the box a look's part's programs run
+    /// in. It sees none of the globals that type or read for the person
+    /// (`protocol::security::LOOK_WITHHELD`), its surfaces never inhibit
+    /// the window manager's shortcuts or lock the pointer, and it has the
+    /// keyboard only as `input::rights` says.
     Look,
-    /// scaena running anything else: a scene of the person's own.
-    Scene,
-    /// The desktop portal (`victi-portal`): its consent dialogs.
-    Portal,
 }
 
 /// The program file name of VictiDE's scenes.
 pub const SCENES_PROGRAM: &str = "scaena";
-/// The program file name of VictiDE's portal.
-pub const PORTAL_PROGRAM: &str = "victi-portal";
-
-/// The names the shell gives the hosts of its own scenes (`--answer-as`,
-/// followed by `.PID.N`).
-const OWN_HOSTS: [&str; 2] = ["victi-host", "victi-host-private"];
 
 /// The name the shell gives the host of a look's parts.
 const LOOK_HOST: &str = "victi-host-look";
@@ -91,12 +86,6 @@ const LOOK_BOX: &str = "victi:look";
 const MOST_ANCESTORS: usize = 256;
 
 impl Program {
-    /// Whether it is VictiDE's own: its scenes, its portal, or limen's own
-    /// process.
-    pub fn is_own(self) -> bool {
-        matches!(self, Self::Limen | Self::ShellScene | Self::Portal)
-    }
-
     /// Whether it is held to what a look's part may do: a look's or a
     /// plugin's (see [`Program::Look`]).
     pub fn is_held(self) -> bool {
@@ -236,7 +225,8 @@ fn read_own(pid: i32) -> Program {
 }
 
 /// The program, from its file name, its arguments (the program's own name
-/// first) and its environment (`NAME=VALUE`).
+/// first) and its environment (`NAME=VALUE`): whether these mark it as a
+/// look's or a plugin's. Never VictiDE's own, whatever they say.
 pub fn classify(exe: &str, args: &[String], env: &[String]) -> Program {
     let has = |name: &str| {
         env.iter()
@@ -247,9 +237,6 @@ pub fn classify(exe: &str, args: &[String], env: &[String]) -> Program {
     }
     if has(PLUGIN_ID) {
         return Program::Plugin;
-    }
-    if exe == PORTAL_PROGRAM {
-        return Program::Portal;
     }
     if exe != SCENES_PROGRAM {
         return Program::Other;
@@ -270,16 +257,7 @@ pub fn classify(exe: &str, args: &[String], env: &[String]) -> Program {
             .is_some_and(|tail| tail.is_empty() || tail.starts_with('.'))
     };
     let look = rest.iter().any(|a| a == "--look-part") || host.is_some_and(|h| named(h, LOOK_HOST));
-    if look {
-        return Program::Look;
-    }
-    let own_scene = rest.iter().any(|a| a == "--own-scene");
-    let own_host = host.is_some_and(|h| OWN_HOSTS.iter().any(|base| named(h, base)));
-    if own_scene || own_host {
-        Program::ShellScene
-    } else {
-        Program::Scene
-    }
+    if look { Program::Look } else { Program::Other }
 }
 
 #[cfg(test)]
@@ -299,21 +277,27 @@ mod tests {
         assert_eq!(ancestry(parent), Some(None));
     }
 
+    /// A look's scenes and programs are held by what marks them; nothing
+    /// a process says of itself makes it VictiDE's own: what the shell's
+    /// own scenes are started with, and the exact command line a program
+    /// that left a look's ancestry ran to pass for the polkit dialog, are
+    /// any other program's.
     #[test]
-    fn a_looks_scenes_are_never_victides_own() {
+    fn a_command_line_makes_nothing_victides_own() {
         let none: Vec<String> = Vec::new();
-        let own = [
+        let claims = [
             "scaena --scene /x/bar.plm --answer-as victi-bar --own-scene",
             "scaena host --answer-as victi-host.12.1",
             "scaena host --answer-as victi-host-private.12.3",
+            "scaena --own-scene --scene /tmp/fake.plm --answer-as victi-polkit",
+            "scaena host --answer-as victi-host-lookalike",
+            "scaena --answer-as victi-host.1 host",
+            "scaena --scene /x/mine.plm",
         ];
-        for a in own {
-            assert_eq!(
-                classify("scaena", &words(a), &none),
-                Program::ShellScene,
-                "{a}"
-            );
+        for a in claims {
+            assert_eq!(classify("scaena", &words(a), &none), Program::Other, "{a}");
         }
+        assert_eq!(classify("victi-portal", &[], &none), Program::Other);
         let looks = [
             // The host of a look's parts.
             "scaena host --answer-as victi-host-look.12.1",
@@ -324,30 +308,21 @@ mod tests {
         for a in looks {
             assert_eq!(classify("scaena", &words(a), &none), Program::Look, "{a}");
         }
-        let others = [
-            "scaena host --answer-as victi-host-lookalike",
-            "scaena host --answer-as victi-hostile",
-            "scaena --answer-as victi-host.1 host",
-            // A scene of the person's own.
-            "scaena --scene /x/mine.plm",
-        ];
-        for a in others {
-            assert_eq!(classify("scaena", &words(a), &none), Program::Scene, "{a}");
-        }
         // A program a look started, with its token: a look's, whatever it
         // says.
         let token = vec!["VICTI_LOOK_TOKEN=abc".to_owned()];
-        assert_eq!(classify("scaena", &words(own[0]), &token), Program::Look);
-        assert_eq!(classify("scaena", &words(own[1]), &token), Program::Look);
+        assert_eq!(classify("scaena", &words(claims[0]), &token), Program::Look);
+        assert_eq!(classify("scaena", &words(claims[1]), &token), Program::Look);
         assert_eq!(classify("wtype", &[], &token), Program::Look);
         // A plugin's program: held as a look's is.
         let plugin = vec!["VICTI_PLUGIN_ID=org.example.p".to_owned()];
         assert_eq!(classify("wtype", &[], &plugin), Program::Plugin);
-        assert_eq!(classify("scaena", &words(own[1]), &plugin), Program::Plugin);
+        assert_eq!(
+            classify("scaena", &words(claims[1]), &plugin),
+            Program::Plugin
+        );
         assert!(Program::Plugin.is_held() && Program::Look.is_held());
-        assert!(!Program::Plugin.is_own() && !Program::Other.is_held());
-        assert_eq!(classify("victi-portal", &[], &none), Program::Portal);
+        assert!(!Program::Other.is_held() && !Program::Limen.is_held());
         assert_eq!(classify("rofi", &[], &none), Program::Other);
-        assert_eq!(classify("scaena-x", &words(own[0]), &none), Program::Other);
     }
 }

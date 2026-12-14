@@ -18,6 +18,7 @@ pub mod keyboard;
 pub mod pointer;
 pub mod program;
 pub mod remap;
+pub mod rights;
 pub mod seat;
 pub mod switches;
 
@@ -330,6 +331,9 @@ impl Limen {
             }
             return Vec::new();
         }
+        // Held clients' grants first: who may hold the keyboard
+        // exclusively, or by the window manager's focus (`input::rights`).
+        let _ = self.refresh_grants();
         let (surface, activated) = if let Some(layer) = self.exclusive_keyboard_layer() {
             (Some(layer), None)
         } else {
@@ -350,7 +354,8 @@ impl Limen {
                 ),
             }
         };
-        let surface = surface.filter(|s| s.is_alive());
+        // A look's or a plugin's surface only as `input::rights` allows.
+        let surface = surface.filter(|s| s.is_alive() && self.keyboard_right(s));
         if surface != self.input.keyboard_focus {
             self.input.keyboard_focus = surface.clone();
             if let Some(keyboard) = self.seat.get_keyboard() {
@@ -400,6 +405,15 @@ impl Limen {
         if self.scene.lock.is_locked() {
             return;
         }
+        // The rule for a look's and a plugin's surfaces (`input::rights`):
+        // grants given and taken first, then the exclusive holder, then a
+        // focus they may not have moved, and the band.
+        self.refresh_grants_and_focus();
+        self.exclusive_guard_layer();
+        self.held_guard_keyboard();
+    }
+
+    fn exclusive_guard_layer(&mut self) {
         let Some(layer) = self.exclusive_keyboard_layer() else {
             return;
         };

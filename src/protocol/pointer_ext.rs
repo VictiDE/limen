@@ -398,6 +398,9 @@ impl Limen {
             Touch::Down { slot, x, y } => {
                 let point: Point<f64, Logical> = (x, y).into();
                 let Some((surface, local)) = self.scene.surface_under(point) else {
+                    // A touch on nothing: the person turned away from what
+                    // they touched before (`input::rights`).
+                    self.rights.pressed(SERIAL_COUNTER.next_serial(), None);
                     return;
                 };
                 let origin = point - local;
@@ -407,6 +410,8 @@ impl Limen {
                 {
                     self.clients.note_press(serial, client.id());
                 }
+                self.held_grab_press(Some(&surface.surface));
+                self.rights.pressed(serial, Some(&surface.surface));
                 self.clients
                     .pointer
                     .touch_focus

@@ -1,4 +1,6 @@
-//! Which layer surface holds the keyboard exclusively, when several ask.
+//! Which layer surface holds the keyboard exclusively, when several ask,
+//! and the band limen draws while a program that is not VictiDE's holds the
+//! keyboard.
 //!
 //! A layer surface on the top or overlay layer with exclusive keyboard
 //! interactivity takes the keyboard from whatever the window manager
@@ -10,32 +12,32 @@
 //!
 //! **Who may hold it.** A surface asks in vain, and the keyboard goes where
 //! the window manager says, unless it is mapped with a buffer, not hidden by
-//! the window manager, at least [`MIN_SIDE`] logical pixels on each side,
-//! fully opaque as far as limen can tell (no `wp_alpha_modifier_v1` alpha of
-//! zero), and its input region holds at least [`MIN_SIDE`] × [`MIN_SIDE`]
-//! pixels of it: something the person can see and point at. A transparent
-//! one-pixel surface that only listens is refused. (Whether the pixels of a
-//! buffer are all transparent is not read: a GPU buffer would have to be
-//! copied back for it on every key.)
+//! the window manager, on an output that is not powered off, at least
+//! [`MIN_SIDE`] logical pixels on each side, fully opaque as far as limen
+//! can tell (no `wp_alpha_modifier_v1` alpha of zero), and its input region
+//! holds at least [`MIN_SIDE`] × [`MIN_SIDE`] pixels of it: something the
+//! person can see and point at. A transparent one-pixel surface that only
+//! listens is refused. (Whether the pixels of a buffer are all transparent
+//! is not read: a GPU buffer would have to be copied back for it on every
+//! key.) A look's or a plugin's surface needs a grant besides: the person
+//! pressed it or the shell summoned it just before (`input::rights`).
 //!
 //! **Which one.** Among those that may, by rank, then by creation (the newest
 //! of a rank wins):
 //!
 //! 1. a **protected** surface first: one of a client the session launcher
 //!    handed in (the window manager, the lock program: `protocol::launcher`),
-//!    one of VictiDE's own password dialogs: a namespace of
+//!    or one of VictiDE's own password dialogs: a namespace of
 //!    [`PROTECTED_NAMESPACES`] (the polkit dialog, the network and
-//!    Bluetooth dialog) on a client that is scaena running VictiDE's own
-//!    scenes, or one of the portal's consent dialogs: the namespace
-//!    [`PORTAL_NAMESPACE`] on a client that is `victi-portal`. The program
-//!    is read once, when the client connected (`input::program`); a client
-//!    in limen's own process, as a test's, counts as either. The shell names
-//!    the scenes it starts and a scene's surfaces are named after it, so a
-//!    look's part, which the shell names after the part it replaces, never
-//!    has such a namespace, and a look's parts and their host never count as
-//!    VictiDE's own scenes. Another program of the person's own could take
-//!    the name, as it could take the keyboard by an input method: the rule
-//!    keeps looks out, not the person's own programs;
+//!    Bluetooth dialog) on a connection the shell handed in as one of
+//!    VictiDE's own scenes (`protocol::handing`). What a client is called,
+//!    what it was started with and what its environment says count for
+//!    nothing here: a program that names itself `scaena` and its surface
+//!    `victi-polkit` is any other program. A client in limen's own process,
+//!    as a test's, counts as VictiDE's scenes. The shell names the scenes
+//!    it starts and a scene's surfaces are named after it, so a look's
+//!    part, which the shell names after the part it replaces, never has
+//!    such a namespace, and the shell hands a look's scenes in as a look's;
 //! 2. then the overlay layer before the top layer;
 //! 3. then the newest.
 //!
@@ -43,15 +45,25 @@
 //! after it, and a surface on the top layer never takes it from one on the
 //! overlay layer.
 //!
-//! **The sign.** While a surface that is not protected and not of
-//! VictiDE's own programs (`input::program::Program::is_own`: not its own
-//! scenes, not its portal) holds the keyboard so, limen draws a band of
-//! [`SIGN_COLOUR`] along every edge of that surface's output, over
-//! everything: what is typed goes to another program than VictiDE's, a
-//! look's part or a launcher of the person's own. Nothing a client draws
-//! covers it, and nothing a client says takes it away while it holds the
-//! keyboard; a surface that draws a password prompt like VictiDE's own
-//! shows it. VictiDE's own scenes (its launcher, its session menu) do not.
+//! The portal's consent dialogs are not protected: the portal is started
+//! by D-Bus, not handed in, and a program that runs the portal's file with
+//! scenes of its own could not be told from it. They are ranked and drawn
+//! as any other program's surfaces.
+//!
+//! **The band.** While a surface of a program that is not VictiDE's own
+//! (`crate::state::ClientState::own`) has the keyboard by anything but a
+//! window (an exclusive layer surface, a layer surface the window manager
+//! focused, a popup grab of a layer surface's popups, a look's or a
+//! plugin's popup grab of a window's popups: `input::rights`) and
+//! is not a protected one, limen draws a band of [`SIGN_COLOUR`] along every
+//! edge of every output, over everything, the cursor included: what is
+//! typed goes to another program than VictiDE's, a look's part or a
+//! launcher of the person's own, whichever screen the person looks at.
+//! Nothing a client draws covers it (a client's cursor that would is drawn
+//! as limen's arrow, `protocol::clients`), and nothing a client says takes
+//! it away while it holds the keyboard; a surface that draws a password
+//! prompt like VictiDE's own shows it. VictiDE's own scenes (its launcher,
+//! its session menu) do not.
 
 use smithay::{
     reexports::wayland_server::{Resource, protocol::wl_surface::WlSurface},
@@ -62,7 +74,7 @@ use smithay::{
     },
 };
 
-use crate::{Limen, input::program::Program, scene::node::LayerNode, state::ClientState};
+use crate::{Limen, scene::node::LayerNode, state::ClientState};
 
 /// The sign's width, in logical pixels.
 pub const SIGN_WIDTH: f64 = 4.0;
@@ -80,10 +92,6 @@ pub const MIN_SIDE: i32 = 32;
 /// the scene).
 pub const PROTECTED_NAMESPACES: [&str; 2] = ["victi-polkit", "victi-netagent"];
 
-/// The layer-shell namespace of the portal's consent dialogs (which screen
-/// or window to share, `victi-portal`).
-pub const PORTAL_NAMESPACE: &str = "victi-portal";
-
 /// The most rectangles of an input region that are added up; a region of
 /// more counts as too small (no dialog's needs so many).
 const MAX_REGION_RECTS: usize = 256;
@@ -96,14 +104,6 @@ pub fn protected_namespace(namespace: &str) -> bool {
             .strip_prefix(p)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
     })
-}
-
-/// Whether `namespace` is [`PORTAL_NAMESPACE`], alone or with a name after
-/// a dot (not `victi-portal-inhibit`, its invisible idle holder).
-pub fn portal_namespace(namespace: &str) -> bool {
-    namespace
-        .strip_prefix(PORTAL_NAMESPACE)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
 }
 
 /// The area of `region` inside `bounds` (surface-local), in logical pixels
@@ -145,15 +145,6 @@ pub fn region_area(region: Option<&RegionAttributes>, bounds: Rectangle<i32, Log
         .sum()
 }
 
-/// What program the client of `surface` is (`input::program`): read when
-/// it connected.
-pub(crate) fn program_of(surface: &WlSurface) -> Program {
-    surface
-        .client()
-        .and_then(|c| c.get_data::<ClientState>().map(|d| d.program))
-        .unwrap_or_default()
-}
-
 impl Limen {
     /// Whether a layer surface is protected (see the module documentation).
     pub(crate) fn layer_protected(&self, layer: &LayerNode) -> bool {
@@ -161,9 +152,9 @@ impl Limen {
     }
 
     /// Why a layer surface that asks for the keyboard exclusively may not
-    /// have it, if it may not (see the module documentation). `None` for one
-    /// that does not ask.
-    pub(crate) fn exclusive_refused(&self, layer: &LayerNode) -> Option<&'static str> {
+    /// have it, whoever made it (see the module documentation). `None` for
+    /// one that does not ask, or may.
+    pub(crate) fn exclusive_unfit(&self, layer: &LayerNode) -> Option<&'static str> {
         if !matches!(layer.surface.layer(), Layer::Top | Layer::Overlay)
             || layer.surface.cached_state().keyboard_interactivity
                 != KeyboardInteractivity::Exclusive
@@ -175,6 +166,9 @@ impl Limen {
         }
         if layer.hidden {
             return Some("hidden");
+        }
+        if self.power.is_off(&layer.output) {
+            return Some("its output is off");
         }
         let surface = layer.surface.wl_surface();
         let size = crate::scene::tree::surface_size(surface);
@@ -201,40 +195,73 @@ impl Limen {
         None
     }
 
-    /// The output on which limen draws the sign (see the module
-    /// documentation), if it draws one.
-    pub(crate) fn keyboard_sign(&self) -> Option<smithay::output::Output> {
-        let holder = self.exclusive_keyboard_layer()?;
-        let layer = self
+    /// Why a layer surface that asks for the keyboard exclusively does not
+    /// have it, if it may not: [`Limen::exclusive_unfit`], or a look's or a
+    /// plugin's surface the person did not just press or open
+    /// (`input::rights`).
+    pub(crate) fn exclusive_refused(&self, layer: &LayerNode) -> Option<&'static str> {
+        if let Some(why) = self.exclusive_unfit(layer) {
+            return Some(why);
+        }
+        let asks = matches!(layer.surface.layer(), Layer::Top | Layer::Overlay)
+            && layer.surface.cached_state().keyboard_interactivity
+                == KeyboardInteractivity::Exclusive;
+        let surface = layer.surface.wl_surface();
+        if asks && crate::input::rights::held(surface) && !self.rights.granted(surface) {
+            return Some("a look's or a plugin's, and the person did not just press or open it");
+        }
+        None
+    }
+
+    /// Whether limen draws the band now (see the module documentation):
+    /// the keyboard is on a surface of a program that is not VictiDE's
+    /// own, by anything but a window, and not on a protected surface.
+    pub fn keyboard_sign(&self) -> bool {
+        if self.scene.lock.is_locked() {
+            return false;
+        }
+        let Some(focus) = self
+            .seat
+            .get_keyboard()
+            .and_then(|k| k.current_focus())
+            .map(|f| f.0)
+            .filter(|s| s.is_alive())
+        else {
+            return false;
+        };
+        if crate::input::rights::own(&focus) {
+            return false;
+        }
+        let root = crate::input::rights::keyboard_root(&focus);
+        // A look's or a plugin's popup grab, of a window's popups too.
+        if root != focus
+            && self.rights.grab_root() == Some(&root)
+            && crate::input::rights::held(&focus)
+        {
+            return true;
+        }
+        let Some(layer) = self
             .scene
-            .layers()
-            .find(|l| *l.surface.wl_surface() == holder)?;
-        let own = program_of(&holder).is_own();
-        (!own && !layer_protected(layer)).then(|| layer.output.clone())
+            .layer_for_surface(&root)
+            .and_then(|id| self.scene.layer(id))
+        else {
+            // A window, the window manager's own surfaces, a lock surface.
+            return false;
+        };
+        !layer_protected(layer)
     }
 
     /// The sign's bands on `output`, in global logical coordinates, with
-    /// their colour (`Renderer::signs`); none when it is not drawn there.
+    /// their colour (`Renderer::signs`); none when it is not drawn. Every
+    /// output shows it while it is drawn.
     pub(crate) fn keyboard_sign_bands(
         &self,
         output: &smithay::output::Output,
     ) -> Vec<([f64; 4], [f32; 3])> {
-        if self.scene.lock.is_locked() || self.keyboard_sign().as_ref() != Some(output) {
+        if !self.keyboard_sign() {
             return Vec::new();
         }
-        let area = crate::output::logical_area(output);
-        let (x, y) = (f64::from(area.loc.x), f64::from(area.loc.y));
-        let (w, h) = (f64::from(area.size.w), f64::from(area.size.h));
-        let b = SIGN_WIDTH.min(w / 2.0).min(h / 2.0);
-        [
-            [x, y, w, b],
-            [x, y + h - b, w, b],
-            [x, y + b, b, h - 2.0 * b],
-            [x + w - b, y + b, b, h - 2.0 * b],
-        ]
-        .into_iter()
-        .map(|r| (r, SIGN_COLOUR))
-        .collect()
+        sign_bands(crate::output::logical_area(output))
     }
 
     /// The layer surface that holds the keyboard exclusively now, if one
@@ -263,37 +290,58 @@ impl Limen {
     }
 }
 
+/// The band's four rectangles along the edges of `area` (an output's, in
+/// global logical coordinates), with their colour.
+pub fn sign_bands(area: Rectangle<i32, Logical>) -> Vec<([f64; 4], [f32; 3])> {
+    let (x, y) = (f64::from(area.loc.x), f64::from(area.loc.y));
+    let (w, h) = (f64::from(area.size.w), f64::from(area.size.h));
+    let b = SIGN_WIDTH.min(w / 2.0).min(h / 2.0);
+    [
+        [x, y, w, b],
+        [x, y + h - b, w, b],
+        [x, y + b, b, h - 2.0 * b],
+        [x + w - b, y + b, b, h - 2.0 * b],
+    ]
+    .into_iter()
+    .map(|r| (r, SIGN_COLOUR))
+    .collect()
+}
+
 /// Whether a layer surface is protected (see the module documentation):
-/// of a client the launcher handed in, or of one of VictiDE's dialogs by
-/// its namespace and its program.
+/// of a client the launcher handed in, or one of VictiDE's dialogs.
 pub(crate) fn layer_protected(layer: &LayerNode) -> bool {
     let surface = layer.surface.wl_surface();
     let trusted = surface
         .client()
         .and_then(|c| c.get_data::<ClientState>().map(|d| d.trusted))
         .unwrap_or(false);
-    trusted || protected_layer_of(layer.surface.namespace(), program_of(surface))
+    trusted || dialog_layer(layer)
 }
 
 /// Whether a layer surface is one of VictiDE's dialogs, which limen draws
-/// over every other layer surface (`scene::tree`'s `visible_surfaces`): by
-/// its namespace and its program, as [`protected_layer_of`] says. A client
-/// the launcher handed in is not raised so: the window manager's own layer
-/// surfaces stay where their layer puts them.
+/// over every other layer surface (`scene::tree`'s `visible_surfaces`): a
+/// namespace of [`PROTECTED_NAMESPACES`] on a connection the shell handed
+/// in as VictiDE's own. A client the launcher handed in is not raised so:
+/// the window manager's own layer surfaces stay where their layer puts
+/// them.
 pub(crate) fn dialog_layer(layer: &LayerNode) -> bool {
-    protected_layer_of(
-        layer.surface.namespace(),
-        program_of(layer.surface.wl_surface()),
-    )
+    let surface = layer.surface.wl_surface();
+    let scene = surface
+        .client()
+        .and_then(|c| {
+            c.get_data::<ClientState>().map(|d| {
+                d.handed == crate::protocol::handing::Handed::Own
+                    || d.program == crate::input::program::Program::Limen
+            })
+        })
+        .unwrap_or(false);
+    protected_layer_of(layer.surface.namespace(), scene)
 }
 
-/// Whether a surface of `namespace`, made by `program`, is one of VictiDE's
-/// dialogs: a password dialog by VictiDE's own scenes, a consent dialog by
-/// its portal (a client in limen's own process, a test's, counts as either).
-pub fn protected_layer_of(namespace: &str, program: Program) -> bool {
-    let scene = matches!(program, Program::ShellScene | Program::Limen);
-    let portal = matches!(program, Program::Portal | Program::Limen);
-    (scene && protected_namespace(namespace)) || (portal && portal_namespace(namespace))
+/// Whether a surface of `namespace` is one of VictiDE's dialogs, on a
+/// connection that is (`own`) or is not VictiDE's own scenes'.
+pub fn protected_layer_of(namespace: &str, own: bool) -> bool {
+    own && protected_namespace(namespace)
 }
 
 #[cfg(test)]
@@ -322,20 +370,11 @@ mod tests {
         ] {
             assert!(protected_namespace(ns), "{ns}");
         }
-        assert!(portal_namespace("victi-portal"));
-        assert!(!portal_namespace("victi-portal-inhibit"));
-        // By its program: a look's scene or host never, the portal only for
-        // its own dialogs, VictiDE's scenes only for theirs.
-        assert!(protected_layer_of("victi-polkit", Program::ShellScene));
-        assert!(!protected_layer_of("victi-polkit", Program::Scene));
-        assert!(!protected_layer_of("victi-polkit", Program::Portal));
-        assert!(!protected_layer_of("victi-polkit", Program::Other));
-        assert!(!protected_layer_of("victi-polkit", Program::Look));
-        assert!(!protected_layer_of("victi-portal", Program::Look));
-        assert!(protected_layer_of("victi-portal", Program::Portal));
-        assert!(!protected_layer_of("victi-portal", Program::ShellScene));
-        assert!(!protected_layer_of("victi-portal", Program::Scene));
-        assert!(!protected_layer_of("victi-bar", Program::ShellScene));
+        // Only on a connection the shell handed in as VictiDE's own:
+        // whatever program asks, by its name, is nobody's.
+        assert!(protected_layer_of("victi-polkit", true));
+        assert!(!protected_layer_of("victi-polkit", false));
+        assert!(!protected_layer_of("victi-portal", true));
         for ns in [
             "victi-polkitx",
             "victi-bar-DP-1",
@@ -345,7 +384,26 @@ mod tests {
             "polkit",
         ] {
             assert!(!protected_namespace(ns), "{ns}");
+            assert!(!protected_layer_of(ns, true), "{ns}");
         }
+    }
+
+    /// The band runs along the four edges of an output, wherever the
+    /// output is, and covers nothing else.
+    #[test]
+    fn the_band_runs_along_every_edge_of_an_output() {
+        let bands = sign_bands(Rectangle::new((1280, 0).into(), (1920, 1080).into()));
+        let rects: Vec<[f64; 4]> = bands.iter().map(|(r, _)| *r).collect();
+        assert_eq!(
+            rects,
+            [
+                [1280.0, 0.0, 1920.0, 4.0],
+                [1280.0, 1076.0, 1920.0, 4.0],
+                [1280.0, 4.0, 4.0, 1072.0],
+                [3196.0, 4.0, 4.0, 1072.0],
+            ]
+        );
+        assert!(bands.iter().all(|(_, c)| *c == SIGN_COLOUR));
     }
 
     #[test]

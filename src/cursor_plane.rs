@@ -131,6 +131,10 @@ pub enum Fallback {
     Refused,
     /// A commit with the plane failed.
     CommitFailed,
+    /// The band that another program has the keyboard is drawn
+    /// (`input::exclusive`): the cursor is composed under it, never laid
+    /// over it.
+    Sign,
 }
 
 impl Fallback {
@@ -144,6 +148,7 @@ impl Fallback {
             Self::Transfer => "transfer function",
             Self::Refused => "refused by the driver",
             Self::CommitFailed => "commit failed",
+            Self::Sign => "the keyboard band is drawn",
         }
     }
 }
@@ -288,6 +293,12 @@ impl PlaneCursors {
         let first = self.logged.insert(reason);
         match (self.mode, reason) {
             (_, Fallback::Off) => {}
+            (_, Fallback::Sign) => {
+                tracing::debug!(
+                    output,
+                    "the keyboard band is drawn: the cursor is composed under it"
+                )
+            }
             (_, Fallback::NoPlane) => {
                 tracing::debug!(output, "no cursor plane: the cursor is composed")
             }
@@ -472,19 +483,19 @@ enum Source {
 
 impl Limen {
     /// What the screen's cursor shows now: as `Limen::cursor_draw` decides
-    /// (while locked only the lock client's surface, else the arrow).
+    /// (`Limen::cursor_surface_allowed`, else the arrow).
     fn cursor_source(&self) -> Source {
         match &self.clients.cursor.status {
             CursorImageStatus::Hidden => Source::Hidden,
             CursorImageStatus::Named(icon) => Source::Named(*icon),
             CursorImageStatus::Surface(surface) => {
-                let allowed = surface.is_alive()
-                    && (!self.scene.lock.is_locked()
-                        || self
-                            .input
-                            .pointer_focus
-                            .as_ref()
-                            .is_some_and(|f| f.id().same_client_as(&surface.id())));
+                let allowed =
+                    self.clients
+                        .cursor
+                        .surface(self.input.pointer)
+                        .is_some_and(|(s, origin)| {
+                            &s == surface && self.cursor_surface_allowed(&s, origin)
+                        });
                 if allowed {
                     Source::Surface(surface.clone())
                 } else {
@@ -629,6 +640,8 @@ impl Limen {
         }
         let target = if cursors.is_empty() {
             Ok(None)
+        } else if self.keyboard_sign() {
+            Err(Fallback::Sign)
         } else {
             self.plane_target(output)
         };

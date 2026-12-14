@@ -126,6 +126,11 @@ pub struct Options {
     /// bound, and only the lock program may lock (unless
     /// `allow_any_lock_client`).
     pub launcher_fd: Option<i32>,
+    /// The shell channel (`--shell-fd`, `protocol::handing`): an inherited
+    /// Unix socket over which the shell hands in the connections of the
+    /// scene processes it starts, VictiDE's own and looks'. limen takes
+    /// ownership of the descriptor.
+    pub shell_fd: Option<i32>,
     /// With a launcher channel, still let any unsandboxed client lock
     /// (`--allow-any-lock-client`). Without a channel any unsandboxed
     /// client may lock anyway (standalone use, as other compositors).
@@ -165,6 +170,7 @@ impl Default for Options {
             dmabuf: true,
             explicit_sync: true,
             launcher_fd: None,
+            shell_fd: None,
             allow_any_lock_client: false,
             state_file: None,
             clients: Default::default(),
@@ -249,8 +255,24 @@ pub struct ClientState {
     /// `ManagerGlobal`). `None`: allowed.
     pub material_shaders: Option<bool>,
     /// What program it is, read once when it connected
-    /// (`input::program`).
+    /// (`input::program`): only ever whether it is held to what a look's
+    /// or a plugin's program may do, never that it is VictiDE's own.
     pub program: crate::input::program::Program,
+    /// Whether the shell handed it in, and as what (`protocol::handing`):
+    /// the only way a client is one of VictiDE's own scenes.
+    pub handed: crate::protocol::handing::Handed,
+}
+
+impl ClientState {
+    /// Whether it is VictiDE's own: handed in by the shell as one of its
+    /// scenes, handed in by the session launcher (the window manager, the
+    /// lock program), or in limen's own process (a test's). Nothing a
+    /// client says of itself makes it so.
+    pub fn own(&self) -> bool {
+        self.trusted
+            || self.handed == crate::protocol::handing::Handed::Own
+            || self.program == crate::input::program::Program::Limen
+    }
 }
 
 impl ClientData for ClientState {
@@ -441,6 +463,11 @@ pub struct Limen {
     pub(crate) fallback_dirty: bool,
     /// The launcher channel (`--launcher-fd`, `protocol::launcher`).
     pub launcher: Option<crate::protocol::launcher::Launcher>,
+    /// The shell channel (`--shell-fd`, `protocol::handing`).
+    pub shell_channel: Option<crate::protocol::handing::ShellChannel>,
+    /// Who may have the keyboard now: the presses and summons that let a
+    /// look's or a plugin's surface take it (`input::rights`).
+    pub rights: crate::input::rights::Rights,
     /// Where the lock state is written for whoever started limen
     /// (`protocol::lock`, `--state-file`).
     pub state_file: Option<crate::protocol::lock::StateFile>,
@@ -763,6 +790,8 @@ impl Limen {
             unseen_motion: Default::default(),
             fallback_dirty: false,
             launcher: None,
+            shell_channel: None,
+            rights: Default::default(),
             state_file: None,
             effect_shaders: Default::default(),
             generation: 1,
@@ -804,6 +833,12 @@ impl Limen {
             // or a test's socket pair end) and does not use it again.
             let fd = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
             state.listen_launcher(fd)?;
+        }
+        if let Some(fd) = options.shell_fd {
+            // SAFETY: as the launcher's: the caller hands limen this
+            // descriptor (`--shell-fd`, or a test's socket pair end).
+            let fd = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+            state.listen_shell_channel(fd)?;
         }
         state.clients.config_pinned.high_contrast |= options.high_contrast;
         if let Some(dir) = options.clients.config.dir.clone() {
@@ -1348,8 +1383,22 @@ impl Limen {
         // client buffer on the primary plane, nothing composed.
         let mut direct = false;
         // The sign that another program holds the keyboard
-        // (`input::exclusive`), over everything of this frame.
+        // (`input::exclusive`), over everything of this frame: the cursor
+        // too, which the present pass lays over the frame, is cut to the
+        // output inside the band (and kept off the cursor plane,
+        // `cursor_plane_frame`).
         self.renderer.signs = self.keyboard_sign_bands(output);
+        if !self.renderer.signs.is_empty() {
+            let area = crate::output::logical_area(output);
+            let b = crate::input::exclusive::SIGN_WIDTH;
+            let inside = [
+                f64::from(area.loc.x) + b,
+                f64::from(area.loc.y) + b,
+                f64::from(area.size.w) - 2.0 * b,
+                f64::from(area.size.h) - 2.0 * b,
+            ];
+            cursors.retain_mut(|c| crate::render::frame::crop_cursor(c, inside));
+        }
         if !lost
             && let Backend::Drm(b) = &self.backend
             && b.direct_scanout_enabled()

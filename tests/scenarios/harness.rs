@@ -277,6 +277,9 @@ pub struct Compositor {
     /// The session launcher's end of the launcher channel, when started with
     /// one ([`Self::start_launched`]).
     launcher: Option<std::os::unix::net::UnixStream>,
+    /// The shell's end of the shell channel, when started with one
+    /// ([`Self::start_shelled`]).
+    shell: Option<std::os::unix::net::UnixStream>,
     // Dropped last, after the compositor is gone.
     watch: Watch,
 }
@@ -355,8 +358,89 @@ impl Compositor {
             allow_gpu_errors: false,
             uncaptured_seen,
             launcher: None,
+            shell: None,
             watch,
         }
+    }
+
+    /// Starts a compositor with a shell channel (`--shell-fd`), as the
+    /// session runs it: the shell's scenes are handed in over it
+    /// ([`Self::hand`]), and only those are VictiDE's own.
+    #[allow(dead_code)]
+    pub fn start_shelled(name: &str, configure: impl FnOnce(&mut Options)) -> Self {
+        use std::os::fd::IntoRawFd;
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().expect("a socket pair");
+        let mut c = Self::start_with(name, |o| {
+            o.shell_fd = Some(theirs.into_raw_fd());
+            configure(o);
+        });
+        c.shell = Some(ours);
+        c
+    }
+
+    /// A connection handed to the compositor over the shell channel as
+    /// `role` (`limen::protocol::handing::ROLE_OWN`, `ROLE_LOOK`) with
+    /// `number`; the client's end.
+    #[allow(dead_code)]
+    pub fn hand(&mut self, role: u8, number: u32) -> std::os::unix::net::UnixStream {
+        use std::os::fd::AsFd;
+        let (client, compositor) = std::os::unix::net::UnixStream::pair().expect("a socket pair");
+        let channel = self
+            .shell
+            .as_ref()
+            .expect("started without a shell channel");
+        limen::protocol::handing::send(channel, role, number, Some(compositor.as_fd()))
+            .expect("sending over the shell channel");
+        drop(compositor);
+        self.dispatch(Duration::ZERO);
+        client
+    }
+
+    /// The shell says it summoned the look's scene it handed in with
+    /// `number` (a key of the person's opened it).
+    #[allow(dead_code)]
+    pub fn summon(&mut self, number: u32) {
+        let channel = self
+            .shell
+            .as_ref()
+            .expect("started without a shell channel");
+        limen::protocol::handing::send(
+            channel,
+            limen::protocol::handing::ROLE_SUMMON,
+            number,
+            None,
+        )
+        .expect("sending over the shell channel");
+        self.dispatch(Duration::ZERO);
+    }
+
+    /// [`Self::spawn_client`], with the stub client's connection handed
+    /// in over the shell channel as `role` with `number` (given to it as
+    /// `WAYLAND_SOCKET`), the program's file named `name` when given.
+    #[allow(dead_code)]
+    pub fn spawn_client_handed(&mut self, role: u8, number: u32, args: &[&str]) -> usize {
+        use std::os::{fd::AsRawFd, unix::process::CommandExt};
+        let end = self.hand(role, number);
+        let fd = end.as_raw_fd();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_stub-client"));
+        command
+            .args(args)
+            .env("XDG_RUNTIME_DIR", self.runtime_dir.path())
+            .env("WAYLAND_SOCKET", fd.to_string())
+            .env_remove("WAYLAND_DISPLAY");
+        // SAFETY: only async-signal-safe calls between fork and exec.
+        unsafe {
+            command.pre_exec(move || {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        self.clients.push(ChildProcess::spawn(command));
+        drop(end);
+        self.clients.len() - 1
     }
 
     /// Starts a compositor with a launcher channel (`--launcher-fd`), as the

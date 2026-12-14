@@ -1,7 +1,9 @@
 //! Which layer surface holds the keyboard exclusively when several ask
 //! (`input::exclusive`): VictiDE's password dialogs keep it against any
 //! surface made after them, the overlay layer goes before the top layer,
-//! and a surface the person cannot see or point at never has it.
+//! and a surface the person cannot see or point at never has it. Who is
+//! VictiDE's own is a property of the connection (`protocol::handing`),
+//! never of a name.
 
 use limen::backend::TestInput;
 use wayland_client::protocol::wl_surface::WlSurface;
@@ -324,9 +326,10 @@ fn middle(c: &Compositor) -> [u8; 3] {
 /// A full-screen surface on the overlay layer of another program, made
 /// after VictiDE's dialog to cover it and take its keyboard (it could draw
 /// a copy of the dialog and take the password typed into it), neither
-/// hides the dialog nor takes the keys: VictiDE's password dialog and the
-/// portal's consent dialog are drawn over every other layer surface, and
-/// what the person presses or types where they are goes to them.
+/// hides the dialog nor takes the keys: VictiDE's password dialog is drawn
+/// over every other layer surface, and what the person presses or types
+/// where it is goes to it. A program that names itself and its surface as
+/// the portal's dialog is any program.
 #[test]
 fn a_full_screen_overlay_made_later_neither_hides_nor_outranks_the_dialogs() {
     let mut c = Compositor::start_fallback("dialogs-on-top");
@@ -390,9 +393,9 @@ fn a_full_screen_overlay_made_later_neither_hides_nor_outranks_the_dialogs() {
         c.state.scene.layers().count() == 0
     });
 
-    // The portal's consent dialog: the program `victi-portal`, blue. The
-    // same program under another name, and another namespace of the
-    // portal's program, are not protected.
+    // A program named `victi-portal` (the portal's file name) is any
+    // program: its surface named as the portal's dialog is not protected,
+    // and a full-screen overlay made after it takes the keyboard from it.
     c.spawn_client_named(
         "victi-portal",
         &[
@@ -407,17 +410,7 @@ fn a_full_screen_overlay_made_later_neither_hides_nor_outranks_the_dialogs() {
         ],
     );
     c.run_until("the portal's dialog", |c| mapped(c, "victi-portal"));
-    c.spawn_client(&[
-        "--layer",
-        "victi-portal.copy=#00ff00",
-        "--layer-layer",
-        "top",
-        "--layer-size",
-        "100x100",
-    ]);
-    c.run_until("the copy", |c| mapped(c, "victi-portal.copy"));
-    assert_eq!(refused(&c, "victi-portal"), (None, true));
-    assert!(!refused(&c, "victi-portal.copy").1);
+    assert_eq!(refused(&c, "victi-portal"), (None, false));
     c.spawn_client(&[
         "--layer",
         "victi-bar-HEADLESS-1.cover=#ff0000",
@@ -430,12 +423,112 @@ fn a_full_screen_overlay_made_later_neither_hides_nor_outranks_the_dialogs() {
     ]);
     c.run_until("the cover", |c| mapped(c, "victi-bar-HEADLESS-1.cover"));
     c.settle();
+    assert_eq!(focused_layers(&c), ["victi-bar-HEADLESS-1.cover"]);
+}
+
+/// The layers of `namespace`, by the debug state: whether each is
+/// protected and has the keyboard, oldest first.
+fn layers_named(c: &Compositor, namespace: &str) -> Vec<(bool, bool)> {
+    c.state.debug_state()["layers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|l| l["namespace"] == namespace)
+        .map(|l| (l["protected"] == true, l["focused"] == true))
+        .collect()
+}
+
+/// A program that leaves its parents (a double fork into a session of its
+/// own), calls itself `scaena` and names its full-screen overlay as
+/// VictiDE's polkit dialog, made after the real dialog to take the
+/// password typed into it: it gets no protection and no rank. The real
+/// dialog, a connection the shell handed in, keeps the keyboard and is
+/// drawn over it; once the real dialog goes, the impostor has the keyboard
+/// like any program's surface, and the band shows that what is typed goes
+/// to another program than VictiDE's.
+#[test]
+fn a_program_that_calls_itself_victides_dialog_gets_no_protection_and_no_rank() {
+    use limen::protocol::handing::ROLE_OWN;
+    let mut c = Compositor::start_shelled("impostor-dialog", |o| o.fallback_placement = true);
+    // The real dialog: green, handed in by the shell as one of its scenes.
+    c.spawn_client_handed(
+        ROLE_OWN,
+        1,
+        &[
+            "--layer",
+            "victi-polkit=#00ff00",
+            "--layer-layer",
+            "overlay",
+            "--layer-keyboard",
+            "exclusive",
+            "--layer-size",
+            "420x260",
+        ],
+    );
+    c.run_until("the dialog", |c| layers_named(c, "victi-polkit").len() == 1);
+    // The impostor: the stub client's file copied as `scaena`, started
+    // through a double fork with a session of its own and no environment
+    // but the display's.
+    let copy = c.runtime_dir().join("scaena");
+    let copied = std::process::Command::new("cp")
+        .arg(env!("CARGO_BIN_EXE_stub-client"))
+        .arg(&copy)
+        .status()
+        .expect("running cp");
+    assert!(copied.success());
+    let mut shell = std::process::Command::new("/bin/sh");
+    shell.arg("-c").arg(format!(
+        "( setsid env -i XDG_RUNTIME_DIR='{}' WAYLAND_DISPLAY='{}' '{}' --layer 'victi-polkit=#ff0000' \
+           --layer-layer overlay --layer-keyboard exclusive --layer-anchor top,bottom,left,right \
+           --duration 30 & ) ; exit 0",
+        c.runtime_dir().display(),
+        c.state.socket_name,
+        copy.display()
+    ));
+    let mut forker = shell.spawn().expect("starting the impostor");
+    let _ = forker.wait();
+    c.run_until("the impostor", |c| {
+        c.state.debug_state()["layers"].as_array().is_some_and(|l| {
+            l.iter()
+                .filter(|l| l["namespace"] == "victi-polkit" && l["mapped"] == true)
+                .count()
+                == 2
+        })
+    });
+    c.settle();
+    assert_eq!(
+        layers_named(&c, "victi-polkit"),
+        [(true, true), (false, false)],
+        "the real dialog is protected and keeps the keyboard"
+    );
     let m = middle(&c);
     assert!(
-        m[2] > 0x80 && m[0] < 0x80,
-        "the portal's dialog is hidden by the overlay made after it: {m:?}"
+        m[1] > 0x80 && m[0] < 0x80,
+        "the impostor covers the real dialog: {m:?}"
     );
-    assert_eq!(focused_layers(&c), ["victi-portal"]);
+    assert!(
+        !c.state.keyboard_sign(),
+        "the band while the dialog has the keys"
+    );
+    // The real dialog goes: the impostor has the keys, and the band shows.
+    c.client(0).terminate();
+    c.run_until("the real dialog to go", |c| {
+        layers_named(c, "victi-polkit").len() == 1
+    });
+    c.settle();
+    assert_eq!(layers_named(&c, "victi-polkit"), [(false, true)]);
+    assert!(c.state.keyboard_sign(), "no band for the impostor");
+    let frame = c.frame();
+    let p = frame.pixel(frame.width / 2, 1);
+    assert!(
+        [p[0], p[1], p[2]]
+            .iter()
+            .zip([0xff_u8, 0xb0, 0x00])
+            .all(|(a, e)| a.abs_diff(e) <= 3),
+        "the band is not drawn: {p:?}"
+    );
+    // The impostor left the test's process tree: it ends when the
+    // compositor goes (its connection closes) or after its `--duration`.
 }
 
 /// While a surface of another program than VictiDE's holds the keyboard,

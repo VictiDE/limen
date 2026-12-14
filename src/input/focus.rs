@@ -9,7 +9,11 @@
 //! locked no surface but a lock surface of the lock holder ever hears a key,
 //! whichever path tried. A refused key or enter is a
 //! bug upstream of this point: debug builds panic on it, release builds
-//! drop the event and log it.
+//! drop the event and log it. Then it asks [`Limen::keyboard_right`]
+//! (`input::rights`), so a look's or a plugin's surface hears a key only
+//! where the one rule for them allows, whichever path put the focus there;
+//! a focus a grab's end left on one is moved before the next key
+//! (`held_guard_keyboard`), and an event refused meanwhile is dropped.
 //!
 //! The input method's keyboard grab is the one path that does not go
 //! through a focus (smithay sends its keys to the input method's grab
@@ -80,7 +84,14 @@ impl Limen {
     /// can cause.
     fn keyboard_delivery_allowed(&self, surface: &WlSurface, what: &str) -> bool {
         if self.allowed_keyboard_target(surface) {
-            return true;
+            if self.keyboard_right(surface) {
+                return true;
+            }
+            tracing::debug!(
+                surface = ?surface.id(),
+                "a keyboard {what} for a look's or a plugin's surface that may not have the keyboard: dropped"
+            );
+            return false;
         }
         tracing::error!(
             surface = ?surface.id(),
@@ -148,7 +159,7 @@ impl KeyboardTarget<Limen> for KeyboardFocus {
         // Modifiers follow every focus change and keymap update; a surface
         // that may not have the keyboard does not hear them, silently (the
         // focus left on it by smithay is moved before the next key).
-        if data.allowed_keyboard_target(&self.0) {
+        if data.allowed_keyboard_target(&self.0) && data.keyboard_right(&self.0) {
             KeyboardTarget::modifiers(&self.0, seat, data, modifiers, serial);
         }
     }

@@ -857,7 +857,18 @@ impl Limen {
                     // (`input::exclusive`), and whether it is protected.
                     "exclusive_refused": self.exclusive_refused(layer),
                     "protected": self.layer_protected(layer),
+                    // Whose: VictiDE's own (`ClientState::own`), a look's
+                    // or a plugin's (`input::rights`), or any program's.
+                    "client": if crate::input::rights::own(layer.surface.wl_surface()) {
+                        "own"
+                    } else if crate::input::rights::held(layer.surface.wl_surface()) {
+                        "held"
+                    } else {
+                        "other"
+                    },
                     "focused": has_focus(layer.surface.wl_surface()),
+                    // How many popups it has open (`get_popup`, and theirs).
+                    "popups": smithay::desktop::PopupManager::popups_for_surface(layer.surface.wl_surface()).count(),
                     "glass": glass_json(layer.surface.wl_surface()),
                 })
             })
@@ -959,6 +970,9 @@ impl Limen {
                 // A popup grab that holds the keyboard has a live popup.
                 "grab_consistent": self.popup_grab_consistent(),
                 "popup": real_focus.as_ref().is_some_and(|s| self.popup_known(s)),
+                // The band that another program than VictiDE's has the
+                // keys (`input::exclusive`), drawn on every output.
+                "sign": self.keyboard_sign(),
                 "layouts": self.keyboard_layouts().0,
                 "active": self.keyboard_layouts().1,
                 "keymap_source": self.clients.keymap_source,
