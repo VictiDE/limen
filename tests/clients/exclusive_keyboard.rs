@@ -541,3 +541,58 @@ fn another_programs_surface_that_holds_the_keyboard_shows_the_edge_sign() {
     c.settle();
     assert!(!edge(&c).into_iter().any(amber), "the sign stays");
 }
+
+/// A look's client (the host of its parts, a program it started) is given
+/// nothing that types for the person or reads the clipboard at will (no
+/// input method, no virtual keyboard, no clipboard control), and its
+/// surfaces never take the window manager's shortcuts away or lock the
+/// pointer: a part that broke out of its sandbox could otherwise type into
+/// any window, read every password copied, or keep the person from every
+/// key binding.
+#[test]
+fn a_looks_client_types_nothing_reads_no_clipboard_and_holds_no_shortcut_or_pointer() {
+    use limen::{input::program::Program, protocol::security::LOOK_WITHHELD};
+    use wayland_protocols::wp::{
+        keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1,
+        pointer_constraints::zv1::client::zwp_pointer_constraints_v1::{
+            Lifetime, ZwpPointerConstraintsV1,
+        },
+    };
+    let mut c = Compositor::start_fallback("look-globals");
+    let own = TestClient::connect(&mut c);
+    c.state.test_program = Some(Program::Look);
+    let mut look = TestClient::connect(&mut c);
+    c.state.test_program = None;
+    for global in LOOK_WITHHELD {
+        assert!(own.has_global(global), "VictiDE's own scenes lack {global}");
+        assert!(!look.has_global(global), "a look's client sees {global}");
+    }
+    let (seat, pointer, _keyboard) = look.seat();
+    let window = look.window(&mut c, "look-surface", 0x00ff00);
+    look.pump_until(&mut c, "the keyboard", |s, _| {
+        s.has(&format!("keyboard-enter {}", pid(&window.surface)))
+    });
+    let manager: ZwpKeyboardShortcutsInhibitManagerV1 = look.bind(1);
+    let _inhibitor = manager.inhibit_shortcuts(&window.surface, &seat, &look.qh, ());
+    look.roundtrip(&mut c).unwrap();
+    c.run_for(std::time::Duration::from_millis(50));
+    look.roundtrip(&mut c).unwrap();
+    assert!(!look.state.has("inhibitor-active"), "{:?}", look.state.log);
+    let g = c.window_geometry("look-surface");
+    c.state
+        .pointer_to(f64::from(g.loc.x + 40), f64::from(g.loc.y + 40));
+    look.roundtrip(&mut c).unwrap();
+    let constraints: ZwpPointerConstraintsV1 = look.bind(1);
+    let _lock = constraints.lock_pointer(
+        &window.surface,
+        &pointer,
+        None,
+        Lifetime::Persistent,
+        &look.qh,
+        (),
+    );
+    look.roundtrip(&mut c).unwrap();
+    c.run_for(std::time::Duration::from_millis(50));
+    look.roundtrip(&mut c).unwrap();
+    assert!(!look.state.has("locked"), "{:?}", look.state.log);
+}
