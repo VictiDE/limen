@@ -489,14 +489,15 @@ fn animated_window_shaders_run_only_while_seen() {
 }
 
 /// A window shader whose frames take more than the budget (15 ms; on
-/// lavapipe the heavy one over the whole output takes far more) is
-/// switched off after three of them: `failed` with the reason, and the
-/// window is drawn as it is.
+/// lavapipe the heavy one over the whole output takes far more; on a card,
+/// `watchdog_budget`'s) is switched off after three of them: `failed` with
+/// the reason, and the window is drawn as it is.
 #[test]
 fn the_watchdog_switches_a_slow_window_shader_off() {
+    let budget = crate::shaders::watchdog_budget();
     let (mut c, wm, plan) = start("winfx-shader-watchdog", |o| {
         o.manual_clock = true;
-        o.material_budget = Duration::from_millis(15);
+        o.material_budget = budget;
     });
     plan.borrow_mut().places.push(("red", (0, 0, 1280, 720)));
     c.spawn_client(&["--window", "red=ff0000"]);
@@ -518,6 +519,15 @@ fn the_watchdog_switches_a_slow_window_shader_off() {
         .any(|a| a.starts_with("shader failed"))
     {
         steps += 1;
+        if steps >= 40
+            && crate::shaders::too_fast(
+                "the_watchdog_switches_a_slow_window_shader_off",
+                &c,
+                budget,
+            )
+        {
+            return;
+        }
         let w = c.state.renderer.material_watch();
         assert!(
             steps < 40,
@@ -534,7 +544,7 @@ fn the_watchdog_switches_a_slow_window_shader_off() {
         .find(|a| a.starts_with("shader failed"))
         .unwrap();
     assert!(
-        failed.contains("more than 15.0 ms") && failed.contains("switched off"),
+        failed.contains(&crate::shaders::over_budget(budget)) && failed.contains("switched off"),
         "{failed}"
     );
     c.step(FRAME);

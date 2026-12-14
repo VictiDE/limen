@@ -174,6 +174,7 @@ fn six_windows_with_effects_rest_like_six_without() {
 
 #[test]
 fn effects_take_the_gpu_memory_they_say() {
+    let _memory = crate::harness::measuring_memory();
     let mib = |b: u64| b as f64 / f64::from(1u32 << 20);
     let mut rows = Vec::new();
     let mut measured = Vec::new();

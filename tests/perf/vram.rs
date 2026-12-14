@@ -46,6 +46,7 @@ fn full_frame(scene: &mut Scene) -> RgbaImage {
 /// byte, as one drawn with them.
 #[test]
 fn the_ladder_without_its_finest_levels_draws_the_same_picture() {
+    let _memory = crate::harness::measuring_memory();
     let mut scene = scenes::desktop("vram-same", "640x360", true, false);
     scene.c.state.renderer.verify_damage = true;
     let half = full_frame(&mut scene);
@@ -75,6 +76,7 @@ fn the_ladder_without_its_finest_levels_draws_the_same_picture() {
 /// `FINE_GRACE_FRAMES` frames after the last.
 #[test]
 fn a_fine_blur_gets_the_finest_levels_and_they_go_later() {
+    let _memory = crate::harness::measuring_memory();
     use limen::render::passes::material::FINE_GRACE_FRAMES;
     let mut scene = scenes::desktop("vram-fine", "320x200", true, true);
     scene.c.state.renderer.verify_damage = true;
@@ -123,6 +125,7 @@ fn a_fine_blur_gets_the_finest_levels_and_they_go_later() {
 /// that keeps them.
 #[test]
 fn the_finest_levels_go_by_time_too() {
+    let _memory = crate::harness::measuring_memory();
     use limen::render::passes::material::FINE_GRACE_TIME;
     use std::time::Duration;
     let mut scene = scenes::desktop("vram-fine-time", "320x200", true, true);
@@ -185,6 +188,7 @@ fn output_bytes(scene: &Scene) -> u64 {
 /// frames; the wake draws the same frame again, in full.
 #[test]
 fn dark_outputs_keep_no_images() {
+    let _memory = crate::harness::measuring_memory();
     let mut scene = scenes::desktop("vram-dark", "640x360", true, false);
     scene.c.state.renderer.verify_damage = true;
     let lit = full_frame(&mut scene);
@@ -220,6 +224,7 @@ fn dark_outputs_keep_no_images() {
 /// again.
 #[test]
 fn an_output_without_glass_lets_go_of_its_ladder() {
+    let _memory = crate::harness::measuring_memory();
     use limen::render::passes::material::IDLE_GLASS_FRAMES;
     let mut scene = scenes::desktop("vram-no-glass", "320x200", true, true);
     scene.c.state.renderer.verify_damage = true;
@@ -254,6 +259,7 @@ fn an_output_without_glass_lets_go_of_its_ladder() {
 /// no ladder for long.
 #[test]
 fn a_full_screen_video_leaves_no_ladder() {
+    let _memory = crate::harness::measuring_memory();
     use limen::render::passes::material::IDLE_GLASS_FRAMES;
     let mut scene = scenes::video_over("vram-video", "640x360", true);
     for _ in 0..IDLE_GLASS_FRAMES + 2 {
@@ -268,6 +274,7 @@ fn a_full_screen_video_leaves_no_ladder() {
 /// ladders; the next frames make them again and draw the same.
 #[test]
 fn trimming_lets_go_of_the_ladders() {
+    let _memory = crate::harness::measuring_memory();
     let mut scene = scenes::desktop("vram-trim", "640x360", true, false);
     scene.c.state.renderer.verify_damage = true;
     let before = full_frame(&mut scene);
@@ -292,6 +299,7 @@ fn trimming_lets_go_of_the_ladders() {
 /// what grows it should be looked at, and the bound moved on purpose.
 #[test]
 fn the_standard_scene_stays_within_its_gpu_memory() {
+    let _memory = crate::harness::measuring_memory();
     let mut scene = scenes::two_outputs("vram-standard", (1920, 1080), (1920, 1080));
     for _ in 0..6 {
         scene.frame();
@@ -331,14 +339,80 @@ fn the_standard_scene_stays_within_its_gpu_memory() {
         );
     }
     let (allocated, reserved) = (mib(report.allocated), mib(report.ours_total()));
+    let asked = asked_bytes(&report).map(mib);
+    if let Some(asked) = asked {
+        eprintln!(
+            "on {}: limen asked for {asked:.1} MiB, the driver placed it in {allocated:.1} MiB \
+             ({:.1} MiB more), the allocator holds {reserved:.1} MiB in its blocks",
+            report.device,
+            allocated - asked
+        );
+    }
+    if scene.c.state.renderer.gpu.info.device_type == wgpu::DeviceType::Cpu {
+        assert!(
+            allocated <= STANDARD_ALLOCATED_MIB * 1.05,
+            "the standard scene allocates {allocated:.1} MiB, more than {STANDARD_ALLOCATED_MIB} MiB + 5 %"
+        );
+        assert!(
+            reserved <= STANDARD_RESERVED_MIB * 1.05,
+            "the standard scene holds {reserved:.1} MiB, more than {STANDARD_RESERVED_MIB} MiB + 5 %"
+        );
+        return;
+    }
+    // On a card the driver places each image in more than it is, padded to
+    // its tiling: an RTX 4060 places a 2048x1080 image in 18.0 MiB, the
+    // bytes of 2048x1152, for its 16.9; each 1024x544 ladder in 7.2 for its
+    // 5.7; in all 162.5 MiB for the 147.3 limen asks for, the same items at
+    // the same sizes as on lavapipe. What limen asks for is held to the
+    // bound; what the driver made of it is said.
+    let asked = asked.expect("every format of the scene's items known to asked_bytes");
     assert!(
-        allocated <= STANDARD_ALLOCATED_MIB * 1.05,
-        "the standard scene allocates {allocated:.1} MiB, more than {STANDARD_ALLOCATED_MIB} MiB + 5 %"
+        asked <= STANDARD_ALLOCATED_MIB * 1.05,
+        "the standard scene asks for {asked:.1} MiB, more than {STANDARD_ALLOCATED_MIB} MiB + 5 %"
     );
-    assert!(
-        reserved <= STANDARD_RESERVED_MIB * 1.05,
-        "the standard scene holds {reserved:.1} MiB, more than {STANDARD_RESERVED_MIB} MiB + 5 %"
+    crate::support::skip::skip(
+        "the_standard_scene_stays_within_its_gpu_memory",
+        crate::support::skip::Need::Part,
+        &format!(
+            "the bound of {STANDARD_RESERVED_MIB} MiB held in blocks is lavapipe's: on {} the \
+             blocks hold images the driver padded ({reserved:.1} MiB held, not checked)",
+            report.device
+        ),
     );
+}
+
+/// What limen asked the device for: each item's bytes as its label says
+/// them (format, size and levels; a buffer, its length; wgpu's own, as
+/// placed), not as the driver placed it. `None` if an image's format is
+/// not known here.
+fn asked_bytes(report: &Report) -> Option<u64> {
+    report
+        .items
+        .iter()
+        .map(|i| {
+            if i.kind.is_none() {
+                return Some(i.bytes);
+            }
+            if i.format == "buffer" {
+                return i.size.parse().ok();
+            }
+            let texel: u64 = match i.format.as_str() {
+                "R8Unorm" => 1,
+                "Bgra8Unorm" | "Bgra8UnormSrgb" | "Rgba8Unorm" | "Rgba8UnormSrgb"
+                | "Rgb10a2Unorm" => 4,
+                "Rgba16Float" => 8,
+                "Rgba32Float" => 16,
+                _ => return None,
+            };
+            let (w, h) = i.size.split_once('x')?;
+            let (w, h): (u64, u64) = (w.parse().ok()?, h.parse().ok()?);
+            Some(
+                (0..i.mips)
+                    .map(|level| (w >> level).max(1) * (h >> level).max(1) * texel)
+                    .sum(),
+            )
+        })
+        .sum()
 }
 
 /// What the standard scene allocated and held when the bound was set
