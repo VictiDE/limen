@@ -120,7 +120,7 @@ impl Limen {
             text_input.leave();
             text_input.set_focus(None);
         }
-        // Never for a sandboxed client: it could
+        // Never for a sandboxed client or a look's: it could
         // take every binding of the window manager away.
         let keyboard = &mut self.clients.keyboard;
         keyboard
@@ -256,8 +256,11 @@ fn copy_keymap(fd: &std::os::fd::OwnedFd, size: u32) -> Result<std::os::fd::Owne
 }
 
 /// Whether `surface` belongs to a sandboxed client.
+/// Whether the client of `surface` may never inhibit the window manager's
+/// shortcuts: a sandboxed one, or a look's (`input::program`).
 fn surface_is_restricted(surface: &WlSurface) -> bool {
-    smithay::reexports::wayland_server::Resource::client(surface).is_none_or(|c| is_restricted(&c))
+    smithay::reexports::wayland_server::Resource::client(surface)
+        .is_none_or(|c| is_restricted(&c) || super::security::is_look(&c))
 }
 
 impl InputMethodHandler for Limen {

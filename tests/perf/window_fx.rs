@@ -134,22 +134,41 @@ fn at_rest(c: &mut Compositor) -> (f64, u64) {
     (rate * 10.0, drawn)
 }
 
+/// Six windows at rest without effects, then with them: the wake-ups and
+/// frames of each in ten seconds.
+fn rest_without_and_with(attempt: usize) -> ((f64, u64), (f64, u64)) {
+    let mut plain = scene(&format!("perf-winfx-rest-none-{attempt}"), Fx::None);
+    let without = at_rest(&mut plain);
+    drop(plain);
+    let mut glass = scene(&format!("perf-winfx-rest-glass-{attempt}"), Fx::Glass);
+    (without, at_rest(&mut glass))
+}
+
+/// No frame at rest with effects, and no more wake-ups than without them.
+/// The wake-ups are the loop thread's context switches, and on a loaded
+/// machine the thread is also switched out while it runs: a count over the
+/// bound is measured again, scenes and all, and fails only the second time.
+/// What an effect would really add (a timer or a frame clock left running)
+/// is there in both: once a second is ten more in ten seconds.
 #[test]
 fn six_windows_with_effects_rest_like_six_without() {
-    let mut plain = scene("perf-winfx-rest-none", Fx::None);
-    let (plain_wakes, plain_frames) = at_rest(&mut plain);
-    drop(plain);
-    let mut glass = scene("perf-winfx-rest-glass", Fx::Glass);
-    let (wakes, frames) = at_rest(&mut glass);
-    eprintln!(
-        "at rest for 10 s: without effects {plain_wakes:.0} wake-ups, {plain_frames} frames; \
-         with blur, corners and shadows {wakes:.0} wake-ups, {frames} frames"
-    );
-    assert_eq!(frames, 0, "frames drawn at rest with effects");
-    assert_eq!(plain_frames, 0);
-    assert!(
-        wakes <= crate::idle::AT_REST_IN_TEN_SECONDS.max(plain_wakes + 2.0),
-        "effects add wake-ups at rest: {wakes:.0} against {plain_wakes:.0}"
+    let mut over = Vec::new();
+    for attempt in 0..2 {
+        let ((plain_wakes, plain_frames), (wakes, frames)) = rest_without_and_with(attempt);
+        eprintln!(
+            "at rest for 10 s: without effects {plain_wakes:.0} wake-ups, {plain_frames} frames; \
+             with blur, corners and shadows {wakes:.0} wake-ups, {frames} frames"
+        );
+        assert_eq!(frames, 0, "frames drawn at rest with effects");
+        assert_eq!(plain_frames, 0);
+        if wakes <= crate::idle::AT_REST_IN_TEN_SECONDS.max(plain_wakes + 2.0) {
+            return;
+        }
+        over.push(format!("{wakes:.0} against {plain_wakes:.0}"));
+    }
+    panic!(
+        "effects add wake-ups at rest, measured twice: {}",
+        over.join(", then ")
     );
 }
 

@@ -371,6 +371,8 @@ pub enum SurfaceKey {
     Cursor(u32),
     /// The shadow of a window (`scene::fx`), drawn before this surface.
     Shadow(ObjectId, u32),
+    /// A solid rectangle limen draws over everything (`Renderer::signs`).
+    Sign(u32),
 }
 
 /// One drawn surface, as far as damage is concerned.

@@ -768,6 +768,20 @@ fn render_attempt(
             layer_of.push(None);
         }
     }
+    // Over everything, the lock's picture too: limen's own signs.
+    for (n, (rect, colour)) in renderer.signs.iter().enumerate() {
+        if let Some(p) = prepare_sign(
+            &renderer.compose.blank,
+            n as u32,
+            *rect,
+            *colour,
+            &view,
+            offset,
+        ) {
+            prepared.push(p);
+            layer_of.push(None);
+        }
+    }
     drop(last);
     // Imports the GPU refused: those surface commits are not drawn (until
     // the surface commits again), and the errors count.
@@ -2014,6 +2028,48 @@ fn prepare_shadow(
                 spread,
                 offset: [dx, dy],
                 color: shadow.color,
+            },
+            glass: Vec::new(),
+        },
+    })
+}
+
+/// A solid, opaque rectangle (`Renderer::signs`): a quad of the blank
+/// texel, made opaque and given its colour by the colour effect.
+fn prepare_sign(
+    blank: &wgpu::BindGroup,
+    n: u32,
+    rect: [f64; 4],
+    colour: [f32; 3],
+    frame_view: &FrameView,
+    offset: [f64; 2],
+) -> Option<Prepared> {
+    let dst = working_rect(rect, frame_view, offset);
+    if dst[2] <= 0.0 || dst[3] <= 0.0 {
+        return None;
+    }
+    Some(Prepared {
+        bind_group: blank.clone(),
+        dmabuf: None,
+        content_damage: None,
+        cover: Cover::default(),
+        drawn: DrawnSurface {
+            key: SurfaceKey::Sign(n),
+            contents: ImportedFrom {
+                buffer: ObjectId::null(),
+                commit: Default::default(),
+            },
+            dst,
+            src: Default::default(),
+            uv: UvMap::rect([0.0; 4]),
+            opaque: true,
+            opacity: 1.0,
+            clip: None,
+            fx: QuadFx::Color {
+                saturation: 1.0,
+                brightness: 1.0,
+                tint: [0.0; 4],
+                dim: [colour[0], colour[1], colour[2], 1.0],
             },
             glass: Vec::new(),
         },

@@ -248,9 +248,9 @@ pub struct ClientState {
     /// global it was told of stays one it may bind (`protocol::materials`'
     /// `ManagerGlobal`). `None`: allowed.
     pub material_shaders: Option<bool>,
-    /// Whether its program is the one VictiDE's password dialogs run in,
-    /// read once (`input::exclusive`).
-    pub program_protected: std::sync::OnceLock<bool>,
+    /// What program it is, read once when it connected
+    /// (`input::program`).
+    pub program: crate::input::program::Program,
 }
 
 impl ClientData for ClientState {
@@ -349,6 +349,11 @@ pub struct Limen {
     /// Globals withheld from clients that connect from now on (the debug
     /// socket's `test-withhold-global`; `protocol::security::WITHHOLDABLE`).
     pub(crate) withheld_globals: Arc<Vec<String>>,
+    /// Test hook: what program the clients that connect from now on count
+    /// as, instead of the one read (`input::program`); tests connect from
+    /// limen's own process.
+    #[doc(hidden)]
+    pub test_program: Option<crate::input::program::Program>,
     pub layer_shell_state: WlrLayerShellState,
     pub activation_state: XdgActivationState,
     pub wm: WmState,
@@ -702,6 +707,7 @@ impl Limen {
             popups: PopupManager::default(),
             deferred_popups: Vec::new(),
             withheld_globals: Arc::default(),
+            test_program: None,
             materials,
             window_shaders: Default::default(),
             dmabuf_state: DmabufState::new(),
@@ -1341,10 +1347,15 @@ impl Limen {
         // Direct scan-out (DRM, `--drm-direct-scanout`): a full-screen
         // client buffer on the primary plane, nothing composed.
         let mut direct = false;
+        // The sign that another program holds the keyboard
+        // (`input::exclusive`), over everything of this frame.
+        self.renderer.signs = self.keyboard_sign_bands(output);
         if !lost
             && let Backend::Drm(b) = &self.backend
             && b.direct_scanout_enabled()
             && !locked
+            // The sign is composed over the frame.
+            && self.renderer.signs.is_empty()
             && !self.renderer.verify_damage
             && !self.capture_counts().outputs.contains_key(&output.name())
             // Screen colour samples the composed frame.

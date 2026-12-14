@@ -16,6 +16,7 @@ pub mod focus;
 pub mod gesture;
 pub mod keyboard;
 pub mod pointer;
+pub mod program;
 pub mod remap;
 pub mod seat;
 pub mod switches;
