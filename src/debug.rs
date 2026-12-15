@@ -866,6 +866,10 @@ impl Limen {
                     } else {
                         "other"
                     },
+                    // A look's the shell handed in as one of a look from
+                    // the system's looks folder: no band for it
+                    // (`input::exclusive`).
+                    "system_look": crate::input::rights::system_look(layer.surface.wl_surface()),
                     "focused": has_focus(layer.surface.wl_surface()),
                     // How many popups it has open (`get_popup`, and theirs).
                     "popups": smithay::desktop::PopupManager::popups_for_surface(layer.surface.wl_surface()).count(),
@@ -973,6 +977,11 @@ impl Limen {
                 // The band that another program than VictiDE's has the
                 // keys (`input::exclusive`), drawn on every output.
                 "sign": self.keyboard_sign(),
+                // Whose the keys are: a look's or a plugin's client
+                // (`input::rights::held`), and of those one the shell handed
+                // in as a built-in look's (no band for it).
+                "held": real_focus.as_ref().is_some_and(crate::input::rights::held),
+                "system_look": real_focus.as_ref().is_some_and(crate::input::rights::system_look),
                 "layouts": self.keyboard_layouts().0,
                 "active": self.keyboard_layouts().1,
                 "keymap_source": self.clients.keymap_source,

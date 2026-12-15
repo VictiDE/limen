@@ -3,12 +3,17 @@
 //! only after the person pressed it or the shell summoned it; a popup of
 //! theirs grabs only with a fresh button press on its own parent, never
 //! with a key, and Escape ends its grab; the band shows on every output
-//! while they have the keys by anything but a window. Their clients are
-//! connections the shell handed in as a look's (`protocol::handing`).
+//! while they have the keys by anything but a window, but for the scenes of
+//! a look the shell runs from the system's looks folder, which it hands in
+//! as such. Their clients are connections the shell handed in as a look's
+//! (`protocol::handing`).
 
 use std::time::Duration;
 
-use limen::{backend::TestInput, protocol::handing::ROLE_LOOK};
+use limen::{
+    backend::TestInput,
+    protocol::handing::{ROLE_LOOK, ROLE_SYSTEM_LOOK},
+};
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_shell_v1::{Layer, ZwlrLayerShellV1},
@@ -550,4 +555,222 @@ fn a_shell_looks_launcher_takes_the_keyboard_after_a_binding_and_a_part_does_not
         l["focused"] != true && !l["exclusive_refused"].is_null(),
         "a shell look's surface after Escape: {l}"
     );
+}
+
+/// A look's scene the shell handed in as one of a look from the system's
+/// looks folder (`ROLE_SYSTEM_LOOK`: VictiDE's built-in looks) is held to
+/// the same rule as any look's: unpressed and unsummoned its launcher gets
+/// no key, a summon of another scene gives it none, its popup grabs only
+/// with a fresh press on its parent, a press on a window takes the keys
+/// back. Only the band differs: none on either output while it has the
+/// keys, by an exclusive surface or a popup grab. A look's handed in plainly
+/// (an installed one), a plugin's program and a look's own program (its
+/// token in the environment) show it, whatever they call their surfaces.
+#[test]
+fn a_system_looks_scene_holds_the_keys_without_the_band_and_no_other_does() {
+    let mut c = Compositor::start_shelled("look-keyboard-system", |o| {
+        o.fallback_placement = true;
+        o.outputs = limen::output::spec::parse_list("1280x720,1280x720").unwrap();
+    });
+    let mut app = TestClient::connect(&mut c);
+    let (_seat, _pointer, _keyboard) = app.seat();
+    app.window(&mut c, "editor", 0x303030);
+    let g = c.window_geometry("editor");
+    let window_middle = (
+        f64::from(g.loc.x + g.size.w / 2),
+        f64::from(g.loc.y + g.size.h / 2),
+    );
+    let typed = |c: &mut Compositor, look: &mut TestClient, app: &mut TestClient| {
+        let before = (keys(look, KEY_A), keys(app, KEY_A));
+        c.state.tap(KEY_A);
+        look.roundtrip(c).unwrap();
+        app.roundtrip(c).unwrap();
+        (keys(look, KEY_A) - before.0, keys(app, KEY_A) - before.1)
+    };
+
+    // ── the system's look ──
+    let end = c.hand(ROLE_SYSTEM_LOOK, 7);
+    let mut look = TestClient::from_stream(&mut c, end);
+    let (seat, _lpointer, _lkeyboard) = look.seat();
+    let (launcher, launcher_layer) = layer(
+        &mut look,
+        &mut c,
+        "victi-launcher",
+        (200, 100),
+        Anchor::Top | Anchor::Left,
+        KeyboardInteractivity::Exclusive,
+        0x4040a0,
+    );
+    let state = layer_state(&c, "victi-launcher").unwrap();
+    assert!(
+        state["client"] == "held" && state["system_look"] == true,
+        "{state}"
+    );
+    assert_eq!(
+        refused(&c, "victi-launcher").as_deref(),
+        Some("a look's or a plugin's, and the person did not just press or open it")
+    );
+    assert_eq!(typed(&mut c, &mut look, &mut app), (0, 2), "unpressed");
+    c.summon(8);
+    assert_eq!(
+        typed(&mut c, &mut look, &mut app),
+        (0, 2),
+        "another's summon"
+    );
+    c.summon(7);
+    look.roundtrip(&mut c).unwrap();
+    assert!(
+        look.state
+            .has(&format!("keyboard-enter {}", pid(&launcher))),
+        "{:?}",
+        look.state.log
+    );
+    assert_eq!(typed(&mut c, &mut look, &mut app), (2, 0), "summoned");
+    assert!(!c.state.keyboard_sign(), "no band for the system's look");
+    let bands = band_on_every_output(&mut c);
+    assert!(bands.iter().all(|(_, b)| !*b), "{bands:?}");
+    // A press on the window: the keys are the window's again.
+    press(&mut c, &mut app, window_middle.0, window_middle.1);
+    assert_eq!(
+        typed(&mut c, &mut look, &mut app),
+        (0, 2),
+        "pressed elsewhere"
+    );
+    launcher_layer.destroy();
+    launcher.destroy();
+    look.roundtrip(&mut c).unwrap();
+
+    // Its widgets' popup: a grab only with a fresh press on the panel; then
+    // the popup has the keys, with no band; Escape ends it.
+    let (_widgets, widgets) = layer(
+        &mut look,
+        &mut c,
+        "victi-widgets",
+        (400, 100),
+        Anchor::Top | Anchor::Left,
+        KeyboardInteractivity::OnDemand,
+        0x406040,
+    );
+    let done = |look: &TestClient,
+                popup: &wayland_protocols::xdg::shell::client::xdg_popup::XdgPopup| {
+        look.state.has(&format!("popup-done {}", pid(popup)))
+    };
+    let old = press(&mut c, &mut look, 50.0, 50.0);
+    c.run_for(Duration::from_millis(4500));
+    let positioner = look.positioner((160, 120), (20, 90, 1, 1));
+    let stale = look.popup(&mut c, None, &positioner, 0xa0a000, |p| {
+        widgets.get_popup(p);
+        p.grab(&seat, old);
+    });
+    look.roundtrip(&mut c).unwrap();
+    assert!(
+        done(&look, &stale.popup),
+        "a stale press: {:?}",
+        look.state.log
+    );
+    stale.popup.destroy();
+    stale.xdg.destroy();
+    stale.surface.destroy();
+    look.roundtrip(&mut c).unwrap();
+    let fresh = press(&mut c, &mut look, 50.0, 50.0);
+    let menu = look.popup(&mut c, None, &positioner, 0xa0a000, |p| {
+        widgets.get_popup(p);
+        p.grab(&seat, fresh);
+    });
+    look.roundtrip(&mut c).unwrap();
+    assert!(!done(&look, &menu.popup), "{:?}", look.state.log);
+    assert_eq!(
+        typed(&mut c, &mut look, &mut app),
+        (2, 0),
+        "the popup's grab"
+    );
+    assert!(!c.state.keyboard_sign());
+    let bands = band_on_every_output(&mut c);
+    assert!(bands.iter().all(|(_, b)| !*b), "{bands:?}");
+    c.state.tap(KEY_ESC);
+    look.roundtrip(&mut c).unwrap();
+    assert!(done(&look, &menu.popup));
+    assert_eq!(typed(&mut c, &mut look, &mut app), (0, 2), "after Escape");
+    drop(look);
+    c.settle();
+
+    // ── an installed look's, handed in plainly: the band ──
+    let end = c.hand(ROLE_LOOK, 9);
+    let mut installed = TestClient::from_stream(&mut c, end);
+    let (_iseat, _ipointer, _ikeyboard) = installed.seat();
+    let (_ilauncher, ilayer) = layer(
+        &mut installed,
+        &mut c,
+        "victi-launcher",
+        (200, 100),
+        Anchor::Top | Anchor::Left,
+        KeyboardInteractivity::Exclusive,
+        0x4040a0,
+    );
+    c.summon(9);
+    installed.roundtrip(&mut c).unwrap();
+    assert_eq!(
+        typed(&mut c, &mut installed, &mut app),
+        (2, 0),
+        "an installed look's, summoned"
+    );
+    let bands = band_on_every_output(&mut c);
+    assert!(
+        bands.iter().all(|(_, b)| *b),
+        "an installed look's: {bands:?}"
+    );
+    ilayer.destroy();
+    installed.roundtrip(&mut c).unwrap();
+    press(&mut c, &mut app, window_middle.0, window_middle.1);
+    let bands = band_on_every_output(&mut c);
+    assert!(bands.iter().all(|(_, b)| !*b), "{bands:?}");
+
+    // ── a plugin's program and a look's own program, pressed: the band ──
+    for (what, env) in [
+        ("a plugin's", ("VICTI_PLUGIN_ID", "e2e-plugin")),
+        ("a look's program", ("VICTI_LOOK_TOKEN", "e2e")),
+    ] {
+        let index = c.spawn_client_env(
+            &[
+                "--layer",
+                "victi-launcher=#ff00ff",
+                "--layer-layer",
+                "overlay",
+                "--layer-keyboard",
+                "exclusive",
+                "--layer-size",
+                "400x300",
+                "--duration",
+                "30",
+            ],
+            &[env],
+        );
+        c.run_until(&format!("{what} overlay"), |c| {
+            layer_state(c, "victi-launcher").is_some_and(|l| l["mapped"] == true)
+        });
+        c.settle();
+        let l = layer_state(&c, "victi-launcher").unwrap();
+        assert!(
+            l["client"] == "held" && l["system_look"] == false,
+            "{what}: {l}"
+        );
+        assert!(l["focused"] != true, "{what}, unpressed: {l}");
+        let r = &l["rect"];
+        let at = |i: usize| r[i].as_f64().unwrap_or_else(|| panic!("{what}: {l}"));
+        c.state.pointer_to(at(0) + at(2) / 2.0, at(1) + at(3) / 2.0);
+        c.state.button(BTN_LEFT, true);
+        c.state.button(BTN_LEFT, false);
+        c.run_until(&format!("{what} overlay to have the keys"), |c| {
+            layer_state(c, "victi-launcher").is_some_and(|l| l["focused"] == true)
+        });
+        assert!(c.state.keyboard_sign(), "{what}: the band");
+        let bands = band_on_every_output(&mut c);
+        assert!(bands.iter().all(|(_, b)| *b), "{what}: {bands:?}");
+        c.client(index).terminate();
+        c.run_until(&format!("{what} overlay to go"), |c| {
+            layer_state(c, "victi-launcher").is_none()
+        });
+        c.settle();
+        assert!(!c.state.keyboard_sign(), "{what} gone: no band");
+    }
 }

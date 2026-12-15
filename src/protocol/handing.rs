@@ -27,6 +27,14 @@
 //!   look's parts, a part's own process, a shell look's scene): held as a
 //!   look's is (`input::program::Program::Look`), known by the number for
 //!   the summons below.
+//! - [`ROLE_SYSTEM_LOOK`] (`v`) + descriptor: the same, for a look the
+//!   shell runs from the system's looks folder, VictiDE's own package's
+//!   (the shell decides it from where it found the look, and only a look
+//!   of parts whose every file root alone may change passes): held exactly
+//!   as a look's is, for the keyboard and everything else, but VictiDE's
+//!   own for the band (`input::exclusive`), which is not drawn while it
+//!   has the keys. Nothing the look says or does gives it this: only the
+//!   shell's choice of role, on this channel, for a connection it made.
 //! - [`ROLE_SUMMON`] (`s`), no descriptor: the person opened a look's scene
 //!   on the connection handed in with this number (a key of theirs, a
 //!   press on one of VictiDE's scenes that opens it): it may take the
@@ -58,6 +66,9 @@ use crate::{Limen, state::ClientState};
 pub const ROLE_OWN: u8 = b'o';
 /// The role byte of a look's scene process.
 pub const ROLE_LOOK: u8 = b'h';
+/// The role byte of a look's scene process, of a look the shell runs from
+/// the system's looks folder.
+pub const ROLE_SYSTEM_LOOK: u8 = b'v';
 /// The role byte of a summon (no descriptor).
 pub const ROLE_SUMMON: u8 = b's';
 /// Reply: a message was refused.
@@ -76,6 +87,19 @@ pub enum Handed {
     Own,
     /// A look's scene process, with the shell's number for it.
     Look(u32),
+    /// A look's scene process of a look from the system's looks folder,
+    /// with the shell's number for it: a look's in every way but the band.
+    SystemLook(u32),
+}
+
+impl Handed {
+    /// The shell's number for a look's scene process, of either standing.
+    pub fn look_number(self) -> Option<u32> {
+        match self {
+            Handed::Look(n) | Handed::SystemLook(n) => Some(n),
+            Handed::No | Handed::Own => None,
+        }
+    }
 }
 
 /// Sends one message over the shell channel: `role`, `number`, and
@@ -273,6 +297,7 @@ impl Limen {
         let handed = match (role, &fd) {
             (ROLE_OWN, Some(_)) => Handed::Own,
             (ROLE_LOOK, Some(_)) => Handed::Look(number),
+            (ROLE_SYSTEM_LOOK, Some(_)) => Handed::SystemLook(number),
             (ROLE_SUMMON, None) => {
                 self.rights.summoned(number);
                 self.shell_reply(ROLE_SUMMON);
@@ -301,7 +326,7 @@ impl Limen {
             return;
         }
         let program = match handed {
-            Handed::Look(_) => crate::input::program::Program::Look,
+            Handed::Look(_) | Handed::SystemLook(_) => crate::input::program::Program::Look,
             _ => crate::input::program::Program::Other,
         };
         let data = ClientState {
@@ -355,5 +380,25 @@ mod tests {
         assert!(matches!(read(&b, MESSAGE).unwrap(), Read::WouldBlock));
         drop(a);
         assert!(matches!(read(&b, MESSAGE).unwrap(), Read::Closed));
+    }
+
+    /// A look's scene of either standing is known by its number for the
+    /// summons; the roles are told apart by their byte alone.
+    #[test]
+    fn a_system_looks_scene_is_a_looks_by_its_number() {
+        assert_eq!(Handed::Look(3).look_number(), Some(3));
+        assert_eq!(Handed::SystemLook(4).look_number(), Some(4));
+        assert_eq!(Handed::Own.look_number(), None);
+        assert_eq!(Handed::No.look_number(), None);
+        let roles = [
+            ROLE_OWN,
+            ROLE_LOOK,
+            ROLE_SYSTEM_LOOK,
+            ROLE_SUMMON,
+            REPLY_REFUSED,
+        ];
+        for (i, a) in roles.iter().enumerate() {
+            assert!(roles[i + 1..].iter().all(|b| b != a), "{}", *a as char);
+        }
     }
 }
