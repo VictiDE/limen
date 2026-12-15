@@ -99,8 +99,9 @@ pub const PROTECTED_NAMESPACES: [&str; 2] = ["victi-polkit", "victi-netagent"];
 /// a connection of the portal's process (`protocol::launcher`) alone.
 pub const PORTAL_NAMESPACE: &str = "victi-portal";
 
-/// The most rectangles of an input region that are added up; a region of
-/// more counts as too small (no dialog's needs so many).
+/// The most rectangles of an input region that are added up. A region of
+/// more is large enough only if it is so by those already (`region_holds`:
+/// a scene with a rectangle for every control has many more, all added).
 const MAX_REGION_RECTS: usize = 256;
 
 /// Whether `namespace` is one of [`PROTECTED_NAMESPACES`], alone or with a
@@ -152,6 +153,70 @@ pub fn region_area(region: Option<&RegionAttributes>, bounds: Rectangle<i32, Log
         .sum()
 }
 
+/// Whether `region` inside `bounds` (surface-local) holds at least `need`
+/// logical pixels squared, each pixel counted once. `None`: no input region
+/// was set, the whole surface takes input.
+///
+/// The rectangles are added and taken away in order, at most
+/// [`MAX_REGION_RECTS`] of them and four times as many pieces: the work is
+/// bounded whatever a client sends. Once nothing more is taken away, what
+/// is added only grows the region, so it holds `need` as soon as the
+/// rectangles so far do; a surface with a rectangle for each of several
+/// hundred controls is not measured to its end. One that is not large
+/// enough within the bound, or takes something away past it, is not.
+pub fn region_holds(
+    region: Option<&RegionAttributes>,
+    bounds: Rectangle<i32, Logical>,
+    need: i64,
+) -> bool {
+    let Some(region) = region else {
+        return region_area(None, bounds) >= need;
+    };
+    let area = |pieces: &[Rectangle<i32, Logical>]| -> i64 {
+        pieces
+            .iter()
+            .map(|p| i64::from(p.size.w) * i64::from(p.size.h))
+            .sum()
+    };
+    // After the last rectangle taken away the region only grows.
+    let grows_from = region
+        .rects
+        .iter()
+        .rposition(|(kind, _)| matches!(kind, RectangleKind::Subtract))
+        .map_or(0, |i| i + 1);
+    // Disjoint pieces of what the region holds so far.
+    let mut pieces: Vec<Rectangle<i32, Logical>> = Vec::new();
+    let mut held = 0;
+    for (i, (kind, rect)) in region.rects.iter().enumerate() {
+        if i >= MAX_REGION_RECTS {
+            return false;
+        }
+        if let Some(rect) = rect.intersection(bounds) {
+            match kind {
+                RectangleKind::Add => {
+                    let new = rect.subtract_rects(pieces.iter().copied());
+                    held += area(&new);
+                    pieces.extend(new);
+                }
+                RectangleKind::Subtract => {
+                    pieces = pieces
+                        .into_iter()
+                        .flat_map(|p| p.subtract_rect(rect))
+                        .collect();
+                    held = area(&pieces);
+                }
+            }
+        }
+        if i + 1 >= grows_from && held >= need {
+            return true;
+        }
+        if pieces.len() > MAX_REGION_RECTS * 4 {
+            return false;
+        }
+    }
+    held >= need
+}
+
 impl Limen {
     /// Whether a layer surface is protected (see the module documentation).
     pub(crate) fn layer_protected(&self, layer: &LayerNode) -> bool {
@@ -196,7 +261,7 @@ impl Limen {
             return Some("fully transparent");
         }
         let bounds = Rectangle::from_size(size);
-        if region_area(region.as_ref(), bounds) < i64::from(MIN_SIDE * MIN_SIDE) {
+        if !region_holds(region.as_ref(), bounds, i64::from(MIN_SIDE * MIN_SIDE)) {
             return Some("its input region is smaller than 32 x 32");
         }
         None
@@ -457,5 +522,54 @@ mod tests {
         // Too many rectangles: nothing.
         let many: Vec<_> = (0..300).map(|i| (Add, (i % 100, 0, 1, 1))).collect();
         assert_eq!(region_area(Some(&region(&many)), bounds), 0);
+    }
+
+    #[test]
+    fn an_input_region_of_many_rectangles_is_large_enough_by_its_first() {
+        use RectangleKind::{Add, Subtract};
+        let bounds = Rectangle::from_size((2000, 1000).into());
+        let need = i64::from(MIN_SIDE * MIN_SIDE);
+        // As the area says, for the few.
+        assert!(region_holds(None, bounds, need));
+        assert!(!region_holds(Some(&region(&[])), bounds, need));
+        assert!(region_holds(
+            Some(&region(&[(Add, (0, 0, 32, 32))])),
+            bounds,
+            need
+        ));
+        assert!(!region_holds(
+            Some(&region(&[(Add, (0, 0, 32, 31))])),
+            bounds,
+            need
+        ));
+        // A rectangle for each of six hundred controls, all added: large
+        // enough by the first of them.
+        let controls: Vec<_> = (0..600)
+            .map(|i| (Add, ((i % 40) * 50, (i / 40) * 50, 40, 40)))
+            .collect();
+        assert!(region_holds(Some(&region(&controls)), bounds, need));
+        // Six hundred pixels apart: never enough, however many.
+        let dots: Vec<_> = (0..600)
+            .map(|i| (Add, ((i % 40) * 3, (i / 40) * 3, 1, 1)))
+            .collect();
+        assert!(!region_holds(Some(&region(&dots)), bounds, need));
+        // What is taken away later counts: a large rectangle added first
+        // and taken away at the end holds nothing, within the bound and
+        // past it.
+        let mut hollow = vec![(Add, (0, 0, 500, 500))];
+        hollow.extend((0..20).map(|i| (Add, (600 + i, 0, 1, 1))));
+        hollow.push((Subtract, (0, 0, 500, 500)));
+        assert!(!region_holds(Some(&region(&hollow)), bounds, need));
+        let mut late = vec![(Add, (0, 0, 500, 500))];
+        late.extend((0..400).map(|i| (Add, (600 + i, 0, 1, 1))));
+        late.push((Subtract, (0, 0, 500, 500)));
+        assert!(!region_holds(Some(&region(&late)), bounds, need));
+        // Taken away first, added after: what is added counts.
+        let after = region(&[
+            (Add, (0, 0, 10, 10)),
+            (Subtract, (0, 0, 10, 10)),
+            (Add, (100, 100, 64, 64)),
+        ]);
+        assert!(region_holds(Some(&after), bounds, need));
     }
 }
