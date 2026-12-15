@@ -66,7 +66,13 @@
 //! as limen's arrow, `protocol::clients`), and nothing a client says takes
 //! it away while it holds the keyboard; a surface that draws a password
 //! prompt like VictiDE's own shows it. VictiDE's own scenes (its launcher,
-//! its session menu) do not.
+//! its session menu) do not, and neither do the scenes of a look the shell
+//! runs from the system's looks folder, which it hands in as such
+//! (`protocol::handing::ROLE_SYSTEM_LOOK`: VictiDE's built-in looks,
+//! installed by its package where only root writes): they are VictiDE's
+//! own for the band, and a look's for everything else. A look the person
+//! installed, a plugin's program and a shell look show it, wherever they
+//! are installed.
 
 use smithay::{
     reexports::wayland_server::{Resource, protocol::wl_surface::WlSurface},
@@ -301,7 +307,7 @@ impl Limen {
         else {
             return false;
         };
-        if crate::input::rights::own(&focus) {
+        if crate::input::rights::own(&focus) || crate::input::rights::system_look(&focus) {
             return false;
         }
         let root = crate::input::rights::keyboard_root(&focus);

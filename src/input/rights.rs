@@ -58,7 +58,12 @@
 //! surface, a held client's popup grab of any parent) and is not one of
 //! VictiDE's protected dialogs, limen draws the amber band along the edges
 //! of every output (`input::exclusive`). A window is a window: framed,
-//! titled and listed by the window manager, which chose it.
+//! titled and listed by the window manager, which chose it. A look's scene
+//! the shell handed in as one of a look from the system's looks folder
+//! ([`system_look`]: VictiDE's own package's built-in looks) is held to
+//! every rule here as any look's is, and only the band is not drawn for
+//! it; a look installed in the person's folder, a plugin's program and a
+//! shell look's processes always show it.
 //!
 //! **A shell look** (`input::program::Program::ShellLook`) is a program the
 //! person approved as one, and its processes are offered what any program
@@ -197,10 +202,15 @@ pub fn own(surface: &WlSurface) -> bool {
 /// The number the shell handed `surface`'s connection in with, if it was a
 /// look's scene.
 fn handed_number(surface: &WlSurface) -> Option<u32> {
-    match data(surface, |d| d.handed)? {
-        Handed::Look(n) => Some(n),
-        _ => None,
-    }
+    data(surface, |d| d.handed)?.look_number()
+}
+
+/// Whether `surface`'s client is a look's scene process the shell handed
+/// in as one of a look from the system's looks folder
+/// (`protocol::handing::ROLE_SYSTEM_LOOK`): held as any look's, but no band
+/// is drawn while it has the keys.
+pub fn system_look(surface: &WlSurface) -> bool {
+    data(surface, |d| matches!(d.handed, Handed::SystemLook(_))).unwrap_or(false)
 }
 
 /// The surface whose role decides for `surface`: a popup's root (a
