@@ -48,7 +48,7 @@ You are here: **limen** (the node with the thick border). Solid arrows point fro
 
 ## Status
 
-Version 0.3.0 (all nine VictiDE repositories carry the same version and are released together). Linux on Wayland, x86_64. Tested by the project's own suites on software Vulkan (lavapipe) and on one desktop computer: an NVIDIA GeForce RTX 4060 with NVIDIA's proprietary driver, one monitor, an Arch-based system. **Not tested:** AMD and Intel graphics (Mesa's drivers), laptops, more than one real monitor, sleep and resume, and a real screen reader. For limen in particular: on the console (DRM) it has run one monitor at 8 and 10 bits, 60 and 240 Hz, with one switch to another console and back; see "Known limits".
+Version 0.3.1 (all nine VictiDE repositories carry the same version and are released together). Linux on Wayland, x86_64. Tested by the project's own suites on software Vulkan (lavapipe) and on one desktop computer: an NVIDIA GeForce RTX 4060 with NVIDIA's proprietary driver, one monitor, an Arch-based system. **Not tested:** AMD and Intel graphics (Mesa's drivers), laptops, more than one real monitor, sleep and resume, and a real screen reader. For limen in particular: on the console (DRM) it has run one monitor at 8 and 10 bits, 60 and 240 Hz, with one switch to another console and back; see "Known limits".
 
 ## What it does
 
@@ -63,13 +63,15 @@ Version 0.3.0 (all nine VictiDE repositories carry the same version and are rele
 
 ## Install
 
-limen is installed as one of VictiDE's packages, together with the others and at the same version. On Arch Linux, from the AUR:
+limen is installed as one of VictiDE's packages, together with the others and at the same version. On Arch Linux, with the installer of the [latest release](https://github.com/VictiDE/victi-session/releases/latest), which installs every part (VictiDE is not in the AUR yet):
 
 ```
-yay -S victi          # the meta package: builds and installs every part
+curl -fLO https://github.com/VictiDE/victi-session/releases/latest/download/install-victi.sh
+bash install-victi.sh --dry-run   # checks and downloads; installs nothing
+bash install-victi.sh
 ```
 
-This repository becomes the package `limen`. Without an AUR helper, building from source and the build dependencies: [victi-session, "Install"](https://github.com/VictiDE/victi-session#install).
+This repository becomes the package `limen`. Building from source and the build dependencies: [victi-session, "Install"](https://github.com/VictiDE/victi-session#install).
 
 From source, the repositories build against each other by relative path, so they sit side by side:
 
